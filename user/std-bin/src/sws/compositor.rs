@@ -759,9 +759,24 @@ mod touch_modality_tests {
     fn touchpad_or_mouse_motion_shows_cursor_again() {
         let mut modality = InputModality {
             cursor_hidden_by_touch: true,
+            ..Default::default()
         };
         assert!(modality.pointer_motion());
         assert!(!modality.cursor_hidden_by_touch);
+    }
+
+    #[test]
+    fn only_a_used_visible_pointer_hovers_surfaces_under_it() {
+        let mut modality = InputModality::default();
+        // The cursor starts parked: nothing has hovered yet.
+        assert!(!modality.pointer_hovers());
+        modality.pointer_motion();
+        assert!(modality.pointer_hovers());
+        // Touch hides the cursor, so a panel shown under it is not hovered.
+        modality.direct_touch();
+        assert!(!modality.pointer_hovers());
+        modality.pointer_motion();
+        assert!(modality.pointer_hovers());
     }
 
     #[test]
@@ -2750,6 +2765,8 @@ fn direct_legacy_event_sequence(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct InputModality {
     cursor_hidden_by_touch: bool,
+    /// Whether any mouse or touchpad event has arrived since startup.
+    pointer_used: bool,
 }
 
 impl InputModality {
@@ -2758,7 +2775,14 @@ impl InputModality {
     }
 
     fn pointer_motion(&mut self) -> bool {
+        self.pointer_used = true;
         core::mem::replace(&mut self.cursor_hidden_by_touch, false)
+    }
+
+    /// A parked cursor is not someone hovering. Before any pointer input, or
+    /// after touch hid the cursor, surfaces appearing under it get no hover.
+    fn pointer_hovers(&self) -> bool {
+        self.pointer_used && !self.cursor_hidden_by_touch
     }
 }
 
@@ -8010,6 +8034,11 @@ impl Compositor {
 
     /// Route the current pointer position to the topmost window under it.
     fn route_pointer_motion_at_cursor(&mut self) {
+        if !self.input_modality.pointer_hovers() {
+            self.update_pointer_focus(None);
+            self.refresh_cursor_icon();
+            return;
+        }
         if self.shell_navigation_captures_pointer_at(self.cursor.x, self.cursor.y) {
             self.clear_pointer_focus_for_shell_navigation();
             self.refresh_cursor_icon();
