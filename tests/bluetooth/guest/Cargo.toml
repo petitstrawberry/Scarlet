@@ -1,0 +1,14 @@
+[package]
+name = "bluetooth-qa"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "bluetooth-qa"
+path = "main.rs"
+
+[dependencies]
+scarlet-bluetooth = { path = "../../../user/bluetooth" }
+scarlet-os = { path = "../../../user/lib/scarlet-os", default-features = false, features = ["std"] }
+scarlet-abi = { path = "../../../user/lib/scarlet-abi" }
