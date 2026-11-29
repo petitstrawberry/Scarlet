@@ -11,15 +11,18 @@ mod keyboard_layout;
 mod panel {
     use super::keyboard_input::{Contact, HeldKeys, Modifiers, Stroke};
     use super::keyboard_layout::{
-        Action, EDGE_UNITS, GAP_UNITS, GRID_UNITS, Layer, RowGeometry, Tone, VerticalGeometry,
-        panel_height, rows,
+        Action, EDGE_UNITS, FormFactor, GAP_UNITS, Layer, PREFERRED_PANEL_HEIGHT, RowGeometry,
+        Tone, VerticalGeometry, keyboard_frame, layout_rows,
     };
-    use scarlet_ui::element::{ComponentElement, Element, UpdateResult};
+    use scarlet_ui::element::{ComponentElement, Element, UpdateResult, WindowSizeLimits};
     use scarlet_ui::error::{Error as UiError, RenderFailureKind};
     use scarlet_ui::prelude::*;
     use scarlet_ui::views::containers::ViewTuple;
     use scarlet_ui::{
-        PlatformWindow, SWSPlatformWindow, event::Event, pipeline::RenderingPipeline,
+        PlatformWindow, SWSPlatformWindow, SwsBackend,
+        event::Event,
+        pipeline::RenderingPipeline,
+        platform::{PlatformBackend, WindowCreateRequest},
         renderer::PresentedFrame,
     };
     use std::{
@@ -160,25 +163,22 @@ mod panel {
         dispatch_contact: Rc<Cell<Option<Contact>>>,
         clock: Instant,
     ) -> Box<dyn View> {
-        let layout = rows(numeric, layer);
+        let form = FormFactor::for_width(size.width);
+        let layout = layout_rows(form, numeric, layer);
         // One shared unit keeps Q/A/Z widths consistent across staggered rows.
         let tablet_layout = layout.iter().any(|row| row.geometry == RowGeometry::Tablet);
-        let tablet_unit = size.width / GRID_UNITS;
-        let horizontal_padding = if tablet_layout {
+        let (side_margin, keyboard_width) = keyboard_frame(size.width);
+        let tablet_unit = keyboard_width / form.grid_units();
+        let edge_padding = if tablet_layout {
             tablet_unit * EDGE_UNITS
         } else {
             10.0
         };
+        let horizontal_padding = side_margin + edge_padding;
         let tablet_gap = tablet_unit * GAP_UNITS;
         let fill_gap = if tablet_layout { tablet_gap } else { 7.0 };
-        let vertical_gap = if tablet_layout { tablet_gap } else { 7.0 };
-        let vertical_padding = if tablet_layout {
-            tablet_unit * EDGE_UNITS
-        } else {
-            10.0
-        };
-        let content_width = (size.width - horizontal_padding * 2.0).max(1.0);
-        let vertical = VerticalGeometry::new(size.height, vertical_padding, vertical_gap, &layout);
+        let content_width = (keyboard_width - edge_padding * 2.0).max(1.0);
+        let vertical = VerticalGeometry::new(size.height, edge_padding, fill_gap, &layout);
         let mut views: Vec<Box<dyn View>> = Vec::new();
         for row in layout {
             let row_height = vertical.row_unit * row.height;
@@ -249,11 +249,11 @@ mod panel {
         }
         Box::new(
             VStack::new(Views(views))
-                .spacing(vertical_gap)
+                .spacing(vertical.gap)
                 .alignment(Alignment::TopLeading)
                 .padding_insets(EdgeInsets::new(
                     horizontal_padding,
-                    vertical_padding,
+                    vertical.top_padding,
                     horizontal_padding,
                     vertical.bottom_padding,
                 ))
@@ -281,39 +281,49 @@ mod panel {
     pub fn run() -> std::result::Result<(), RunError> {
         let probe =
             sws_client::Connection::connect_default().map_err(|error| format!("{error:?}"))?;
-        let (width, height) = probe
-            .get_screen_size()
-            .map_err(|error| format!("{error:?}"))?;
-        let scale = probe
-            .get_output_scale()
-            .map_err(|error| format!("{error:?}"))?
-            .max(1000) as f32
-            / 1000.0;
-        let logical_width = width as f32 / scale;
-        let logical_screen_height = height as f32 / scale;
-        let size = Size::new(
-            logical_width,
-            panel_height(logical_width, logical_screen_height),
-        );
-        let mut window = SWSPlatformWindow::create_with_type(
-            "org.scarlet-os.input-panel",
-            "Keyboard",
-            size,
-            sws_protocol::window_types::INPUT_PANEL,
-        )
-        .map_err(|error| format!("{error:?}"))?;
-        // This low-level window constructor starts on the primary display.
-        // Opt the surface into per-output scale and logical size configures
-        // before registering: SWS can immediately move it to the active editor.
-        if let Ok(snapshot) = probe.outputs()
-            && let Some(primary) = snapshot.outputs.iter().find(|output| output.primary)
-        {
-            window
-                .connection()
-                .output_context(primary.id)
-                .map_err(|error| format!("{error:?}"))?;
-        }
+        // The login seat denies output requests; fall back to the screen size.
+        let output = probe.output_context(u32::MAX).ok();
+        let width = match &output {
+            Some(output) => output.rect.width as f32,
+            None => {
+                let (width, _) = probe
+                    .get_screen_size()
+                    .map_err(|error| format!("{error:?}"))?;
+                let scale = probe
+                    .get_output_scale()
+                    .map_err(|error| format!("{error:?}"))?
+                    .max(1000) as f32
+                    / 1000.0;
+                width as f32 / scale
+            }
+        };
         drop(probe);
+        // Bind the output on the creating connection before converting logical
+        // units to buffer pixels. Unbound legacy clients start at scale 2.
+        let mut platform_window = SwsBackend::new()
+            .create_window(WindowCreateRequest {
+                output_id: output.as_ref().map(|output| output.id),
+                app_id: "org.scarlet-os.input-panel".into(),
+                title: "Keyboard".into(),
+                size: Size::new(width, PREFERRED_PANEL_HEIGHT),
+                size_limits: WindowSizeLimits {
+                    resizable: true,
+                    ..Default::default()
+                },
+                window_type: sws_protocol::window_types::INPUT_PANEL,
+                menu_titles: String::new(),
+                focus_on_create: false,
+                active_on_focus: false,
+                opaque: true,
+                decoration: Default::default(),
+                placement: Default::default(),
+                window_geometry_insets: Default::default(),
+            })
+            .map_err(|error| format!("{error:?}"))?;
+        let window = platform_window
+            .as_any_mut()
+            .downcast_mut::<SWSPlatformWindow>()
+            .ok_or_else(|| "expected an SWS input panel".to_string())?;
         let receiver = window
             .connection()
             .subscribe_window_events(window.surface_id());
