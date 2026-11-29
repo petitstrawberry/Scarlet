@@ -2555,7 +2555,7 @@ pub struct Compositor {
     /// the complete IPC batch, before any composition can expose that buffer.
     window_policy_pending: bool,
     ime_popup_windows: Vec<ImePopupWindow>,
-    input_panel_window: Option<u32>,
+    docked_panel: Option<super::input_panel::DockedPanel>,
     // Internal keyboard bounds stay in output coordinates for IME placement.
     input_panel_occlusion: Option<sws_protocol::input_panel::Occlusion>,
     input_panel_notifications: super::input_panel::OcclusionTracker,
@@ -3172,7 +3172,7 @@ impl Compositor {
             pending_workspace_scenes: Vec::new(),
             window_policy_pending: false,
             ime_popup_windows: Vec::new(),
-            input_panel_window: None,
+            docked_panel: None,
             input_panel_occlusion: None,
             input_panel_notifications: super::input_panel::OcclusionTracker::default(),
             next_activation_token_serial: 1,
@@ -11402,16 +11402,22 @@ impl Compositor {
 
     fn refresh_input_panel_for(&mut self, panel: super::input_panel::Panel) {
         let next_window = panel.provider.map(|(_, window)| window);
-        if self.input_panel_window != next_window {
-            if let Some(old) = self.input_panel_window {
-                if let Some(window) = self.window_manager.get_window_mut(old) {
+        if self.docked_panel.map(|dock| dock.window_id) != next_window {
+            if let Some(old) = self.docked_panel {
+                if let Some(window) = self.window_manager.get_window_mut(old.window_id) {
                     window.visible = false;
                 }
             }
-            self.input_panel_window = next_window;
+            self.docked_panel = next_window.and_then(|id| {
+                let window = self.window_manager.get_window(id)?;
+                Some(super::input_panel::DockedPanel {
+                    window_id: id,
+                    preferred_height: window.surface_geometry().3,
+                })
+            });
         }
         let mut next = None;
-        if let Some((provider, id)) = panel.provider {
+        if let (Some((provider, id)), Some(dock)) = (panel.provider, self.docked_panel) {
             let output = self.window_output_id(panel.context.window_id);
             if panel.context.active() {
                 super::ipc::project_client_input_environment(provider, output);
@@ -11428,7 +11434,7 @@ impl Compositor {
                 .rect;
             if let Some(window) = self.window_manager.get_window(id) {
                 let (_, _, width, old_height) = window.surface_geometry();
-                let height = old_height.min(rect.height / 2).max(1);
+                let height = dock.height(rect.width, rect.height);
                 let y = rect
                     .y
                     .saturating_add(rect.height.saturating_sub(height) as i32);

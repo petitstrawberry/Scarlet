@@ -135,6 +135,28 @@ impl Panel {
         changed
     }
 }
+/// SWS scene units keep the provider's requested logical height stable across
+/// output moves and scale changes, even after a smaller output constrained it.
+#[derive(Clone, Copy)]
+pub(super) struct DockedPanel {
+    pub window_id: u32,
+    pub preferred_height: u32,
+}
+
+impl DockedPanel {
+    pub fn height(self, output_width: u32, output_height: u32) -> u32 {
+        let percent = if output_width > output_height { 60 } else { 45 };
+        let limit = (u64::from(output_height) * percent / 100) as u32;
+        // Cap the height by the width so keys on narrow outputs stay about 1.5
+        // times as tall as they are wide instead of stretching into columns.
+        // The constant leaves room for the extra toolbar row of the Tools layer.
+        // From 750 logical pixels wide, the requested height applies unchanged.
+        let width_limit =
+            (u64::from(output_width) * 45 / 100 + 128).min(u64::from(u32::MAX)) as u32;
+        self.preferred_height.min(limit).min(width_limit).max(1)
+    }
+}
+
 /// Output-space panel bounds, target surface bounds, and physical/logical scale.
 /// Keep the geometry in the cache as well as the resulting local intersection:
 /// moves/resizes must refresh clients even when that intersection is identical.
@@ -212,6 +234,29 @@ impl OcclusionTracker {
 mod tests {
     use super::*;
     use sws_protocol::input_panel::Occlusion;
+
+    #[test]
+    fn docked_panel_restores_its_requested_height_on_larger_outputs() {
+        let panel = DockedPanel {
+            window_id: 1,
+            preferred_height: 800,
+        };
+        // Two scene units per logical pixel. Switch, short landscape,
+        // portrait tablet, then a phone whose narrow width limits the height.
+        assert_eq!(panel.height(2560, 1440), 800);
+        assert_eq!(panel.height(1600, 900), 540);
+        assert_eq!(panel.height(1600, 2560), 800);
+        assert_eq!(panel.height(780, 1688), 479);
+        assert_eq!(panel.height(2560, 1440), 800);
+        assert_eq!(
+            DockedPanel {
+                preferred_height: 160,
+                ..panel
+            }
+            .height(2560, 1440),
+            160
+        );
+    }
 
     #[test]
     fn ime_button_requests_a_toggle_even_with_latched_modifiers() {
