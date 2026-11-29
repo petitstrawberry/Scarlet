@@ -50,6 +50,9 @@ mod panel {
             }
         }
     }
+    // Matches the corner radius ScarletUI uses for header button fills.
+    const KEY_RADIUS: f32 = 12.0;
+
     #[derive(Clone, Copy)]
     struct PendingAction {
         context: Context,
@@ -90,11 +93,15 @@ mod panel {
             } else {
                 Button::new(self.label)
             };
+            // header_style replaces the fill on hover and press with a
+            // translucent tint. Keep the button clear and paint the key below
+            // it, so the tint darkens the key instead of erasing it, e.g. when
+            // the panel appears under a parked pointer.
             let button = button
                 .header_style()
                 .font_size(self.font_size)
                 .padding(2.0)
-                .background_color(self.background)
+                .background_color(Color::CLEAR)
                 .text_color(self.text_color)
                 .on_click(move || {
                     let time_ns = clock.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -111,7 +118,16 @@ mod panel {
                 // Button option supplies press activation and suppresses the
                 // release tap without ever firing a UI-owned repeat.
                 .repeat_while_pressed(Duration::MAX, Duration::MAX);
-            Box::new(button.frame(self.width, self.height))
+            let face = Rectangle::new()
+                .fill(self.background)
+                .corner_radius(KEY_RADIUS.min(self.width * 0.5).min(self.height * 0.5));
+            Box::new(
+                ZStack::new(Views(vec![
+                    Box::new(face.frame(self.width, self.height)),
+                    Box::new(button.frame(self.width, self.height)),
+                ]))
+                .frame(self.width, self.height),
+            )
         }
     }
     fn keyboard_key_body(view: &KeyboardKeyView) -> Box<dyn View> {
