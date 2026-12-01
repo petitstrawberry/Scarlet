@@ -5,6 +5,7 @@ use scarlet_ui::view::ViewClone;
 use scarlet_ui::views::containers::ViewTuple;
 
 const SETTINGS_NOTE_FONT_SIZE: f32 = 12.0;
+static BLUETOOTH_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
 static NETWORK_ENTRY_SELECTED: AtomicBool = AtomicBool::new(false);
 
 fn wrap_settings_note(value: impl Into<String>) -> String {
@@ -451,6 +452,9 @@ pub(super) fn status_page(app: SettingsApp) -> impl View + Clone {
 
 pub(super) fn settings_navigation(original: SettingsApp) -> impl View + Clone {
     let network_app = original.clone();
+    let bluetooth = original.bluetooth.clone();
+    let bluetooth_page_state = bluetooth.clone();
+    let bluetooth_entry = bluetooth.clone();
     let app = original.clone();
     let display_app = original.clone();
     let audio_app = original.clone();
@@ -461,12 +465,29 @@ pub(super) fn settings_navigation(original: SettingsApp) -> impl View + Clone {
         NavigationLink::new("Display", move || DisplayPage(display_app.clone())),
         NavigationLink::new("Audio", move || audio_page(audio_app.clone())),
         NavigationLink::new("Network", move || network_page(network_app.clone())),
+        NavigationLink::new("Bluetooth", move || BluetoothPage(bluetooth_page_state.clone()))
+            .on_select(move || settings_bluetooth::run(&bluetooth_entry, settings_bluetooth::Action::Refresh)),
         NavigationLink::new("Input", move || input_page(input_app.clone())),
         NavigationLink::new("Shell & Status", move || status_page(status_app.clone()))
             .on_select(move || original.refresh_status_preferences()),
         NavigationLink::new("About", about_page)
             .custom_header(scarlet_ui::NavigationHeader::title("About This System")),
     };
+    if !BLUETOOTH_WATCH_STARTED.swap(true, AtomicOrdering::AcqRel) {
+        let selected = navigation.selected_index_state().clone();
+        let index = navigation
+            .links()
+            .iter()
+            .position(|link| link.label() == "Bluetooth");
+        thread::spawn(move || {
+            loop {
+                thread::sleep(std::time::Duration::from_secs(3));
+                if Some(selected.get()) == index {
+                    settings_bluetooth::poll(&bluetooth);
+                }
+            }
+        });
+    }
     if std::env::args().any(|arg| arg == "--network")
         && !NETWORK_ENTRY_SELECTED.swap(true, AtomicOrdering::AcqRel)
     {
@@ -477,6 +498,10 @@ pub(super) fn settings_navigation(original: SettingsApp) -> impl View + Clone {
         .sidebar_width(144.0)
         .frame(f32::INFINITY, f32::INFINITY)
 }
+
+#[path = "settings_bluetooth_view.rs"]
+mod bluetooth_view;
+pub(super) use bluetooth_view::BluetoothPage;
 
 pub(super) fn network_page(app: SettingsApp) -> impl View + Clone {
     let scan = app.clone();

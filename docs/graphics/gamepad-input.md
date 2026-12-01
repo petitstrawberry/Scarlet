@@ -12,9 +12,83 @@ SWS discovers `/dev/gamepad0` through `/dev/gamepad7`. Its input environment
 advertises gamepad presence with capability bit `1 << 4`, independently of
 keyboard presence. SWS owns optional menu navigation and key repeat.
 
+## Pair a Bluetooth gamepad
+
+On a system with a Classic Bluetooth adapter, Settings and `btctl` use
+the Bluetooth service that `stemd` starts with physical-seat management
+authority. The service checks the kernel's local-socket peer credentials.
+It accepts unconfined root and unconfined processes whose UID belongs to
+an enabled graphical login in the protected `/etc/scarlet-users` database.
+This is account-wide access, including an unconfined shell for that account.
+Shield-confined processes, locked service accounts and the anonymous greeter
+are denied. Clients verify the service's root identity and device-management
+authority before sending a command.
+
+The default adapter is `/dev/bluetooth0`. To select another numbered
+adapter, put its path before the command, for example
+`btctl --device /dev/bluetooth1 status`.
+
+Put the controller in pairing mode and check that the adapter reports
+`ready=true`. Scan waits for discovery to finish and lists each peer's MAC
+and name. Use the MAC exactly as printed in place of the example below.
+`btctl` converts it to HCI wire order.
+
+```sh
+btctl status
+btctl scan
+btctl pair 01:23:45:67:89:AB
+```
+
+Use `btctl devices` to list the connected peers. Pairing establishes
+an encrypted link. The host discovers the peer's HID service and report
+descriptor via SDP. `profile-ready=true` means the HID channels are open
+and the device is registered with the common HID layer.
+
+The common layer uses the report descriptor to publish standard input.
+Platform modules can register a driver for a device with a specific
+protocol. Applications with physical-seat management authority can read
+the descriptor and reports from `/dev/hidrawN`. Output reports are also
+available when the bound driver permits them. The Classic Bluetooth
+transport currently supports interrupt Input and Output reports.
+
+When `pair` prints `bond saved`, the service has stored the link key in a
+root-owned mode-`0600` file at `/etc/bluetooth-<ADAPTER>-<PEER>.bond`.
+Both addresses use uppercase display order with the colons removed. The
+final status shows `key-readable=false` after the service consumes the key.
+Link-key bytes stay out of service replies and terminal output.
+
+Use `btctl bonded` to list saved peer addresses on the selected adapter,
+including devices that have gone offline. This reads bond file metadata and
+does not start an inquiry. Reconnect with `btctl connect MAC`.
+
+The blocking Rust API is available as `scarlet_bluetooth::Client::new(0)`
+from `user/bluetooth`. `status()` returns adapter and link state, `list()`
+returns connected peers, `bonded()` returns saved addresses, and `scan()`
+runs discovery. `pair(address)`, `connect(address)`, and
+`disconnect(Some(address))` return updated status. Run these calls on a
+worker thread in a GUI. Peer names are optional and may contain remote
+control characters. Use `Address`'s `Display` and `FromStr` implementations
+for human-readable addresses.
+
+Keep `/etc` on persistent storage to reuse the bond after reboot. The
+service rejects symlinks, permissive bond files, and storage whose ownership
+or ACLs it cannot verify. If the link is established but key export or
+storage fails, the command reports the failure and exits nonzero.
+
+To end one link and later reconnect it with the saved bond on the same
+adapter, select its address. When only one peer is connected, the address
+on `disconnect` is optional.
+
+```sh
+btctl disconnect 01:23:45:67:89:AB
+btctl connect 01:23:45:67:89:AB
+btctl devices
+```
+
 ## Menu policy
 
-The left stick and first hat navigate with arrow keys. The default confirm
+The left stick and first hat navigate with arrow keys. A gamepad with
+only a right stick can use that stick to navigate too. The default confirm
 button is South and cancel is East. HOME forms the configured `Super+Space`
 system chord. Nintendo A/B layout belongs in distribution configuration:
 
