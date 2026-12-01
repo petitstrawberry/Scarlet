@@ -1,0 +1,22 @@
+# Generated from bundles/full/bundle.toml by tools/artifacts/generate.py for aarch64.
+# Do not edit: change the legacy bundle and regenerate.
+
+[[layers]]
+kind = "bundle"
+path = "../desktop/artifact-aarch64.toml"
+
+[[layers]]
+kind = "bundle"
+path = "../debian/bundle.toml"
+
+[[layers]]
+kind = "bundle"
+path = "../experimental/artifact-aarch64.toml"
+
+[[layers]]
+kind = "bundle"
+path = "../rust-toolchain/bundle.toml"
+
+[[layers]]
+kind = "bundle"
+path = "../rust-analyzer/bundle.toml"

@@ -1,0 +1,11 @@
+# Generated from bundles/sgfx-native/bundle.toml by tools/artifacts/generate.py for aarch64.
+# Do not edit: change the legacy bundle and regenerate.
+
+[[layers]]
+kind = "copy"
+source = "input:external/sgfx/platforms/scarlet"
+to = "/"
+
+[[layers]]
+kind = "bundle"
+path = "../../user/lib/scarlet-vulkan/artifact-aarch64.toml"

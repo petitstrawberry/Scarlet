@@ -1,0 +1,63 @@
+# Generated from projects/aarch64-limine-full/scarlet.toml by tools/artifacts/generate.py for aarch64.
+# Do not edit: change the legacy project and regenerate.
+schema_version = 2
+
+[project]
+name = "scarlet-aarch64-limine-full"
+
+[images.initramfs]
+format = "newc"
+output = ".scarlet/images/initramfs-aarch64-full.cpio"
+
+[[images.initramfs.layers]]
+kind = "bundle"
+path = "../../../bundles/sgfx-native/artifact-aarch64.toml"
+
+[[images.initramfs.layers]]
+kind = "bundle"
+path = "../../../bundles/base/artifact-aarch64.toml"
+
+[[images.initramfs.layers]]
+kind = "bundle"
+path = "../../../bundles/cli-utils/artifact-aarch64.toml"
+
+[images.rootfs]
+console-root = true
+format = "ext2"
+output = ".scarlet/images/rootfs-aarch64-full.ext2"
+min-size-mib = 8192
+
+[[images.rootfs.layers]]
+kind = "bundle"
+path = "../../../bundles/full/artifact-aarch64.toml"
+
+[[images.rootfs.layers]]
+kind = "copy"
+source = "../rootfs"
+to = "/"
+
+[images.boot]
+format = "limine-uefi"
+output = ".scarlet/images/esp-aarch64-full.img"
+cmdline = "console=ttyS0 root=/dev/vblk0p2 rootfstype=ext2"
+deps = ["initramfs"]
+
+[[images.boot.layers]]
+kind = "image"
+source = "initramfs"
+to = "/boot/initramfs"
+
+[images.disk]
+format = "gpt"
+output = ".scarlet/images/limine-aarch64-full.img"
+deps = ["boot", "rootfs"]
+
+[[images.disk.partitions]]
+source = "boot"
+name = "SCARLET_BOOT"
+type = "efi-system"
+
+[[images.disk.partitions]]
+source = "rootfs"
+name = "SCARLET_ROOT"
+type = "linux-filesystem"

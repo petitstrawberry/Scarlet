@@ -1,0 +1,82 @@
+# Generated from bundles/cli-utils/bundle.toml by tools/artifacts/generate.py for aarch64.
+# Do not edit: change the legacy bundle and regenerate.
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/devfreqctl"
+to = "/bin/devfreqctl"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/cpufreqctl"
+to = "/bin/cpufreqctl"
+
+[[layers]]
+kind = "copy"
+source = "input:userprogram/storage-check"
+to = "/bin/storage-check"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/gpu-info"
+to = "/bin/gpu-info"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/power-info"
+to = "/bin/power-info"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/abi-run"
+to = "/bin/abi-run"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/ls"
+to = "/bin/ls"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/cat"
+to = "/bin/cat"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/rm"
+to = "/bin/rm"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/resolve"
+to = "/bin/resolve"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/nc"
+to = "/bin/nc"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/ping"
+to = "/bin/ping"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/netcfg"
+to = "/bin/netcfg"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/watch"
+to = "/bin/watch"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/date"
+to = "/bin/date"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/fb-test"
+to = "/bin/fb-test"

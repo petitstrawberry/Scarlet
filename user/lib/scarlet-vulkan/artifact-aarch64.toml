@@ -1,0 +1,27 @@
+# Generated from user/lib/scarlet-vulkan/bundle.toml by tools/artifacts/generate.py for aarch64.
+# Do not edit: change the legacy bundle and regenerate.
+
+[[layers]]
+kind = "copy"
+source = "input:sws-client-c/libsws_client_c.so"
+to = "/lib/libsws_client_c.so"
+
+[[layers]]
+kind = "copy"
+source = "input:external/scarlet-ui/libscarlet_ui_window.so"
+to = "/lib/libscarlet_ui_window.so"
+
+[[layers]]
+kind = "copy"
+source = "input:external/Vulkan-Loader/native"
+to = "/"
+
+[[layers]]
+kind = "copy"
+source = "input:external/sgfx/libvulkan_sgfx.so"
+to = "/lib/libvulkan_sgfx.so"
+
+[[layers]]
+kind = "copy"
+source = "input:vulkan-runtime"
+to = "/"

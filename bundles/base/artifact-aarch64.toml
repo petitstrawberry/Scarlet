@@ -1,0 +1,117 @@
+# Generated from bundles/base/bundle.toml by tools/artifacts/generate.py for aarch64.
+# Do not edit: change the legacy bundle and regenerate.
+
+[[layers]]
+kind = "copy"
+source = "fs"
+to = "/"
+
+[[layers]]
+kind = "copy"
+source = "input:ca-certificates"
+to = "/etc/ssl/certs/ca-certificates.crt"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-ld/scarlet-ld"
+to = "/bin/scarlet-ld"
+
+[[layers]]
+kind = "copy"
+source = "input:userprogram/init"
+to = "/init"
+
+[[layers]]
+kind = "copy"
+source = "input:userprogram/sh"
+to = "/bin/sh"
+
+[[layers]]
+kind = "copy"
+source = "input:userprogram/run-as"
+to = "/bin/run-as"
+
+[[layers]]
+kind = "copy"
+source = "input:userprogram/login"
+to = "/bin/login"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/stemd"
+to = "/bin/stemd"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/logd"
+to = "/bin/logd"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/logctl"
+to = "/bin/logctl"
+
+[[layers]]
+kind = "copy"
+source = "input:userprogram/sbusd"
+to = "/bin/sbusd"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/hello"
+to = "/bin/hello"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/kernel-info"
+to = "/bin/kernel-info"
+
+[[layers]]
+kind = "copy"
+source = "input:userprogram/ps"
+to = "/bin/ps"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/shutdown"
+to = "/bin/shutdown"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/reboot"
+to = "/bin/reboot"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/top"
+to = "/bin/top"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/kill"
+to = "/bin/kill"
+
+[[layers]]
+kind = "copy"
+source = "input:userprogram/scpm"
+to = "/bin/scpm"
+
+[[layers]]
+kind = "copy"
+source = "input:userprogram/netcfgd"
+to = "/bin/netcfgd"
+
+[[layers]]
+kind = "copy"
+source = "input:userprogram/sshd"
+to = "/bin/sshd"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/resolverd"
+to = "/bin/resolverd"
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-std-bin/ntpd"
+to = "/bin/ntpd"
