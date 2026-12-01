@@ -1,0 +1,171 @@
+# Nix-built Scarlet images. Each image is composed by `cargo scarlet compose`
+# from separately built derivations: the kernel (scarlet-sdk lib.mkKernel),
+# userspace artifacts (artifacts.nix) and boot assets. The kernel does not
+# depend on userspace, so userspace edits leave it cached.
+{
+  pkgs,
+  scarlet-sdk,
+  # scarlet-rust-nix: the Rust toolchain and its Cargo builders.
+  rustNix,
+  # Dev shell environment that userspace build scripts read.
+  buildEnv,
+  llvmSource,
+}:
+let
+  inherit (pkgs) lib;
+  inherit (pkgs.stdenv.hostPlatform) system;
+  sdk = scarlet-sdk.packages.${system}.cargo-scarlet;
+  toolchain = rustNix.packages.${system}.scarlet-rust-toolchain;
+  root = ../.;
+  source = paths: lib.fileset.toSource {
+    inherit root;
+    fileset = lib.fileset.unions (map (path: root + path) paths);
+  };
+
+  limine = rec {
+    version = "12.4.0";
+    binary = pkgs.fetchurl {
+      url = "https://github.com/Limine-Bootloader/Limine/releases/download/v${version}/limine-binary.tar.gz";
+      hash = "sha256-GeDxB/Avgh4c5qpLfIf23ytDUavCpkbMDVqt/RMqg9k=";
+    };
+    efi = file: pkgs.runCommand "limine-${version}-${file}" { } ''
+      tar -xzf ${binary} --strip-components=1 --wildcards '*/${file}'
+      cp ${file} $out
+    '';
+  };
+
+  kernel =
+    {
+      project,
+      target,
+      vendorHash,
+    }:
+    let
+      src = source [
+        "/kernel"
+        "/modules"
+        # Userspace crates the kernel and its hosted runtime depend on.
+        "/user/lib/scarlet-abi"
+        "/user/lib/scarlet-loader-core"
+        "/projects/${project}"
+      ];
+      vendor = rustNix.lib.vendorCargoDeps {
+        inherit pkgs;
+        name = "scarlet-kernel-${project}";
+        lockFile = "${src}/projects/${project}/bsp/Cargo.lock";
+        hash = vendorHash;
+      };
+    in
+    scarlet-sdk.lib.mkKernel {
+      inherit pkgs sdk toolchain;
+      name = "scarlet-kernel-${project}";
+      project = "${src}/projects/${project}";
+      target = "${src}/kernel/targets/${target}.json";
+      cargoConfig = "${vendor}/.cargo/config.toml";
+      cargoLock = "${src}/projects/${project}/bsp/Cargo.lock";
+    };
+
+  artifacts =
+    arch: external:
+    import ./artifacts.nix {
+      inherit pkgs sdk rustNix arch buildEnv llvmSource external;
+      src = source [
+        "/.cargo"
+        "/user"
+      ];
+    };
+
+  # `input:` identities and archive URLs an artifact project's images use,
+  # following its bundles (tools/artifacts/generate.py output).
+  imageInputs =
+    arch: manifest:
+    let
+      inputsOf =
+        file: layers:
+        lib.concatMap (
+          layer:
+          if layer.kind == "copy" && lib.hasPrefix "input:" layer.source then
+            [ layer.source ]
+          else if layer.kind == "archive" then
+            [ (builtins.replaceStrings [ "{arch}" ] [ arch ] layer.url) ]
+          else if layer.kind == "bundle" then
+            let
+              path = dirOf file + "/${builtins.replaceStrings [ "{arch}" ] [ arch ] layer.path}";
+            in
+            inputsOf path (lib.importTOML path).layers or [ ]
+          else
+            [ ]
+        ) layers;
+      images = (lib.importTOML manifest).images;
+    in
+    lib.unique (lib.concatMap (image: inputsOf manifest image.layers or [ ]) (builtins.attrValues images));
+
+  image =
+    {
+      project,
+      arch,
+      target,
+      kernel,
+      # Paths for `input:external/...` artifacts of other projects, e.g. a
+      # local build while developing one.
+      external ? { },
+    }:
+    let
+      built = artifacts arch external;
+      used = imageInputs arch (root + "/projects/${project}/artifact-${arch}/scarlet.toml");
+      unbound = builtins.filter (identity: !(built.bindings ? ${identity})) used;
+    in
+    if unbound != [ ] then
+      throw "${project}: no artifact for ${lib.concatStringsSep ", " unbound}; other projects publish these"
+    else
+      scarlet-sdk.lib.mkImage {
+        inherit pkgs sdk target;
+        bindings = lib.getAttrs used built.bindings;
+        name = "scarlet-image-${project}";
+        # Artifact bundles reference each other and files below user/lib.
+        project = "${
+          source [
+            "/projects/${project}"
+            "/bundles"
+            "/user/lib/scarlet-vulkan"
+          ]
+        }/projects/${project}/artifact-${arch}";
+        kernel = "${kernel}/kernel.elf";
+        limineEfi = limine.efi "BOOTAA64.EFI";
+      };
+in
+rec {
+  scarlet-kernel-aarch64-limine-full = kernel {
+    project = "aarch64-limine-full";
+    target = "aarch64-unknown-none-elf";
+    vendorHash = "sha256-lnAgY8/tKYBr2Cz+TDxibug7FwOciIOj82/D5Uj5FmE=";
+  };
+
+  # Every userspace artifact that has a Nix build, for building them together.
+  scarlet-artifacts-aarch64 =
+    let
+      built = artifacts "aarch64" { };
+      entries = lib.filterAttrs (_: drv: (builtins.tryEval "${drv}").success) (
+        lib.mapAttrs' (name: lib.nameValuePair "groups/${name}") built.groups
+        // lib.mapAttrs' (name: lib.nameValuePair "apps/${name}") built.apps
+        // lib.mapAttrs' (name: lib.nameValuePair "scripts/${name}") built.scripts
+      );
+    in
+    pkgs.linkFarm "scarlet-artifacts-aarch64" entries;
+
+  scarlet-image-aarch64-limine-minimal = image {
+    project = "aarch64-limine-minimal";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = scarlet-kernel-aarch64-limine-full;
+  };
+
+  # Needs the external artifacts other projects publish; evaluation names any
+  # that are still missing.
+  scarlet-image-aarch64-limine-full = image {
+    project = "aarch64-limine-full";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = scarlet-kernel-aarch64-limine-full;
+  };
+}

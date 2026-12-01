@@ -10,9 +10,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/3c23906c35053e28d56f3aa9b1d29142535ffab7";
+    scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/4fc8f51c28700bcdf99d3e6a9df8efe7345ccef7";
     scarlet-sdk = {
-      url = "github:petitstrawberry/scarlet-sdk/d3364d1983d00c06daa6d7c26f298b9d7b9f317a";
+      url = "github:petitstrawberry/scarlet-sdk/7ab3355913492187b5619898034e8d7448faf5a1";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
@@ -528,7 +528,28 @@
           packages = {
             scarlet-ca-certificates = pkgs.cacert;
             scarlet-native-runtime = scarlet-sdk.packages.${system}.scarlet-native-runtime;
-          } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          }
+          // import ./nix/packages.nix {
+            inherit pkgs scarlet-sdk;
+            rustNix = scarlet-rust-toolchain;
+            llvmSource = llvm-libc-src;
+            buildEnv = {
+              inherit (devEnv)
+                TARGET_CC
+                VULKAN_HEADERS_SOURCE_DIR
+                SCARLET_LLVM_LIBC_SOURCE_DIR
+                SCARLET_NATIVE_RUNTIME
+                SCARLET_NATIVE_CC
+                SCARLET_NATIVE_CXX
+                SCARLET_NATIVE_AR
+                SCARLET_NATIVE_RANLIB
+                SCARLET_NATIVE_NM
+                LIBCLANG_PATH
+                SCARLET_PROBE_CC
+                ;
+            };
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
             scarlet-dev-image = dockerImage;
             default = dockerImage;
           };
