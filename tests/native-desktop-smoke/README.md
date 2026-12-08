@@ -38,15 +38,14 @@ cargo build --release --manifest-path user/scarlet-ld/Cargo.toml \
 Build the SGFX Scarlet VirGL plugin and its driver descriptor with SGFX's flake
 (`nix build github:petitstrawberry/sgfx/<revision>#scarlet-aarch64`); its
 `lib/sgfx/libsgfx_scarlet_virgl.so` and `lib/sgfx/scarlet-virgl.sgfx-driver` are
-`SGFX_DRIVER` and `SGFX_DESCRIPTOR` below. Application
-builds take the repository's `.cargo/userspace.toml`, as the image builder does.
-The Scarlet Rust target definition supplies the `/bin/scarlet-ld` interpreter and
+`SGFX_DRIVER` and `SGFX_DESCRIPTOR` below. Application builds need no extra
+Cargo configuration. The Scarlet Rust target definition supplies the `/bin/scarlet-ld` interpreter and
 keeps `dlopen`, `dlsym` and `dlerror` as its imports. Do not add a fake loader or
 globally ignore linker errors.
 
 ```sh
 cargo build --release --locked --manifest-path .cargo/Cargo.toml \
-  --config .cargo/userspace.toml --target aarch64-unknown-scarlet \
+  --target aarch64-unknown-scarlet \
   -p scarlet-std-bin --bin sws --bin stemd --bin logd --bin scarlet-shell --bin files \
   --bin notepad --bin task-manager --bin screenshot
 ```

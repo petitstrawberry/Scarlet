@@ -17,7 +17,7 @@ stage="$scratch/staging"
 target=aarch64-unknown-scarlet
 export CARGO_TARGET_DIR="$scratch/target"
 cargo build --locked --release --manifest-path .cargo/Cargo.toml --target "$target" \
-    --config .cargo/userspace.toml -p scarlet-std-bin --bin sws --bin displayctl
+    -p scarlet-std-bin --bin sws --bin displayctl
 cargo build --locked --release --manifest-path "$here/Cargo.toml" --target "$target"
 "$repo/tests/loader-smoke/build-kernel.sh" --output "$scratch/kernel"
 kernel="$scratch/kernel/target/aarch64-unknown-none-elf/debug/scarlet-loader-smoke-kernel"

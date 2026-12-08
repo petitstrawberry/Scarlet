@@ -1,8 +1,0 @@
-# Rust flags of Scarlet userspace builds, on top of .cargo/config.toml.
-# Projects name this file as their `[userspace] cargo-config`, and
-# nix/artifacts.nix passes it to every userspace build.
-[target.aarch64-unknown-scarlet]
-rustflags = ["-Zdefault-visibility=hidden"]
-
-[target.riscv64gc-unknown-scarlet]
-rustflags = ["-Zdefault-visibility=hidden"]

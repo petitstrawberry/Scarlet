@@ -14,9 +14,6 @@ features = ["linux-boot", "network", "user-fpu"]
 [modules]
 "scarlet-module-prototype" = { path = "../../modules/scarlet-module-prototype", enabled = true }
 
-[userspace]
-cargo-config = "../../.cargo/userspace.toml"
-
 [images.initramfs]
 format = "newc"
 output = ".scarlet/images/initramfs-riscv32-sbi-desktop.cpio"

@@ -11,9 +11,6 @@ package = "scarlet"
 source = { path = "../../kernel" }
 features = ["network", "user-fpu", "user-vector", "hypervisor", "limine"]
 
-[userspace]
-cargo-config = "../../.cargo/userspace.toml"
-
 [images.initramfs]
 format = "newc"
 output = ".scarlet/images/initramfs.cpio"
