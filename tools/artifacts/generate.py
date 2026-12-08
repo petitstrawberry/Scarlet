@@ -35,6 +35,7 @@ SCRIPTS = {
     "tools/install-ca-certificates.sh": "ca-certificates",
     "bundles/desktop/tools/fetch_skk_dictionary.sh": "skk-dictionary",
     "user/lib/scarlet-vulkan/install-runtime.sh": "vulkan-runtime",
+    "projects/aarch64-limine-microvm/tools/fetch_firecracker.sh": "firecracker",
 }
 
 

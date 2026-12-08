@@ -8,11 +8,11 @@ path = "bsp"
 package = "scarlet"
 
 [bsp.kernel]
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "d3ad0a9d7d72241d4d9b1a3edb9599577698b020" }
+source = { path = "../../kernel" }
 features = ["network", "user-fpu", "user-vector", "hypervisor", "limine"]
 
 [modules]
-"scarlet-module-prototype" = { git = "https://github.com/petitstrawberry/Scarlet", rev = "d3ad0a9d7d72241d4d9b1a3edb9599577698b020", enabled = false }
+"scarlet-module-prototype" = { path = "../../modules/scarlet-module-prototype", enabled = false }
 
 [images]
 
@@ -31,7 +31,7 @@ path = "../../bundles/base/bundle.toml"
 [[images.initramfs.layers]]
 kind = "cargo"
 source = "../../user/bin"
-package = "user-bin"
+package = "userprogram"
 bin = "microvm-init"
 to = "/init"
 
@@ -51,7 +51,7 @@ path = "../../bundles/base/bundle.toml"
 [[images.rootfs.layers]]
 kind = "cargo"
 source = "../../user/bin"
-package = "user-bin"
+package = "userprogram"
 bin = "microvm-init"
 to = "/init"
 
@@ -60,9 +60,10 @@ kind = "bundle"
 path = "../../bundles/buildroot/bundle.toml"
 
 [[images.rootfs.layers]]
-kind = "copy"
-source = "prebuilt/systems"
-to = "/systems"
+kind = "script"
+source = "tools/fetch_firecracker.sh"
+output = ".scarlet/cache/firecracker/firecracker"
+to = "/systems/linux-aarch64/usr/bin/firecracker"
 
 [[images.rootfs.layers]]
 kind = "copy"
@@ -72,7 +73,7 @@ to = "/systems"
 [images.boot]
 format = "limine-uefi"
 output = ".scarlet/images/limine-aarch64-microvm.img"
-cmdline = "console=ttyAMA0"
+cmdline = "console=ttyAMA0 root=/dev/vblk0 rootfstype=ext2 rootwait"
 deps = ["initramfs"]
 
 [[images.boot.layers]]

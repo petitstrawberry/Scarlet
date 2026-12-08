@@ -179,7 +179,8 @@
         "ushv",
         "mozc-server",
         "scarlet-mozc",
-        "dcp-flip-test"
+        "dcp-flip-test",
+        "microvm-init"
       ],
       "libs": [],
       "features": [],
@@ -240,6 +241,7 @@
   },
   "scripts": [
     "ca-certificates",
+    "firecracker",
     "skk-dictionary",
     "vulkan-runtime"
   ],
@@ -248,6 +250,8 @@
     "https://github.com/petitstrawberry/myrica/releases/download/scarlet-24e16498941c1622bbabd179ec1c0fc62d94519b/myrica-aarch64-unknown-scarlet.tar.gz": "47cc499e21c976b3b4f851e92be5be371ec3c294f4da760f8b505695fc7a9c46",
     "https://github.com/petitstrawberry/rust/releases/download/scarlet-rust-analyzer-d12e1fb78b2/rust-analyzer-aarch64-unknown-scarlet-d12e1fb78b2.tar.gz": "205c0dd6715ae92b90c54fa33d913b56ea429578f998efc36e0873284f2a2e6a",
     "https://github.com/petitstrawberry/scarlet-bundle-debian/releases/download/v0.3.26/rootfs-aarch64-base-v0.3.26.tar.zst": "55a133c3e3f03337f6e0baf6b59194bfe0eb19a340d72bc94224d387e498b62b",
+    "https://github.com/petitstrawberry/scarlet-bundle-linux/releases/download/v0.1.0/mozc-aarch64-v0.1.0.tar.zst": "727f20be6a009329e0be7c627f4dd07904588825077e4c431c943d9555499c26",
+    "https://github.com/petitstrawberry/scarlet-bundle-linux/releases/download/v0.1.0/rootfs-aarch64-v0.1.0.tar.zst": "4d94a1870a9be510987c61eb7371d35a7d31415ca49a56ecb8df74791a4e2eb0",
     "https://github.com/petitstrawberry/scarlet-bundle-lwjgl/releases/download/v0.2.10/lwjgl-3.4.3-aarch64-v0.2.10.tar.gz": "63fbba4dfd5bb4502ca52bca503755ba549d91219cf877f5f4a8e286f5bf34db",
     "https://github.com/petitstrawberry/scarlet-bundle-openjdk/releases/download/v0.1.23/openjdk-25-aarch64-v0.1.23.tar.gz": "121163b04de0b2caba9414e9a662fb022a9fe6fc7a4fab82d1a23d28accefe4d",
     "https://github.com/petitstrawberry/scarlet-rust-nix/releases/download/v0.1.0-dev.79f356924d1a/native-rust-aarch64-v0.1.0-dev.79f356924d1a.tar.zst": "1e4bb3bb2a335fe6fe728319f624abf320d62b2cccce16f9f8e57a5327d13dc7"

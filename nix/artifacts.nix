@@ -139,6 +139,17 @@ let
     # The external Vulkan-Loader artifact installs libvulkan.so.1, its
     # libvulkan.so link and the licenses of what it links.
     vulkan-runtime = "${src}/user/lib/scarlet-vulkan/files";
+    # projects/aarch64-limine-microvm/tools/fetch_firecracker.sh: the
+    # upstream static release binary.
+    firecracker = pkgs.runCommand "firecracker-1.15.1-aarch64" { } ''
+      tar -xzf ${
+        pkgs.fetchurl {
+          url = "https://github.com/firecracker-microvm/firecracker/releases/download/v1.15.1/firecracker-v1.15.1-aarch64.tgz";
+          hash = "sha256-AGVKwecCoidEEh6p8QpPeS69fDp0TLpYffrJ/LebQaU=";
+        }
+      }
+      install -m755 release-v1.15.1-aarch64/firecracker-v1.15.1-aarch64 $out
+    '';
   };
 
   # Archive layers name their URL and SHA-256; composition reads them offline.

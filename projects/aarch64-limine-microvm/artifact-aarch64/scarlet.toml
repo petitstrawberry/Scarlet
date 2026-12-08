@@ -1,0 +1,66 @@
+# Generated from projects/aarch64-limine-microvm/scarlet.toml by tools/artifacts/generate.py for aarch64.
+# Do not edit: change the legacy project and regenerate.
+schema_version = 2
+
+[project]
+name = "scarlet-aarch64-limine-microvm"
+
+[images.initramfs]
+format = "newc"
+output = ".scarlet/images/initramfs-aarch64-microvm.cpio"
+
+[[images.initramfs.layers]]
+kind = "bundle"
+path = "../../../bundles/sgfx-native/artifact-aarch64.toml"
+
+[[images.initramfs.layers]]
+kind = "bundle"
+path = "../../../bundles/base/artifact-aarch64.toml"
+
+[[images.initramfs.layers]]
+kind = "copy"
+source = "input:userprogram/microvm-init"
+to = "/init"
+
+[images.rootfs]
+console-root = true
+format = "ext2"
+output = ".scarlet/images/rootfs-aarch64-microvm.ext2"
+
+[[images.rootfs.layers]]
+kind = "bundle"
+path = "../../../bundles/sgfx-native/artifact-aarch64.toml"
+
+[[images.rootfs.layers]]
+kind = "bundle"
+path = "../../../bundles/base/artifact-aarch64.toml"
+
+[[images.rootfs.layers]]
+kind = "copy"
+source = "input:userprogram/microvm-init"
+to = "/init"
+
+[[images.rootfs.layers]]
+kind = "bundle"
+path = "../../../bundles/buildroot/bundle.toml"
+
+[[images.rootfs.layers]]
+kind = "copy"
+source = "input:firecracker"
+to = "/systems/linux-aarch64/usr/bin/firecracker"
+
+[[images.rootfs.layers]]
+kind = "copy"
+source = "../rootfs/systems"
+to = "/systems"
+
+[images.boot]
+format = "limine-uefi"
+output = ".scarlet/images/limine-aarch64-microvm.img"
+cmdline = "console=ttyAMA0 root=/dev/vblk0 rootfstype=ext2 rootwait"
+deps = ["initramfs"]
+
+[[images.boot.layers]]
+kind = "image"
+source = "initramfs"
+to = "/boot/initramfs"
