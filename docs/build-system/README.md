@@ -15,7 +15,15 @@ in the [development guide](../development/README.md).
 
 ## Quick start
 
-From the Scarlet root in the
+The AArch64 full project is built and run by Nix; see
+[running the Nix-built image](../development/qemu.md#running-the-nix-built-image):
+
+```sh
+nix run .#new-disk-aarch64-limine-full   # once
+nix run .#run-aarch64-limine-full
+```
+
+The other projects still use `cargo scarlet`, from the Scarlet root in the
 [development environment](../development/README.md#development-environment):
 
 ```sh

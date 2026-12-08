@@ -603,9 +603,14 @@ command = "cargo"
 args = ["scarlet", "run", "--project", "projects/riscv64-limine-full", "--release"]
 
 [tasks.run-aarch64]
-description = "Run the kernel in release mode (AArch64)"
-command = "cargo"
-args = ["scarlet", "run", "--project", "projects/aarch64-limine-full", "--release"]
+description = "Run the Nix-built AArch64 full kernel with a disk (default ./aarch64-limine-full.qcow2)"
+command = "nix"
+args = ["run", ".#run-aarch64-limine-full", "--", "${@}"]
+
+[tasks.new-disk-aarch64]
+description = "Write a new AArch64 full disk (default ./aarch64-limine-full.qcow2)"
+command = "nix"
+args = ["run", ".#new-disk-aarch64-limine-full", "--", "${@}"]
 
 [tasks.run-aarch64-console]
 description = "Run the AArch64 console desktop in release mode"

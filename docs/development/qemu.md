@@ -2,8 +2,8 @@
 
 This page describes the environment variables read by this repository's
 project runners. They are not `cargo-scarlet` CLI options. They apply whether
-the runner is reached through `cargo make run-*` or `cargo scarlet run
---project ...`. Start in the Nix shell described in the
+the runner is reached through `nix run .#run-*`, `cargo make run-*` or
+`cargo scarlet run --project ...`. Start in the Nix shell described in the
 [development guide](README.md#development-environment).
 
 The scope labels used below refer to these scripts:
