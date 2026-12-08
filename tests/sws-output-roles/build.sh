@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run in the Scarlet dev shell. Usage: build.sh SCRATCH AARCH64_FULL_PROJECT
-# The project supplies its normal generated SGFX config and staged loader/init.
+# The project supplies its staged loader, init and SGFX driver.
 # All builds and image writes go into SCRATCH. Reuse it between sequential runs.
 # Then run: python3 tests/sws-output-roles/run.py "$scratch/boot.img" "$scratch/run"
 # Use --accel hvf on Apple Silicon. For a real VirGL run, repeat with
@@ -17,7 +17,7 @@ stage="$scratch/staging"
 target=aarch64-unknown-scarlet
 export CARGO_TARGET_DIR="$scratch/target"
 cargo build --locked --release --manifest-path .cargo/Cargo.toml --target "$target" \
-    --config "$project/.scarlet/sgfx/userspace.toml" -p scarlet-std-bin --bin sws --bin displayctl
+    --config .cargo/userspace.toml -p scarlet-std-bin --bin sws --bin displayctl
 cargo build --locked --release --manifest-path "$here/Cargo.toml" --target "$target"
 "$repo/tests/loader-smoke/build-kernel.sh" --output "$scratch/kernel"
 kernel="$scratch/kernel/target/aarch64-unknown-none-elf/debug/scarlet-loader-smoke-kernel"

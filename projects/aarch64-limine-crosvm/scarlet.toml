@@ -12,7 +12,7 @@ source = { path = "../../kernel" }
 features = ["network", "user-fpu", "user-vector", "hypervisor", "limine"]
 
 [userspace]
-cargo-config = ".scarlet/sgfx/userspace.toml"
+cargo-config = "../../.cargo/userspace.toml"
 
 [images.initramfs]
 format = "newc"

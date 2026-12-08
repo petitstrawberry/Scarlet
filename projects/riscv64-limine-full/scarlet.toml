@@ -15,7 +15,7 @@ features = ["network", "user-fpu", "user-vector", "hypervisor", "limine"]
 "scarlet-module-prototype" = { git = "https://github.com/petitstrawberry/Scarlet", rev = "368c53e5f5ca970042bdb18eb86d8a70dd6554da", enabled = true }
 
 [userspace]
-cargo-config = ".scarlet/sgfx/userspace.toml"
+cargo-config = "../../.cargo/userspace.toml"
 
 [images]
 

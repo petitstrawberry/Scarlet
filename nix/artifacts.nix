@@ -50,13 +50,10 @@ let
     }
   );
 
-  # Cargo flags of this repository's userspace, as its `[userspace]
-  # cargo-config` set them. The toolchain's target definition supplies the
-  # interpreter and the resident loader's imports.
-  userspaceConfig = pkgs.writeText "scarlet-userspace.toml" ''
-    [target.${triple}]
-    rustflags = ${builtins.toJSON (lib.optional (arch != "riscv32") "-Zdefault-visibility=hidden")}
-  '';
+  # Cargo flags of this repository's userspace, which the projects name as
+  # their `[userspace] cargo-config`. The toolchain's target definition
+  # supplies the interpreter and the resident loader's imports.
+  userspaceConfig = "${src}/.cargo/userspace.toml";
 
   build =
     name: spec: args:

@@ -40,12 +40,14 @@ rootfs. Initramfs compositions and projects without `desktop` include
 `bundles/sgfx-native` explicitly before their userspace packages.
 The source-owned SGFX recipe declares its driver as a Cargo cdylib layer.
 The SDK builds, hashes and stages it; SGFX's build.rs owns its native link flags.
-A small configuration/install step writes the driver manifest and
-`.scarlet/sgfx/userspace.toml`, selected by the project's `userspace.cargo-config`.
-Published UI/backend dependencies retain their shared SGFX core revision.
-This config supplies the linker input needed for `scarlet-ld`'s `dlopen`, `dlsym`
-and `dlerror` imports without replacing those Git dependencies with local paths. Driver discovery uses `dlopen`; applications have no
-`DT_NEEDED` dependency on the VirGL plugin.
+A small install step writes the driver manifest. The recipe sets no flags for
+application builds: projects name the repository's `.cargo/userspace.toml` as
+their `userspace.cargo-config`. Published UI/backend dependencies retain their
+shared SGFX core revision. The Scarlet Rust target definition sets
+`/bin/scarlet-ld` as the interpreter and keeps its `dlopen`, `dlsym` and
+`dlerror` as imports, so applications need no driver link input. Driver
+discovery uses `dlopen`; applications have no `DT_NEEDED` dependency on the
+VirGL plugin.
 
 Build through the SDK so all package outputs use the project cache:
 
@@ -68,10 +70,8 @@ not source editing locations. Build recipes and source changes remain in their
 repositories. No build output is required in the Scarlet repository's top-level
 `target`, `.cargo/target`, or an `artifacts` directory.
 
-Python comes from the Nix shell (3.11 or newer) for the configuration step.
-SDK Cargo output stays in the project package cache; the staged driver is the
-linker input for applications. The generated userspace configuration stays in
-`.scarlet/sgfx/userspace.toml`. No recipe computes cache hashes or performs Git
+SDK Cargo output stays in the project package cache. No recipe computes cache
+hashes or performs Git
 checkout management. The build uses the selected compiler and does not rewrite
 an ELF header or change a packaged sysroot.
 
