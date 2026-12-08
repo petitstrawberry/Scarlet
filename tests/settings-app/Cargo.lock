@@ -936,7 +936,7 @@ dependencies = [
 [[package]]
 name = "scarlet-scroll-motion"
 version = "0.1.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f34c25e335ae77d2fc3bceb999421e95c56c1618#f34c25e335ae77d2fc3bceb999421e95c56c1618"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=51764e317caf465a029f5d6047f58ac5979e823d#51764e317caf465a029f5d6047f58ac5979e823d"
 dependencies = [
  "libm",
 ]
@@ -984,7 +984,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f34c25e335ae77d2fc3bceb999421e95c56c1618#f34c25e335ae77d2fc3bceb999421e95c56c1618"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=51764e317caf465a029f5d6047f58ac5979e823d#51764e317caf465a029f5d6047f58ac5979e823d"
 dependencies = [
  "scarlet-ui-core",
  "scarlet-ui-platform-sws",
@@ -993,7 +993,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-core"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f34c25e335ae77d2fc3bceb999421e95c56c1618#f34c25e335ae77d2fc3bceb999421e95c56c1618"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=51764e317caf465a029f5d6047f58ac5979e823d#51764e317caf465a029f5d6047f58ac5979e823d"
 dependencies = [
  "ab_glyph",
  "bitflags 2.13.2",
@@ -1016,7 +1016,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-icons-tabler"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f34c25e335ae77d2fc3bceb999421e95c56c1618#f34c25e335ae77d2fc3bceb999421e95c56c1618"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=51764e317caf465a029f5d6047f58ac5979e823d#51764e317caf465a029f5d6047f58ac5979e823d"
 dependencies = [
  "svgtypes",
 ]
@@ -1024,7 +1024,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-macros"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f34c25e335ae77d2fc3bceb999421e95c56c1618#f34c25e335ae77d2fc3bceb999421e95c56c1618"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=51764e317caf465a029f5d6047f58ac5979e823d#51764e317caf465a029f5d6047f58ac5979e823d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1034,7 +1034,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-platform-sws"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f34c25e335ae77d2fc3bceb999421e95c56c1618#f34c25e335ae77d2fc3bceb999421e95c56c1618"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=51764e317caf465a029f5d6047f58ac5979e823d#51764e317caf465a029f5d6047f58ac5979e823d"
 dependencies = [
  "sbus-client",
  "scarlet-desktop-config",
@@ -1049,7 +1049,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-renderer-sgfx"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f34c25e335ae77d2fc3bceb999421e95c56c1618#f34c25e335ae77d2fc3bceb999421e95c56c1618"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=51764e317caf465a029f5d6047f58ac5979e823d#51764e317caf465a029f5d6047f58ac5979e823d"
 dependencies = [
  "libm",
  "scarlet-ui-core",
@@ -1115,14 +1115,14 @@ dependencies = [
 [[package]]
 name = "sgfx"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/sgfx?rev=61e5ddd0f0e31309d2468ace3c4afe67d949fa72#61e5ddd0f0e31309d2468ace3c4afe67d949fa72"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=9a678fe961c3f97f41f3bfed0d17b1ef4e262166#9a678fe961c3f97f41f3bfed0d17b1ef4e262166"
 dependencies = [
  "gpu-raw",
  "pollster",
  "raw-window-handle",
  "scarlet-os",
  "scarlet-std",
- "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=61e5ddd0f0e31309d2468ace3c4afe67d949fa72)",
+ "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=9a678fe961c3f97f41f3bfed0d17b1ef4e262166)",
  "sgfx-backend-loader",
  "sgfx-backend-wgpu",
  "sgfx-core",
@@ -1137,21 +1137,21 @@ source = "git+https://github.com/petitstrawberry/sgfx?rev=040dbb5cf42b75489504e1
 [[package]]
 name = "sgfx-backend-abi"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/sgfx?rev=61e5ddd0f0e31309d2468ace3c4afe67d949fa72#61e5ddd0f0e31309d2468ace3c4afe67d949fa72"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=9a678fe961c3f97f41f3bfed0d17b1ef4e262166#9a678fe961c3f97f41f3bfed0d17b1ef4e262166"
 
 [[package]]
 name = "sgfx-backend-loader"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/sgfx?rev=61e5ddd0f0e31309d2468ace3c4afe67d949fa72#61e5ddd0f0e31309d2468ace3c4afe67d949fa72"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=9a678fe961c3f97f41f3bfed0d17b1ef4e262166#9a678fe961c3f97f41f3bfed0d17b1ef4e262166"
 dependencies = [
  "scarlet-std",
- "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=61e5ddd0f0e31309d2468ace3c4afe67d949fa72)",
+ "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=9a678fe961c3f97f41f3bfed0d17b1ef4e262166)",
 ]
 
 [[package]]
 name = "sgfx-backend-wgpu"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/sgfx?rev=61e5ddd0f0e31309d2468ace3c4afe67d949fa72#61e5ddd0f0e31309d2468ace3c4afe67d949fa72"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=9a678fe961c3f97f41f3bfed0d17b1ef4e262166#9a678fe961c3f97f41f3bfed0d17b1ef4e262166"
 dependencies = [
  "bytemuck",
  "naga",

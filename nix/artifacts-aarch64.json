@@ -291,19 +291,19 @@
     },
     "input:external/scarlet-ui/examples/widget-factory/scarlet-ui-widget-factory": {
       "git": "https://github.com/petitstrawberry/scarlet-ui",
-      "rev": "1a442db8b2786f9031689b7d7fb78fd49d407ca5"
+      "rev": "51764e317caf465a029f5d6047f58ac5979e823d"
     },
     "input:external/scarlet-ui/libscarlet_ui_window.so": {
       "git": "https://github.com/petitstrawberry/scarlet-ui",
-      "rev": "1a442db8b2786f9031689b7d7fb78fd49d407ca5"
+      "rev": "51764e317caf465a029f5d6047f58ac5979e823d"
     },
     "input:external/sgfx/libvulkan_sgfx.so": {
       "git": "https://github.com/petitstrawberry/sgfx",
-      "rev": "61e5ddd0f0e31309d2468ace3c4afe67d949fa72"
+      "rev": "9a678fe961c3f97f41f3bfed0d17b1ef4e262166"
     },
     "input:external/sgfx/platforms/scarlet": {
       "git": "https://github.com/petitstrawberry/sgfx",
-      "rev": "61e5ddd0f0e31309d2468ace3c4afe67d949fa72"
+      "rev": "9a678fe961c3f97f41f3bfed0d17b1ef4e262166"
     },
     "input:external/vellum/vellum": {
       "git": "https://github.com/petitstrawberry/vellum",

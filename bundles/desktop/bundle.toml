@@ -135,7 +135,7 @@ to = "/bin/ui-benchmark"
 
 [[layers]]
 kind = "cargo"
-source = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "1a442db8b2786f9031689b7d7fb78fd49d407ca5" }
+source = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d" }
 subdir = "examples/widget-factory"
 package = "scarlet-ui-widget-factory"
 bin = "scarlet-ui-widget-factory"

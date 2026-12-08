@@ -18,7 +18,7 @@
     };
     # Projects whose Scarlet artifacts the images bind as `input:external/...`.
     sgfx = {
-      url = "github:petitstrawberry/sgfx/7ad7e43c7faa81fd90013f21851e5a9c9a47474f";
+      url = "github:petitstrawberry/sgfx/9a678fe961c3f97f41f3bfed0d17b1ef4e262166";
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
     vulkan-headers-src = {

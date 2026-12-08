@@ -196,17 +196,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1796689277,
-        "narHash": "sha256-eUgJ0/IKCGNoPMii73trUafRvY5RYZw2nieRcDyuLa8=",
+        "lastModified": 1796690050,
+        "narHash": "sha256-pDsN0LT0Fa2xMk2kZrbTLgj2/q7+MPG30/XfrbV+rDs=",
         "owner": "petitstrawberry",
         "repo": "sgfx",
-        "rev": "7ad7e43c7faa81fd90013f21851e5a9c9a47474f",
+        "rev": "9a678fe961c3f97f41f3bfed0d17b1ef4e262166",
         "type": "github"
       },
       "original": {
         "owner": "petitstrawberry",
         "repo": "sgfx",
-        "rev": "7ad7e43c7faa81fd90013f21851e5a9c9a47474f",
+        "rev": "9a678fe961c3f97f41f3bfed0d17b1ef4e262166",
         "type": "github"
       }
     },

@@ -41,7 +41,7 @@ source = "git+https://github.com/petitstrawberry/sgfx?rev=040dbb5cf42b75489504e1
 [[package]]
 name = "sgfx-backend-abi"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/sgfx?rev=61e5ddd0f0e31309d2468ace3c4afe67d949fa72#61e5ddd0f0e31309d2468ace3c4afe67d949fa72"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=9a678fe961c3f97f41f3bfed0d17b1ef4e262166#9a678fe961c3f97f41f3bfed0d17b1ef4e262166"
 
 [[package]]
 name = "sgfx-core"
@@ -58,6 +58,6 @@ dependencies = [
  "gpu-raw",
  "scarlet-hosted-sgfx-protocol",
  "scarlet-os",
- "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=61e5ddd0f0e31309d2468ace3c4afe67d949fa72)",
+ "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=9a678fe961c3f97f41f3bfed0d17b1ef4e262166)",
  "sgfx-core",
 ]

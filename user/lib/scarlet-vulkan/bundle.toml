@@ -11,7 +11,7 @@ to = "/lib/libsws_client_c.so"
 # Standard Window chrome for native hosts with externally rendered content.
 [[layers]]
 kind = "cargo"
-source = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "1a442db8b2786f9031689b7d7fb78fd49d407ca5" }
+source = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d" }
 package = "scarlet-ui-window-c"
 lib = "scarlet_ui_window"
 architectures = ["aarch64"]
@@ -25,7 +25,7 @@ subdir = "native"
 [[layers]]
 kind = "cargo"
 # Keep this SGFX revision aligned with bundles/sgfx-native/bundle.toml.
-source = { git = "https://github.com/petitstrawberry/sgfx", rev = "61e5ddd0f0e31309d2468ace3c4afe67d949fa72" }
+source = { git = "https://github.com/petitstrawberry/sgfx", rev = "9a678fe961c3f97f41f3bfed0d17b1ef4e262166" }
 package = "vulkan-sgfx"
 lib = "vulkan_sgfx"
 default-features = false
