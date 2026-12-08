@@ -15,7 +15,7 @@ features = { network = true, user-fpu = true, user-vector = true, hypervisor = f
 "scarlet-module-prototype" = { path = "../../modules/scarlet-module-prototype", enabled = true }
 
 [userspace]
-cargo-config = ".scarlet/sgfx/userspace.toml"
+cargo-config = "../../.cargo/userspace.toml"
 
 [images]
 

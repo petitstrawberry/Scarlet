@@ -35,28 +35,18 @@ cargo build --release --manifest-path user/scarlet-ld/Cargo.toml \
   --target aarch64-unknown-scarlet
 ```
 
-Build the published SGFX Scarlet VirGL plugin, then use that revision's
-`platforms/scarlet/native-config.py install` workflow to generate `userspace.toml`
-and the driver descriptor. The normal image builder uses this same configuration.
-It supplies the `/bin/scarlet-ld` interpreter and dynamic SGFX import policy;
-plain Cargo without it fails to link `dlopen`, `dlsym` and `dlerror`. Do not add a
-fake loader or globally ignore linker errors. For SGFX revision `bfd5179`, the
-script takes three positional arguments:
-
-```sh
-python3 "$SGFX_SOURCE/platforms/scarlet/native-config.py" install \
-  "$SMOKE_PROJECT" "$SGFX_DRIVER_DIRECTORY"
-```
-
-`SMOKE_PROJECT/scarlet.toml` must identify the BSP directory through `[bsp] path`;
-that BSP's `.cargo/config.toml` specifies the AArch64 build target. The driver
-directory already contains `libsgfx_scarlet_virgl.so`. The script writes
-`SMOKE_PROJECT/.scarlet/sgfx/userspace.toml` and the driver descriptor. Use a normal
-Scarlet project or a disposable project with those two small configuration files.
+Build the SGFX Scarlet VirGL plugin and its driver descriptor with SGFX's flake
+(`nix build github:petitstrawberry/sgfx/<revision>#scarlet-aarch64`); its
+`lib/sgfx/libsgfx_scarlet_virgl.so` and `lib/sgfx/scarlet-virgl.sgfx-driver` are
+`SGFX_DRIVER` and `SGFX_DESCRIPTOR` below. Application
+builds take the repository's `.cargo/userspace.toml`, as the image builder does.
+The Scarlet Rust target definition supplies the `/bin/scarlet-ld` interpreter and
+keeps `dlopen`, `dlsym` and `dlerror` as its imports. Do not add a fake loader or
+globally ignore linker errors.
 
 ```sh
 cargo build --release --locked --manifest-path .cargo/Cargo.toml \
-  --config "$SGFX_USERSPACE_CONFIG" --target aarch64-unknown-scarlet \
+  --config .cargo/userspace.toml --target aarch64-unknown-scarlet \
   -p scarlet-std-bin --bin sws --bin stemd --bin logd --bin scarlet-shell --bin files \
   --bin notepad --bin task-manager --bin screenshot
 ```

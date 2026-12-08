@@ -96,6 +96,7 @@
         "qemu-scarlet": "qemu-scarlet",
         "scarlet-rust-toolchain": "scarlet-rust-toolchain",
         "scarlet-sdk": "scarlet-sdk",
+        "sgfx": "sgfx",
         "vulkan-headers-src": "vulkan-headers-src"
       }
     },
@@ -169,17 +170,43 @@
         ]
       },
       "locked": {
-        "lastModified": 1796113756,
-        "narHash": "sha256-ooCFBPRMCWxOUfbKZatFWACBqLQPiVSwx4d9LvBxTuQ=",
+        "lastModified": 1796703076,
+        "narHash": "sha256-kpo0yBE8h1S8Fby6UqfXdXFuxgIlRjfBdjcL1s/4XRg=",
         "owner": "petitstrawberry",
         "repo": "scarlet-sdk",
-        "rev": "7ab3355913492187b5619898034e8d7448faf5a1",
+        "rev": "0fa7ee192db1e40815cd1811b2d90aac6052fecb",
         "type": "github"
       },
       "original": {
         "owner": "petitstrawberry",
         "repo": "scarlet-sdk",
-        "rev": "7ab3355913492187b5619898034e8d7448faf5a1",
+        "rev": "0fa7ee192db1e40815cd1811b2d90aac6052fecb",
+        "type": "github"
+      }
+    },
+    "sgfx": {
+      "inputs": {
+        "nixpkgs": [
+          "sgfx",
+          "scarlet-rust-nix",
+          "nixpkgs"
+        ],
+        "scarlet-rust-nix": [
+          "scarlet-rust-toolchain"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796690050,
+        "narHash": "sha256-pDsN0LT0Fa2xMk2kZrbTLgj2/q7+MPG30/XfrbV+rDs=",
+        "owner": "petitstrawberry",
+        "repo": "sgfx",
+        "rev": "9a678fe961c3f97f41f3bfed0d17b1ef4e262166",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "sgfx",
+        "rev": "9a678fe961c3f97f41f3bfed0d17b1ef4e262166",
         "type": "github"
       }
     },

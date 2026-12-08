@@ -760,9 +760,9 @@ Serial input enters the existing TTY, including foreground-process-group
 Ctrl-C handling. Preserve Scarlet seat/device access checks and input events.
 
 The external SGFX references for this plan are pinned to
-[61e5ddd0](https://github.com/petitstrawberry/sgfx/tree/61e5ddd0f0e31309d2468ace3c4afe67d949fa72):
-[wgpu backend](https://github.com/petitstrawberry/sgfx/blob/61e5ddd0f0e31309d2468ace3c4afe67d949fa72/crates/sgfx-backend-wgpu/src/lib.rs)
-and [command ABI](https://github.com/petitstrawberry/sgfx/blob/61e5ddd0f0e31309d2468ace3c4afe67d949fa72/crates/sgfx-core/src/ir/abi/commands.rs).
+[9a678fe9](https://github.com/petitstrawberry/sgfx/tree/9a678fe961c3f97f41f3bfed0d17b1ef4e262166):
+[wgpu backend](https://github.com/petitstrawberry/sgfx/blob/9a678fe961c3f97f41f3bfed0d17b1ef4e262166/crates/sgfx-backend-wgpu/src/lib.rs)
+and [command ABI](https://github.com/petitstrawberry/sgfx/blob/9a678fe961c3f97f41f3bfed0d17b1ef4e262166/crates/sgfx-core/src/ir/abi/commands.rs).
 
 ## 7. First-release acceptance
 

@@ -4,7 +4,7 @@
   skkDictionary = "sha256-x5H1eNG0BA/OKC2ym8IrLMfqRvg+Jp+rLg+neeKWfkA=";
   # Vendored crates per Cargo.lock of this repository.
   locks = {
-    ".cargo/Cargo.lock" = "sha256-jbY8Myfbllbz026BSVop00y6rOqDCT5ZQR70XIjJ0VA=";
+    ".cargo/Cargo.lock" = "sha256-SVlHpmgZL8ZruWZCcyDl4Tf9VvLnYzzivOXEbATFXso=";
     "user/scarlet-ld/Cargo.lock" = "sha256-7E6lI4MB1vBES6HNWiLirSu0xLwIZ8SZCzmgwaBHhUw=";
     "user/bluetooth/Cargo.lock" = "sha256-H9gRNqzNp/v/Ht+bxsyBTLlTY/Vdu83P5xR4c9llhe4=";
     "user/wpa-supplicant/Cargo.lock" = "sha256-j3bm1kiGRWRYX1VLCgnNGlwkcsK9ZnNTxDPe5mBYjW0=";

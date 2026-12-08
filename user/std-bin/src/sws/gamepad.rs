@@ -305,8 +305,7 @@ impl Navigation {
         let mut navigation = Self::new(config);
         // A pad with only a right stick can still navigate menus. Raw input
         // retains its right-stick identity, including on a two-stick pad.
-        if snapshot.ranges[..2] == [None, None]
-            && snapshot.ranges[3..5].iter().all(Option::is_some)
+        if snapshot.ranges[..2] == [None, None] && snapshot.ranges[3..5].iter().all(Option::is_some)
         {
             navigation.stick_x_code = 3;
         }

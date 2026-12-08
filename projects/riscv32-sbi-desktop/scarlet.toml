@@ -15,7 +15,7 @@ features = ["linux-boot", "network", "user-fpu"]
 "scarlet-module-prototype" = { path = "../../modules/scarlet-module-prototype", enabled = true }
 
 [userspace]
-cargo-config = ".scarlet/sgfx/userspace.toml"
+cargo-config = "../../.cargo/userspace.toml"
 
 [images.initramfs]
 format = "newc"

@@ -997,7 +997,9 @@ impl crate::object::capability::selectable::Selectable for DevFileObject {
         interest: crate::object::capability::selectable::ReadyInterest,
         waiter: &Arc<crate::sync::Waker>,
     ) -> Option<Vec<crate::sync::readiness::ReadinessRegistration>> {
-        self.device_open.as_deref()?.subscribe_readiness(interest, waiter)
+        self.device_open
+            .as_deref()?
+            .subscribe_readiness(interest, waiter)
     }
 
     fn is_hung_up(&self) -> bool {
@@ -1274,7 +1276,9 @@ mod tests {
 
     #[test_case]
     fn devfs_forwards_input_and_hangup_to_a_shared_poll_waiter() {
-        use crate::device::input::event_device::{EventDevice, InputDeviceKind, InputDeviceMetadata};
+        use crate::device::input::event_device::{
+            EventDevice, InputDeviceKind, InputDeviceMetadata,
+        };
         use crate::object::capability::selectable::ReadyInterest;
         use crate::sync::Waker;
 
@@ -1290,7 +1294,9 @@ mod tests {
             manager.register_device_with_name(name.into(), device.clone());
             let node = devfs.lookup(&devfs.root_node(), &name.to_string()).unwrap();
             let file = devfs.open(&node, 0).unwrap();
-            let mut registrations = file.subscribe_readiness(ReadyInterest::read(), &waiter).unwrap();
+            let mut registrations = file
+                .subscribe_readiness(ReadyInterest::read(), &waiter)
+                .unwrap();
             (device, file, registrations.pop().unwrap())
         });
         let left_start = left.2.generation();

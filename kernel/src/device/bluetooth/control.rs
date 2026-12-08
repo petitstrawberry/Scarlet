@@ -9,12 +9,12 @@ use crate::{
         selectable::{ReadyInterest, SelectWaitOutcome},
     },
     shield::authorization::{Management, permits_management},
-    sync::{Mutex, Waker},
+    sync::{IrqSpinLock, Mutex, Waker},
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use scarlet_abi::bluetooth as abi;
 use zeroize::Zeroizing;
@@ -127,8 +127,11 @@ impl State {
     }
 
     pub fn ready(&mut self, adapter: Address) {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        self.adapter_generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        // 32-bit targets have no 64-bit atomics.
+        static NEXT: IrqSpinLock<u64> = IrqSpinLock::new(1);
+        let mut next = NEXT.lock();
+        self.adapter_generation = *next;
+        *next += 1;
         self.adapter = adapter;
         self.flags = abi::READY;
         self.error = 0;

@@ -12,9 +12,14 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/4fc8f51c28700bcdf99d3e6a9df8efe7345ccef7";
     scarlet-sdk = {
-      url = "github:petitstrawberry/scarlet-sdk/7ab3355913492187b5619898034e8d7448faf5a1";
+      url = "github:petitstrawberry/scarlet-sdk/0fa7ee192db1e40815cd1811b2d90aac6052fecb";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
+    };
+    # Projects whose Scarlet artifacts the images bind as `input:external/...`.
+    sgfx = {
+      url = "github:petitstrawberry/sgfx/9a678fe961c3f97f41f3bfed0d17b1ef4e262166";
+      inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
     vulkan-headers-src = {
       url = "github:KhronosGroup/Vulkan-Headers/c46850864f4661461b0f6cb9922c058ffea4915e";
@@ -37,6 +42,7 @@
       nixpkgs,
       scarlet-rust-toolchain,
       scarlet-sdk,
+      sgfx,
       vulkan-headers-src,
       llvm-libc-src,
       macvdmtool-src,
@@ -532,6 +538,7 @@
           // import ./nix/packages.nix {
             inherit pkgs scarlet-sdk;
             rustNix = scarlet-rust-toolchain;
+            projects = { inherit sgfx; };
             llvmSource = llvm-libc-src;
             buildEnv = {
               inherit (devEnv)

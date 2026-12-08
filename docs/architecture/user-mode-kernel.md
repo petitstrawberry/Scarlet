@@ -196,7 +196,7 @@ Its programmable, depth, texture/buffer, and readback paths are part of the
 first full-system acceptance target. Concurrent client/SWS/Vulkan submissions
 retain per-queue ordering and attachment snapshots across vCPUs.
 [SWS image import](../../user/std-bin/src/sgfx_ir_support.rs),
-[SGFX wgpu](https://github.com/petitstrawberry/sgfx/blob/61e5ddd0f0e31309d2468ace3c4afe67d949fa72/crates/sgfx-backend-wgpu/src/lib.rs),
+[SGFX wgpu](https://github.com/petitstrawberry/sgfx/blob/9a678fe961c3f97f41f3bfed0d17b1ef4e262166/crates/sgfx-backend-wgpu/src/lib.rs),
 and [GPU completion](../graphics/gpu-async-submission.md).
 
 A window resize or scale-factor change updates the physical output dimensions,
