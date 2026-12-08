@@ -1,0 +1,22 @@
+# Generated from bundles/full-buildroot/bundle.toml by tools/artifacts/generate.py for riscv64.
+# Do not edit: change the legacy bundle and regenerate.
+
+[[layers]]
+kind = "bundle"
+path = "../desktop/artifact-riscv64.toml"
+
+[[layers]]
+kind = "bundle"
+path = "../buildroot/bundle.toml"
+
+[[layers]]
+kind = "bundle"
+path = "../experimental/artifact-riscv64.toml"
+
+[[layers]]
+kind = "bundle"
+path = "../rust-toolchain/bundle.toml"
+
+[[layers]]
+kind = "bundle"
+path = "../rust-analyzer/bundle.toml"

@@ -1,0 +1,12 @@
+# Generated from bundles/bluetooth/bundle.toml by tools/artifacts/generate.py for riscv64.
+# Do not edit: change the legacy bundle and regenerate.
+
+[[layers]]
+kind = "copy"
+source = "input:scarlet-bluetooth/btctl"
+to = "/bin/btctl"
+
+[[layers]]
+kind = "copy"
+source = "fs"
+to = "/"

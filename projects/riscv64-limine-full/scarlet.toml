@@ -8,11 +8,11 @@ path = "bsp"
 package = "scarlet"
 
 [bsp.kernel]
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "368c53e5f5ca970042bdb18eb86d8a70dd6554da" }
+source = { path = "../../kernel" }
 features = ["network", "user-fpu", "user-vector", "hypervisor", "limine"]
 
 [modules]
-"scarlet-module-prototype" = { git = "https://github.com/petitstrawberry/Scarlet", rev = "368c53e5f5ca970042bdb18eb86d8a70dd6554da", enabled = true }
+"scarlet-module-prototype" = { path = "../../modules/scarlet-module-prototype", enabled = true }
 
 [images]
 
@@ -53,6 +53,19 @@ cmdline = "console=ttyS0 root=/dev/vblk0p2 rootfstype=ext2"
 deps = ["initramfs"]
 
 [[images.boot.layers]]
+kind = "image"
+source = "initramfs"
+to = "/boot/initramfs"
+
+# The same boot partition for a root filesystem on its own disk, as
+# `nix run .#run-riscv64-limine-full` boots it (docs/development/qemu.md).
+[images.split-boot]
+format = "limine-uefi"
+output = ".scarlet/images/esp-split-riscv64-full.img"
+cmdline = "console=ttyS0 root=/dev/vblk0 rootfstype=ext2 rootwait"
+deps = ["initramfs"]
+
+[[images.split-boot.layers]]
 kind = "image"
 source = "initramfs"
 to = "/boot/initramfs"

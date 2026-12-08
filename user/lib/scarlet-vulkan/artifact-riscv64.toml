@@ -1,0 +1,12 @@
+# Generated from user/lib/scarlet-vulkan/bundle.toml by tools/artifacts/generate.py for riscv64.
+# Do not edit: change the legacy bundle and regenerate.
+
+[[layers]]
+kind = "copy"
+source = "input:external/Vulkan-Loader/native"
+to = "/"
+
+[[layers]]
+kind = "copy"
+source = "input:vulkan-runtime"
+to = "/"

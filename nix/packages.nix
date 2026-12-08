@@ -148,7 +148,8 @@ let
           layer:
           if layer.kind == "copy" && lib.hasPrefix "input:" layer.source then
             [ layer.source ]
-          else if layer.kind == "archive" then
+          # Archives limited to other architectures are not composed.
+          else if layer.kind == "archive" && builtins.elem arch (layer.architectures or [ arch ]) then
             [ (builtins.replaceStrings [ "{arch}" ] [ arch ] layer.url) ]
           else if layer.kind == "bundle" then
             let
@@ -202,7 +203,12 @@ let
           ]
         }/projects/${project}/artifact-${arch}";
         kernel = if kernel == null then null else "${kernel}/kernel.elf";
-        limineEfi = limine.efi "BOOTAA64.EFI";
+        limineEfi = limine.efi
+          {
+            aarch64 = "BOOTAA64.EFI";
+            riscv64 = "BOOTRISCV64.EFI";
+          }
+          .${arch};
       };
 in
 rec {
@@ -289,5 +295,30 @@ rec {
     kernel = null;
     images = [ "rootfs" ];
     name = "scarlet-rootfs-aarch64-limine-microvm";
+  };
+
+  scarlet-kernel-riscv64-limine-full = kernel {
+    project = "riscv64-limine-full";
+    target = "riscv64gc-unknown-none-elf";
+    vendorHash = lib.fakeHash;
+  };
+
+  # `nix run .#run-riscv64-limine-full`, as for AArch64 full.
+  scarlet-boot-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+    images = [ "split-boot" ];
+    name = "scarlet-boot-riscv64-limine-full";
+  };
+
+  scarlet-rootfs-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = null;
+    images = [ "rootfs" ];
+    name = "scarlet-rootfs-riscv64-limine-full";
   };
 }

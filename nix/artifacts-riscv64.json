@@ -1,0 +1,301 @@
+{
+  "arch": "riscv64",
+  "groups": {
+    "scarlet-app-demo": {
+      "dir": "user/app-demo",
+      "lock": ".cargo/Cargo.lock",
+      "package": "scarlet-app-demo",
+      "bins": [
+        "app-demo"
+      ],
+      "libs": [],
+      "features": [],
+      "defaultFeatures": true
+    },
+    "scarlet-bluetooth": {
+      "dir": "user/bluetooth",
+      "lock": "user/bluetooth/Cargo.lock",
+      "package": "scarlet-bluetooth",
+      "bins": [
+        "btctl"
+      ],
+      "libs": [],
+      "features": [],
+      "defaultFeatures": true
+    },
+    "scarlet-ld": {
+      "dir": "user/scarlet-ld",
+      "lock": "user/scarlet-ld/Cargo.lock",
+      "package": "scarlet-ld",
+      "bins": [
+        "scarlet-ld"
+      ],
+      "libs": [],
+      "features": [],
+      "defaultFeatures": true
+    },
+    "scarlet-std-bin": {
+      "dir": "user/std-bin",
+      "lock": ".cargo/Cargo.lock",
+      "package": "scarlet-std-bin",
+      "bins": [
+        "stemd",
+        "logd",
+        "logctl",
+        "hello",
+        "kernel-info",
+        "shutdown",
+        "reboot",
+        "top",
+        "kill",
+        "resolverd",
+        "ntpd",
+        "devfreqctl",
+        "cpufreqctl",
+        "gpu-info",
+        "power-info",
+        "abi-run",
+        "ls",
+        "cat",
+        "rm",
+        "resolve",
+        "nc",
+        "ping",
+        "netcfg",
+        "watch",
+        "date",
+        "fb-test",
+        "files",
+        "notepad",
+        "scarlet-shell",
+        "scarlet-seat",
+        "scarlet-shell-greeter",
+        "sws",
+        "sasctl",
+        "ui-sgfx-showcase",
+        "task-manager",
+        "ansi-banner",
+        "sgfx-probe",
+        "sgfx-cube",
+        "sgfx-texture",
+        "sgfx-showcase",
+        "httpd",
+        "lsm-list",
+        "clock",
+        "lsm-load",
+        "lsm-unload",
+        "input-dump",
+        "displayctl",
+        "sensor-dump",
+        "remote-desktop",
+        "soft-keyboard",
+        "calculator",
+        "calendar",
+        "characters",
+        "screenshot",
+        "log-viewer",
+        "applications",
+        "axum-demo",
+        "reqwest-demo"
+      ],
+      "libs": [],
+      "features": [],
+      "defaultFeatures": true
+    },
+    "scarlet-tonic-demo": {
+      "dir": "user/tonic-demo",
+      "lock": ".cargo/Cargo.lock",
+      "package": "scarlet-tonic-demo",
+      "bins": [
+        "tonic-server",
+        "tonic-client"
+      ],
+      "libs": [],
+      "features": [],
+      "defaultFeatures": true
+    },
+    "scarlet-websocket-demo": {
+      "dir": "user/websocket-demo",
+      "lock": ".cargo/Cargo.lock",
+      "package": "scarlet-websocket-demo",
+      "bins": [
+        "ws-server",
+        "ws-client"
+      ],
+      "libs": [],
+      "features": [],
+      "defaultFeatures": true
+    },
+    "scarlet-wpa-supplicant": {
+      "dir": "user/wpa-supplicant",
+      "lock": "user/wpa-supplicant/Cargo.lock",
+      "package": "scarlet-wpa-supplicant",
+      "bins": [
+        "wirelessd",
+        "wifictl",
+        "wpa-supplicant"
+      ],
+      "libs": [],
+      "features": [],
+      "defaultFeatures": true
+    },
+    "userprogram": {
+      "dir": "user/bin",
+      "lock": ".cargo/Cargo.lock",
+      "package": "userprogram",
+      "bins": [
+        "init",
+        "sh",
+        "run-as",
+        "login",
+        "sbusd",
+        "ps",
+        "scpm",
+        "netcfgd",
+        "sshd",
+        "storage-check",
+        "scarlet-session",
+        "scarlet-desktop",
+        "desktop-settings",
+        "terminal",
+        "sas",
+        "mplayer",
+        "ui-demo",
+        "ui-benchmark",
+        "settings",
+        "scarlet-skk",
+        "wayland-bridge",
+        "ushv",
+        "mozc-server",
+        "scarlet-mozc",
+        "dcp-flip-test"
+      ],
+      "libs": [],
+      "features": [],
+      "defaultFeatures": true
+    },
+    "video_player+av1-stateful-hw+h264-stateful-hw+h264-stateless-hw+mp4-aac+no-default": {
+      "dir": "user/video_player",
+      "lock": ".cargo/Cargo.lock",
+      "package": "video_player",
+      "bins": [
+        "video-player"
+      ],
+      "libs": [],
+      "features": [
+        "av1-stateful-hw",
+        "h264-stateful-hw",
+        "h264-stateless-hw",
+        "mp4-aac"
+      ],
+      "defaultFeatures": false
+    },
+    "video_player+av1-stateful-hw+h264-stateful-hw+mp4-aac+no-default": {
+      "dir": "user/video_player",
+      "lock": ".cargo/Cargo.lock",
+      "package": "video_player",
+      "bins": [
+        "video-player"
+      ],
+      "libs": [],
+      "features": [
+        "av1-stateful-hw",
+        "h264-stateful-hw",
+        "mp4-aac"
+      ],
+      "defaultFeatures": false
+    },
+    "vulkan-canvas-demo": {
+      "dir": "user/vulkan-canvas-demo",
+      "lock": ".cargo/Cargo.lock",
+      "package": "vulkan-canvas-demo",
+      "bins": [
+        "vulkan-canvas-demo"
+      ],
+      "libs": [],
+      "features": [],
+      "defaultFeatures": true
+    }
+  },
+  "apps": {
+    "app-demo": {
+      "recipe": "user/app-demo/app.toml",
+      "exec": "input:scarlet-app-demo/app-demo"
+    },
+    "storage": {
+      "recipe": "user/std-bin/src/storage/app.toml",
+      "build": "script"
+    }
+  },
+  "scripts": [
+    "ca-certificates",
+    "skk-dictionary",
+    "vulkan-runtime"
+  ],
+  "archives": {
+    "https://github.com/petitstrawberry/kureha-code/releases/download/v0.1.0-51.1/kureha-code-scarlet-riscv64-v0.1.0-51.1.tar.gz": "b14be23ac4f49d4d7e54a45e0c9feab6df29e87f805c950186c8c903ae4bc334",
+    "https://github.com/petitstrawberry/scarlet-bundle-linux/releases/download/v0.1.0/mozc-riscv64-v0.1.0.tar.zst": "72458aa767224fa7bd87a324a47faeeb524aad109b8c98aaaf83d304829eb5eb",
+    "https://github.com/petitstrawberry/scarlet-bundle-linux/releases/download/v0.1.0/rootfs-riscv64-v0.1.0.tar.zst": "b5911d2128a83d9bac7f79291a9e0ea2c5106b8fdfbb92d6b0e2177eee83ac4d",
+    "https://github.com/petitstrawberry/scarlet-bundle-lwjgl/releases/download/v0.2.10/lwjgl-3.4.3-aarch64-v0.2.10.tar.gz": "63fbba4dfd5bb4502ca52bca503755ba549d91219cf877f5f4a8e286f5bf34db",
+    "https://github.com/petitstrawberry/scarlet-bundle-openjdk/releases/download/v0.1.23/openjdk-25-aarch64-v0.1.23.tar.gz": "121163b04de0b2caba9414e9a662fb022a9fe6fc7a4fab82d1a23d28accefe4d",
+    "https://github.com/petitstrawberry/scarlet-rust-nix/releases/download/v0.1.0-dev.79f356924d1a/native-rust-riscv64-v0.1.0-dev.79f356924d1a.tar.zst": "5bcc0e6810e2be08ab653662030dbc1bf05a4c66a1abd6472e0686da2f2526a5"
+  },
+  "external": {
+    "input:external/Vulkan-Loader/native": {
+      "git": "https://github.com/petitstrawberry/Vulkan-Loader",
+      "rev": "34e345ff4fc2d22b96e1a48767b3ec40d450a3be"
+    },
+    "input:external/blitz/apps/scarlet-browser/blitz": {
+      "git": "https://github.com/petitstrawberry/blitz",
+      "rev": "7abfdf811b784d813365c04afa1030cc87d096cc"
+    },
+    "input:external/boxcraft/boxcraft": {
+      "git": "https://github.com/petitstrawberry/boxcraft",
+      "rev": "07a47a64f099ac15353bf294574cc2f606299153"
+    },
+    "input:external/cadence/platforms/scarlet": {
+      "git": "https://github.com/petitstrawberry/cadence",
+      "rev": "3eb1f8ab0ac319f727aa0da43f6a242f3d1496fc"
+    },
+    "input:external/carmine/carmine": {
+      "git": "https://github.com/petitstrawberry/carmine",
+      "rev": "bcb32ad97e3dd6d2a6defe92b61e24cb3d9ee1b6"
+    },
+    "input:external/easyrpg-player-scarlet": {
+      "git": "https://github.com/petitstrawberry/easyrpg-player-scarlet.git",
+      "rev": "4e672a45e97f30f6d8bd5e43caf6f8b5d2ab9e7d"
+    },
+    "input:external/moonlight-scarlet/moonlight": {
+      "git": "https://github.com/petitstrawberry/moonlight-scarlet.git",
+      "rev": "56656bb5a82286232187db2c0b8aeed2a4b42cd2"
+    },
+    "input:external/resonara/platforms/scarlet": {
+      "git": "https://github.com/petitstrawberry/resonara",
+      "rev": "b78767ea4936a46bf7e8365854b68a2507888cdc"
+    },
+    "input:external/scarlet-bundle-linux-games/bundles/openttd": {
+      "git": "https://github.com/petitstrawberry/scarlet-bundle-linux-games.git",
+      "rev": "fb938ff942e5049b1c6121ad5d251bfe664b0308"
+    },
+    "input:external/scarlet-ui/examples/widget-factory/scarlet-ui-widget-factory": {
+      "git": "https://github.com/petitstrawberry/scarlet-ui",
+      "rev": "bf35624e95cb7ad6ca8edd51aeab1e4595e118ed"
+    },
+    "input:external/sgfx/platforms/scarlet": {
+      "git": "https://github.com/petitstrawberry/sgfx",
+      "rev": "9a678fe961c3f97f41f3bfed0d17b1ef4e262166"
+    },
+    "input:external/vellum/vellum": {
+      "git": "https://github.com/petitstrawberry/vellum",
+      "rev": "7f9765c32dead1e4c791f084cf74634a8f4e29cd"
+    },
+    "input:external/yt-for-scarlet/yt": {
+      "git": "https://github.com/petitstrawberry/yt-for-scarlet",
+      "rev": "4e18ffdcdfee5c760d968ced59233ffd599ccb26"
+    },
+    "input:external/yt-for-scarlet/yt-gui": {
+      "git": "https://github.com/petitstrawberry/yt-for-scarlet",
+      "rev": "4e18ffdcdfee5c760d968ced59233ffd599ccb26"
+    }
+  }
+}
