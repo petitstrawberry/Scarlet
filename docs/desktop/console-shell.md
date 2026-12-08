@@ -9,13 +9,6 @@ scarlet-shell --mode desktop
 scarlet-shell --help
 ```
 
-A ready-made project is available at
-[`projects/aarch64-limine-console`](../../projects/aarch64-limine-console/README.md):
-
-```sh
-cargo make run-aarch64-console
-```
-
 For a supervised desktop session, select the mode on the session launcher. It
 preserves this argument when the shell restarts:
 
@@ -270,16 +263,10 @@ falls back to that method when connected to an older stemd.
 
 ## Build and verification
 
-From the repository's Nix development environment:
-
-```sh
-cargo make image-aarch64-console
-cargo make run-aarch64-console
-```
-
-These tasks use `projects/aarch64-limine-console` and the release configuration.
-Its rootfs layer starts `scarlet-desktop --shell-mode console`, preserving the
-mode on shell restarts. The console changes require the matching ScarletUI
+Console Home ships in the AArch64 full image; select it with
+`scarlet-desktop --shell-mode console` as above. The dedicated
+`aarch64-limine-console` project, whose rootfs started the desktop that way,
+has been removed; the records below refer to it. The console changes require the matching ScarletUI
 work for cached pictures, ScrollView reveal, independent texture uploads,
 aligned border bounds, surface regions, scene state dependencies, and local hover
 painting. During local development these changes are in the sibling ScarletUI
