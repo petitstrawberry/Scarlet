@@ -99,7 +99,7 @@ source = { git = "https://github.com/petitstrawberry/easyrpg-player-scarlet.git"
 
 [[layers]]
 kind = "bundle"
-source = { git = "https://github.com/petitstrawberry/scarlet-bundle-linux-games.git", rev = "6f856392be9e42171339ae1633b2fd5e9fbe2e49" }
+source = { git = "https://github.com/petitstrawberry/scarlet-bundle-linux-games.git", rev = "fb938ff942e5049b1c6121ad5d251bfe664b0308" }
 subdir = "bundles/openttd"
 
 [[layers]]

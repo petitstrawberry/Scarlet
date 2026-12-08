@@ -12,7 +12,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/4fc8f51c28700bcdf99d3e6a9df8efe7345ccef7";
     scarlet-sdk = {
-      url = "github:petitstrawberry/scarlet-sdk/0fa7ee192db1e40815cd1811b2d90aac6052fecb";
+      url = "github:petitstrawberry/scarlet-sdk/f6be16d79552113392c51f8829f952c7e27c7dc1";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
@@ -65,6 +65,7 @@
       url = "github:petitstrawberry/easyrpg-player-scarlet/3caffc3fa4e28b17a6fdad038de1455b386000de";
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
+    scarlet-bundle-linux-games.url = "github:petitstrawberry/scarlet-bundle-linux-games/fb938ff942e5049b1c6121ad5d251bfe664b0308";
     vulkan-headers-src = {
       url = "github:KhronosGroup/Vulkan-Headers/c46850864f4661461b0f6cb9922c058ffea4915e";
       flake = false;
@@ -98,6 +99,7 @@
       yt-for-scarlet,
       blitz,
       easyrpg-player-scarlet,
+      scarlet-bundle-linux-games,
       vulkan-headers-src,
       llvm-libc-src,
       macvdmtool-src,
@@ -607,6 +609,7 @@
                 yt-for-scarlet
                 blitz
                 easyrpg-player-scarlet
+                scarlet-bundle-linux-games
                 ;
             };
             # What this repository's build scripts read

@@ -111,7 +111,10 @@ let
       "input:external/yt-for-scarlet/yt-gui" = "bin/yt-gui";
     }
     // app "blitz" { "input:external/blitz/apps/scarlet-browser/blitz" = "bin/blitz"; }
-    // app "easyrpg-player-scarlet" { "input:external/easyrpg-player-scarlet" = ""; };
+    // app "easyrpg-player-scarlet" { "input:external/easyrpg-player-scarlet" = ""; }
+    // app "scarlet-bundle-linux-games" {
+      "input:external/scarlet-bundle-linux-games/bundles/openttd" = "";
+    };
 
   artifacts =
     arch: external:

@@ -287,7 +287,7 @@
     },
     "input:external/scarlet-bundle-linux-games/bundles/openttd": {
       "git": "https://github.com/petitstrawberry/scarlet-bundle-linux-games.git",
-      "rev": "6f856392be9e42171339ae1633b2fd5e9fbe2e49"
+      "rev": "fb938ff942e5049b1c6121ad5d251bfe664b0308"
     },
     "input:external/scarlet-ui/examples/widget-factory/scarlet-ui-widget-factory": {
       "git": "https://github.com/petitstrawberry/scarlet-ui",
