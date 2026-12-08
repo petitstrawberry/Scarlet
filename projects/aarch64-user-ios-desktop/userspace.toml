@@ -1,2 +1,2 @@
-# Share the iOS ABI flags and the repository's userspace flags.
-include = ["../aarch64-user-ios-minimum/userspace.toml", "../../.cargo/userspace.toml"]
+# Share the iOS ABI flags.
+include = ["../aarch64-user-ios-minimum/userspace.toml"]

@@ -41,8 +41,7 @@ rootfs. Initramfs compositions and projects without `desktop` include
 The source-owned SGFX recipe declares its driver as a Cargo cdylib layer.
 The SDK builds, hashes and stages it; SGFX's build.rs owns its native link flags.
 A small install step writes the driver manifest. The recipe sets no flags for
-application builds: projects name the repository's `.cargo/userspace.toml` as
-their `userspace.cargo-config`. Published UI/backend dependencies retain their
+application builds, and they need none. Published UI/backend dependencies retain their
 shared SGFX core revision. The Scarlet Rust target definition sets
 `/bin/scarlet-ld` as the interpreter and keeps its `dlopen`, `dlsym` and
 `dlerror` as imports, so applications need no driver link input. Driver

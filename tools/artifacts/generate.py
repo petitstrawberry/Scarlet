@@ -283,6 +283,8 @@ def main():
     parser.add_argument("--project", action="append", default=[])
     parser.add_argument("bundles", nargs="*")
     args = parser.parse_args()
+    if not args.bundles and not args.project:
+        parser.error("name the projects or bundles to convert; none would empty the manifest")
     generator = Generator(args.arch)
     for bundle in args.bundles:
         generator.convert(posixpath.normpath(bundle))

@@ -1,5 +1,3 @@
-# The repository's userspace flags, plus the macOS host's reserved x18.
-include = ["../../.cargo/userspace.toml"]
-
+# The macOS host reserves x18.
 [target.aarch64-unknown-scarlet]
 rustflags = ["-C", "target-feature=+reserve-x18"]

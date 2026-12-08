@@ -50,11 +50,6 @@ let
     }
   );
 
-  # Cargo flags of this repository's userspace, which the projects name as
-  # their `[userspace] cargo-config`. The toolchain's target definition
-  # supplies the interpreter and the resident loader's imports.
-  userspaceConfig = "${src}/.cargo/userspace.toml";
-
   build =
     name: spec: args:
     rustNix.lib.buildRustPackage (
@@ -67,7 +62,6 @@ let
         cargoDeps = if spec.lock == null then null else cargoDeps.${spec.lock};
         bins = spec.bins;
         libraries = spec.libs;
-        cargoConfigs = [ userspaceConfig ];
         env = buildEnv;
       }
       // args
@@ -104,7 +98,6 @@ let
   storage =
     build "storage" (manifest.groups.scarlet-std-bin // { bins = [ "storage" ]; libs = [ ]; })
       {
-        cargoConfigs = [ ];
         rustcArgs = lib.concatStringsSep " " [
           "-C link-arg=-pie -C link-arg=--dynamic-linker=/bin/scarlet-ld"
           "-C link-arg=--export-dynamic -C link-arg=--as-needed"

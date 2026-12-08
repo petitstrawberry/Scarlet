@@ -14,9 +14,6 @@ features = { network = true, user-fpu = true, user-vector = true, hypervisor = f
 [modules]
 "scarlet-module-prototype" = { path = "../../modules/scarlet-module-prototype", enabled = true }
 
-[userspace]
-cargo-config = "../../.cargo/userspace.toml"
-
 [images]
 
 [images.initramfs]

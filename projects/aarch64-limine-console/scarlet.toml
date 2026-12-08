@@ -14,9 +14,6 @@ features = { network = true, user-fpu = true, user-vector = true, hypervisor = f
 [modules]
 "scarlet-module-prototype" = { git = "https://github.com/petitstrawberry/Scarlet", rev = "368c53e5f5ca970042bdb18eb86d8a70dd6554da", enabled = true }
 
-[userspace]
-cargo-config = "../../.cargo/userspace.toml"
-
 [images]
 
 [images.initramfs]
