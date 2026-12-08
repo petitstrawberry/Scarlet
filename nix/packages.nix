@@ -213,6 +213,9 @@ rec {
   };
 
   # Every userspace artifact that has a Nix build, for building them together.
+  # `bindings` maps each `input:` identity of the artifact bundles to its path,
+  # for other projects whose images compose these bundles from a Scarlet
+  # checkout of this revision.
   scarlet-artifacts-aarch64 =
     let
       built = artifacts "aarch64" { };
@@ -222,7 +225,9 @@ rec {
         // lib.mapAttrs' (name: lib.nameValuePair "scripts/${name}") built.scripts
       );
     in
-    pkgs.linkFarm "scarlet-artifacts-aarch64" entries;
+    (pkgs.linkFarm "scarlet-artifacts-aarch64" entries).overrideAttrs {
+      passthru = { inherit (built) bindings; };
+    };
 
   scarlet-image-aarch64-limine-minimal = image {
     project = "aarch64-limine-minimal";
