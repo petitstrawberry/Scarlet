@@ -125,17 +125,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1796721383,
-        "narHash": "sha256-hmbCMWrY2YmWZrZyXYqKAqB4PHnEVRYkh05GFByia7Y=",
+        "lastModified": 1796726658,
+        "narHash": "sha256-En0NrzFO57MI0dSvITp3Gz2fd3JDLw70IlqDTIGswIM=",
         "owner": "petitstrawberry",
         "repo": "easyrpg-player-scarlet",
-        "rev": "3caffc3fa4e28b17a6fdad038de1455b386000de",
+        "rev": "4e672a45e97f30f6d8bd5e43caf6f8b5d2ab9e7d",
         "type": "github"
       },
       "original": {
         "owner": "petitstrawberry",
         "repo": "easyrpg-player-scarlet",
-        "rev": "3caffc3fa4e28b17a6fdad038de1455b386000de",
+        "rev": "4e672a45e97f30f6d8bd5e43caf6f8b5d2ab9e7d",
         "type": "github"
       }
     },

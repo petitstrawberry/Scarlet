@@ -275,7 +275,7 @@
     },
     "input:external/easyrpg-player-scarlet": {
       "git": "https://github.com/petitstrawberry/easyrpg-player-scarlet.git",
-      "rev": "3caffc3fa4e28b17a6fdad038de1455b386000de"
+      "rev": "4e672a45e97f30f6d8bd5e43caf6f8b5d2ab9e7d"
     },
     "input:external/moonlight-scarlet/moonlight": {
       "git": "https://github.com/petitstrawberry/moonlight-scarlet.git",
