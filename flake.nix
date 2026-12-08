@@ -16,6 +16,11 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
+    # Projects whose Scarlet artifacts the images bind as `input:external/...`.
+    sgfx = {
+      url = "github:petitstrawberry/sgfx/7ad7e43c7faa81fd90013f21851e5a9c9a47474f";
+      inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
+    };
     vulkan-headers-src = {
       url = "github:KhronosGroup/Vulkan-Headers/c46850864f4661461b0f6cb9922c058ffea4915e";
       flake = false;
@@ -37,6 +42,7 @@
       nixpkgs,
       scarlet-rust-toolchain,
       scarlet-sdk,
+      sgfx,
       vulkan-headers-src,
       llvm-libc-src,
       macvdmtool-src,
@@ -532,6 +538,7 @@
           // import ./nix/packages.nix {
             inherit pkgs scarlet-sdk;
             rustNix = scarlet-rust-toolchain;
+            projects = { inherit sgfx; };
             llvmSource = llvm-libc-src;
             buildEnv = {
               inherit (devEnv)

@@ -10,6 +10,8 @@
   # Dev shell environment that userspace build scripts read.
   buildEnv,
   llvmSource,
+  # Flakes of the other projects whose Scarlet artifacts the images use.
+  projects,
 }:
 let
   inherit (pkgs) lib;
@@ -65,10 +67,24 @@ let
       cargoLock = "${src}/projects/${project}/bsp/Cargo.lock";
     };
 
+  # `input:external/...` artifacts that other projects publish in their flakes.
+  published =
+    arch:
+    let
+      sgfx = projects.sgfx.packages.${system};
+    in
+    lib.optionalAttrs (sgfx ? "scarlet-${arch}") {
+      "input:external/sgfx/platforms/scarlet" = sgfx."scarlet-${arch}";
+    }
+    // lib.optionalAttrs (sgfx ? "scarlet-${arch}-vulkan") {
+      "input:external/sgfx/libvulkan_sgfx.so" = "${sgfx."scarlet-${arch}-vulkan"}/lib/libvulkan_sgfx.so";
+    };
+
   artifacts =
     arch: external:
     import ./artifacts.nix {
-      inherit pkgs sdk rustNix arch buildEnv llvmSource external;
+      inherit pkgs sdk rustNix arch buildEnv llvmSource;
+      external = published arch // external;
       src = source [
         "/.cargo"
         "/user"
@@ -106,8 +122,8 @@ let
       arch,
       target,
       kernel,
-      # Paths for `input:external/...` artifacts of other projects, e.g. a
-      # local build while developing one.
+      # Paths for `input:external/...` artifacts of other projects that replace
+      # or add to the published ones, e.g. a local build while developing one.
       external ? { },
     }:
     let

@@ -96,6 +96,7 @@
         "qemu-scarlet": "qemu-scarlet",
         "scarlet-rust-toolchain": "scarlet-rust-toolchain",
         "scarlet-sdk": "scarlet-sdk",
+        "sgfx": "sgfx",
         "vulkan-headers-src": "vulkan-headers-src"
       }
     },
@@ -180,6 +181,32 @@
         "owner": "petitstrawberry",
         "repo": "scarlet-sdk",
         "rev": "7ab3355913492187b5619898034e8d7448faf5a1",
+        "type": "github"
+      }
+    },
+    "sgfx": {
+      "inputs": {
+        "nixpkgs": [
+          "sgfx",
+          "scarlet-rust-nix",
+          "nixpkgs"
+        ],
+        "scarlet-rust-nix": [
+          "scarlet-rust-toolchain"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796689277,
+        "narHash": "sha256-eUgJ0/IKCGNoPMii73trUafRvY5RYZw2nieRcDyuLa8=",
+        "owner": "petitstrawberry",
+        "repo": "sgfx",
+        "rev": "7ad7e43c7faa81fd90013f21851e5a9c9a47474f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "sgfx",
+        "rev": "7ad7e43c7faa81fd90013f21851e5a9c9a47474f",
         "type": "github"
       }
     },
