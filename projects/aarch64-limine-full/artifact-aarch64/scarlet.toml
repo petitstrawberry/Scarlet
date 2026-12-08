@@ -47,6 +47,17 @@ kind = "image"
 source = "initramfs"
 to = "/boot/initramfs"
 
+[images.split-boot]
+format = "limine-uefi"
+output = ".scarlet/images/esp-split-aarch64-full.img"
+cmdline = "console=ttyS0 root=/dev/vblk0 rootfstype=ext2 rootwait"
+deps = ["initramfs"]
+
+[[images.split-boot.layers]]
+kind = "image"
+source = "initramfs"
+to = "/boot/initramfs"
+
 [images.disk]
 format = "gpt"
 output = ".scarlet/images/limine-aarch64-full.img"

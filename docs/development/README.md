@@ -41,15 +41,22 @@ Buildroot userspace. `full-buildroot` supports both AArch64 and RISC-V 64.
 cargo make build-aarch64
 cargo make build-riscv64
 
-# Build images and run through the project runner.
+# AArch64 full, built by Nix: make a disk once, then run with it.
+cargo make new-disk-aarch64
 cargo make run-aarch64
+
+# Build images and run through the project runner.
 cargo make run-riscv64
 cargo make run-aarch64-microvm
 ```
 
-The `build-*` tasks do not compose the complete project image. The `run-*`
-tasks compose release images and launch the runner; `run-debug-*` selects the
-debug build. The `debug-aarch64` and `debug-riscv64` tasks start QEMU paused
+The `build-*` tasks do not compose the complete project image.
+`run-aarch64` and `new-disk-aarch64` are `nix run .#run-aarch64-limine-full`
+and `nix run .#new-disk-aarch64-limine-full`: running builds only the kernel
+and boot partition, and the disk keeps the guest's writes across runs. See
+[running the Nix-built image](qemu.md#running-the-nix-built-image). The other
+`run-*` tasks compose release images and launch the runner; `run-debug-*`
+selects the debug build. The `debug-aarch64` and `debug-riscv64` tasks start QEMU paused
 with a GDB server. See [userspace development](../userspace/README.md) for
 application-only builds.
 
