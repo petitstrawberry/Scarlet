@@ -49,7 +49,7 @@ import sys
 
 repo, output = map(Path, sys.argv[1:3])
 arch = sys.argv[3]
-project = "aarch64-limine-console" if arch == "aarch64" else "riscv64-limine-full"
+project = "aarch64-limine-full" if arch == "aarch64" else "riscv64-limine-full"
 bsp = output / 'bsp'
 (bsp / 'src').mkdir(parents=True, exist_ok=True)
 (bsp / 'lds').mkdir(exist_ok=True)
