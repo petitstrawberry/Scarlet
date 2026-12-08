@@ -626,13 +626,13 @@
             default = dockerImage;
           };
 
-          # `nix run .#run-aarch64-limine-full [-- --disk FILE] [--reset] [runner args]`
-          # boots the Nix-built image through a qcow2 overlay. The image in the
-          # store stays read-only; writes land in the overlay, which persists
-          # across runs and image rebuilds until --reset.
-          apps.run-aarch64-limine-full =
+          # Running is separate from making disks: the store holds only what
+          # never changes (kernel, boot partition, the root filesystem a disk
+          # starts from), and a disk is the guest's writable state, a file
+          # the user names and keeps. See docs/development/qemu.md.
+          apps =
             let
-              image = packages.scarlet-image-aarch64-limine-full;
+              defaultDisk = "aarch64-limine-full.qcow2";
               runner = pkgs.lib.fileset.toSource {
                 root = ./.;
                 fileset = pkgs.lib.fileset.unions [
@@ -640,123 +640,101 @@
                   ./projects/aarch64-limine-full/tools/run_aarch64.sh
                 ];
               };
-              app = pkgs.writeShellApplication {
-                name = "run-aarch64-limine-full";
-                runtimeInputs = [
-                  qemu
-                  pkgs.coreutils
-                  pkgs.jq
-                ];
-                text = ''
-                  image_out=${image}
-                  image="$image_out/.scarlet/images/limine-aarch64-full.img"
-                  disk="''${XDG_STATE_HOME:-$HOME/.local/state}/scarlet/aarch64-limine-full/disk.qcow2"
-                  reset=0
-                  args=()
-
-                  usage() {
-                    echo "Usage: run-aarch64-limine-full [--disk FILE] [--reset] [--] [runner args...]"
-                    echo
-                    echo "  --disk FILE  qcow2 disk to boot (default: $disk)."
-                    echo "               Created on first use on top of the Nix-built image;"
-                    echo "               its contents persist across runs and image rebuilds."
-                    echo "  --reset      Recreate the disk from the current image."
-                    echo "               The old disk is kept as FILE.bak."
-                  }
-
-                  while [ $# -gt 0 ]; do
-                    case "$1" in
-                      --disk)
-                        [ $# -ge 2 ] || { echo "--disk needs a path" >&2; exit 2; }
-                        disk="$2"
-                        shift 2
-                        ;;
-                      --disk=*)
-                        disk="''${1#--disk=}"
-                        shift
-                        ;;
-                      --reset)
-                        reset=1
-                        shift
-                        ;;
-                      -h | --help)
-                        usage
-                        exit 0
-                        ;;
-                      --)
-                        shift
-                        args+=("$@")
-                        break
-                        ;;
-                      *)
-                        args+=("$1")
-                        shift
-                        ;;
-                    esac
-                  done
-
-                  disk_dir="$(dirname "$disk")"
-                  mkdir -p "$disk_dir"
-                  disk_dir="$(cd "$disk_dir" && pwd)"
-                  disk="$disk_dir/$(basename "$disk")"
-
-                  # Keep the image an overlay is built on alive across
-                  # garbage collection, for as long as the overlay exists.
-                  pin() {
-                    if command -v nix-store >/dev/null; then
-                      nix-store --add-root "$2" --realise "$1" >/dev/null
-                    else
-                      echo "warning: nix-store not found; $1 is not protected from GC" >&2
-                    fi
-                  }
-
-                  if [ "$reset" = 1 ] && [ -e "$disk" ]; then
-                    mv -f "$disk" "$disk.bak"
-                    rm -f "$disk.bak.base"
-                    if [ -L "$disk.base" ]; then
-                      pin "$(readlink "$disk.base")" "$disk.bak.base"
-                      rm -f "$disk.base"
-                    fi
-                    echo "Previous disk kept as $disk.bak"
-                  fi
-
-                  if [ ! -e "$disk" ]; then
-                    qemu-img create -q -f qcow2 -F raw -b "$image" "$disk"
-                    rm -f "$disk.base"
-                    pin "$image_out" "$disk.base"
-                    echo "Created $disk on top of $image_out"
-                  else
-                    backing="$(qemu-img info --output=json "$disk" | jq -r '."backing-filename" // empty')"
-                    if [ -n "$backing" ] && [ ! -e "$backing" ]; then
-                      echo "error: $disk is based on $backing, which no longer exists." >&2
-                      echo "Run with --reset to recreate it from the current image." >&2
-                      exit 1
-                    fi
-                    if [ -n "$backing" ] && [ "$backing" != "$image" ]; then
-                      echo "note: $disk keeps its contents on an older image."
-                      echo "      Run with --reset to start from the current image."
-                    fi
-                  fi
-
-                  mkdir -p "$disk_dir/.scarlet"
-                  export SCARLET_QEMU_PROJECT_DIR="$disk_dir"
-                  export SCARLET_QEMU_BOOT_IMAGE="$disk"
-                  export SCARLET_QEMU_BOOT_IMAGE_FORMAT=qcow2
-                  export SCARLET_QEMU_ROOTFS_TRANSPORT="''${SCARLET_QEMU_ROOTFS_TRANSPORT:-none}"
-                  export SCARLET_EFI_CODE_ARM64_HVF="''${SCARLET_EFI_CODE_ARM64_HVF:-${devEnv.SCARLET_EFI_CODE_ARM64_HVF}}"
-                  export SCARLET_EFI_VARS_ARM64_HVF="''${SCARLET_EFI_VARS_ARM64_HVF:-${devEnv.SCARLET_EFI_VARS_ARM64_HVF}}"
-                  export SCARLET_EFI_CODE_ARM64_EL2="''${SCARLET_EFI_CODE_ARM64_EL2:-${devEnv.SCARLET_EFI_CODE_ARM64_EL2}}"
-                  export SCARLET_EFI_VARS_ARM64_EL2="''${SCARLET_EFI_VARS_ARM64_EL2:-${devEnv.SCARLET_EFI_VARS_ARM64_EL2}}"
-                  export SCARLET_EFI_CODE_ARM64="''${SCARLET_EFI_CODE_ARM64:-${devEnv.SCARLET_EFI_CODE_ARM64}}"
-                  export SCARLET_EFI_VARS_ARM64="''${SCARLET_EFI_VARS_ARM64:-${devEnv.SCARLET_EFI_VARS_ARM64}}"
-
-                  exec bash ${runner}/projects/aarch64-limine-full/tools/run_aarch64.sh "''${args[@]}"
-                '';
+              app = drv: {
+                type = "app";
+                program = pkgs.lib.getExe drv;
               };
             in
             {
-              type = "app";
-              program = pkgs.lib.getExe app;
+              # Boots the Nix-built kernel and initramfs with an existing disk
+              # as the root filesystem. Builds nothing that goes on the disk.
+              run-aarch64-limine-full = app (
+                pkgs.writeShellApplication {
+                  name = "run-aarch64-limine-full";
+                  runtimeInputs = [
+                    qemu
+                    pkgs.coreutils
+                    pkgs.jq
+                  ];
+                  text = ''
+                    disk=${defaultDisk}
+                    case "''${1:-}" in
+                      -h | --help)
+                        echo "Usage: run-aarch64-limine-full [DISK] [runner args...]"
+                        echo
+                        echo "Boots the Nix-built kernel with DISK (default: ./${defaultDisk})"
+                        echo "as the root filesystem. Make a disk with"
+                        echo "  nix run .#new-disk-aarch64-limine-full [DISK]"
+                        exit 0
+                        ;;
+                      "" | -*) ;;
+                      *)
+                        disk="$1"
+                        shift
+                        ;;
+                    esac
+                    if [ ! -e "$disk" ]; then
+                      echo "error: no disk at $disk" >&2
+                      echo "Make one with: nix run .#new-disk-aarch64-limine-full -- $disk" >&2
+                      exit 1
+                    fi
+                    disk_dir="$(cd "$(dirname "$disk")" && pwd)"
+                    disk="$disk_dir/$(basename "$disk")"
+                    format="$(qemu-img info --output=json "$disk" | jq -r .format)"
+
+                    # Runner scratch (EFI variables of this run) beside the disk.
+                    mkdir -p "$disk_dir/.scarlet"
+                    export SCARLET_QEMU_PROJECT_DIR="$disk_dir"
+                    export SCARLET_QEMU_BOOT_IMAGE=${packages.scarlet-boot-aarch64-limine-full}/.scarlet/images/esp-split-aarch64-full.img
+                    export SCARLET_QEMU_BOOT_IMAGE_READONLY=1
+                    export SCARLET_QEMU_ROOTFS_TRANSPORT=virtio
+                    export SCARLET_QEMU_ROOTFS_IMAGE="$disk"
+                    export SCARLET_QEMU_ROOTFS_IMAGE_FORMAT="$format"
+                    export SCARLET_EFI_CODE_ARM64_HVF="''${SCARLET_EFI_CODE_ARM64_HVF:-${devEnv.SCARLET_EFI_CODE_ARM64_HVF}}"
+                    export SCARLET_EFI_VARS_ARM64_HVF="''${SCARLET_EFI_VARS_ARM64_HVF:-${devEnv.SCARLET_EFI_VARS_ARM64_HVF}}"
+                    export SCARLET_EFI_CODE_ARM64_EL2="''${SCARLET_EFI_CODE_ARM64_EL2:-${devEnv.SCARLET_EFI_CODE_ARM64_EL2}}"
+                    export SCARLET_EFI_VARS_ARM64_EL2="''${SCARLET_EFI_VARS_ARM64_EL2:-${devEnv.SCARLET_EFI_VARS_ARM64_EL2}}"
+                    export SCARLET_EFI_CODE_ARM64="''${SCARLET_EFI_CODE_ARM64:-${devEnv.SCARLET_EFI_CODE_ARM64}}"
+                    export SCARLET_EFI_VARS_ARM64="''${SCARLET_EFI_VARS_ARM64:-${devEnv.SCARLET_EFI_VARS_ARM64}}"
+
+                    exec bash ${runner}/projects/aarch64-limine-full/tools/run_aarch64.sh "$@"
+                  '';
+                }
+              );
+
+              # Writes a new disk holding a copy of the Nix-built root
+              # filesystem. The disk does not refer back to the store.
+              new-disk-aarch64-limine-full = app (
+                pkgs.writeShellApplication {
+                  name = "new-disk-aarch64-limine-full";
+                  runtimeInputs = [
+                    qemu
+                    pkgs.coreutils
+                  ];
+                  text = ''
+                    disk="''${1:-${defaultDisk}}"
+                    case "$disk" in
+                      -h | --help)
+                        echo "Usage: new-disk-aarch64-limine-full [DISK]"
+                        echo
+                        echo "Writes a qcow2 disk (default: ./${defaultDisk}) holding the"
+                        echo "Nix-built root filesystem. An existing disk is not replaced."
+                        exit 0
+                        ;;
+                    esac
+                    if [ -e "$disk" ]; then
+                      echo "error: $disk exists; move or delete it to make a new one" >&2
+                      exit 1
+                    fi
+                    tmp="$disk.partial"
+                    rm -f "$tmp"
+                    qemu-img convert -p -f raw -O qcow2 \
+                      ${packages.scarlet-rootfs-aarch64-limine-full}/.scarlet/images/rootfs-aarch64-full.ext2 "$tmp"
+                    mv "$tmp" "$disk"
+                    echo "Created $disk"
+                  '';
+                }
+              );
             };
         };
     in

@@ -140,7 +140,7 @@ let
   # `input:` identities and archive URLs an artifact project's images use,
   # following its bundles (tools/artifacts/generate.py output).
   imageInputs =
-    arch: manifest:
+    arch: manifest: selected:
     let
       inputsOf =
         file: layers:
@@ -159,8 +159,16 @@ let
             [ ]
         ) layers;
       images = (lib.importTOML manifest).images;
+      # The selected images and the images they are built from.
+      closure =
+        names:
+        let
+          next = lib.unique (names ++ lib.concatMap (name: images.${name}.deps or [ ]) names);
+        in
+        if next == names then names else closure next;
+      chosen = if selected == [ ] then builtins.attrValues images else map (name: images.${name}) (closure selected);
     in
-    lib.unique (lib.concatMap (image: inputsOf manifest image.layers or [ ]) (builtins.attrValues images));
+    lib.unique (lib.concatMap (image: inputsOf manifest image.layers or [ ]) chosen);
 
   image =
     {
@@ -171,19 +179,21 @@ let
       # Paths for `input:external/...` artifacts of other projects that replace
       # or add to the published ones, e.g. a local build while developing one.
       external ? { },
+      # Image names to compose; all of the project's when empty.
+      images ? [ ],
+      name ? "scarlet-image-${project}",
     }:
     let
       built = artifacts arch external;
-      used = imageInputs arch (root + "/projects/${project}/artifact-${arch}/scarlet.toml");
+      used = imageInputs arch (root + "/projects/${project}/artifact-${arch}/scarlet.toml") images;
       unbound = builtins.filter (identity: !(built.bindings ? ${identity})) used;
     in
     if unbound != [ ] then
       throw "${project}: no artifact for ${lib.concatStringsSep ", " unbound}; other projects publish these"
     else
       scarlet-sdk.lib.mkImage {
-        inherit pkgs sdk target;
+        inherit pkgs sdk target images name;
         bindings = lib.getAttrs used built.bindings;
-        name = "scarlet-image-${project}";
         # Artifact bundles reference each other and files below user/lib.
         project = "${
           sourceWithProject project [
@@ -228,5 +238,28 @@ rec {
     arch = "aarch64";
     target = "aarch64-unknown-none-elf";
     kernel = scarlet-kernel-aarch64-limine-full;
+  };
+
+  # What `nix run .#run-aarch64-limine-full` boots: the kernel and initramfs
+  # on a boot partition whose kernel command line takes the root filesystem
+  # from a second disk. Only the initramfs's userspace is built.
+  scarlet-boot-aarch64-limine-full = image {
+    project = "aarch64-limine-full";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = scarlet-kernel-aarch64-limine-full;
+    images = [ "split-boot" ];
+    name = "scarlet-boot-aarch64-limine-full";
+  };
+
+  # The root filesystem a new disk starts from
+  # (`nix run .#new-disk-aarch64-limine-full`).
+  scarlet-rootfs-aarch64-limine-full = image {
+    project = "aarch64-limine-full";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = scarlet-kernel-aarch64-limine-full;
+    images = [ "rootfs" ];
+    name = "scarlet-rootfs-aarch64-limine-full";
   };
 }

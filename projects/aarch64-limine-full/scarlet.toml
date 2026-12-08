@@ -59,6 +59,21 @@ kind = "image"
 source = "initramfs"
 to = "/boot/initramfs"
 
+# The same boot partition for a root filesystem on its own disk, as
+# `nix run .#run-aarch64-limine-full` boots it (docs/development/qemu.md).
+# That disk is the virtio-mmio rootfs drive, which is probed before the
+# boot disk on PCI and so is vblk0.
+[images.split-boot]
+format = "limine-uefi"
+output = ".scarlet/images/esp-split-aarch64-full.img"
+cmdline = "console=ttyS0 root=/dev/vblk0 rootfstype=ext2 rootwait"
+deps = ["initramfs"]
+
+[[images.split-boot.layers]]
+kind = "image"
+source = "initramfs"
+to = "/boot/initramfs"
+
 [images.disk]
 format = "gpt"
 output = ".scarlet/images/limine-aarch64-full.img"

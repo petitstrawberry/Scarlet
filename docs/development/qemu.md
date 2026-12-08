@@ -30,30 +30,32 @@ kernel test runners.
 
 ## Running the Nix-built image
 
-The flake builds the AArch64 full image and runs it without `cargo scarlet`:
+The flake runs the AArch64 full project without `cargo scarlet`. Running and
+making a disk are separate:
 
 ```sh
-nix run .#run-aarch64-limine-full
-nix run .#run-aarch64-limine-full -- --disk ~/scarlet/work.qcow2
+nix run .#new-disk-aarch64-limine-full              # once: ./aarch64-limine-full.qcow2
+nix run .#run-aarch64-limine-full                   # boot with that disk
+nix run .#new-disk-aarch64-limine-full -- work.qcow2
+nix run .#run-aarch64-limine-full -- work.qcow2
 SCARLET_QEMU_ACCEL=hvf nix run .#run-aarch64-limine-full
 ```
 
-The image in the Nix store is read-only. The app boots it through a qcow2
-overlay, the disk, so the guest's writes persist from run to run. The disk
-defaults to `$XDG_STATE_HOME/scarlet/aarch64-limine-full/disk.qcow2`
-(`~/.local/state/...`); `--disk FILE` picks another one, and keeping several
-disks keeps several independent systems.
+`run-aarch64-limine-full [DISK] [runner args...]` builds the kernel and the
+initramfs into a read-only boot partition (the `split-boot` image) and boots
+it with DISK, default `./aarch64-limine-full.qcow2`, as the root filesystem on
+`/dev/vblk0`. It builds nothing that goes on the disk, so a kernel change
+takes effect on the next run and the disk keeps its contents. The disk is
+attached through the virtio rootfs transport and may be qcow2 or raw.
 
-A disk stays on the image it was created from, even after the image is
-rebuilt, because a filesystem written on one image cannot be moved onto
-another. The app says so when the disk is older than the current image.
-`--reset` recreates the disk from the current image and keeps the previous
-one as `FILE.bak`. Each disk's image is registered as a Nix GC root
-(`FILE.base`), so garbage collection does not remove it while the disk
-exists; delete the disk and its `.base` link to release it.
+`new-disk-aarch64-limine-full [DISK]` builds the root filesystem and writes a
+qcow2 copy of it to DISK. The disk is the guest's writable state and does not
+refer back to the Nix store. An existing disk is never replaced; to start
+over, move or delete it and make a new one. Disks at the repository root are
+ignored by git.
 
-Arguments after the app's own options go to the runner, and the variables
-below apply as usual.
+Arguments after DISK go to the runner, and the variables below apply as
+usual.
 
 ## Explicit CPU acceleration
 
@@ -272,8 +274,10 @@ the ext2 root partition at `/dev/vblk0p2`. Their default rootfs transport is
 | --- | --- | --- | --- |
 | `SCARLET_QEMU_PROJECT_DIR` | Full | Runner's project directory | Changes where the runner looks for its manifest and project artifacts. Does not select a different project for the preceding build. |
 | `SCARLET_QEMU_BOOT_IMAGE` | AArch64 full / console | Project disk image | Overrides the GPT boot-disk path; console runner selects its own image. |
-| `SCARLET_QEMU_BOOT_IMAGE_FORMAT` | AArch64 full | `raw` | QEMU format of the boot disk, e.g. `qcow2` for an overlay. |
+| `SCARLET_QEMU_BOOT_IMAGE_FORMAT` | AArch64 full | `raw` | QEMU format of the boot disk, e.g. `qcow2`. |
+| `SCARLET_QEMU_BOOT_IMAGE_READONLY` | AArch64 full | `0` | `1` attaches the boot disk read-only, e.g. one in the Nix store. |
 | `SCARLET_QEMU_ROOTFS_IMAGE` | AArch64 full / console | Project rootfs image | Overrides the separate rootfs path for optional USB/virtio transport. |
+| `SCARLET_QEMU_ROOTFS_IMAGE_FORMAT` | AArch64 full | `raw` | QEMU format of the rootfs disk on the virtio transport, e.g. `qcow2`. |
 | `SCARLET_QEMU_ROOTFS_TRANSPORT` | Full | `usb` when `scarlet.toml` contains a `cmdline` with `root=/dev/usbblk0`; otherwise `none` | Selects `usb`, `virtio`, or `none` for the rootfs disk attachment. Does not change the kernel command line. |
 | `SCARLET_QEMU_USB_STORAGE` | Full | `1` when rootfs transport is `usb`; otherwise `0` | Adds a USB mass-storage device and xHCI controller. |
 | `SCARLET_QEMU_USB_STORAGE_IMAGE` | Full | Rootfs image for USB rootfs; otherwise `<project>/.scarlet/images/qemu-usb-storage.img` | Raw image attached to the USB storage device. |

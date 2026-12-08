@@ -16,6 +16,9 @@ scarlet.local.toml
 __pycache__/
 *.py[cod]
 /.scarlet/
+# Disks of `nix run .#run-*` (docs/development/qemu.md).
+/*.qcow2
+/*.qcow2.partial
 /drivers/*/target
 /drivers/*/*/target
 /modules/*/target
