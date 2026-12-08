@@ -62,7 +62,7 @@
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
     easyrpg-player-scarlet = {
-      url = "github:petitstrawberry/easyrpg-player-scarlet/3caffc3fa4e28b17a6fdad038de1455b386000de";
+      url = "github:petitstrawberry/easyrpg-player-scarlet/4e672a45e97f30f6d8bd5e43caf6f8b5d2ab9e7d";
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
     scarlet-bundle-linux-games.url = "github:petitstrawberry/scarlet-bundle-linux-games/fb938ff942e5049b1c6121ad5d251bfe664b0308";
