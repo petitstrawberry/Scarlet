@@ -255,47 +255,47 @@
   "external": {
     "input:external/Vulkan-Loader/native": {
       "git": "https://github.com/petitstrawberry/Vulkan-Loader",
-      "rev": "83f0038b735f08e9a8282ef37b74e1eab1fbf896"
+      "rev": "34e345ff4fc2d22b96e1a48767b3ec40d450a3be"
     },
     "input:external/blitz/apps/scarlet-browser/blitz": {
       "git": "https://github.com/petitstrawberry/blitz",
-      "rev": "c26e20dfff971941486ca9f50c8dcd332ec404da"
+      "rev": "7abfdf811b784d813365c04afa1030cc87d096cc"
     },
     "input:external/boxcraft/boxcraft": {
       "git": "https://github.com/petitstrawberry/boxcraft",
-      "rev": "4beb1cd1c667c3b2aabd22062d36b6717f12d1df"
+      "rev": "07a47a64f099ac15353bf294574cc2f606299153"
     },
     "input:external/cadence/platforms/scarlet": {
       "git": "https://github.com/petitstrawberry/cadence",
-      "rev": "17ae3962f7d33cc324fed0365d1b63ea6ac01330"
+      "rev": "3eb1f8ab0ac319f727aa0da43f6a242f3d1496fc"
     },
     "input:external/carmine/carmine": {
       "git": "https://github.com/petitstrawberry/carmine",
-      "rev": "f8e58a22e9ba14f43f443b7372199241adf50d97"
+      "rev": "bcb32ad97e3dd6d2a6defe92b61e24cb3d9ee1b6"
     },
     "input:external/easyrpg-player-scarlet": {
       "git": "https://github.com/petitstrawberry/easyrpg-player-scarlet.git",
-      "rev": "b32ebc83655d680e339759b340a089f628968aa4"
+      "rev": "3caffc3fa4e28b17a6fdad038de1455b386000de"
     },
     "input:external/moonlight-scarlet/moonlight": {
       "git": "https://github.com/petitstrawberry/moonlight-scarlet.git",
-      "rev": "acca3a593c16bc31eecbec74d782ff819b7295bf"
+      "rev": "56656bb5a82286232187db2c0b8aeed2a4b42cd2"
     },
     "input:external/resonara/platforms/scarlet": {
       "git": "https://github.com/petitstrawberry/resonara",
-      "rev": "088cc9d06cb7d4127727873eb4fb971a1c86b871"
+      "rev": "b78767ea4936a46bf7e8365854b68a2507888cdc"
     },
     "input:external/scarlet-bundle-linux-games/bundles/openttd": {
       "git": "https://github.com/petitstrawberry/scarlet-bundle-linux-games.git",
-      "rev": "6f856392be9e42171339ae1633b2fd5e9fbe2e49"
+      "rev": "fb938ff942e5049b1c6121ad5d251bfe664b0308"
     },
     "input:external/scarlet-ui/examples/widget-factory/scarlet-ui-widget-factory": {
       "git": "https://github.com/petitstrawberry/scarlet-ui",
-      "rev": "51764e317caf465a029f5d6047f58ac5979e823d"
+      "rev": "bf35624e95cb7ad6ca8edd51aeab1e4595e118ed"
     },
     "input:external/scarlet-ui/libscarlet_ui_window.so": {
       "git": "https://github.com/petitstrawberry/scarlet-ui",
-      "rev": "51764e317caf465a029f5d6047f58ac5979e823d"
+      "rev": "bf35624e95cb7ad6ca8edd51aeab1e4595e118ed"
     },
     "input:external/sgfx/libvulkan_sgfx.so": {
       "git": "https://github.com/petitstrawberry/sgfx",
@@ -307,15 +307,15 @@
     },
     "input:external/vellum/vellum": {
       "git": "https://github.com/petitstrawberry/vellum",
-      "rev": "8f3ff9609dcc96f4a4de725996842f9d1b8b0478"
+      "rev": "7f9765c32dead1e4c791f084cf74634a8f4e29cd"
     },
     "input:external/yt-for-scarlet/yt": {
       "git": "https://github.com/petitstrawberry/yt-for-scarlet",
-      "rev": "be6c04b5e6cc173748d3fdb9aac8d16add52164b"
+      "rev": "4e18ffdcdfee5c760d968ced59233ffd599ccb26"
     },
     "input:external/yt-for-scarlet/yt-gui": {
       "git": "https://github.com/petitstrawberry/yt-for-scarlet",
-      "rev": "be6c04b5e6cc173748d3fdb9aac8d16add52164b"
+      "rev": "4e18ffdcdfee5c760d968ced59233ffd599ccb26"
     }
   }
 }

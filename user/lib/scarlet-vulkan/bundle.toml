@@ -11,7 +11,7 @@ to = "/lib/libsws_client_c.so"
 # Standard Window chrome for native hosts with externally rendered content.
 [[layers]]
 kind = "cargo"
-source = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d" }
+source = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "bf35624e95cb7ad6ca8edd51aeab1e4595e118ed" }
 package = "scarlet-ui-window-c"
 lib = "scarlet_ui_window"
 architectures = ["aarch64"]
@@ -19,7 +19,7 @@ to = "/lib/libscarlet_ui_window.so"
 
 [[layers]]
 kind = "bundle"
-source = { git = "https://github.com/petitstrawberry/Vulkan-Loader", rev = "83f0038b735f08e9a8282ef37b74e1eab1fbf896" }
+source = { git = "https://github.com/petitstrawberry/Vulkan-Loader", rev = "34e345ff4fc2d22b96e1a48767b3ec40d450a3be" }
 subdir = "native"
 
 [[layers]]

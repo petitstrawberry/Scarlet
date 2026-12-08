@@ -9,7 +9,6 @@
   rustNix,
   # Dev shell environment that userspace build scripts read.
   buildEnv,
-  llvmSource,
   # Flakes of the other projects whose Scarlet artifacts the images use.
   projects,
 }:
@@ -72,18 +71,55 @@ let
     arch:
     let
       sgfx = projects.sgfx.packages.${system};
+      ui = projects.scarlet-ui.packages.${system};
+      vulkan = projects.vulkan-loader.packages.${system};
+      # A project's `scarlet-<arch>` output bound to identities, each at a path
+      # inside it ("" for the whole tree), where the project publishes one.
+      app =
+        project: paths:
+        let
+          packages = projects.${project}.packages.${system} or { };
+          out = packages."scarlet-${arch}";
+        in
+        lib.optionalAttrs (packages ? "scarlet-${arch}") (
+          lib.mapAttrs (_: path: if path == "" then out else "${out}/${path}") paths
+        );
     in
     lib.optionalAttrs (sgfx ? "scarlet-${arch}") {
       "input:external/sgfx/platforms/scarlet" = sgfx."scarlet-${arch}";
     }
     // lib.optionalAttrs (sgfx ? "scarlet-${arch}-vulkan") {
       "input:external/sgfx/libvulkan_sgfx.so" = "${sgfx."scarlet-${arch}-vulkan"}/lib/libvulkan_sgfx.so";
+    }
+    // lib.optionalAttrs (ui ? "scarlet-${arch}-window") {
+      "input:external/scarlet-ui/libscarlet_ui_window.so" = "${ui."scarlet-${arch}-window"}/lib/libscarlet_ui_window.so";
+    }
+    // lib.optionalAttrs (ui ? "scarlet-${arch}-widget-factory") {
+      "input:external/scarlet-ui/examples/widget-factory/scarlet-ui-widget-factory" = "${ui."scarlet-${arch}-widget-factory"}/bin/scarlet-ui-widget-factory";
+    }
+    // lib.optionalAttrs (vulkan ? "scarlet-${arch}") {
+      "input:external/Vulkan-Loader/native" = vulkan."scarlet-${arch}";
+    }
+    // app "carmine" { "input:external/carmine/carmine" = "bin/carmine"; }
+    // app "boxcraft" { "input:external/boxcraft/boxcraft" = "bin/boxcraft"; }
+    // app "vellum" { "input:external/vellum/vellum" = "bin/vellum"; }
+    // app "cadence" { "input:external/cadence/platforms/scarlet" = ""; }
+    // app "resonara" { "input:external/resonara/platforms/scarlet" = ""; }
+    // app "moonlight-scarlet" { "input:external/moonlight-scarlet/moonlight" = "bin/moonlight"; }
+    // app "yt-for-scarlet" {
+      "input:external/yt-for-scarlet/yt" = "bin/yt";
+      "input:external/yt-for-scarlet/yt-gui" = "bin/yt-gui";
+    }
+    // app "blitz" { "input:external/blitz/apps/scarlet-browser/blitz" = "bin/blitz"; }
+    // app "easyrpg-player-scarlet" { "input:external/easyrpg-player-scarlet" = ""; }
+    // app "scarlet-bundle-linux-games" {
+      "input:external/scarlet-bundle-linux-games/bundles/openttd" = "";
     };
 
   artifacts =
     arch: external:
     import ./artifacts.nix {
-      inherit pkgs sdk rustNix arch buildEnv llvmSource;
+      inherit pkgs sdk rustNix arch buildEnv;
       external = published arch // external;
       src = source [
         "/.cargo"

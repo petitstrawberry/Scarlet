@@ -1,6 +1,197 @@
 {
   "nodes": {
+    "blitz": {
+      "inputs": {
+        "crane": "crane",
+        "flake-parts": "flake-parts",
+        "nixpkgs": "nixpkgs",
+        "rust-overlay": "rust-overlay",
+        "scarlet-rust-nix": [
+          "scarlet-rust-toolchain"
+        ],
+        "systems": "systems"
+      },
+      "locked": {
+        "lastModified": 1796721379,
+        "narHash": "sha256-84xiVE+f5ioAxWtrk9eICHVLgg+UbC8OQGf+4rhZHj0=",
+        "owner": "petitstrawberry",
+        "repo": "blitz",
+        "rev": "7abfdf811b784d813365c04afa1030cc87d096cc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "blitz",
+        "rev": "7abfdf811b784d813365c04afa1030cc87d096cc",
+        "type": "github"
+      }
+    },
+    "boxcraft": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_3",
+        "scarlet-rust-toolchain": [
+          "scarlet-rust-toolchain"
+        ],
+        "scarlet-sdk": "scarlet-sdk"
+      },
+      "locked": {
+        "lastModified": 1796721352,
+        "narHash": "sha256-niDIYp88osi8JJD0rCl1GNgWo2o4Cj7eiMNVt8VxPa4=",
+        "owner": "petitstrawberry",
+        "repo": "boxcraft",
+        "rev": "07a47a64f099ac15353bf294574cc2f606299153",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "boxcraft",
+        "rev": "07a47a64f099ac15353bf294574cc2f606299153",
+        "type": "github"
+      }
+    },
+    "cadence": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_4",
+        "scarlet-rust-toolchain": [
+          "scarlet-rust-toolchain"
+        ],
+        "scarlet-sdk": "scarlet-sdk_2"
+      },
+      "locked": {
+        "lastModified": 1796721362,
+        "narHash": "sha256-g4MNrJXO6UsIIaSGYDYw3/u64nomaI32ucWXU0Ea3JU=",
+        "owner": "petitstrawberry",
+        "repo": "cadence",
+        "rev": "3eb1f8ab0ac319f727aa0da43f6a242f3d1496fc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "cadence",
+        "rev": "3eb1f8ab0ac319f727aa0da43f6a242f3d1496fc",
+        "type": "github"
+      }
+    },
+    "carmine": {
+      "inputs": {
+        "nixpkgs": [
+          "carmine",
+          "scarlet-rust-nix",
+          "nixpkgs"
+        ],
+        "scarlet-rust-nix": [
+          "scarlet-rust-toolchain"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796721347,
+        "narHash": "sha256-RWcvjseVIujXnbwGSaAKSI5LkmfRLYnhITuY2iNbrqE=",
+        "owner": "petitstrawberry",
+        "repo": "carmine",
+        "rev": "bcb32ad97e3dd6d2a6defe92b61e24cb3d9ee1b6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "carmine",
+        "rev": "bcb32ad97e3dd6d2a6defe92b61e24cb3d9ee1b6",
+        "type": "github"
+      }
+    },
+    "crane": {
+      "locked": {
+        "lastModified": 1783203018,
+        "narHash": "sha256-G6R9IT/xwFuu+CYBWDUAok6AdC4ERC4ZfPPFtEpxnZE=",
+        "owner": "ipetkov",
+        "repo": "crane",
+        "rev": "80db5bdc391be8a1794f6d8a2d56e3a84ebcede2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ipetkov",
+        "repo": "crane",
+        "type": "github"
+      }
+    },
+    "easyrpg-player-scarlet": {
+      "inputs": {
+        "nixpkgs": [
+          "easyrpg-player-scarlet",
+          "scarlet-rust-nix",
+          "nixpkgs"
+        ],
+        "scarlet-rust-nix": [
+          "scarlet-rust-toolchain"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796721383,
+        "narHash": "sha256-hmbCMWrY2YmWZrZyXYqKAqB4PHnEVRYkh05GFByia7Y=",
+        "owner": "petitstrawberry",
+        "repo": "easyrpg-player-scarlet",
+        "rev": "3caffc3fa4e28b17a6fdad038de1455b386000de",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "easyrpg-player-scarlet",
+        "rev": "3caffc3fa4e28b17a6fdad038de1455b386000de",
+        "type": "github"
+      }
+    },
+    "flake-parts": {
+      "inputs": {
+        "nixpkgs-lib": "nixpkgs-lib"
+      },
+      "locked": {
+        "lastModified": 1782949081,
+        "narHash": "sha256-vp6Y/Grm98ESt6ceOkWiHWyZRDV3J1RID4w+6NWK9yA=",
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "rev": "17c9d6cdfc60c64f4ee8d306f9bc0b4ccb51481e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "type": "github"
+      }
+    },
     "llvm-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791893839,
+        "narHash": "sha256-RuhzI+js8dfDQIYsTvq3rGdX0s8Z9t7Wao1/YAr88iY=",
+        "owner": "petitstrawberry",
+        "repo": "llvm-project",
+        "rev": "5733bea91affcb26db1f9f4d7459b22c79756c13",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "llvm-project",
+        "rev": "5733bea91affcb26db1f9f4d7459b22c79756c13",
+        "type": "github"
+      }
+    },
+    "llvm-src_2": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791893839,
+        "narHash": "sha256-RuhzI+js8dfDQIYsTvq3rGdX0s8Z9t7Wao1/YAr88iY=",
+        "owner": "petitstrawberry",
+        "repo": "llvm-project",
+        "rev": "5733bea91affcb26db1f9f4d7459b22c79756c13",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "llvm-project",
+        "rev": "5733bea91affcb26db1f9f4d7459b22c79756c13",
+        "type": "github"
+      }
+    },
+    "llvm-src_3": {
       "flake": false,
       "locked": {
         "lastModified": 1791893839,
@@ -33,7 +224,141 @@
         "type": "github"
       }
     },
+    "moonlight-scarlet": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_5",
+        "scarlet-rust-toolchain": [
+          "scarlet-rust-toolchain"
+        ],
+        "scarlet-sdk": "scarlet-sdk_3"
+      },
+      "locked": {
+        "lastModified": 1796721371,
+        "narHash": "sha256-wudSIl+UQgm5nK0TZEtVo5FKi3nydFhx6gByTRxAt80=",
+        "owner": "petitstrawberry",
+        "repo": "moonlight-scarlet",
+        "rev": "56656bb5a82286232187db2c0b8aeed2a4b42cd2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "moonlight-scarlet",
+        "rev": "56656bb5a82286232187db2c0b8aeed2a4b42cd2",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
+      "locked": {
+        "lastModified": 1783915482,
+        "narHash": "sha256-FmieJB8/OUvNxbkboi7+IGfIuSXY3nF/hZQm8kD0r50=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "6cdc7fc76e8bf7fde9fa43a849fcaaa70e230dee",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs-lib": {
+      "locked": {
+        "lastModified": 1782614948,
+        "narHash": "sha256-ePjCwr1sNm9NYUqywL7QfK3JnlS015msC+eBu2zKlp8=",
+        "owner": "nix-community",
+        "repo": "nixpkgs.lib",
+        "rev": "db3f255737b94216eb71cce308e2912cf6bc2d7c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-community",
+        "repo": "nixpkgs.lib",
+        "type": "github"
+      }
+    },
+    "nixpkgs_10": {
+      "locked": {
+        "lastModified": 1785975029,
+        "narHash": "sha256-X44cn5rzytELc3NNoQsh0aLkjWA/QzPfc6HPQmsG3sU=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "70ce234312134a463ba7728e94da2486a1d237ac",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1744536153,
+        "narHash": "sha256-awS2zRgF4uTwrOKwwiJcByDzDOdo3Q1rPZbiHQg/N38=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "18dd725c29603f582cf1900e0d25f9f1063dbf11",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_3": {
+      "locked": {
+        "lastModified": 1786098110,
+        "narHash": "sha256-shi1tjDhCGGd0kIgVPNY03V8NBWSTzhMSFDb7IqSoec=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "afb4584a80bbf779ce0f691509ff902d188c2b3d",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_4": {
+      "locked": {
+        "lastModified": 1781607440,
+        "narHash": "sha256-rxO+uc/KFbSJp+pgyXRuAX6QlG9hJdnt0BXpEQRXY+U=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "3e41b24abd260e8f71dbe2f5737d24122f972158",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "3e41b24abd260e8f71dbe2f5737d24122f972158",
+        "type": "github"
+      }
+    },
+    "nixpkgs_5": {
+      "locked": {
+        "lastModified": 1788372231,
+        "narHash": "sha256-7aqErvrAEz/5OcPA5p3M+tVOqeYc4oJXkNIPXfCqxAw=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "9387b3fcc0c23c86661636da63faabad4235a0a6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_6": {
       "locked": {
         "lastModified": 1781607440,
         "narHash": "sha256-rxO+uc/KFbSJp+pgyXRuAX6QlG9hJdnt0BXpEQRXY+U=",
@@ -49,7 +374,39 @@
         "type": "github"
       }
     },
-    "nixpkgs_2": {
+    "nixpkgs_7": {
+      "locked": {
+        "lastModified": 1781607440,
+        "narHash": "sha256-rxO+uc/KFbSJp+pgyXRuAX6QlG9hJdnt0BXpEQRXY+U=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "3e41b24abd260e8f71dbe2f5737d24122f972158",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "3e41b24abd260e8f71dbe2f5737d24122f972158",
+        "type": "github"
+      }
+    },
+    "nixpkgs_8": {
+      "locked": {
+        "lastModified": 1796307004,
+        "narHash": "sha256-sIqF3AGEo0BfrfsKxVQ5jdtEAwMInffjfJ5QCdL83lw=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "9166c1c574e359658c018c4a8a852ded7e553a18",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_9": {
       "locked": {
         "lastModified": 1780365719,
         "narHash": "sha256-QfWfccTN+70ZQ4m2qlU9PiKfz2Yppq94058iJyARNwc=",
@@ -85,22 +442,74 @@
         "url": "https://gitlab.com/petitstrawberry/qemu.git"
       }
     },
+    "resonara": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_7",
+        "scarlet-rust-toolchain": [
+          "scarlet-rust-toolchain"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796721367,
+        "narHash": "sha256-XAjJlqi0wwU6GYQBvK+SJZ8R16/0h5uSwdOfbqbgU2A=",
+        "owner": "petitstrawberry",
+        "repo": "resonara",
+        "rev": "b78767ea4936a46bf7e8365854b68a2507888cdc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "resonara",
+        "rev": "b78767ea4936a46bf7e8365854b68a2507888cdc",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
+        "blitz": "blitz",
+        "boxcraft": "boxcraft",
+        "cadence": "cadence",
+        "carmine": "carmine",
+        "easyrpg-player-scarlet": "easyrpg-player-scarlet",
         "llvm-libc-src": [
           "scarlet-sdk",
           "llvm-src"
         ],
         "macvdmtool-src": "macvdmtool-src",
-        "nixpkgs": "nixpkgs",
+        "moonlight-scarlet": "moonlight-scarlet",
+        "nixpkgs": "nixpkgs_6",
         "qemu-scarlet": "qemu-scarlet",
+        "resonara": "resonara",
+        "scarlet-bundle-linux-games": "scarlet-bundle-linux-games",
         "scarlet-rust-toolchain": "scarlet-rust-toolchain",
-        "scarlet-sdk": "scarlet-sdk",
+        "scarlet-sdk": "scarlet-sdk_4",
+        "scarlet-ui": "scarlet-ui",
         "sgfx": "sgfx",
-        "vulkan-headers-src": "vulkan-headers-src"
+        "vellum": "vellum",
+        "vulkan-headers-src": "vulkan-headers-src",
+        "vulkan-loader": "vulkan-loader",
+        "yt-for-scarlet": "yt-for-scarlet"
       }
     },
     "rust-overlay": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2"
+      },
+      "locked": {
+        "lastModified": 1784004965,
+        "narHash": "sha256-5Dk8H/H9fqjr7kS4MKqdBOzVsTK5r1/PMjC6eQuXd54=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "a794b72f1297136a654424de0348d32e76a9f14e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "rust-overlay_2": {
       "inputs": {
         "nixpkgs": [
           "scarlet-rust-toolchain",
@@ -138,10 +547,46 @@
         "type": "github"
       }
     },
+    "scarlet-abi-src_2": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791904932,
+        "narHash": "sha256-tnyIaXkyGZorjZ+kMGj7vGuq7q/ezkSwyK0AH5orzsE=",
+        "owner": "petitstrawberry",
+        "repo": "Scarlet",
+        "rev": "c6a831d2120c49e3d68c2839e20374d412afd015",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "Scarlet",
+        "rev": "c6a831d2120c49e3d68c2839e20374d412afd015",
+        "type": "github"
+      }
+    },
+    "scarlet-bundle-linux-games": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_8"
+      },
+      "locked": {
+        "lastModified": 1796723548,
+        "narHash": "sha256-7hPmBLlPn7+wyToXRnKSSIXKV3eqK/lWWYzjLuxPU58=",
+        "owner": "petitstrawberry",
+        "repo": "scarlet-bundle-linux-games",
+        "rev": "fb938ff942e5049b1c6121ad5d251bfe664b0308",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "scarlet-bundle-linux-games",
+        "rev": "fb938ff942e5049b1c6121ad5d251bfe664b0308",
+        "type": "github"
+      }
+    },
     "scarlet-rust-toolchain": {
       "inputs": {
-        "nixpkgs": "nixpkgs_2",
-        "rust-overlay": "rust-overlay"
+        "nixpkgs": "nixpkgs_9",
+        "rust-overlay": "rust-overlay_2"
       },
       "locked": {
         "lastModified": 1796128118,
@@ -159,13 +604,31 @@
       }
     },
     "scarlet-sdk": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1786175829,
+        "narHash": "sha256-Sg0KfnnJuukvmLaSKLJXEhkIC2RhM1GRAfB1U7srhHA=",
+        "owner": "petitstrawberry",
+        "repo": "scarlet-sdk",
+        "rev": "a27a10a04452ecef3cbce65367d73e09ac91e264",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "scarlet-sdk",
+        "type": "github"
+      }
+    },
+    "scarlet-sdk_2": {
       "inputs": {
         "llvm-src": "llvm-src",
         "nixpkgs": [
+          "cadence",
           "nixpkgs"
         ],
         "scarlet-abi-src": "scarlet-abi-src",
         "scarlet-rust-toolchain": [
+          "cadence",
           "scarlet-rust-toolchain"
         ]
       },
@@ -181,6 +644,90 @@
         "owner": "petitstrawberry",
         "repo": "scarlet-sdk",
         "rev": "0fa7ee192db1e40815cd1811b2d90aac6052fecb",
+        "type": "github"
+      }
+    },
+    "scarlet-sdk_3": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1788487831,
+        "narHash": "sha256-ynuBcTBWtVbJqyWlcA6otG1Mw/zeaOyWG8b+/z3xZb4=",
+        "owner": "petitstrawberry",
+        "repo": "scarlet-sdk",
+        "rev": "10a17cce4e8429f6de196a65d55f24395b22b84d",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "scarlet-sdk",
+        "type": "github"
+      }
+    },
+    "scarlet-sdk_4": {
+      "inputs": {
+        "llvm-src": "llvm-src_2",
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "scarlet-abi-src": "scarlet-abi-src_2",
+        "scarlet-rust-toolchain": [
+          "scarlet-rust-toolchain"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796722935,
+        "narHash": "sha256-v72Tr8FxF9RMS8xOhUTa54vvGYhjsZdyMi5pFyKNXnU=",
+        "owner": "petitstrawberry",
+        "repo": "scarlet-sdk",
+        "rev": "f6be16d79552113392c51f8829f952c7e27c7dc1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "scarlet-sdk",
+        "rev": "f6be16d79552113392c51f8829f952c7e27c7dc1",
+        "type": "github"
+      }
+    },
+    "scarlet-sdk_5": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1786175829,
+        "narHash": "sha256-Sg0KfnnJuukvmLaSKLJXEhkIC2RhM1GRAfB1U7srhHA=",
+        "owner": "petitstrawberry",
+        "repo": "scarlet-sdk",
+        "rev": "a27a10a04452ecef3cbce65367d73e09ac91e264",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "scarlet-sdk",
+        "type": "github"
+      }
+    },
+    "scarlet-ui": {
+      "inputs": {
+        "nixpkgs": [
+          "scarlet-ui",
+          "scarlet-rust-toolchain",
+          "nixpkgs"
+        ],
+        "scarlet-rust-toolchain": [
+          "scarlet-rust-toolchain"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796720026,
+        "narHash": "sha256-/6mesSoKglZKIZGPoGChCd4q2A22li0uorDJXV3dDsk=",
+        "owner": "petitstrawberry",
+        "repo": "scarlet-ui",
+        "rev": "bf35624e95cb7ad6ca8edd51aeab1e4595e118ed",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "scarlet-ui",
+        "rev": "bf35624e95cb7ad6ca8edd51aeab1e4595e118ed",
         "type": "github"
       }
     },
@@ -210,6 +757,61 @@
         "type": "github"
       }
     },
+    "systems": {
+      "locked": {
+        "lastModified": 1681028828,
+        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
+        "owner": "nix-systems",
+        "repo": "default",
+        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-systems",
+        "repo": "default",
+        "type": "github"
+      }
+    },
+    "vellum": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_10",
+        "scarlet-rust-toolchain": [
+          "scarlet-rust-toolchain"
+        ],
+        "scarlet-sdk": "scarlet-sdk_5"
+      },
+      "locked": {
+        "lastModified": 1796721357,
+        "narHash": "sha256-XHGKRmkreayvx9x4SqLrjHaO36wMmo9PjxQdS5K1ga8=",
+        "owner": "petitstrawberry",
+        "repo": "vellum",
+        "rev": "7f9765c32dead1e4c791f084cf74634a8f4e29cd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "vellum",
+        "rev": "7f9765c32dead1e4c791f084cf74634a8f4e29cd",
+        "type": "github"
+      }
+    },
+    "vulkan-headers": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1790906297,
+        "narHash": "sha256-KyHdumYx8qIgQFcr+l4L9ayKpk1/6KBa3f7OyluqKbc=",
+        "owner": "KhronosGroup",
+        "repo": "Vulkan-Headers",
+        "rev": "c46850864f4661461b0f6cb9922c058ffea4915e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "KhronosGroup",
+        "repo": "Vulkan-Headers",
+        "rev": "c46850864f4661461b0f6cb9922c058ffea4915e",
+        "type": "github"
+      }
+    },
     "vulkan-headers-src": {
       "flake": false,
       "locked": {
@@ -224,6 +826,60 @@
         "owner": "KhronosGroup",
         "repo": "Vulkan-Headers",
         "rev": "c46850864f4661461b0f6cb9922c058ffea4915e",
+        "type": "github"
+      }
+    },
+    "vulkan-loader": {
+      "inputs": {
+        "llvm-src": "llvm-src_3",
+        "nixpkgs": [
+          "vulkan-loader",
+          "scarlet-rust-nix",
+          "nixpkgs"
+        ],
+        "scarlet-rust-nix": [
+          "scarlet-rust-toolchain"
+        ],
+        "vulkan-headers": "vulkan-headers"
+      },
+      "locked": {
+        "lastModified": 1796721343,
+        "narHash": "sha256-9kCLK/ONvJbnGOnFdd0s1+8HrlGY+cH/8+Ek9FWHuHk=",
+        "owner": "petitstrawberry",
+        "repo": "Vulkan-Loader",
+        "rev": "34e345ff4fc2d22b96e1a48767b3ec40d450a3be",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "Vulkan-Loader",
+        "rev": "34e345ff4fc2d22b96e1a48767b3ec40d450a3be",
+        "type": "github"
+      }
+    },
+    "yt-for-scarlet": {
+      "inputs": {
+        "nixpkgs": [
+          "yt-for-scarlet",
+          "scarlet-rust-nix",
+          "nixpkgs"
+        ],
+        "scarlet-rust-nix": [
+          "scarlet-rust-toolchain"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796721375,
+        "narHash": "sha256-2/D1+N95rt7UhjaG0Fua0eHLN883SKG5SSauypDPdIM=",
+        "owner": "petitstrawberry",
+        "repo": "yt-for-scarlet",
+        "rev": "4e18ffdcdfee5c760d968ced59233ffd599ccb26",
+        "type": "github"
+      },
+      "original": {
+        "owner": "petitstrawberry",
+        "repo": "yt-for-scarlet",
+        "rev": "4e18ffdcdfee5c760d968ced59233ffd599ccb26",
         "type": "github"
       }
     }

@@ -18,7 +18,6 @@
   arch,
   # Environment of the dev shell that build scripts read.
   buildEnv,
-  llvmSource,
   # Paths for `input:external/...` identities.
   external ? { },
 }:
@@ -136,15 +135,10 @@ let
   scripts = {
     ca-certificates = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
     skk-dictionary = skkDictionary;
-    # user/lib/scarlet-vulkan/install-runtime.sh, minus the loader. The
-    # external Vulkan-Loader artifact installs libvulkan.so.1 together with its
-    # libvulkan.so link, so neither can exist without the other.
-    vulkan-runtime = pkgs.runCommand "scarlet-vulkan-runtime" { } ''
-      cp -R ${src}/user/lib/scarlet-vulkan/files $out
-      chmod -R u+w $out
-      mkdir -p $out/share/licenses/LLVM
-      cp ${llvmSource}/LICENSE.TXT $out/share/licenses/LLVM/LICENSE.TXT
-    '';
+    # user/lib/scarlet-vulkan/install-runtime.sh, minus the loader's files.
+    # The external Vulkan-Loader artifact installs libvulkan.so.1, its
+    # libvulkan.so link and the licenses of what it links.
+    vulkan-runtime = "${src}/user/lib/scarlet-vulkan/files";
   };
 
   # Archive layers name their URL and SHA-256; composition reads them offline.
