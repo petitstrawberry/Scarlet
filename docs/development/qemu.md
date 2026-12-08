@@ -28,6 +28,33 @@ requires `1`. A variable documented for one runner is not necessarily read
 by another. These are not the legacy scripts under `kernel/tools/` or the
 kernel test runners.
 
+## Running the Nix-built image
+
+The flake builds the AArch64 full image and runs it without `cargo scarlet`:
+
+```sh
+nix run .#run-aarch64-limine-full
+nix run .#run-aarch64-limine-full -- --disk ~/scarlet/work.qcow2
+SCARLET_QEMU_ACCEL=hvf nix run .#run-aarch64-limine-full
+```
+
+The image in the Nix store is read-only. The app boots it through a qcow2
+overlay, the disk, so the guest's writes persist from run to run. The disk
+defaults to `$XDG_STATE_HOME/scarlet/aarch64-limine-full/disk.qcow2`
+(`~/.local/state/...`); `--disk FILE` picks another one, and keeping several
+disks keeps several independent systems.
+
+A disk stays on the image it was created from, even after the image is
+rebuilt, because a filesystem written on one image cannot be moved onto
+another. The app says so when the disk is older than the current image.
+`--reset` recreates the disk from the current image and keeps the previous
+one as `FILE.bak`. Each disk's image is registered as a Nix GC root
+(`FILE.base`), so garbage collection does not remove it while the disk
+exists; delete the disk and its `.base` link to release it.
+
+Arguments after the app's own options go to the runner, and the variables
+below apply as usual.
+
 ## Explicit CPU acceleration
 
 Every runner defaults to `SCARLET_QEMU_ACCEL=tcg`. No host accelerator is
@@ -245,6 +272,7 @@ the ext2 root partition at `/dev/vblk0p2`. Their default rootfs transport is
 | --- | --- | --- | --- |
 | `SCARLET_QEMU_PROJECT_DIR` | Full | Runner's project directory | Changes where the runner looks for its manifest and project artifacts. Does not select a different project for the preceding build. |
 | `SCARLET_QEMU_BOOT_IMAGE` | AArch64 full / console | Project disk image | Overrides the GPT boot-disk path; console runner selects its own image. |
+| `SCARLET_QEMU_BOOT_IMAGE_FORMAT` | AArch64 full | `raw` | QEMU format of the boot disk, e.g. `qcow2` for an overlay. |
 | `SCARLET_QEMU_ROOTFS_IMAGE` | AArch64 full / console | Project rootfs image | Overrides the separate rootfs path for optional USB/virtio transport. |
 | `SCARLET_QEMU_ROOTFS_TRANSPORT` | Full | `usb` when `scarlet.toml` contains a `cmdline` with `root=/dev/usbblk0`; otherwise `none` | Selects `usb`, `virtio`, or `none` for the rootfs disk attachment. Does not change the kernel command line. |
 | `SCARLET_QEMU_USB_STORAGE` | Full | `1` when rootfs transport is `usb`; otherwise `0` | Adds a USB mass-storage device and xHCI controller. |

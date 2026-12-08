@@ -22,6 +22,17 @@ let
     inherit root;
     fileset = lib.fileset.unions (map (path: root + path) paths);
   };
+  # A project without its run scripts (tools/), which the kernel and image
+  # builds do not read, so editing how a project is run rebuilds nothing.
+  projectFiles =
+    project:
+    lib.fileset.difference (root + "/projects/${project}") (
+      lib.fileset.maybeMissing (root + "/projects/${project}/tools")
+    );
+  sourceWithProject = project: paths: lib.fileset.toSource {
+    inherit root;
+    fileset = lib.fileset.unions ([ (projectFiles project) ] ++ map (path: root + path) paths);
+  };
 
   limine = rec {
     version = "12.4.0";
@@ -42,13 +53,12 @@ let
       vendorHash,
     }:
     let
-      src = source [
+      src = sourceWithProject project [
         "/kernel"
         "/modules"
         # Userspace crates the kernel and its hosted runtime depend on.
         "/user/lib/scarlet-abi"
         "/user/lib/scarlet-loader-core"
-        "/projects/${project}"
       ];
       vendor = rustNix.lib.vendorCargoDeps {
         inherit pkgs;
@@ -176,8 +186,7 @@ let
         name = "scarlet-image-${project}";
         # Artifact bundles reference each other and files below user/lib.
         project = "${
-          source [
-            "/projects/${project}"
+          sourceWithProject project [
             "/bundles"
             "/user/lib/scarlet-vulkan"
           ]

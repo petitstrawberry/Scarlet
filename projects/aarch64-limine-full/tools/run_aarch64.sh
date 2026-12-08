@@ -59,6 +59,7 @@ fi
 PROJECT_ROOT="$(cd "$SCRIPT_DIR" && cd .. && cd .. && cd .. && pwd)"
 PROJECT_DIR="${SCARLET_QEMU_PROJECT_DIR:-$(cd "$SCRIPT_DIR" && cd .. && pwd)}"
 BOOT_IMAGE="${SCARLET_QEMU_BOOT_IMAGE:-$PROJECT_DIR/.scarlet/images/limine-aarch64-full.img}"
+BOOT_IMAGE_FORMAT="${SCARLET_QEMU_BOOT_IMAGE_FORMAT:-raw}"
 ROOTFS_IMAGE="${SCARLET_QEMU_ROOTFS_IMAGE:-$PROJECT_DIR/.scarlet/images/rootfs-aarch64-full.ext2}"
 
 QEMU_DEBUG_ARGS=""
@@ -512,7 +513,7 @@ QEMU_CMD=(qemu-system-aarch64
     -drive if=pflash,format=raw,unit=0,file="$EFI_CODE",readonly=on \
     -drive if=pflash,format=raw,unit=1,file="$EFI_VARS_RUNTIME" \
     -global virtio-mmio.force-legacy=false \
-    -drive id=boot,file="$BOOT_IMAGE",format=raw,if=none \
+    -drive id=boot,file="$BOOT_IMAGE",format="$BOOT_IMAGE_FORMAT",if=none \
     -device virtio-blk-pci,drive=boot,bus=pcie.0 \
     "${QEMU_ROOTFS_ARGS[@]}" \
     "${QEMU_EMMC_ARGS[@]}" \
