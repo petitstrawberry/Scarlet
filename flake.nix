@@ -21,6 +21,50 @@
       url = "github:petitstrawberry/sgfx/9a678fe961c3f97f41f3bfed0d17b1ef4e262166";
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
+    scarlet-ui = {
+      url = "github:petitstrawberry/scarlet-ui/bf35624e95cb7ad6ca8edd51aeab1e4595e118ed";
+      inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
+    };
+    vulkan-loader = {
+      url = "github:petitstrawberry/Vulkan-Loader/34e345ff4fc2d22b96e1a48767b3ec40d450a3be";
+      inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
+    };
+    carmine = {
+      url = "github:petitstrawberry/carmine/bcb32ad97e3dd6d2a6defe92b61e24cb3d9ee1b6";
+      inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
+    };
+    boxcraft = {
+      url = "github:petitstrawberry/boxcraft/07a47a64f099ac15353bf294574cc2f606299153";
+      inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
+    };
+    vellum = {
+      url = "github:petitstrawberry/vellum/7f9765c32dead1e4c791f084cf74634a8f4e29cd";
+      inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
+    };
+    cadence = {
+      url = "github:petitstrawberry/cadence/3eb1f8ab0ac319f727aa0da43f6a242f3d1496fc";
+      inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
+    };
+    resonara = {
+      url = "github:petitstrawberry/resonara/b78767ea4936a46bf7e8365854b68a2507888cdc";
+      inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
+    };
+    moonlight-scarlet = {
+      url = "github:petitstrawberry/moonlight-scarlet/56656bb5a82286232187db2c0b8aeed2a4b42cd2";
+      inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
+    };
+    yt-for-scarlet = {
+      url = "github:petitstrawberry/yt-for-scarlet/4e18ffdcdfee5c760d968ced59233ffd599ccb26";
+      inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
+    };
+    blitz = {
+      url = "github:petitstrawberry/blitz/7abfdf811b784d813365c04afa1030cc87d096cc";
+      inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
+    };
+    easyrpg-player-scarlet = {
+      url = "github:petitstrawberry/easyrpg-player-scarlet/3caffc3fa4e28b17a6fdad038de1455b386000de";
+      inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
+    };
     vulkan-headers-src = {
       url = "github:KhronosGroup/Vulkan-Headers/c46850864f4661461b0f6cb9922c058ffea4915e";
       flake = false;
@@ -43,6 +87,17 @@
       scarlet-rust-toolchain,
       scarlet-sdk,
       sgfx,
+      scarlet-ui,
+      vulkan-loader,
+      carmine,
+      boxcraft,
+      vellum,
+      cadence,
+      resonara,
+      moonlight-scarlet,
+      yt-for-scarlet,
+      blitz,
+      easyrpg-player-scarlet,
       vulkan-headers-src,
       llvm-libc-src,
       macvdmtool-src,
@@ -538,21 +593,28 @@
           // import ./nix/packages.nix {
             inherit pkgs scarlet-sdk;
             rustNix = scarlet-rust-toolchain;
-            projects = { inherit sgfx; };
-            llvmSource = llvm-libc-src;
+            projects = {
+              inherit
+                sgfx
+                scarlet-ui
+                vulkan-loader
+                carmine
+                boxcraft
+                vellum
+                cadence
+                resonara
+                moonlight-scarlet
+                yt-for-scarlet
+                blitz
+                easyrpg-player-scarlet
+                ;
+            };
+            # What this repository's build scripts read
+            # (user/lib/scarlet-wpa/build.rs).
             buildEnv = {
               inherit (devEnv)
-                TARGET_CC
-                VULKAN_HEADERS_SOURCE_DIR
-                SCARLET_LLVM_LIBC_SOURCE_DIR
                 SCARLET_NATIVE_RUNTIME
                 SCARLET_NATIVE_CC
-                SCARLET_NATIVE_CXX
-                SCARLET_NATIVE_AR
-                SCARLET_NATIVE_RANLIB
-                SCARLET_NATIVE_NM
-                LIBCLANG_PATH
-                SCARLET_PROBE_CC
                 ;
             };
           }
