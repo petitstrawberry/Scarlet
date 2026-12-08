@@ -17,7 +17,7 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     any::Any,
     mem::size_of,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use scarlet_abi::hidraw as abi;
 
@@ -49,14 +49,11 @@ impl Queues {
             && self.output.len() < OUTPUT_DEPTH
     }
 
-    fn read(&self, cursor: &AtomicU64, buf: &mut [u8]) -> Result<usize, StreamError> {
-        let next = cursor.load(Ordering::Relaxed);
+    fn read(&self, cursor: &mut u64, buf: &mut [u8]) -> Result<usize, StreamError> {
+        let next = *cursor;
         let unread = self.end.wrapping_sub(next);
         if unread > self.input.len() as u64 {
-            cursor.store(
-                self.end.wrapping_sub(self.input.len() as u64),
-                Ordering::Relaxed,
-            );
+            *cursor = self.end.wrapping_sub(self.input.len() as u64);
             return Err(StreamError::NoSpace);
         }
         if unread == 0 {
@@ -71,7 +68,7 @@ impl Queues {
             .get_mut(..report.len())
             .ok_or(StreamError::InvalidArgument)?;
         dest.copy_from_slice(report);
-        cursor.store(next.wrapping_add(1), Ordering::Relaxed);
+        *cursor = next.wrapping_add(1);
         Ok(report.len())
     }
 }
@@ -213,7 +210,9 @@ fn seat_caller() -> Result<CurrentTaskRef, &'static str> {
 
 struct File {
     shared: Arc<Shared>,
-    cursor: AtomicU64,
+    // Read and advanced only while `shared.queues` is held; 32-bit targets
+    // have no 64-bit atomics.
+    cursor: IrqSpinLock<u64>,
     nonblocking: AtomicBool,
 }
 
@@ -221,7 +220,7 @@ impl File {
     fn new(shared: Arc<Shared>, next: u64) -> Self {
         Self {
             shared,
-            cursor: AtomicU64::new(next),
+            cursor: IrqSpinLock::new(next),
             nonblocking: AtomicBool::new(false),
         }
     }
@@ -270,7 +269,8 @@ impl CharDevice for File {
             if buf.is_empty() {
                 return Ok(0);
             }
-            match self.shared.queues.lock().read(&self.cursor, buf) {
+            let result = self.shared.queues.lock().read(&mut self.cursor.lock(), buf);
+            match result {
                 Err(StreamError::WouldBlock) if !self.is_nonblocking() => {}
                 Err(StreamError::EndOfStream) => return Ok(0),
                 result => return result,
@@ -319,7 +319,7 @@ impl CharDevice for File {
     }
     fn can_read(&self) -> bool {
         let q = self.shared.queues.lock();
-        q.transport_wake.is_none() || self.cursor.load(Ordering::Relaxed) != q.end
+        q.transport_wake.is_none() || *self.cursor.lock() != q.end
     }
     fn can_write(&self) -> bool {
         self.shared.queues.lock().writable()
@@ -391,7 +391,7 @@ impl Selectable for File {
         let q = self.shared.queues.lock();
         let detached = q.transport_wake.is_none();
         ReadySet {
-            read: interest.read && (detached || self.cursor.load(Ordering::Relaxed) != q.end),
+            read: interest.read && (detached || *self.cursor.lock() != q.end),
             write: interest.write && q.writable(),
             except: interest.except && detached,
         }
@@ -523,8 +523,8 @@ mod tests {
             assert_eq!(slow.try_read_at(0, &mut data).unwrap(), 2);
             assert_eq!(data[..2], [7, i]);
         }
-        assert_eq!(slow.try_read_at(0, &mut data), Ok(0));
-        assert_eq!(fast.try_read_at(0, &mut data), Ok(0));
+        assert!(matches!(slow.try_read_at(0, &mut data), Ok(0)));
+        assert!(matches!(fast.try_read_at(0, &mut data), Ok(0)));
         assert!(!open(&replacement).is_hung_up());
         clear_mock_current_task();
     }
