@@ -55,8 +55,16 @@ fn main() {
             .flag("-fno-stack-protector")
             .include(runtime.join("include"))
             .define("__scarlet__", None);
-        if arch == "riscv32" {
-            build.flag("-march=rv32gc").flag("-mabi=ilp32d");
+        // The Rust targets use the hard-float ABIs; Clang's bare-metal
+        // defaults are soft-float and would not link with them.
+        match arch.as_str() {
+            "riscv32" => {
+                build.flag("-march=rv32gc").flag("-mabi=ilp32d");
+            }
+            "riscv64" => {
+                build.flag("-march=rv64gc").flag("-mabi=lp64d");
+            }
+            _ => {}
         }
     }
     for file in include_str!("sources.txt")

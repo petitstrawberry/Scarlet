@@ -8,6 +8,6 @@ s:
   (s.only [ "aarch64" ] (s.published "scarlet-ui/libscarlet_ui_window.so" "/lib/libscarlet_ui_window.so"))
   (s.published "Vulkan-Loader/native" "/")
 
-  (s.only [ "aarch64" ] (s.published "sgfx/libvulkan_sgfx.so" "/lib/libvulkan_sgfx.so"))
+  (s.only [ "aarch64" "riscv64" ] (s.published "sgfx/libvulkan_sgfx.so" "/lib/libvulkan_sgfx.so"))
   { kind = "copy"; source = s.files.vulkanRuntime; to = "/"; }
 ]

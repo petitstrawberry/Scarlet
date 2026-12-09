@@ -142,6 +142,9 @@ let
       "aarch64-limine-minimal"
       "aarch64-limine-full"
     ];
+    riscv64 = [
+      "riscv64-limine-full"
+    ];
   };
 
   # The bundles and project images of one architecture. `external` replaces or
@@ -191,7 +194,12 @@ let
       images = (layout arch external).images project;
       select = images;
       kernel = "${kernel}/kernel.elf";
-      limineEfi = limine.efi "BOOTAA64.EFI";
+      limineEfi = limine.efi
+        {
+          aarch64 = "BOOTAA64.EFI";
+          riscv64 = "BOOTRISCV64.EFI";
+        }
+        .${arch};
     };
 in
 rec {
@@ -247,4 +255,16 @@ rec {
     images = [ "rootfs" ];
     name = "scarlet-rootfs-aarch64-limine-full";
   };
+
+  scarlet-kernel-riscv64-limine-full = kernel {
+    project = "riscv64-limine-full";
+    target = "riscv64gc-unknown-none-elf";
+    vendorHash = "sha256-8F5MxE01y0O2vuIwuHFkspZxaWzZfdCEMykRlPxH4nQ=";
+  };
+
+  scarlet-userspace-riscv64 = pkgs.linkFarm "scarlet-userspace-riscv64" (layout "riscv64" { }).built.crates;
+
+  # The riscv64 images (projects/riscv64-limine-full/images.nix) are not
+  # outputs yet: Vulkan-Loader and the external applications publish no
+  # riscv64 builds, so they do not evaluate.
 }
