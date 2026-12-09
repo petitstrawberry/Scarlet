@@ -10,7 +10,7 @@ filesystem providing standard utilities via **BusyBox**, along with sample
 applications like `green`, `fbdoom`, and the `pdfview` launcher for zathura.
 
 The RISC-V full project selects `full-buildroot`, which includes
-`bundles/buildroot/bundle.toml` as its Linux userspace layer. The default `full`
+`bundles/buildroot/bundle.nix` as its Linux userspace layer. The default `full`
 bundle selects Debian userspace instead. To use locally rebuilt artifacts,
 include the deployed `bundles/buildroot/rootfs` tree as a copy layer in a
 project-specific composition.

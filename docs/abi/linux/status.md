@@ -21,7 +21,7 @@ Android-specific device translations. Binder support lives in
 Android userspace and its launcher are maintained in
 [scarlet-bundle-android](https://github.com/petitstrawberry/scarlet-bundle-android).
 Scarlet consumes the released runtime and native application archives through
-`bundles/android/bundle.toml`.
+`bundles/android/bundle.nix`.
 
 ### Exec argument limits (2026-10-19)
 
