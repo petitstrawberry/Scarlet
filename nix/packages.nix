@@ -397,23 +397,22 @@ rec {
     vendorHash = "sha256-lr1V3WFqlU0gOBiP54XNMJv0eVg1+Qy3e9Gp7jzsh0I=";
   };
 
-  # Its fixture profiles (projects/aarch64-limine-crosvm/images.nix): the
-  # minimal guest, and Linux with a virtio-block disk.
-  scarlet-image-aarch64-limine-crosvm = image {
-    project = "aarch64-limine-crosvm";
-    arch = "aarch64";
-    target = "aarch64-unknown-none-elf";
-    kernel = scarlet-kernel-aarch64-limine-crosvm;
-    images = [ "boot" "rootfs" ];
-  };
-  scarlet-image-aarch64-limine-crosvm-linux = image {
-    project = "aarch64-limine-crosvm";
-    arch = "aarch64";
-    target = "aarch64-unknown-none-elf";
-    kernel = scarlet-kernel-aarch64-limine-crosvm;
-    images = [ "linux-boot" "linux-rootfs" ];
-    name = "scarlet-image-aarch64-limine-crosvm-linux";
-  };
+  # Its fixture profiles (projects/aarch64-limine-crosvm/images.nix) have no
+  # outputs until a scarlet-bundle-linux release publishes crosvm and the
+  # Linux guest: their archives are fetched from it. Then they are
+  #
+  #   scarlet-image-aarch64-limine-crosvm = image {
+  #     project = "aarch64-limine-crosvm";
+  #     arch = "aarch64";
+  #     target = "aarch64-unknown-none-elf";
+  #     kernel = scarlet-kernel-aarch64-limine-crosvm;
+  #     images = [ "boot" "rootfs" ];
+  #   };
+  #   scarlet-image-aarch64-limine-crosvm-linux = image {
+  #     ... the same, with
+  #     images = [ "linux-boot" "linux-rootfs" ];
+  #     name = "scarlet-image-aarch64-limine-crosvm-linux";
+  #   };
 
   scarlet-image-aarch64-limine-minimal = image {
     project = "aarch64-limine-minimal";

@@ -32,6 +32,11 @@ nix build .#scarlet-image-aarch64-limine-crosvm         # minimal guest
 nix build .#scarlet-image-aarch64-limine-crosvm-linux   # Linux block check
 ```
 
+The two image outputs are not there yet: they need a scarlet-bundle-linux
+release that publishes crosvm and the Linux guest. Until then the release in
+`images.nix` is a placeholder, and nix/packages.nix keeps the outputs in a
+comment, ready to enable with that release's version and hashes.
+
 Each result holds `.scarlet/images/` with a Limine ESP (`boot.img`) and an
 ext2 root (`rootfs.ext2`), prefixed `linux-` for the Linux profile; the
 initramfs is inside the ESP. [images.nix](images.nix) describes them. Nix
