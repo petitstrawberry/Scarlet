@@ -282,7 +282,7 @@ impl Configuration {
             .map_err(|_| "iOS scanout is already registered")?;
         manager.register_device(output);
         crate::touch::register(manager)?;
-        crate::buttons::register(manager)?;
+        crate::keyboard::register(manager)?;
         Ok(())
     }
 }

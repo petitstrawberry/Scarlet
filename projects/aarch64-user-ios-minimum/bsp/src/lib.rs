@@ -2,7 +2,7 @@
 
 mod audio;
 mod boot;
-mod buttons;
+mod keyboard;
 mod display;
 mod metal;
 mod network;

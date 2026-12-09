@@ -29,6 +29,9 @@ local SGFX checkout. Both Apple BSPs use this same pin.
 
 iPhone and iPad report tablet posture by default. `--tablet` can also force it
 when running the iOS app on other device idioms.
+A hardware keyboard types into Desktop while its tab is selected. The app
+sends each key's USB HID usage to Scarlet's `keyboard` input device. Scarlet
+treats it as a built-in keyboard, so the soft keyboard still appears.
 The runner installs on the booted Simulator. To package for a device, use
 `image --target aarch64-apple-ios --release --locked` with the existing
 `PROVISIONING_PROFILE` and `SIGNING_IDENTITY` settings. The default bundle ID is
