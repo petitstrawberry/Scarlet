@@ -40,6 +40,9 @@ Use a device provisioning profile that grants Extended Virtual Addressing
 for Desktop. Individual signed guests reserve host virtual address windows.
 The packager includes the entitlement when the selected profile grants it.
 Desktop has a separate app container from Minimum, preserving its CLI disk.
+Its disk holds the whole distribution. After an app update, the first boot
+replaces the programs that the new app can no longer run, as Minimum's README
+describes, and keeps accounts and other files.
 Its Info.plist sets the boolean `ScarletDefaultDisplay` to `true` for the Swift
 launch UI; Minimum defaults to `false`. The shared packager accepts
 `SCARLET_IOS_DEFAULT_DISPLAY=1`, which Desktop's `tools/scarlet_ios.sh`

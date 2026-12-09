@@ -43,6 +43,14 @@ impl RootImage {
         Ok(Self { file, size })
     }
 
+    /// Share the open file, for a boot-time pass that runs before the device starts.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            size: self.size,
+        })
+    }
+
     pub fn size(&self) -> usize {
         self.size
     }
@@ -59,12 +67,13 @@ impl RootImage {
         self.sync()
     }
 
-    pub(crate) fn write_sectors_unsynced(&self, sector: usize, buffer: &[u8]) -> io::Result<()> {
+    /// Write without syncing. Callers order a later `sync` before relying on it.
+    pub fn write_sectors_unsynced(&self, sector: usize, buffer: &[u8]) -> io::Result<()> {
         let offset = self.transfer_offset(sector, buffer.len())?;
         self.file.write_all_at(buffer, offset)
     }
 
-    pub(crate) fn sync(&self) -> io::Result<()> {
+    pub fn sync(&self) -> io::Result<()> {
         self.file.sync_all()
     }
 

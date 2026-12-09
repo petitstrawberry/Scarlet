@@ -17,3 +17,4 @@ scarlet = { path = "../../../kernel", default-features = false, features = ["hos
 scarlet-abi = { path = "../../../user/lib/scarlet-abi" }
 scarlet-hosted-devices = { path = "../../shared/hosted", features = ["audio", "network", "scanout", "sgfx"] }
 scarlet-hosted-runtime = { path = "../../../kernel/hosted/runtime" }
+sha2 = "0.10"

@@ -21,7 +21,9 @@ use std::{
     thread,
 };
 
-use crate::{Log, block::RootBlock, display, log, root_image::RootImage, terminal::HostTerminal};
+use crate::{
+    Log, block::RootBlock, display, log, root_image::RootImage, seed::Seed, terminal::HostTerminal,
+};
 
 const CONSOLE_INPUT_LIMIT: usize = 4096;
 static CONSOLE_INPUT: OnceLock<mpsc::SyncSender<Vec<u8>>> = OnceLock::new();
@@ -41,12 +43,13 @@ thread_local! {
     static CONSOLE: RefCell<Option<(UnixStream, Log)>> = const { RefCell::new(None) };
     static DISPLAY: RefCell<Option<display::Configuration>> = const { RefCell::new(None) };
     static ROOT: RefCell<Option<RootImage>> = const { RefCell::new(None) };
+    static SEED: RefCell<Option<Seed>> = const { RefCell::new(None) };
     static TERMINAL: RefCell<Option<HostTerminal>> = const { RefCell::new(None) };
 }
 
 // Earlier root images contain only the writable data directories. Install the
 // distribution paths on that volume before the guest mounts it. Existing
-// account configuration and installed binaries belong to the guest.
+// account configuration belongs to the guest; `seed` updates stale binaries.
 fn prepare_distribution(block: Arc<RootBlock>) -> Result<(), FileSystemError> {
     let fs = Ext2FileSystem::new(block)?;
     let root = fs.root_node();
@@ -118,6 +121,7 @@ fn populate(manager: &DeviceManager, priority: DriverPriority) {
         Err(error) => log(callback, &format!("Cannot attach Scarlet console: {error}")),
     }
     if let Some(image) = ROOT.take() {
+        let disk = image.try_clone();
         match RootBlock::attach(image, 0, 16) {
             Ok(block) => {
                 let block = Arc::new(block);
@@ -127,6 +131,27 @@ fn populate(manager: &DeviceManager, priority: DriverPriority) {
                         &format!("SCARLET_BOOT_FAIL: root setup: {error:?}"),
                     );
                     return;
+                }
+                if let Some(seed) = SEED.take() {
+                    // A failed update leaves the marker unwritten, so the next
+                    // boot retries it. The guest can still boot what it has.
+                    let result = disk.map_err(|error| format!("{error}")).and_then(|disk| {
+                        crate::seed::update(disk, seed).map_err(|error| format!("{error:?}"))
+                    });
+                    match result {
+                        Ok(report) if !report.skipped => log(
+                            callback,
+                            &format!(
+                                "Updated the root disk from the app: {} replaced, {} added",
+                                report.replaced, report.added
+                            ),
+                        ),
+                        Ok(_) => {}
+                        Err(error) => log(
+                            callback,
+                            &format!("Cannot update the root disk from the app: {error}"),
+                        ),
+                    }
                 }
                 manager.register_device_with_name(block.name().into(), block);
             }
@@ -182,6 +207,7 @@ fn boot(
     display: display::Configuration,
 ) -> io::Result<()> {
     let catalog = std::fs::read_to_string(bundle.join("guest-images"))?;
+    let mut digests = std::collections::BTreeSet::new();
     for name in catalog.lines() {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(io::Error::other("Invalid bundle image name"));
@@ -192,6 +218,7 @@ fn boot(
         // SAFETY: The fixed path names refer to signed, immutable app bundle resources.
         let image = unsafe { Image::open(&path) }
             .map_err(|error| io::Error::other(format!("{name}: {error}")))?;
+        digests.insert(image.elf_sha256().to_string());
         hosted::register_signed_image(Arc::new(image)).map_err(io::Error::other)?;
     }
     let initramfs = std::fs::read(bundle.join("initramfs.cpio"))?;
@@ -199,6 +226,16 @@ fn boot(
         return Err(io::Error::other("Empty Scarlet initramfs"));
     }
     let root = RootImage::open(root)?;
+    // Packagers that predate the seed identity leave the disk as it is.
+    let seed = match std::fs::read_to_string(bundle.join("root.ext2.sha256")) {
+        Ok(id) => Some(Seed {
+            image: RootImage::open_read_only(&bundle.join("root.ext2"))?,
+            id: id.trim().into(),
+            catalog: digests,
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     crate::network::configure(bundle);
     // A native-resolution desktop shares guest RAM with applications and
     // their compositor buffers.
@@ -207,8 +244,8 @@ fn boot(
     } else {
         256
     };
-    let platform = hosted::prepare(hosted::DEFAULT_VCPUS, ram_mib * 1024 * 1024)
-        .map_err(io::Error::other)?;
+    let platform =
+        hosted::prepare(hosted::DEFAULT_VCPUS, ram_mib * 1024 * 1024).map_err(io::Error::other)?;
     let (guest, host) = UnixStream::pair()?;
     let mut writer = host.try_clone()?;
     let (send, receive) = mpsc::sync_channel::<Vec<u8>>(16);
@@ -234,6 +271,7 @@ fn boot(
         .map_err(|_| io::Error::other("Scarlet console input is already running"))?;
     CONSOLE.set(Some((guest, callback)));
     ROOT.set(Some(root));
+    SEED.set(seed);
     DISPLAY.set(Some(display));
     platform.boot(
         &initramfs,
