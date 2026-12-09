@@ -16,6 +16,10 @@ let
   inherit (pkgs) lib;
   inherit (pkgs.stdenv.hostPlatform) system;
   sdk = scarlet-sdk.packages.${system}.cargo-scarlet;
+  abis = import ./abi.nix {
+    inherit pkgs;
+    rustNix = rustNix;
+  };
   toolchain = rustNix.packages.${system}.scarlet-rust-toolchain;
   root = ../.;
   source = paths: lib.fileset.toSource {
@@ -205,6 +209,105 @@ let
         };
     };
 
+  # The iOS projects: their images use the iOS ABI and install the boot
+  # fixtures. Desktop's images take files from Minimum, and the guest SGFX
+  # driver from the macOS project.
+  ios = rec {
+    projects = [
+      "aarch64-user-ios-minimum"
+      "aarch64-user-ios-desktop"
+    ];
+    layout = layoutWith {
+      arch = "aarch64";
+      abi = abis.ios;
+      inherit projects;
+      files = {
+        inherit fixtures;
+        hostedSgfxDriver = root + "/projects/aarch64-user-macos-full/bsp/sgfx-driver/hosted-wgpu.sgfx-driver";
+      };
+    };
+
+    # Freestanding ELF fixtures from Minimum's BSP tests: the boot checks in
+    # the initramfs and the scheduler check the app carries.
+    fixtures =
+      let
+        tests = "/projects/aarch64-user-ios-minimum/bsp/tests";
+        src = source (map (file: "${tests}/${file}.S") [ "boot_library" "boot_fixture" "scheduler_fixture" ]);
+        llvm = pkgs.llvmPackages_21;
+      in
+      pkgs.runCommand "scarlet-ios-fixtures"
+        {
+          nativeBuildInputs = [
+            llvm.clang-unwrapped
+            llvm.lld
+          ];
+        }
+        ''
+          tests=${src}${tests}
+          set -- -z max-page-size=16384 -z separate-loadable-segments
+          mkdir -p $out/lib $out/bin
+          assemble() { clang -target aarch64-none-elf "$@"; }
+          assemble -c $tests/boot_library.S -o library.o
+          assemble -DSCARLET_ALTERNATE_LIBRARY -c $tests/boot_library.S -o library-alt.o
+          ld.lld -shared "$@" -soname libboot-check.so library.o -o $out/lib/libboot-check.so
+          ld.lld -shared "$@" -soname libboot-check.so library-alt.o -o $out/lib/libboot-check-alt.so
+          assemble -c $tests/boot_fixture.S -o boot.o
+          ld.lld -pie "$@" --dynamic-linker=/bin/scarlet-ld -e _scarlet_boot_start \
+            --export-dynamic --unresolved-symbols=ignore-all \
+            boot.o $out/lib/libboot-check.so -o $out/bin/boot-check
+          assemble -c $tests/scheduler_fixture.S -o scheduler.o
+          ld.lld -pie --no-dynamic-linker "$@" -e _scarlet_scheduler_start scheduler.o -o $out/scheduler.elf
+          # Mark each ELF with Scarlet's OS ABI.
+          for elf in $out/lib/libboot-check.so $out/lib/libboot-check-alt.so $out/bin/boot-check $out/scheduler.elf; do
+            printf '\123' | dd of=$elf bs=1 seek=7 conv=notrunc 2>/dev/null
+          done
+        '';
+
+    # What the iOS app packages besides the BSP, from one project's images:
+    # the images as initramfs.cpio and root.ext2, the scheduler fixture, and
+    # every Scarlet ELF in them that the app signs, by content hash, with
+    # its catalog. The app is built on the host with Xcode
+    # (tools/build_app.sh).
+    inputs =
+      project:
+      let
+        images = image {
+          inherit project layout;
+          arch = "aarch64";
+          target = "aarch64-unknown-none-elf";
+        };
+        tools = "${source [
+          "/projects/aarch64-user-ios-minimum/tools/catalog_objects.py"
+          "/projects/aarch64-user-ios-minimum/tools/collect_objects.py"
+        ]}/projects/aarch64-user-ios-minimum/tools";
+        exclusions = root + "/projects/${project}/ios-catalog-exclusions.json";
+      in
+      pkgs.runCommand "scarlet-ios-inputs-${project}"
+        {
+          nativeBuildInputs = [
+            pkgs.python3
+            pkgs.e2fsprogs
+          ];
+          passthru = { inherit images; };
+        }
+        ''
+          mkdir -p $out/objects staging/initramfs staging/rootfs
+          ln -s ${images}/initramfs-${project}.cpio $out/initramfs.cpio
+          ln -s ${images}/rootfs-${project}.ext2 $out/root.ext2
+          ln -s ${fixtures}/scheduler.elf $out/scheduler.elf
+          python3 ${tools}/collect_objects.py unpack ${images}/initramfs-${project}.cpio staging/initramfs
+          # debugfs reports a failed extraction only on its output.
+          debugfs -R "rdump / staging/rootfs" ${images}/rootfs-${project}.ext2 2>&1 \
+            | grep -v "while changing ownership of" || true
+          test -e staging/rootfs/init && test -e staging/initramfs/init
+          python3 ${tools}/catalog_objects.py \
+            ${lib.optionalString (builtins.pathExists exclusions) "--exclusions ${exclusions}"} \
+            staging/initramfs staging/rootfs > catalog
+          test -s catalog
+          python3 ${tools}/collect_objects.py collect catalog $out
+        '';
+  };
+
   image =
     {
       project,
@@ -247,6 +350,13 @@ rec {
   # Every package of nix/crates.nix that some bundle or image installs from,
   # for building them together.
   scarlet-userspace-aarch64 = pkgs.linkFarm "scarlet-userspace-aarch64" (layout "aarch64" { }).built.crates;
+
+  scarlet-ios-fixtures = ios.fixtures;
+  # The iOS projects' images, and what their apps package from them.
+  scarlet-image-aarch64-user-ios-minimum = (ios.inputs "aarch64-user-ios-minimum").images;
+  scarlet-image-aarch64-user-ios-desktop = (ios.inputs "aarch64-user-ios-desktop").images;
+  scarlet-ios-inputs-aarch64-user-ios-minimum = ios.inputs "aarch64-user-ios-minimum";
+  scarlet-ios-inputs-aarch64-user-ios-desktop = ios.inputs "aarch64-user-ios-desktop";
 
   scarlet-image-aarch64-limine-minimal = image {
     project = "aarch64-limine-minimal";

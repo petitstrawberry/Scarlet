@@ -14,6 +14,8 @@
   userprogram = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; };
   # Console programs alone, without the UI suite; the hosted Linux /init.
   userprogram-console = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; package = "userprogram"; defaultFeatures = false; };
+  # The same, position-independent; the /init of the iOS projects.
+  userprogram-ios-init = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; package = "userprogram"; features = [ "ios-init-pie" ]; defaultFeatures = false; };
   # The same with the hosted initramfs layout; the hosted macOS /init.
   userprogram-hosted = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; package = "userprogram"; features = [ "hosted-init-layout" ]; defaultFeatures = false; };
   # The guest half of the macOS hosted SGFX driver.

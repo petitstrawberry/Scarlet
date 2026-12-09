@@ -1,50 +1,78 @@
 #!/bin/sh
+# Build the iOS app of an iOS project, and run it in Simulator.
+#
+#     scarlet_ios.sh image [--target TARGET] [--release] [--locked]
+#     scarlet_ios.sh run [--release] [--locked] [-- APP-ARGUMENTS...]
+#
+# The BSP builds here with Xcode. Everything the app carries besides it comes
+# from the flake's scarlet-ios-inputs-<project> output, which Nix builds with
+# the iOS userspace ABI: the images, the scheduler fixture and the signed
+# catalog's ELF objects. SCARLET_IOS_INPUTS names another such directory.
 set -eu
 
 shared=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 project=$(CDPATH= cd -- "${SCARLET_IOS_PROJECT:-$shared}" && pwd)
+repository=$(git -C "$shared" rev-parse --show-toplevel)
 export SCARLET_IOS_PROJECT="$project"
 export DEVELOPER_DIR=${SCARLET_IOS_DEVELOPER_DIR:-$(env -u DEVELOPER_DIR /usr/bin/xcode-select -p)}
 unset SDKROOT
 export IPHONEOS_DEPLOYMENT_TARGET=16.0
 
+usage() {
+    echo "usage: $0 image|run [--target TARGET] [--release] [--locked] [-- APP-ARGUMENTS...]" >&2
+    exit 2
+}
+
+[ $# -gt 0 ] || usage
 operation=$1
 shift
+case "$operation" in
+    image|run) ;;
+    *) usage ;;
+esac
+
+target=aarch64-apple-ios-sim
+profile=debug
+release=
+locked=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --) shift; break ;;
+        --target) [ $# -gt 1 ] || usage; target=$2; shift ;;
+        --target=*) target=${1#--target=} ;;
+        --release) release=--release; profile=release ;;
+        --locked) locked=--locked ;;
+        *) usage ;;
+    esac
+    shift
+done
+case "$target" in
+    aarch64-apple-ios-sim) sdk=iphonesimulator ;;
+    aarch64-apple-ios)
+        if [ "$operation" = run ]; then
+            echo "The iOS runner uses Simulator. Use image for device packaging." >&2
+            exit 2
+        fi
+        sdk=iphoneos
+        ;;
+    *) echo "Unsupported iOS BSP target: $target" >&2; exit 2 ;;
+esac
+
+cargo scarlet build --project "$project" --target "$target" $release $locked
+executable=${CARGO_TARGET_DIR:-$shared/bsp/target}/$target/$profile/scarlet
+
+inputs=${SCARLET_IOS_INPUTS:-$(nix build --no-link --print-out-paths \
+    "$repository#scarlet-ios-inputs-$(basename "$project")")}
+
+images="$project/.scarlet/images"
+mkdir -p "$images"
+path="$images/$sdk-$profile.app-path"
+SCARLET_IOS_INPUTS=$inputs SCARLET_IOS_EXECUTABLE=$executable \
+    "$shared/tools/build_app.sh" "$sdk" "$images/$sdk" > "$path.tmp"
+mv "$path.tmp" "$path"
+cat "$path"
+
 if [ "$operation" = run ]; then
-    for arg do
-        case "$arg" in
-            --) break ;;
-            aarch64-apple-ios|--target=aarch64-apple-ios)
-                echo "The iOS runner uses Simulator. Use image for device packaging." >&2
-                exit 2
-                ;;
-        esac
-    done
+    [ "$profile" = debug ] || export SCARLET_RELEASE=1
+    exec "$shared/tools/run_ios.sh" "$@"
 fi
-
-# The shared bundles include both std and no_std packages. Use the rebuilt
-# sysroot as the default target std for all of them.
-SCARLET_IOS_GUEST_SYSROOT=$(python3 "$shared/tools/prepare_guest_sysroot.py")
-export SCARLET_IOS_GUEST_SYSROOT
-export RUSTC_WRAPPER="$shared/tools/guest_rustc.sh"
-
-# Source-owned recipes inherit this cache too. Default to the BSP output path,
-# but preserve caller overrides and resolve them before the SDK changes cwd.
-# SDK-managed guest layers supply their own per-project target directories.
-CARGO_TARGET_DIR=$(python3 "$shared/tools/image_config.py" "$project" target-dir)
-export CARGO_TARGET_DIR
-
-# Source-owned C/C++ builds use the SDK's native compiler entries. Apply the
-# same register reservation as the Rust toolchain without changing the recipes.
-export CFLAGS_aarch64_unknown_scarlet="${CFLAGS_aarch64_unknown_scarlet:+$CFLAGS_aarch64_unknown_scarlet }-ffixed-x18"
-export CXXFLAGS_aarch64_unknown_scarlet="${CXXFLAGS_aarch64_unknown_scarlet:+$CXXFLAGS_aarch64_unknown_scarlet }-ffixed-x18"
-if [ -n "${SCARLET_NATIVE_CC:-}" ]; then
-    export SCARLET_IOS_NATIVE_CC="$SCARLET_NATIVE_CC"
-    export SCARLET_NATIVE_CC="$shared/tools/guest_cc.sh"
-fi
-if [ -n "${SCARLET_NATIVE_CXX:-}" ]; then
-    export SCARLET_IOS_NATIVE_CXX="$SCARLET_NATIVE_CXX"
-    export SCARLET_NATIVE_CXX="$shared/tools/guest_cxx.sh"
-fi
-
-exec python3 "$shared/tools/sdk_command.py" "$project" "$operation" "$@"
