@@ -1,13 +1,17 @@
 //! Local-seat session supervisor. The seat owns the private stdio
 //! channel. Each input byte produces a 37-byte reply: active flag followed
 //! by the greeter's 36-byte display state. No password bytes leave this process.
+//! With `--session-autologin=NAME`, a first input byte of ETB (23) authenticates
+//! NAME without a password if the chooser would offer it; the seat then sends
+//! 16 as after a password login. Any other first byte disarms autologin.
 #![no_std]
 #![no_main]
 
 extern crate scarlet_std as std;
 use core::time::Duration;
 use scarlet_accounts::{
-    Account, authenticate_local, initial_admin_available, set_initial_admin_password,
+    Account, authenticate_local, graphical_account, initial_admin_available,
+    set_initial_admin_password,
 };
 use scarlet_os::process_scope::ProcessScope;
 use std::{format, fs::File, handle::Handle, task};
@@ -181,6 +185,7 @@ struct Seat {
     password: Zeroizing<std::vec::Vec<u8>>,
     initial_setup: Option<InitialAdmin>,
     allow_initial_setup: bool,
+    autologin: Option<std::vec::Vec<u8>>,
 }
 
 impl Seat {
@@ -249,6 +254,19 @@ impl Seat {
     }
 
     fn event(&mut self, byte: u8, argv: &[&str]) {
+        // Autologin is offered only as the first request of this broker.
+        let autologin = self.autologin.take();
+        if byte == 23 {
+            if let Some(name) = autologin
+                && self.desktop.is_none()
+                && self.authenticated.is_none()
+            {
+                // A factory database holds only the empty-verifier root, so
+                // pending initial admin setup always declines here.
+                self.authenticated = graphical_account(&name);
+            }
+            return;
+        }
         if self.desktop.as_mut().is_some_and(Desktop::exited) {
             self.reset();
         }
@@ -424,16 +442,23 @@ fn main() -> i32 {
     if !program.starts_with('/') {
         return 2;
     }
+    let mut autologin = None;
     match args[1].as_str() {
         "--render-greeter" if rest.is_empty() => {
             return exec_anonymous(program, &[program], &[]);
         }
         "--session" | "--session-first-boot-setup" => {}
-        _ => return 2,
+        mode => match mode.strip_prefix("--session-autologin=") {
+            Some(name) if !name.is_empty() && name.len() <= 32 => {
+                autologin = Some(name.as_bytes().to_vec());
+            }
+            _ => return 2,
+        },
     }
     let argv: std::vec::Vec<&str> = args[2..].iter().map(|s| s.as_str()).collect();
     let mut seat = Seat {
         allow_initial_setup: args[1] == "--session-first-boot-setup",
+        autologin,
         ..Seat::default()
     };
     let mut input = Zeroizing::new([0u8; 1]);

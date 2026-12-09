@@ -435,9 +435,25 @@ struct Config {
     session: Vec<String>,
     #[serde(default)]
     initial_admin_setup: bool,
+    /// Start this account's session without the greeter, once per seat start.
+    #[serde(default)]
+    autologin: Option<String>,
 }
 
-fn run_session(config: &Config) -> io::Result<()> {
+/// Ask a broker armed for `user` to start the session without a password.
+/// The broker declines unless the chooser would offer that account, which
+/// also covers pending initial admin setup.
+fn autologin_broker(config: &Config, user: &str) -> io::Result<Option<Worker>> {
+    let mode = format!("--session-autologin={user}");
+    let mut args = vec![mode.as_str()];
+    args.extend(config.session.iter().map(String::as_str));
+    let mut broker = Worker::start(&config.broker, &args)?;
+    let mut reply = [0; 37];
+    broker.exchange(&[23], &mut reply)?;
+    Ok((reply[0] == 2).then_some(broker))
+}
+
+fn run_session(config: &Config, autologin: Option<&str>) -> io::Result<()> {
     let mut args = vec![if config.initial_admin_setup {
         "--session-first-boot-setup"
     } else {
@@ -445,13 +461,33 @@ fn run_session(config: &Config) -> io::Result<()> {
     }];
     args.extend(config.session.iter().map(String::as_str));
     let start_broker = || Worker::start(&config.broker, &args);
-    let mut broker = start_broker()?;
-    if let Err(error) = authenticate(&mut broker, config, false) {
-        eprintln!("[scarlet-seat] login display failed: {error}. Retrying with CPU rendering");
-        drop(broker);
-        broker = start_broker()?;
-        authenticate(&mut broker, config, true)?;
-    }
+    let automatic = match autologin.map(|user| autologin_broker(config, user)) {
+        Some(Ok(Some(broker))) => Some(broker),
+        Some(Ok(None)) => {
+            eprintln!("[scarlet-seat] autologin declined. Showing the greeter");
+            None
+        }
+        Some(Err(error)) => {
+            eprintln!("[scarlet-seat] autologin failed: {error}. Showing the greeter");
+            None
+        }
+        None => None,
+    };
+    let mut broker = match automatic {
+        Some(broker) => broker,
+        None => {
+            let mut broker = start_broker()?;
+            if let Err(error) = authenticate(&mut broker, config, false) {
+                eprintln!(
+                    "[scarlet-seat] login display failed: {error}. Retrying with CPU rendering"
+                );
+                drop(broker);
+                broker = start_broker()?;
+                authenticate(&mut broker, config, true)?;
+            }
+            broker
+        }
+    };
     let mut compositor = SeatChild::spawn(
         Command::new(&config.compositor[0])
             .args(&config.compositor[1..])
@@ -495,8 +531,20 @@ fn main() -> io::Result<()> {
             "expected absolute seat programs and socket",
         ));
     }
+    if config.autologin.as_ref().is_some_and(|user| {
+        user.is_empty()
+            || user.len() > 32
+            || !user
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    }) {
+        return Err(io::Error::other("expected an account name for autologin"));
+    }
+    // Autologin applies to the first session only. After logout, or if that
+    // session fails, the seat shows the greeter.
+    let mut autologin = config.autologin.as_deref();
     loop {
-        if let Err(e) = run_session(&config) {
+        if let Err(e) = run_session(&config, autologin.take()) {
             eprintln!("[scarlet-seat] {e}");
             thread::sleep(Duration::from_secs(1));
         }

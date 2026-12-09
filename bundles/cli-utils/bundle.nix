@@ -16,4 +16,6 @@ s:
   (s.bin "scarlet-std-bin" "watch" "/bin/watch")
   (s.bin "scarlet-std-bin" "date" "/bin/date")
   (s.bin "scarlet-std-bin" "fb-test" "/bin/fb-test")
+
+  (s.bin "scarlet-std-bin" "scarlet-bench" "/bin/scarlet-bench")
 ]
