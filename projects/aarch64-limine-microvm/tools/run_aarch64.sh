@@ -67,28 +67,6 @@ if [ "${SCARLET_QEMU_BOOT_IMAGE_READONLY:-0}" = "1" ] || [ "${SCARLET_QEMU_BOOT_
 fi
 mkdir -p "$PROJECT_DIR/.scarlet/images"
 
-# Given images (nix run .#run-aarch64-limine-microvm) are booted as they are;
-# otherwise the project's images are recomposed around the built kernel.
-if [ -z "${SCARLET_QEMU_BOOT_IMAGE:-}" ]; then
-    if [ ! -f "$KERNEL_PATH" ]; then
-        echo "Error: kernel binary not found at $KERNEL_PATH"
-        exit 1
-    fi
-
-    echo "Rebuilding microvm images from $KERNEL_PATH"
-    if ! (
-        cd "$PROJECT_ROOT" &&
-        cargo scarlet image \
-            --project "$PROJECT_DIR" \
-            --release \
-            --no-build \
-            --kernel-elf "$KERNEL_PATH"
-    ); then
-        echo "Error: failed to rebuild microvm images"
-        exit 1
-    fi
-fi
-
 QEMU_DEBUG_ARGS=""
 QEMU_ACCEL="${SCARLET_QEMU_ACCEL:-tcg}"
 QEMU_SMP="${SCARLET_QEMU_SMP:-1}"
