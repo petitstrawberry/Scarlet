@@ -13,6 +13,9 @@ repository root, enter the Scarlet development shell and boot a Simulator.
 projects/aarch64-user-ios-minimum/tools/scarlet_ios.sh run --release --locked
 ```
 
+`nix run .#ios-aarch64-user-ios-minimum -- run --release --locked` does the
+same with the inputs that flake evaluation selects.
+
 The runner builds the BSP with Xcode, packages the app with the images Nix
 builds, and installs and launches `org.scarletos.ios`. Tap the console
 to focus input. Sign in as `root` with an empty password on a fresh Minimum

@@ -73,6 +73,10 @@ mv "$path.tmp" "$path"
 cat "$path"
 
 if [ "$operation" = run ]; then
-    [ "$profile" = debug ] || export SCARLET_RELEASE=1
+    if [ "$profile" = release ]; then
+        export SCARLET_RELEASE=1
+    else
+        export SCARLET_RELEASE=0
+    fi
     exec "$shared/tools/run_ios.sh" "$@"
 fi
