@@ -142,6 +142,9 @@ let
       "aarch64-limine-minimal"
       "aarch64-limine-full"
     ];
+    riscv64 = [
+      "riscv64-limine-full"
+    ];
   };
 
   # The bundles and project images of one architecture. `external` replaces or
@@ -191,7 +194,12 @@ let
       images = (layout arch external).images project;
       select = images;
       kernel = "${kernel}/kernel.elf";
-      limineEfi = limine.efi "BOOTAA64.EFI";
+      limineEfi = limine.efi
+        {
+          aarch64 = "BOOTAA64.EFI";
+          riscv64 = "BOOTRISCV64.EFI";
+        }
+        .${arch};
     };
 in
 rec {
@@ -246,5 +254,59 @@ rec {
     kernel = scarlet-kernel-aarch64-limine-full;
     images = [ "rootfs" ];
     name = "scarlet-rootfs-aarch64-limine-full";
+  };
+
+  scarlet-kernel-riscv64-limine-full = kernel {
+    project = "riscv64-limine-full";
+    target = "riscv64gc-unknown-none-elf";
+    vendorHash = "sha256-8F5MxE01y0O2vuIwuHFkspZxaWzZfdCEMykRlPxH4nQ=";
+  };
+
+  scarlet-userspace-riscv64 = pkgs.linkFarm "scarlet-userspace-riscv64" (layout "riscv64" { }).built.crates;
+
+  scarlet-image-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+  };
+
+  scarlet-initramfs-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+    images = [ "initramfs" ];
+    name = "scarlet-initramfs-riscv64-limine-full";
+  };
+
+  # The boot partition, with the kernel command line taking the root
+  # filesystem from the disk's second partition.
+  scarlet-esp-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+    images = [ "boot" ];
+    name = "scarlet-esp-riscv64-limine-full";
+  };
+
+  # The boot partition for a root filesystem on its own disk.
+  scarlet-boot-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+    images = [ "split-boot" ];
+    name = "scarlet-boot-riscv64-limine-full";
+  };
+
+  scarlet-rootfs-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+    images = [ "rootfs" ];
+    name = "scarlet-rootfs-riscv64-limine-full";
   };
 }

@@ -743,17 +743,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1796690050,
-        "narHash": "sha256-pDsN0LT0Fa2xMk2kZrbTLgj2/q7+MPG30/XfrbV+rDs=",
+        "lastModified": 1796746477,
+        "narHash": "sha256-baZMnGp/CuZ8ZojZVlB+uxE+unQ1bzpEics9vEzjtDg=",
         "owner": "petitstrawberry",
         "repo": "sgfx",
-        "rev": "9a678fe961c3f97f41f3bfed0d17b1ef4e262166",
+        "rev": "00942f1dadf01cb16c3d0f76db34680aa68bba1d",
         "type": "github"
       },
       "original": {
         "owner": "petitstrawberry",
         "repo": "sgfx",
-        "rev": "9a678fe961c3f97f41f3bfed0d17b1ef4e262166",
+        "rev": "00942f1dadf01cb16c3d0f76db34680aa68bba1d",
         "type": "github"
       }
     },
@@ -843,17 +843,17 @@
         "vulkan-headers": "vulkan-headers"
       },
       "locked": {
-        "lastModified": 1796721343,
-        "narHash": "sha256-9kCLK/ONvJbnGOnFdd0s1+8HrlGY+cH/8+Ek9FWHuHk=",
+        "lastModified": 1796737442,
+        "narHash": "sha256-wxF7ri7SuZHx81PTSQ+5Zt1tT8/yjcx7PCtZohiOjrc=",
         "owner": "petitstrawberry",
         "repo": "Vulkan-Loader",
-        "rev": "34e345ff4fc2d22b96e1a48767b3ec40d450a3be",
+        "rev": "a2006f811ca7fd571529dcf5dd49664ca5c7ebdf",
         "type": "github"
       },
       "original": {
         "owner": "petitstrawberry",
         "repo": "Vulkan-Loader",
-        "rev": "34e345ff4fc2d22b96e1a48767b3ec40d450a3be",
+        "rev": "a2006f811ca7fd571529dcf5dd49664ca5c7ebdf",
         "type": "github"
       }
     },
