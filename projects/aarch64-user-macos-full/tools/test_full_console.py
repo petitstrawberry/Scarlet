@@ -44,13 +44,13 @@ def boot(executable, initramfs, root, first_boot):
         for prompt, response in [(b"login:", b"root"), (b"Password:", b"")]:
             pending = wait_for(fd, prompt, pending)
             os.write(fd, response + b"\r")
-        pending = wait_for(fd, b"root$ ", pending)
+        pending = wait_for(fd, b"root# ", pending)
         if first_boot:
             os.write(fd, b"/bin/hello > /root/full-console-test\r")
-            pending = wait_for(fd, b"\nroot$ ", pending)
+            pending = wait_for(fd, b"\nroot# ", pending)
         os.write(fd, b"/bin/cat /root/full-console-test\r")
         pending = wait_for(fd, b"Hello, world!", pending)
-        pending = wait_for(fd, b"\nroot$ ", pending)
+        pending = wait_for(fd, b"\nroot# ", pending)
         os.write(fd, b'/systems/linux-aarch64/bin/dash -c "printf scarlet-pipe-47 | /usr/bin/tr a-z A-Z"\r')
         wait_for(fd, b"SCARLET-PIPE-47", pending)
         os.write(fd, b"\x1dq")

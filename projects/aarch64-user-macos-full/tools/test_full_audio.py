@@ -66,13 +66,13 @@ def boot(executable, initramfs, root, log):
         nonlocal pending
         pending = b""
         os.write(fd, text.encode() + b"\r")
-        return wait(b"\nroot$ ", timeout)
+        return wait(b"\nroot# ", timeout)
 
     try:
         for prompt, reply in [(b"login:", b"root"), (b"Password:", b"")]:
             wait(prompt)
             os.write(fd, reply + b"\r")
-        wait(b"root$ ")
+        wait(b"root# ")
         command("/bin/sasctl status")
         for name in ["stereo", "mono-tail", "stereo"]:
             started = time.monotonic()
@@ -100,7 +100,7 @@ def boot(executable, initramfs, root, log):
         # boot's foreground job, then ask its ordinary journal service.
         try:
             os.write(fd, b"\x03")
-            wait(b"\nroot$ ", 10)
+            wait(b"\nroot# ", 10)
             print(command("/bin/logctl -u sas -n 80", 15).decode(errors="replace"), flush=True)
         except Exception as diagnostic_error:
             print(f"Could not collect SAS journal: {diagnostic_error}", flush=True)

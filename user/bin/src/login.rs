@@ -59,7 +59,8 @@ fn start_shell(account: &Account, scope: ProcessScope) -> Result<(), &'static st
     let user_env = format!("USER={}", account.name);
     let logname = format!("LOGNAME={}", account.name);
     let home_env = format!("HOME={home}");
-    let prompt = format!("PS1={}$ ", account.name);
+    let mark = if account.uid == 0 { '#' } else { '$' };
+    let prompt = format!("PS1={}{mark} ", account.name);
     std::task::execve(
         "/bin/sh",
         &["-sh"],
