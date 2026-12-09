@@ -298,6 +298,6 @@ rec {
     target = "aarch64-apple-darwin";
     hosted = true;
     paths = [ "/projects/shared/hosted" ];
-    vendorHash = "sha256-D+twQjBVwbZKLOamnFKaPJpcwiu3JJzkXyUqzaqISSM=";
+    vendorHash = "sha256-cKC4nRE5oRdxrpbZYPbtI9JwiXjylhTXT7AHqiyk+8M=";
   };
 }
