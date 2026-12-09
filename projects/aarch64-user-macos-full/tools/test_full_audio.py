@@ -16,9 +16,7 @@ import time
 import wave
 
 
-PROJECT = Path(__file__).resolve().parents[1]
-IMAGES = PROJECT / ".scarlet/images"
-BSP = PROJECT / "bsp/target/aarch64-apple-darwin/release/scarlet"
+import outputs
 
 
 def tone(path, rate, channels, frames):
@@ -126,15 +124,19 @@ def main():
     debugfs = shutil.which("debugfs")
     if not debugfs:
         raise RuntimeError("Run inside the repository Nix development shell (debugfs required)")
-    with tempfile.TemporaryDirectory(prefix="audio-acceptance-", dir=IMAGES) as directory:
+    images = outputs.images()
+    outputs.WORK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="audio-acceptance-", dir=outputs.WORK) as directory:
         directory = Path(directory)
         executable = directory / "scarlet"
         initramfs = directory / "initramfs.cpio"
         root = directory / "root.ext2"
-        os.link(BSP, executable)
-        shutil.copyfile(IMAGES / "initramfs-aarch64-full.cpio", initramfs)
-        if subprocess.run(["/bin/cp", "-c", IMAGES / "rootfs-aarch64-full.ext2", root]).returncode:
-            shutil.copyfile(IMAGES / "rootfs-aarch64-full.ext2", root)
+        shutil.copyfile(outputs.kernel(), executable)
+        executable.chmod(0o755)
+        shutil.copyfile(images / "initramfs-aarch64-full.cpio", initramfs)
+        if subprocess.run(["/bin/cp", "-c", images / "rootfs-aarch64-full.ext2", root]).returncode:
+            shutil.copyfile(images / "rootfs-aarch64-full.ext2", root)
+        root.chmod(0o644)
         for name, rate, channels, frames in [
             ("stereo", 48000, 2, 96000),
             ("mono-tail", 44100, 1, 4410 + 17),

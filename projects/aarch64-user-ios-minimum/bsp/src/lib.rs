@@ -1,24 +1,14 @@
 //! Hosted Scarlet on the iOS application's CPU0 thread.
 
-#[allow(dead_code)]
-#[path = "../../../shared/hosted/block.rs"]
-mod block;
 mod audio;
 mod boot;
 mod buttons;
 mod display;
 mod metal;
 mod network;
-#[allow(dead_code)]
-#[path = "../../../shared/hosted/root_image.rs"]
-mod root_image;
-#[allow(dead_code, unused_imports)]
-#[path = "../../../shared/hosted/sgfx/mod.rs"]
-mod sgfx;
-#[allow(dead_code)]
-#[path = "../../../shared/hosted/terminal.rs"]
-mod terminal;
 mod touch;
+
+use scarlet_hosted_devices::{block, root_image, sgfx, terminal};
 
 use scarlet::{
     abi::{AbiRegistry, scarlet::ScarletAbi},

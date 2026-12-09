@@ -1,5 +1,6 @@
+# SGFX has no 32-bit Scarlet API, so this is for 64-bit architectures only.
 s:
-[
+s.only [ "aarch64" "riscv64" ] [
   # Native Vulkan package: this repository's libraries and runtime resources.
   # GLFW and the ICD must share this SWS client connection.
   (s.only [ "aarch64" ] (s.lib "sws-client-c" "sws_client_c" "/lib/libsws_client_c.so"))

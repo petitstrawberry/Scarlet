@@ -16,6 +16,10 @@ let
   inherit (pkgs) lib;
   inherit (pkgs.stdenv.hostPlatform) system;
   sdk = scarlet-sdk.packages.${system}.cargo-scarlet;
+  abis = import ./abi.nix {
+    inherit pkgs;
+    rustNix = rustNix;
+  };
   toolchain = rustNix.packages.${system}.scarlet-rust-toolchain;
   root = ../.;
   source = paths: lib.fileset.toSource {
@@ -54,51 +58,77 @@ let
       cp ${file} $out
     '';
   };
+  # Limine's UEFI loader of each architecture it boots.
+  limineLoader = {
+    aarch64 = "BOOTAA64.EFI";
+    riscv64 = "BOOTRISCV64.EFI";
+  };
 
   kernel =
     {
       project,
       target,
       vendorHash,
+      # A hosted BSP is a host program: it builds for the host's own triple
+      # rather than a Scarlet target specification.
+      hosted ? false,
+      # Further sources the BSP depends on by path.
+      paths ? [ ],
     }:
     let
-      src = sourceWithProject project [
-        "/kernel"
-        "/modules"
-        # Userspace crates the kernel and its hosted runtime depend on.
-        "/user/lib/scarlet-abi"
-        "/user/lib/scarlet-loader-core"
-      ];
+      src = sourceWithProject project (
+        [
+          "/kernel"
+          "/modules"
+          # Userspace crates the kernel and its hosted runtime depend on.
+          "/user/lib/scarlet-abi"
+          "/user/lib/scarlet-loader-core"
+        ]
+        ++ paths
+      );
       vendor = rustNix.lib.vendorCargoDeps {
         inherit pkgs;
         name = "scarlet-kernel-${project}";
         lockFile = "${src}/projects/${project}/bsp/Cargo.lock";
         hash = vendorHash;
       };
+      built = scarlet-sdk.lib.mkKernel {
+        inherit pkgs sdk toolchain;
+        name = "scarlet-kernel-${project}";
+        project = "${src}/projects/${project}";
+        target = if hosted then target else "${src}/kernel/targets/${target}.json";
+        cargoConfig = "${vendor}/.cargo/config.toml";
+        cargoLock = "${src}/projects/${project}/bsp/Cargo.lock";
+      };
     in
-    scarlet-sdk.lib.mkKernel {
-      inherit pkgs sdk toolchain;
-      name = "scarlet-kernel-${project}";
-      project = "${src}/projects/${project}";
-      target = "${src}/kernel/targets/${target}.json";
-      cargoConfig = "${vendor}/.cargo/config.toml";
-      cargoLock = "${src}/projects/${project}/bsp/Cargo.lock";
-    };
+    # A macOS host program links against the system libraries of the SDK,
+    # which also tells rustc where it is.
+    if hosted && pkgs.stdenv.hostPlatform.isDarwin then
+      built.overrideAttrs (prev: {
+        buildInputs = (prev.buildInputs or [ ]) ++ [
+          pkgs.apple-sdk
+          pkgs.libiconv
+        ];
+      })
+    else
+      built;
 
   # What other projects publish for Scarlet in their flakes, by
-  # `<repo>/<path>`.
+  # `<repo>/<path>`. With a userspace ABI of nix/abi.nix, the projects' own
+  # recipes build them again from their sources with that ABI.
   published =
-    arch:
+    arch: abi:
     let
-      sgfx = projects.sgfx.packages.${system};
-      ui = projects.scarlet-ui.packages.${system};
-      vulkan = projects.vulkan-loader.packages.${system};
+      flakes = if abi == null then projects else lib.mapAttrs (_: abi.rebuildFlake) projects;
+      sgfx = flakes.sgfx.packages.${system};
+      ui = flakes.scarlet-ui.packages.${system};
+      vulkan = flakes.vulkan-loader.packages.${system};
       # A project's `scarlet-<arch>` output bound to identities, each at a path
       # inside it ("" for the whole tree), where the project publishes one.
       app =
         project: paths:
         let
-          packages = projects.${project}.packages.${system} or { };
+          packages = flakes.${project}.packages.${system} or { };
           out = packages."scarlet-${arch}";
         in
         lib.optionalAttrs (packages ? "scarlet-${arch}") (
@@ -141,20 +171,33 @@ let
     aarch64 = [
       "aarch64-limine-minimal"
       "aarch64-limine-full"
+      "aarch64-user-linux-minimum"
+      "aarch64-user-macos-full"
+      "aarch64-limine-microvm"
+      "aarch64-limine-crosvm"
     ];
     riscv64 = [
       "riscv64-limine-full"
     ];
+    riscv32 = [ "riscv32-sbi-desktop" ];
   };
 
   # The bundles and project images of one architecture. `external` replaces or
   # adds to what other projects publish, e.g. a local build while developing.
-  layout =
-    arch: external:
+  layout = arch: external: layoutWith { inherit arch external; };
+  # The same for a userspace ABI of nix/abi.nix (null for the target's own),
+  # the projects whose images use it and the further files they install.
+  layoutWith =
+    {
+      arch,
+      external ? { },
+      abi ? null,
+      projects ? imageProjects.${arch} or [ ],
+      files ? { },
+    }:
     import ./bundles.nix {
-      inherit pkgs root arch;
-      published = published arch // external;
-      projects = imageProjects.${arch} or [ ];
+      inherit pkgs root arch projects files;
+      published = published arch abi // external;
       src = lib.fileset.toSource {
         inherit root;
         fileset = lib.fileset.unions (
@@ -162,45 +205,152 @@ let
             (root + "/bundles")
             (root + "/user/lib/scarlet-vulkan")
           ]
-          ++ map projectFiles (imageProjects.${arch} or [ ])
+          ++ map projectFiles projects
         );
       };
       userspace =
         wanted:
         import ./userspace.nix {
-          inherit pkgs sdk rustNix arch buildEnv wanted;
+          inherit pkgs sdk rustNix arch buildEnv wanted abi;
           src = source [
             "/.cargo"
             "/user"
           ];
+          sourceWith = paths: source ([ "/.cargo" "/user" ] ++ paths);
         };
     };
+
+  # The iOS projects: their images use the iOS ABI and install the boot
+  # fixtures. Desktop's images take files from Minimum, and the guest SGFX
+  # driver from the macOS project.
+  ios = rec {
+    projects = [
+      "aarch64-user-ios-minimum"
+      "aarch64-user-ios-desktop"
+    ];
+    layout = layoutWith {
+      arch = "aarch64";
+      abi = abis.ios;
+      inherit projects;
+      files = {
+        inherit fixtures;
+        hostedSgfxDriver = root + "/projects/aarch64-user-macos-full/bsp/sgfx-driver/hosted-wgpu.sgfx-driver";
+      };
+    };
+
+    # Freestanding ELF fixtures from Minimum's BSP tests: the boot checks in
+    # the initramfs and the scheduler check the app carries.
+    fixtures =
+      let
+        tests = "/projects/aarch64-user-ios-minimum/bsp/tests";
+        src = source (map (file: "${tests}/${file}.S") [ "boot_library" "boot_fixture" "scheduler_fixture" ]);
+        llvm = pkgs.llvmPackages_21;
+      in
+      pkgs.runCommand "scarlet-ios-fixtures"
+        {
+          nativeBuildInputs = [
+            llvm.clang-unwrapped
+            llvm.lld
+          ];
+        }
+        ''
+          tests=${src}${tests}
+          set -- -z max-page-size=16384 -z separate-loadable-segments
+          mkdir -p $out/lib $out/bin
+          assemble() { clang -target aarch64-none-elf "$@"; }
+          assemble -c $tests/boot_library.S -o library.o
+          assemble -DSCARLET_ALTERNATE_LIBRARY -c $tests/boot_library.S -o library-alt.o
+          ld.lld -shared "$@" -soname libboot-check.so library.o -o $out/lib/libboot-check.so
+          ld.lld -shared "$@" -soname libboot-check.so library-alt.o -o $out/lib/libboot-check-alt.so
+          assemble -c $tests/boot_fixture.S -o boot.o
+          ld.lld -pie "$@" --dynamic-linker=/bin/scarlet-ld -e _scarlet_boot_start \
+            --export-dynamic --unresolved-symbols=ignore-all \
+            boot.o $out/lib/libboot-check.so -o $out/bin/boot-check
+          assemble -c $tests/scheduler_fixture.S -o scheduler.o
+          ld.lld -pie --no-dynamic-linker "$@" -e _scarlet_scheduler_start scheduler.o -o $out/scheduler.elf
+          # Mark each ELF with Scarlet's OS ABI.
+          for elf in $out/lib/libboot-check.so $out/lib/libboot-check-alt.so $out/bin/boot-check $out/scheduler.elf; do
+            printf '\123' | dd of=$elf bs=1 seek=7 conv=notrunc 2>/dev/null
+          done
+        '';
+
+    # What the iOS app packages besides the BSP, from one project's images:
+    # the images as initramfs.cpio and root.ext2, the scheduler fixture, and
+    # every Scarlet ELF in them that the app signs, by content hash, with
+    # its catalog. The app is built on the host with Xcode
+    # (tools/build_app.sh).
+    inputs =
+      project:
+      let
+        images = image {
+          inherit project layout;
+          arch = "aarch64";
+          target = "aarch64-unknown-none-elf";
+        };
+        tools = "${source [
+          "/projects/aarch64-user-ios-minimum/tools/catalog_objects.py"
+          "/projects/aarch64-user-ios-minimum/tools/collect_objects.py"
+        ]}/projects/aarch64-user-ios-minimum/tools";
+        exclusions = root + "/projects/${project}/ios-catalog-exclusions.json";
+      in
+      pkgs.runCommand "scarlet-ios-inputs-${project}"
+        {
+          nativeBuildInputs = [
+            pkgs.python3
+            pkgs.e2fsprogs
+          ];
+          passthru = { inherit images; };
+        }
+        ''
+          mkdir -p $out/objects staging/initramfs staging/rootfs
+          ln -s ${images}/initramfs-${project}.cpio $out/initramfs.cpio
+          ln -s ${images}/rootfs-${project}.ext2 $out/root.ext2
+          ln -s ${fixtures}/scheduler.elf $out/scheduler.elf
+          python3 ${tools}/collect_objects.py unpack ${images}/initramfs-${project}.cpio staging/initramfs
+          # debugfs reports a failed extraction only on its output.
+          debugfs -R "rdump / staging/rootfs" ${images}/rootfs-${project}.ext2 2>&1 \
+            | grep -v "while changing ownership of" || true
+          test -e staging/rootfs/init && test -e staging/initramfs/init
+          python3 ${tools}/catalog_objects.py \
+            ${lib.optionalString (builtins.pathExists exclusions) "--exclusions ${exclusions}"} \
+            staging/initramfs staging/rootfs > catalog
+          test -s catalog
+          python3 ${tools}/collect_objects.py collect catalog $out
+        '';
+  };
 
   image =
     {
       project,
       arch,
       target,
-      kernel,
+      # The kernel for a boot image; hosted projects pass theirs at run time.
+      kernel ? null,
       # Paths of other projects' published files, by `<repo>/<path>`, that
       # replace or add to the published ones.
       external ? { },
       # Image names to compose; all of the project's when empty.
       images ? [ ],
       name ? "scarlet-image-${project}",
+      # The layout to take the project's images from.
+      layout ? layoutWith { inherit arch external; },
     }:
-    scarlet-sdk.lib.mkImages {
-      inherit pkgs sdk target name;
-      images = (layout arch external).images project;
-      select = images;
-      kernel = "${kernel}/kernel.elf";
-      limineEfi = limine.efi
+    scarlet-sdk.lib.mkImages (
+      {
+        inherit pkgs sdk target name;
+        images = layout.images project;
+        select = images;
+      }
+      // lib.optionalAttrs (kernel != null) (
         {
-          aarch64 = "BOOTAA64.EFI";
-          riscv64 = "BOOTRISCV64.EFI";
+          kernel = "${kernel}/kernel.elf";
         }
-        .${arch};
-    };
+        # Limine's UEFI loader for the architecture, where Limine boots it.
+        // lib.optionalAttrs (limineLoader ? ${arch}) {
+          limineEfi = limine.efi limineLoader.${arch};
+        }
+      )
+    );
 in
 rec {
   scarlet-kernel-aarch64-limine-full = kernel {
@@ -213,9 +363,56 @@ rec {
   # (the flake's `bundles` output). Architectures evaluate only when used.
   bundles = lib.genAttrs [ "aarch64" "riscv64" ] (arch: (layout arch { }).bundles);
 
+  scarlet-kernel-riscv32-sbi-desktop = kernel {
+    project = "riscv32-sbi-desktop";
+    target = "riscv32ima-unknown-none-elf";
+    vendorHash = "sha256-GC2ZXT+6Sl+9/zmuf/RqCaJv5NSbAP3T6HD7r4CRBtA=";
+  };
+
+  # The console-only initramfs and root filesystem QEMU boots with the
+  # kernel above, through OpenSBI.
+  scarlet-image-riscv32-sbi-desktop = image {
+    project = "riscv32-sbi-desktop";
+    arch = "riscv32";
+    target = "riscv32ima-unknown-none-elf";
+    kernel = scarlet-kernel-riscv32-sbi-desktop;
+  };
+
   # Every package of nix/crates.nix that some bundle or image installs from,
   # for building them together.
   scarlet-userspace-aarch64 = pkgs.linkFarm "scarlet-userspace-aarch64" (layout "aarch64" { }).built.crates;
+  scarlet-userspace-riscv32 = pkgs.linkFarm "scarlet-userspace-riscv32" (layout "riscv32" { }).built.crates;
+
+  scarlet-ios-fixtures = ios.fixtures;
+  # The iOS projects' images, and what their apps package from them.
+  scarlet-image-aarch64-user-ios-minimum = (ios.inputs "aarch64-user-ios-minimum").images;
+  scarlet-image-aarch64-user-ios-desktop = (ios.inputs "aarch64-user-ios-desktop").images;
+  scarlet-ios-inputs-aarch64-user-ios-minimum = ios.inputs "aarch64-user-ios-minimum";
+  scarlet-ios-inputs-aarch64-user-ios-desktop = ios.inputs "aarch64-user-ios-desktop";
+
+  # The hypervisor-enabled kernel of the crosvm bring-up project.
+  scarlet-kernel-aarch64-limine-crosvm = kernel {
+    project = "aarch64-limine-crosvm";
+    target = "aarch64-unknown-none-elf";
+    vendorHash = "sha256-lr1V3WFqlU0gOBiP54XNMJv0eVg1+Qy3e9Gp7jzsh0I=";
+  };
+
+  # Its fixture profiles (projects/aarch64-limine-crosvm/images.nix) have no
+  # outputs until a scarlet-bundle-linux release publishes crosvm and the
+  # Linux guest: their archives are fetched from it. Then they are
+  #
+  #   scarlet-image-aarch64-limine-crosvm = image {
+  #     project = "aarch64-limine-crosvm";
+  #     arch = "aarch64";
+  #     target = "aarch64-unknown-none-elf";
+  #     kernel = scarlet-kernel-aarch64-limine-crosvm;
+  #     images = [ "boot" "rootfs" ];
+  #   };
+  #   scarlet-image-aarch64-limine-crosvm-linux = image {
+  #     ... the same, with
+  #     images = [ "linux-boot" "linux-rootfs" ];
+  #     name = "scarlet-image-aarch64-limine-crosvm-linux";
+  #   };
 
   scarlet-image-aarch64-limine-minimal = image {
     project = "aarch64-limine-minimal";
@@ -246,12 +443,12 @@ rec {
   };
 
   # The root filesystem a new disk starts from
-  # (`nix run .#new-disk-aarch64-limine-full`).
+  # (`nix run .#new-disk-aarch64-limine-full`). It holds no kernel.
   scarlet-rootfs-aarch64-limine-full = image {
     project = "aarch64-limine-full";
     arch = "aarch64";
     target = "aarch64-unknown-none-elf";
-    kernel = scarlet-kernel-aarch64-limine-full;
+    kernel = null;
     images = [ "rootfs" ];
     name = "scarlet-rootfs-aarch64-limine-full";
   };
@@ -308,5 +505,59 @@ rec {
     kernel = scarlet-kernel-riscv64-limine-full;
     images = [ "rootfs" ];
     name = "scarlet-rootfs-riscv64-limine-full";
+  };
+
+  # The initramfs and root filesystem the Linux hosted kernel boots.
+  scarlet-image-aarch64-user-linux-minimum = image {
+    project = "aarch64-user-linux-minimum";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+  };
+
+  # The initramfs and root filesystem the macOS hosted kernel boots.
+  scarlet-image-aarch64-user-macos-full = image {
+    project = "aarch64-user-macos-full";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+  };
+
+  scarlet-kernel-aarch64-limine-microvm = kernel {
+    project = "aarch64-limine-microvm";
+    target = "aarch64-unknown-none-elf";
+    vendorHash = "sha256-jPc08tBvxLhEDY6Hlp7hkIanXTDFt++DCIYdlTnS3ZY=";
+  };
+
+  # `nix run .#run-aarch64-limine-microvm`: the hypervisor kernel and the
+  # initramfs whose /init starts Firecracker from the root disk.
+  scarlet-boot-aarch64-limine-microvm = image {
+    project = "aarch64-limine-microvm";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = scarlet-kernel-aarch64-limine-microvm;
+    images = [ "boot" ];
+    name = "scarlet-boot-aarch64-limine-microvm";
+  };
+
+  # The root filesystem a new microvm disk starts from: Scarlet userspace,
+  # Buildroot Linux, Firecracker and its guest.
+  scarlet-rootfs-aarch64-limine-microvm = image {
+    project = "aarch64-limine-microvm";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = null;
+    images = [ "rootfs" ];
+    name = "scarlet-rootfs-aarch64-limine-microvm";
+  };
+}
+# Hosted kernels are host programs, built only on the host they run on.
+// lib.optionalAttrs (system == "aarch64-darwin") {
+  # Scarlet as a macOS program, run by
+  # projects/aarch64-user-macos-full/tools/run_macos.sh.
+  scarlet-kernel-aarch64-user-macos-full = kernel {
+    project = "aarch64-user-macos-full";
+    target = "aarch64-apple-darwin";
+    hosted = true;
+    paths = [ "/projects/shared/hosted" ];
+    vendorHash = "sha256-cKC4nRE5oRdxrpbZYPbtI9JwiXjylhTXT7AHqiyk+8M=";
   };
 }

@@ -2,7 +2,7 @@
 
 This workspace compiles the production application files directly, excluding
 unrelated networking/media dependencies. It is a test harness, not an alternative
-OS packaging path. Applications are packaged by `bundles/desktop/bundle.toml`.
+OS packaging path. Applications are packaged by `bundles/desktop/bundle.nix`.
 
 Use a Scarlet Rust toolchain with native standard library commit
 `26d00a8a3a8489d73f5ae3575880e9f915dfd0f2` or later. From the repository root:

@@ -1,31 +1,22 @@
 //! macOS display endpoint with a resizable shared CPU scanout.
 use scarlet::{
-    arch::Trapframe,
     device::{
-        Device, DeviceType,
+        Device,
         graphics::{
             FramebufferConfig, GpuDisplayResource, GpuPresentOptions, GraphicsDevice,
             PresentationOwners, PresentationWait, output::DisplayRegion,
         },
     },
-    object::capability::{
-        ControlOps, MemoryMappingInfo, MemoryMappingOps,
-        selectable::{ReadyInterest, SelectWaitOutcome, Selectable},
-    },
     vm::vmem::MemoryAttribute,
 };
-use std::{
-    any::Any,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 
-#[path = "../../../../shared/hosted/scanout.rs"]
-mod common;
 pub(super) use common::{Frames, Scanout};
 use common::{graphics_endpoint, padded_size};
+use scarlet_hosted_devices::scanout as common;
 
 graphics_endpoint!(Output, |_: &Output| "macos-display");
 

@@ -1,43 +1,56 @@
 # Scarlet build system
 
-Scarlet uses project-rooted `scarlet.toml` manifests and `cargo-scarlet`
-from the separate [scarlet-sdk repository](https://github.com/petitstrawberry/scarlet-sdk).
-The SDK supplies build tooling and image plugins, not the native user libraries
-or the Scarlet Rust compiler.
+Scarlet's kernels, userspace and images are built by Nix. The flake builds
+each kernel with scarlet-sdk's `lib.mkKernel`, the userspace packages of this
+repository with the Scarlet Rust toolchain of
+[scarlet-rust-nix](https://github.com/petitstrawberry/scarlet-rust-nix), and
+composes images with scarlet-sdk's `lib.mkImages`. Projects keep a
+`scarlet.toml` manifest for their BSP, kernel features, modules and runner,
+which `cargo-scarlet` from the separate
+[scarlet-sdk repository](https://github.com/petitstrawberry/scarlet-sdk)
+reads to build a kernel during development.
 
-This is the integration guide, reviewed on 2026-09-06. The SDK's own
+The SDK's own
 [tooling contract](https://github.com/petitstrawberry/scarlet-sdk/blob/main/docs/1.0-contract.md)
-defines its CLI, manifest, lock, and plugin boundary. The package versions,
-manifest schema, Cargo locks, project locks, and kernel ABI are separate things.
+defines its CLI, manifest and plugin boundary. The package versions, manifest
+schema, Cargo locks, flake lock and kernel ABI are separate things.
 
 Repository setup, build/run tasks, and emulator settings are covered separately
 in the [development guide](../development/README.md).
 
 ## Quick start
 
-The AArch64 full project is built and run by Nix; see
-[running the Nix-built image](../development/qemu.md#running-the-nix-built-image):
+From the repository root:
 
 ```sh
-nix run .#new-disk-aarch64-limine-full   # once
+# A kernel, or a project's images.
+nix build .#scarlet-kernel-aarch64-limine-full
+nix build .#scarlet-image-aarch64-limine-minimal
+
+# The AArch64 full and microvm projects: make a disk once, then boot with it.
+nix run .#new-disk-aarch64-limine-full
 nix run .#run-aarch64-limine-full
 ```
 
-The other projects still build their kernels with `cargo scarlet`, from the
-Scarlet root in the
-[development environment](../development/README.md#development-environment).
-Their manifests still name `bundle.toml` bundles, which no longer exist: until
-a project has an `images.nix`, `cargo scarlet image` and `run` cannot compose
-its images. See [bundles and images](#bundles-and-images).
+See [running the Nix-built image](../development/qemu.md#running-the-nix-built-image).
+Each project's README lists its outputs. They are named after the project:
+
+| Output | Contents |
+| --- | --- |
+| `scarlet-kernel-<project>` | `kernel.elf` |
+| `scarlet-image-<project>` | Every image of the project's `images.nix`, or the ones it lists |
+| `scarlet-boot-<project>`, `scarlet-rootfs-<project>`, ... | One image of the project, for its runner or a new disk |
+| `scarlet-userspace-<arch>` | Every userspace package some bundle or image of that architecture installs from |
+| `bundles.<system>.<arch>.<name>` | The bundles as layer lists, for other projects' `lib.mkImages` images |
+
+During kernel development, `cargo scarlet` builds the kernel of a project
+from the [development environment](../development/README.md#development-environment):
 
 ```sh
 # Kernel/BSP only.
 cargo scarlet build --project projects/aarch64-limine-full
 
-# Build kernel and compose the project's declared images.
-cargo scarlet image --project projects/aarch64-limine-full
-
-# Compose release images, then launch the project runner.
+# Build the kernel, then launch the project runner on the images it finds.
 cargo scarlet run --project projects/aarch64-limine-full --release
 ```
 
@@ -47,17 +60,22 @@ See [userspace development](../userspace/README.md) for application-only builds.
 
 The tracked reference projects are
 [AArch64 full](../../projects/aarch64-limine-full/scarlet.toml),
-[RISC-V full](../../projects/riscv64-limine-full/scarlet.toml),
-[AArch64 microvm](../../projects/aarch64-limine-microvm/scarlet.toml), and
-[RV32GC SBI desktop](../../projects/riscv32-sbi-desktop/README.md). The
-[AArch64 Linux hosted minimum project](../../projects/aarch64-user-linux-minimum/README.md)
-builds a Linux host executable and its Scarlet userspace images.
+[AArch64 minimal](../../projects/aarch64-limine-minimal/README.md),
+[RISC-V full](../../projects/riscv64-limine-full/README.md),
+[AArch64 microvm](../../projects/aarch64-limine-microvm/README.md),
+[AArch64 crosvm](../../projects/aarch64-limine-crosvm/README.md), and
+[RV32GC SBI desktop](../../projects/riscv32-sbi-desktop/README.md). The hosted
+projects ([Linux](../../projects/aarch64-user-linux-minimum/README.md),
+[macOS](../../projects/aarch64-user-macos-full/README.md),
+[iOS minimum](../../projects/aarch64-user-ios-minimum/README.md) and
+[iOS desktop](../../projects/aarch64-user-ios-desktop/README.md)) build
+host programs and their Scarlet userspace images.
 Their layout is:
 
 ```text
 projects/<project>/
-  scarlet.toml                  # Project, BSP, modules, images, runner
-  scarlet.lock                  # Resolved image/layer inputs
+  scarlet.toml                  # Project, BSP, modules, runner
+  images.nix                    # The project's images and their layers
   bsp/
     Cargo.toml, Cargo.lock      # Executable BSP and its Rust dependencies
     build.rs, src/main.rs       # Link configuration and boot entry
@@ -66,9 +84,7 @@ projects/<project>/
   tools/                        # Project runner and helpers
   .scarlet/
     scarlet-modules/            # Generated kernel/module aggregation crate
-    images/                    # Composed images and stamps
-    staging/                   # Intermediate filesystem trees
-    cache/                     # Git, downloads, child Cargo state and outputs
+    images/                     # Images a runner boots when not given others
 ```
 
 There are no separate tracked Apple Limine projects in this tree.
@@ -77,14 +93,15 @@ scope. Do not use their paths as checked-in reference project names.
 
 ## CLI
 
+`cargo scarlet` builds a project's kernel and runs its runner. Images are not
+composed by it here: the project manifests declare none.
+
 | Command | Scope |
 | --- | --- |
 | `build --project <path>` | Generate module aggregation, build the BSP, attempt kernel-symbol sidecar injection |
-| `check --project <path>` | Type-check the BSP and its dependencies, not all image layers |
+| `check --project <path>` | Type-check the BSP and its dependencies |
 | `clippy --project <path>` | Run Clippy for the BSP; trailing `-- ...` supplies child arguments |
-| `image --project <path>` | Build the kernel and compose declared images |
-| `run --project <path>` | Compose images and invoke `[runner].command`; trailing arguments go to the runner |
-| `update --project <path>` | Refresh BSP Cargo dependencies and resolve layer sources into `scarlet.lock` |
+| `run --project <path>` | Build the kernel and invoke `[runner].command`; trailing arguments go to the runner |
 | `new --project <name>` | Scaffold an editable project; not a ready-made board port |
 | `new --lsm <name>` | Scaffold a loadable Scarlet module |
 | `build --lsm <path>` | Build a loadable module, instead of a project |
@@ -94,16 +111,10 @@ directory. The LSM alternatives use `--lsm`, not `--module`.
 
 | Option | Applies to | Meaning |
 | --- | --- | --- |
-| `--release` | build, check, clippy, image, run | Select release profile |
-| `--target <target>` | build, check, clippy, image, run | Override the build target; LSM builds require a target JSON path |
-| `--locked` | project build, image, run | SDK project-lock behavior described below, not all Cargo flags |
-| `--no-build` | image | Skip kernel build; Cargo/script image layers can still execute |
-| `--kernel-elf <path>` | image | Select the kernel input; use with `--no-build` for a prebuilt kernel |
+| `--release` | build, check, clippy, run | Select release profile |
+| `--target <target>` | build, check, clippy, run | Override the build target; LSM builds require a target JSON path |
 | `--no-image` | run | Skip image composition and invoke the runner |
 | `--output <dir>` | LSM build | Copy the built module into this directory |
-
-`cargo scarlet --offline` has been removed. The SDK does not implement a
-network sandbox or forward every Cargo option to arbitrary child processes.
 
 ## Project manifest (schema 2)
 
@@ -149,8 +160,9 @@ features = ["network", "limine"]
 ```
 
 Kernel and static-module Git dependencies are rendered as Cargo dependencies
-in `scarlet-modules`; the BSP's `Cargo.lock` resolves them. Do not confuse
-that with SDK-managed Git image-layer checkouts and `scarlet.lock`.
+in `scarlet-modules`; the BSP's `Cargo.lock` resolves them. The Nix-built
+kernel vendors that lock, so a change to it also updates the kernel's
+`vendorHash` in `nix/packages.nix`.
 
 ### Static modules versus LSMs
 
@@ -215,20 +227,45 @@ s:
 | `s.files.<name>` | A file from outside the repository, such as the CA bundle |
 | `s.only arches layers` | The layers on those architectures only |
 | `s.bundles.<name>` | Another bundle, in place |
+| `s.arch`, `s.pkgs` | The architecture, and nixpkgs for files an image makes itself |
 
 Layers apply in order and lists nest, so a later layer replaces what an
 earlier one installed. `nix/crates.nix` lists no binaries: each package is
 built once per architecture with every binary and library that some bundle or
 image installs from it. Adding a program to an image is one `s.bin` line.
+An entry may also set `package`, `features` and `defaultFeatures`, a build
+`env`, the further repository `paths` a package outside `user/` builds from,
+and settings for one architecture only under that architecture's name.
 
 `projects/<project>/images.nix` is the same kind of function, returning the
-image sections described below with those layers.
+images described below with those layers.
 
-## Images and ordered layers
+## Images
 
-Images use `[images.<name>]` with `format`, `output`, optional `deps`,
-and ordered `layers`. A consuming image must declare its dependencies;
-cycles and unknown dependency names are errors.
+`projects/<project>/images.nix` is a function of the same scope `s`, returning
+the project's images by name. `nix/packages.nix` lists the projects of each
+architecture (`imageProjects`) and binds their images to outputs. An image
+has a `format`, an `output` path, optional `deps`, and ordered `layers`; a
+consuming image must declare its dependencies, and cycles and unknown
+dependency names are errors.
+
+```nix
+s:
+{
+  initramfs = {
+    format = "newc";
+    output = "initramfs.cpio";
+    layers = [ s.bundles.base s.bundles.cli-utils ];
+  };
+  boot = {
+    format = "limine-uefi";
+    output = "esp.img";
+    cmdline = "console=ttyS0 root=/dev/vblk0p2 rootfstype=ext2";
+    deps = [ "initramfs" ];
+    layers = [ { kind = "image"; source = "initramfs"; to = "/boot/initramfs"; } ];
+  };
+}
+```
 
 | Format | Operation |
 | --- | --- |
@@ -236,151 +273,49 @@ cycles and unknown dependency names are errors.
 | `ext2` | Compose an ext2 filesystem image |
 | `gpt-ext2` | Compose a single-ext2-partition GPT image |
 | `gpt` | Combine declared partition payload images |
-| `limine-uefi` | Invoke the matching Limine image plugin |
+| `limine-uefi` | Make a FAT ESP with Limine, the kernel and the image's layers |
 
-Full boot/rootfs recipes are in the reference manifests, not an implicit global
-SDK image. Both AArch64 full and RISC-V full compose a FAT ESP and ext2 rootfs
-into one GPT disk. See
-[Limine boot](../boot/limine.md).
+The layers `lib.mkImages` composes are `copy` (a store path), `archive` (a
+SHA-256-pinned archive, unpacked while composing so it keeps its owners,
+modes and device nodes) and `image` (another image of the project, such as
+the initramfs in a boot image). What the scope helpers return is one of
+these: `s.bin`, `s.lib`, `s.app` and `s.published` copy what Nix built.
+Layers are applied in order, and a later layer may replace earlier files.
+Full boot/rootfs recipes are in the reference projects' `images.nix`, not an
+implicit global SDK image; see [Limine boot](../boot/limine.md).
 
-Layers are applied in declaration order. Local paths are relative to the file
-declaring the layer. Path templates include `{arch}`, `{target_triple}`, and
-`{project}`. Later filesystem layers may replace earlier files.
+## Locks and reproducibility
 
-### Bundle
+Every input is pinned by Nix:
 
-Bundles are Nix values, not manifests; see [bundles and images](#bundles-and-images).
-A `kind = "bundle"` layer in a project manifest is left from before that and
-has nothing to expand.
+- `flake.lock` pins scarlet-sdk, the Scarlet Rust toolchain, nixpkgs and the
+  projects whose published builds the bundles install.
+- Each userspace Cargo lock is vendored with the hash in
+  `nix/userspace-hashes.nix`, and each kernel's BSP lock with the
+  `vendorHash` of its output in `nix/packages.nix`.
+- Archives and other downloads carry their SHA-256 in the layer or the
+  derivation that fetches them.
 
-### Copy and archive
+Images are reproducible: building the same revision gives the same bytes.
+Only the files a derivation reads are its source, so editing a project's
+`images.nix` rebuilds its images but not its kernel, and editing a runner
+under `tools/` rebuilds nothing.
 
-```toml
-[[images.rootfs.layers]]
-kind = "copy"
-source = "rootfs"
-to = "/"
-```
+## Runners
 
-Copy sources can be local files/directories or URLs. Downloaded files are cached
-and checked against recorded hashes where available. `template = true` enables
-the existing copy-template processing.
+`limine-uefi` images are made by scarlet-sdk's Limine plugin, which
+`lib.mkImages` runs; the flake supplies Limine's UEFI loader for each
+architecture.
 
-An `archive` layer requires `source`, `to`, `format` (`tar`, `tar-gz`,
-`tar-zst`, or `tar-xz`), and `sha256`, with optional `strip_components`.
-The hash can be a single value or an architecture-keyed table. Checksums are
-verified before extraction; unsupported/missing architecture hashes fail.
-The SDK tooling contract records the supported extraction inputs and limits.
-
-### Cargo
-
-A bundle can build and install a normal std application:
-
-```toml
-[[layers]]
-kind = "cargo"
-source = "../../user/std-bin"
-package = "scarlet-std-bin"
-bin = "hello"
-to = "/bin/hello"
-```
-
-For external applications, `source` can be a Git table and `subdir` selects
-a package below the checkout root. For example, ScarletUI's widget factory uses
-`subdir = "examples/widget-factory"`, `package = "scarlet-ui-widget-factory"`,
-and `bin = "scarlet-ui-widget-factory"`.
-
-`features` and `default-features` control this layer's Cargo build.
-`replace = true` removes earlier **Cargo** layers with the same `to`;
-it does not remove unrelated layer kinds. Keep optional-application feature
-recipes with their bundles, such as
-[video-player](../../user/video_player/README.md).
-
-### Script
-
-A script layer invokes `sh <source> <output-path>` from the project directory,
-then installs the output at `to`. `output` may name a reusable output path;
-its recorded hash does not track every external input a script could read.
-Use trusted scripts only: they execute with host access.
-
-### Image
-
-```toml
-[images.boot]
-format = "limine-uefi"
-output = ".scarlet/images/boot.img"
-deps = ["initramfs"]
-
-[[images.boot.layers]]
-kind = "image"
-source = "initramfs"
-to = "/boot/initramfs"
-```
-
-This references another declared image's output; the example assumes an
-`images.initramfs` section. GPT partitions similarly select named image
-payloads with explicit `deps`; see the AArch64 full manifest.
-
-## Locks, caches, and network access
-
-`scarlet.lock` records resolved layer identities, package Git revisions, and
-input/output hashes under image sections. `update` and image composition write
-it; commit the selected distributable lock at release staging.
-
-- Matching Git Cargo layer entries reuse their recorded revisions. Missing or
-  changed entries can be resolved from the manifest.
-- Local source edits remain development inputs; a project lock does not hash
-  and freeze an entire local Cargo source tree.
-- A BSP `Cargo.lock` and each userspace Cargo workspace lock separately govern
-  transitive Rust dependencies.
-- Incremental image stamps/cache hits are not proof that arbitrary script or
-  host-tool inputs are reproducible.
-
-`--locked` retains the SDK's project-lock semantics: archive-layer inputs
-must match the existing lock, and the explicit BSP `cargo update` before
-build is skipped. It does **not** reject every possible manifest change,
-make image composition read-only, or propagate Cargo's `--locked` everywhere.
-Missing/mismatched Git package entries may still resolve; composition still
-saves its resulting lock.
-
-Build, check, image, and run can cause network access through Git bundle/layer
-resolution, Cargo, scripts, plugins, or runners. `update` is not the only
-network-using command. The former partial `--offline` restriction has been
-removed; caches and `--locked` are not network isolation.
-
-SDK-managed caches are project-local: `.scarlet/cache/git`, `files`,
-`target` (isolated by package source root), and `cargo-home`. Child Cargo uses
-that project-local `CARGO_HOME`, not the caller's normal Cargo cache. Retaining
-caches does not require an `--offline` mode.
-
-## Plugin and execution hooks
-
-`limine-uefi` invokes `cargo-scarlet-plugin-limine` through `PATH`.
-Other unknown formats are errors; the implementation does not discover
-arbitrary plugins by a format-name prefix. Install the CLI and plugin from a
-matching SDK revision, using the SDK README instructions.
-
-The CLI writes one JSON request to plugin stdin with `project_dir`,
-`section_name`, `format`, `arch`, `kernel_elf`, `initramfs`, `output`,
-and `section`. The section supplies `cmdline`, optional `dtb`, and resolved
-`packages` containing local source and absolute FAT destination paths.
-The plugin reports success/failure by exit status; there is no structured
-stdout result or protocol-version negotiation.
-
-`[hooks.post-image]` accepts `command` and optional `args`. It runs after
-successful image composition and lock saving, from the project directory,
-with `SCARLET_PROJECT_DIR`, `SCARLET_TARGET_TRIPLE`, and `SCARLET_PROFILE`
-(`debug` or `release`). A failing hook fails the operation; it does not
-roll back already written images or locks.
-
-`[runner].command` also runs from the project directory. Release runs set
+`[runner].command` runs from the project directory. Release runs set
 `SCARLET_RELEASE=1`, and trailing CLI arguments go to the runner. The runner
-owns emulator/device configuration. Neither hooks nor runners are sandboxed.
+owns emulator/device configuration and is not sandboxed. The flake's
+`run-<project>` apps run the same scripts with the Nix-built images.
 
 ## Generated files and scaffolding
 
-Aggregation `Cargo.toml` / `src/lib.rs`, staging trees, and images under
-`.scarlet/` are SDK-owned artifacts. Do not manually patch generated
+Aggregation `Cargo.toml` / `src/lib.rs` under `.scarlet/` are SDK-owned
+artifacts. Do not manually patch generated
 dependencies; change source manifests instead. Aggregation
 `.cargo/config.toml` is initialized only when missing, so existing
 project-specific configuration is retained.
@@ -397,7 +332,8 @@ names. The current project scaffold uses the legacy project-root BSP layout:
 board or create the modern reference projects' `bsp/` subdirectory.
 
 After scaffolding, configure actual target JSON paths (including the `.json`
-suffix), linker scripts, build-std, boot entry, images, and runner. The emitted
+suffix), linker scripts, build-std, boot entry, and runner, and describe the
+project's images in an `images.nix`. The emitted
 boot entry is a placeholder. For a current Limine project, use the tracked
 reference BSPs as the implementation guide. LSM scaffolding instead emits
 `module.toml`, `src/lib.rs`, and its Cargo/build configuration.

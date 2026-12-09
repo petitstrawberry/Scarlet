@@ -57,27 +57,15 @@ else
 fi
 
 PROJECT_ROOT="$(cd "$SCRIPT_DIR" && cd .. && cd .. && cd .. && pwd)"
-PROJECT_DIR="$KERNEL_DIR"
-BOOT_IMAGE="$PROJECT_DIR/.scarlet/images/limine-aarch64-microvm.img"
-ROOTFS_IMAGE="$PROJECT_DIR/.scarlet/images/rootfs-aarch64-microvm.ext2"
-
-if [ ! -f "$KERNEL_PATH" ]; then
-    echo "Error: kernel binary not found at $KERNEL_PATH"
-    exit 1
+PROJECT_DIR="${SCARLET_QEMU_PROJECT_DIR:-$KERNEL_DIR}"
+BOOT_IMAGE="${SCARLET_QEMU_BOOT_IMAGE:-$PROJECT_DIR/.scarlet/images/limine-aarch64-microvm.img}"
+ROOTFS_IMAGE="${SCARLET_QEMU_ROOTFS_IMAGE:-$PROJECT_DIR/.scarlet/images/rootfs-aarch64-microvm.ext2}"
+ROOTFS_IMAGE_FORMAT="${SCARLET_QEMU_ROOTFS_IMAGE_FORMAT:-raw}"
+BOOT_DRIVE_OPTIONS=""
+if [ "${SCARLET_QEMU_BOOT_IMAGE_READONLY:-0}" = "1" ] || [ "${SCARLET_QEMU_BOOT_IMAGE_READONLY:-}" = "true" ]; then
+    BOOT_DRIVE_OPTIONS=",readonly=on"
 fi
-
-echo "Rebuilding microvm images from $KERNEL_PATH"
-if ! (
-    cd "$PROJECT_ROOT" &&
-    cargo scarlet image \
-        --project "$PROJECT_DIR" \
-        --release \
-        --no-build \
-        --kernel-elf "$KERNEL_PATH"
-); then
-    echo "Error: failed to rebuild microvm images"
-    exit 1
-fi
+mkdir -p "$PROJECT_DIR/.scarlet/images"
 
 QEMU_DEBUG_ARGS=""
 QEMU_ACCEL="${SCARLET_QEMU_ACCEL:-tcg}"
@@ -280,9 +268,9 @@ QEMU_CMD=(qemu-system-aarch64
     -drive if=pflash,format=raw,unit=0,file="$EFI_CODE",readonly=on \
     -drive if=pflash,format=raw,unit=1,file="$EFI_VARS_RUNTIME" \
     -global virtio-mmio.force-legacy=false \
-    -drive id=boot,file="$BOOT_IMAGE",format=raw,if=none \
+    -drive id=boot,file="$BOOT_IMAGE",format=raw,if=none$BOOT_DRIVE_OPTIONS \
     -device virtio-blk-pci,drive=boot,bus=pcie.0,bootindex=0 \
-    -drive id=rootfs,file="$ROOTFS_IMAGE",format=raw,if=none \
+    -drive id=rootfs,file="$ROOTFS_IMAGE",format="$ROOTFS_IMAGE_FORMAT",if=none \
     -device virtio-blk-device,drive=rootfs,bus=virtio-mmio-bus.1 \
     "${QEMU_GPU_ARGS[@]}" \
     "${QEMU_AUDIO_ARGS[@]}" \

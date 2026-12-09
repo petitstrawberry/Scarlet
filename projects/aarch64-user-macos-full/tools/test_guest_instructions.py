@@ -11,7 +11,9 @@ import tempfile
 import time
 
 
-BSP = Path(__file__).resolve().parents[1] / "bsp"
+import outputs
+
+BSP = outputs.PROJECT / "bsp"
 
 
 def assemble(work, source, sections, strip_sections=False):
@@ -78,7 +80,8 @@ def check_exit_trap(work):
 def main():
     with tempfile.TemporaryDirectory(prefix="scarlet-guest-instructions-") as tmp:
         work = Path(tmp)
-        shutil.copy2(BSP / "target/aarch64-apple-darwin/release/scarlet", work / "scarlet")
+        shutil.copyfile(outputs.kernel(), work / "scarlet")
+        (work / "scarlet").chmod(0o755)
         with (work / "root.ext2").open("wb") as disk:
             disk.truncate(16 << 20)
         subprocess.run(["mke2fs", "-q", "-t", "ext2", "-F", "root.ext2"], cwd=work, check=True)

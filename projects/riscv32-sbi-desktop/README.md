@@ -1,24 +1,44 @@
 # RV32GC SBI desktop
 
-Scarlet's desktop bundle on QEMU's 32-bit RISC-V `virt` machine. The project
-boots through OpenSBI, loads base and CLI tools from an initramfs, and mounts
-an ext2 root filesystem containing the desktop, services, and applications.
+Scarlet on QEMU's 32-bit RISC-V `virt` machine. The project boots through
+OpenSBI, loads base and CLI tools from an initramfs, and mounts an ext2 root
+filesystem with the same console userspace.
+
+**The desktop is 64-bit only for now.** It draws through SGFX, which builds
+its Scarlet API only for 64-bit targets, and the projects whose applications
+the desktop installs publish no RV32 builds. Until both exist, the images
+here are console-only: the `base` and `cli-utils` bundles, with
+`userprogram` built without its `ui` feature and `scarlet-std-bin` without
+the UI toolkit. The SGFX, desktop, experimental and Vulkan bundles are limited
+to 64-bit architectures.
 
 The kernel uses `riscv32ima-unknown-none-elf` with `linux-boot`, `network`,
 and `user-fpu`; native userspace uses `riscv32gc-unknown-scarlet` (`ilp32d`).
-The BSP links the in-tree kernel with `kernel/lds/riscv32_sbi.ld`.
+The BSP links the in-tree kernel with its copy of `kernel/lds/riscv32_sbi.ld`.
 
 ## Build and run
+
+Nix builds the kernel and images (see [images.nix](images.nix)):
+
+```sh
+nix build .#scarlet-kernel-riscv32-sbi-desktop   # kernel.elf
+nix build .#scarlet-image-riscv32-sbi-desktop    # initramfs and rootfs
+```
+
+The image output holds `.scarlet/images/initramfs-riscv32-sbi-desktop.cpio`
+and `.scarlet/images/rootfs-riscv32-sbi-desktop.ext2`. The runner below reads
+them from this project's own `.scarlet/images`, writable, since the root
+filesystem persists; `cargo make image-riscv32` builds them and copies them
+there, replacing the ones in place. There is no `nix run` app for this
+project yet.
 
 The development environment must provide a `cargo-scarlet` with RV32 target
 selection and a Scarlet Rust toolchain containing RV32GC `std`. These are
 provided by `scarlet-sdk` and `scarlet-rust-nix`, respectively.
 
-Run from the repository root:
+With the images in place, from the repository root in `nix develop`:
 
 ```sh
-nix develop
-cargo make image-riscv32
 cargo make run-riscv32
 ```
 

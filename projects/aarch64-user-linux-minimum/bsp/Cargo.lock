@@ -326,12 +326,22 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "scarlet",
+ "scarlet-hosted-devices",
  "scarlet-hosted-runtime",
 ]
 
 [[package]]
 name = "scarlet-abi"
 version = "1.0.0"
+
+[[package]]
+name = "scarlet-hosted-devices"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "scarlet",
+ "scarlet-hosted-runtime",
+]
 
 [[package]]
 name = "scarlet-hosted-runtime"

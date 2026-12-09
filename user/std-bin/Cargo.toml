@@ -76,13 +76,17 @@ sws-remote-protocol = { path = "../lib/sws-remote-protocol", default-features = 
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 getrandom = { version = "0.2.16", default-features = false, features = ["custom"] }
 gpu-raw = { path = "../lib/gpu-raw", default-features = false, features = ["std"] }
-scarlet-ui-renderer-sgfx = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d", package = "scarlet-ui-renderer-sgfx" }
 reqwest = { version = "0.12.24", default-features = false, features = ["rustls-tls-webpki-roots"] }
 scarlet-os = { path = "../lib/scarlet-os", default-features = false, features = ["std"] }
-scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d", package = "scarlet-ui", default-features = false, features = ["std", "platform-sws"] }
 sas-protocol = { path = "../lib/sas-protocol", default-features = false, features = ["std"] }
 sas-client = { path = "../lib/sas-client", default-features = false, features = ["std"] }
 tokio = { version = "1.53.1", features = ["macros", "net", "rt", "time"] }
+
+# SGFX has no 32-bit Scarlet API, so the UI is for 64-bit Scarlet targets;
+# the console programs build without it.
+[target.'cfg(all(target_os = "scarlet", target_pointer_width = "64"))'.dependencies]
+scarlet-ui-renderer-sgfx = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d", package = "scarlet-ui-renderer-sgfx" }
+scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d", package = "scarlet-ui", default-features = false, features = ["std", "platform-sws"] }
 
 [target.'cfg(not(target_os = "scarlet"))'.dependencies]
 scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d", package = "scarlet-ui", default-features = false, features = ["std", "platform-winit"] }

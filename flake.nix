@@ -637,110 +637,163 @@
           # the user names and keeps. See docs/development/qemu.md.
           apps =
             let
-              defaultDisk = "aarch64-limine-full.qcow2";
-              runner = pkgs.lib.fileset.toSource {
-                root = ./.;
-                fileset = pkgs.lib.fileset.unions [
-                  ./tools/qemu-display.sh
-                  ./projects/aarch64-limine-full/tools/run_aarch64.sh
-                ];
-              };
               app = drv: {
                 type = "app";
                 program = pkgs.lib.getExe drv;
               };
+              # run-<project> and new-disk-<project> for a project whose
+              # runner boots a read-only boot partition with a root disk.
+              diskApps =
+                {
+                  project,
+                  # The boot partition image and the root filesystem image.
+                  boot,
+                  rootfs,
+                  # Runner variables this project needs besides the disks.
+                  env ? { },
+                }:
+                let
+                  disk = "${project}.qcow2";
+                  runner = pkgs.lib.fileset.toSource {
+                    root = ./.;
+                    fileset = pkgs.lib.fileset.unions [
+                      ./tools/qemu-display.sh
+                      (./projects + "/${project}/tools/run_aarch64.sh")
+                    ];
+                  };
+                  exports = pkgs.lib.concatStrings (
+                    pkgs.lib.mapAttrsToList (name: value: ''
+                      export ${name}=${pkgs.lib.escapeShellArg value}
+                    '') env
+                  );
+                  # The flake's firmware unless the caller chose other files.
+                  firmware = pkgs.lib.concatMapStrings (name: ''
+                    export ${name}="''${${name}:-${devEnv.${name}}}"
+                  '') [
+                    "SCARLET_EFI_CODE_ARM64_HVF"
+                    "SCARLET_EFI_VARS_ARM64_HVF"
+                    "SCARLET_EFI_CODE_ARM64_EL2"
+                    "SCARLET_EFI_VARS_ARM64_EL2"
+                    "SCARLET_EFI_CODE_ARM64"
+                    "SCARLET_EFI_VARS_ARM64"
+                  ];
+                in
+                {
+                  # Boots the Nix-built kernel and initramfs with an existing
+                  # disk as the root filesystem. Builds nothing on the disk.
+                  "run-${project}" = app (
+                    pkgs.writeShellApplication {
+                      name = "run-${project}";
+                      runtimeInputs = [
+                        qemu
+                        pkgs.coreutils
+                        pkgs.jq
+                      ];
+                      text = ''
+                        disk=${disk}
+                        case "''${1:-}" in
+                          -h | --help)
+                            echo "Usage: run-${project} [DISK] [runner args...]"
+                            echo
+                            echo "Boots the Nix-built kernel with DISK (default: ./${disk})"
+                            echo "as the root filesystem. Make a disk with"
+                            echo "  nix run .#new-disk-${project} [DISK]"
+                            exit 0
+                            ;;
+                          "" | -*) ;;
+                          *)
+                            disk="$1"
+                            shift
+                            ;;
+                        esac
+                        if [ ! -e "$disk" ]; then
+                          echo "error: no disk at $disk" >&2
+                          echo "Make one with: nix run .#new-disk-${project} -- $disk" >&2
+                          exit 1
+                        fi
+                        disk_dir="$(cd "$(dirname "$disk")" && pwd)"
+                        disk="$disk_dir/$(basename "$disk")"
+                        format="$(qemu-img info --output=json "$disk" | jq -r .format)"
+
+                        # Runner scratch (EFI variables of this run) beside the disk.
+                        mkdir -p "$disk_dir/.scarlet"
+                        export SCARLET_QEMU_PROJECT_DIR="$disk_dir"
+                        export SCARLET_QEMU_BOOT_IMAGE=${boot}
+                        export SCARLET_QEMU_BOOT_IMAGE_READONLY=1
+                        export SCARLET_QEMU_ROOTFS_IMAGE="$disk"
+                        export SCARLET_QEMU_ROOTFS_IMAGE_FORMAT="$format"
+                        ${exports}${firmware}
+                        exec bash ${runner}/projects/${project}/tools/run_aarch64.sh "$@"
+                      '';
+                    }
+                  );
+
+                  # Writes a new disk holding a copy of the Nix-built root
+                  # filesystem. The disk does not refer back to the store.
+                  "new-disk-${project}" = app (
+                    pkgs.writeShellApplication {
+                      name = "new-disk-${project}";
+                      runtimeInputs = [
+                        qemu
+                        pkgs.coreutils
+                      ];
+                      text = ''
+                        disk="''${1:-${disk}}"
+                        case "$disk" in
+                          -h | --help)
+                            echo "Usage: new-disk-${project} [DISK]"
+                            echo
+                            echo "Writes a qcow2 disk (default: ./${disk}) holding the"
+                            echo "Nix-built root filesystem. An existing disk is not replaced."
+                            exit 0
+                            ;;
+                        esac
+                        if [ -e "$disk" ]; then
+                          echo "error: $disk exists; move or delete it to make a new one" >&2
+                          exit 1
+                        fi
+                        tmp="$disk.partial"
+                        rm -f "$tmp"
+                        qemu-img convert -p -f raw -O qcow2 ${rootfs} "$tmp"
+                        mv "$tmp" "$disk"
+                        echo "Created $disk"
+                      '';
+                    }
+                  );
+                };
             in
-            {
-              # Boots the Nix-built kernel and initramfs with an existing disk
-              # as the root filesystem. Builds nothing that goes on the disk.
-              run-aarch64-limine-full = app (
-                pkgs.writeShellApplication {
-                  name = "run-aarch64-limine-full";
-                  runtimeInputs = [
-                    qemu
-                    pkgs.coreutils
-                    pkgs.jq
-                  ];
-                  text = ''
-                    disk=${defaultDisk}
-                    case "''${1:-}" in
-                      -h | --help)
-                        echo "Usage: run-aarch64-limine-full [DISK] [runner args...]"
-                        echo
-                        echo "Boots the Nix-built kernel with DISK (default: ./${defaultDisk})"
-                        echo "as the root filesystem. Make a disk with"
-                        echo "  nix run .#new-disk-aarch64-limine-full [DISK]"
-                        exit 0
-                        ;;
-                      "" | -*) ;;
-                      *)
-                        disk="$1"
-                        shift
-                        ;;
-                    esac
-                    if [ ! -e "$disk" ]; then
-                      echo "error: no disk at $disk" >&2
-                      echo "Make one with: nix run .#new-disk-aarch64-limine-full -- $disk" >&2
-                      exit 1
-                    fi
-                    disk_dir="$(cd "$(dirname "$disk")" && pwd)"
-                    disk="$disk_dir/$(basename "$disk")"
-                    format="$(qemu-img info --output=json "$disk" | jq -r .format)"
-
-                    # Runner scratch (EFI variables of this run) beside the disk.
-                    mkdir -p "$disk_dir/.scarlet"
-                    export SCARLET_QEMU_PROJECT_DIR="$disk_dir"
-                    export SCARLET_QEMU_BOOT_IMAGE=${packages.scarlet-boot-aarch64-limine-full}/.scarlet/images/esp-split-aarch64-full.img
-                    export SCARLET_QEMU_BOOT_IMAGE_READONLY=1
-                    export SCARLET_QEMU_ROOTFS_TRANSPORT=virtio
-                    export SCARLET_QEMU_ROOTFS_IMAGE="$disk"
-                    export SCARLET_QEMU_ROOTFS_IMAGE_FORMAT="$format"
-                    export SCARLET_EFI_CODE_ARM64_HVF="''${SCARLET_EFI_CODE_ARM64_HVF:-${devEnv.SCARLET_EFI_CODE_ARM64_HVF}}"
-                    export SCARLET_EFI_VARS_ARM64_HVF="''${SCARLET_EFI_VARS_ARM64_HVF:-${devEnv.SCARLET_EFI_VARS_ARM64_HVF}}"
-                    export SCARLET_EFI_CODE_ARM64_EL2="''${SCARLET_EFI_CODE_ARM64_EL2:-${devEnv.SCARLET_EFI_CODE_ARM64_EL2}}"
-                    export SCARLET_EFI_VARS_ARM64_EL2="''${SCARLET_EFI_VARS_ARM64_EL2:-${devEnv.SCARLET_EFI_VARS_ARM64_EL2}}"
-                    export SCARLET_EFI_CODE_ARM64="''${SCARLET_EFI_CODE_ARM64:-${devEnv.SCARLET_EFI_CODE_ARM64}}"
-                    export SCARLET_EFI_VARS_ARM64="''${SCARLET_EFI_VARS_ARM64:-${devEnv.SCARLET_EFI_VARS_ARM64}}"
-
-                    exec bash ${runner}/projects/aarch64-limine-full/tools/run_aarch64.sh "$@"
-                  '';
-                }
-              );
-
-              # Writes a new disk holding a copy of the Nix-built root
-              # filesystem. The disk does not refer back to the store.
-              new-disk-aarch64-limine-full = app (
-                pkgs.writeShellApplication {
-                  name = "new-disk-aarch64-limine-full";
-                  runtimeInputs = [
-                    qemu
-                    pkgs.coreutils
-                  ];
-                  text = ''
-                    disk="''${1:-${defaultDisk}}"
-                    case "$disk" in
-                      -h | --help)
-                        echo "Usage: new-disk-aarch64-limine-full [DISK]"
-                        echo
-                        echo "Writes a qcow2 disk (default: ./${defaultDisk}) holding the"
-                        echo "Nix-built root filesystem. An existing disk is not replaced."
-                        exit 0
-                        ;;
-                    esac
-                    if [ -e "$disk" ]; then
-                      echo "error: $disk exists; move or delete it to make a new one" >&2
-                      exit 1
-                    fi
-                    tmp="$disk.partial"
-                    rm -f "$tmp"
-                    qemu-img convert -p -f raw -O qcow2 \
-                      ${packages.scarlet-rootfs-aarch64-limine-full}/.scarlet/images/rootfs-aarch64-full.ext2 "$tmp"
-                    mv "$tmp" "$disk"
-                    echo "Created $disk"
-                  '';
-                }
-              );
-            };
+            diskApps {
+              project = "aarch64-limine-full";
+              boot = "${packages.scarlet-boot-aarch64-limine-full}/.scarlet/images/esp-split-aarch64-full.img";
+              rootfs = "${packages.scarlet-rootfs-aarch64-limine-full}/.scarlet/images/rootfs-aarch64-full.ext2";
+              # The disk is the virtio rootfs drive, /dev/vblk0.
+              env.SCARLET_QEMU_ROOTFS_TRANSPORT = "virtio";
+            }
+            // diskApps {
+              project = "aarch64-limine-microvm";
+              boot = "${packages.scarlet-boot-aarch64-limine-microvm}/.scarlet/images/limine-aarch64-microvm.img";
+              rootfs = "${packages.scarlet-rootfs-aarch64-limine-microvm}/.scarlet/images/rootfs-aarch64-microvm.ext2";
+            }
+            # The iOS apps: `nix run .#ios-<project> -- image|run [options]`
+            # from the repository in the development shell. The BSP builds
+            # there with Xcode; the rest of the app is these Nix-built inputs.
+            // pkgs.lib.optionalAttrs (system == "aarch64-darwin") (
+              pkgs.lib.genAttrs' [ "aarch64-user-ios-minimum" "aarch64-user-ios-desktop" ] (
+                project:
+                pkgs.lib.nameValuePair "ios-${project}" (
+                  app (
+                    pkgs.writeShellApplication {
+                      name = "ios-${project}";
+                      text = ''
+                        repository=$(git rev-parse --show-toplevel)
+                        export SCARLET_IOS_INPUTS=${packages."scarlet-ios-inputs-${project}"}
+                        exec "$repository/projects/${project}/tools/scarlet_ios.sh" "$@"
+                      '';
+                    }
+                  )
+                )
+              )
+            );
         };
     in
     {

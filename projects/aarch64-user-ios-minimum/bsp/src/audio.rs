@@ -1,9 +1,8 @@
 //! iOS registration; the realtime callback and PCM ownership stay in Rust.
-#[path = "../../../shared/hosted/audio/mod.rs"]
-mod shared;
 use scarlet::device::audio::{
     AUDIO_DEVICE_KIND_UNKNOWN, AudioDeviceInfo, register_playback_device_with_info,
 };
+use scarlet_hosted_devices::audio as shared;
 use shared::{CoreAudioPlayback, SessionActivation, SessionHooks};
 use std::sync::{Arc, OnceLock};
 

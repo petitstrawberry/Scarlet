@@ -1,2 +1,0 @@
-# Share the iOS ABI flags.
-include = ["../aarch64-user-ios-minimum/userspace.toml"]
