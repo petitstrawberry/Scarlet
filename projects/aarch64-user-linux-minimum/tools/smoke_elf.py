@@ -44,10 +44,10 @@ def smoke():
     pending = b""
     try:
         for prompt, reply in [(b"login: ", b"root\r"), (b"Password: ", b"\r"),
-                              (b"root$ ", b"/bin/hello\r")]:
+                              (b"root# ", b"/bin/hello\r")]:
             pending = wait_for(fd, prompt, pending, deadline)
             os.write(fd, reply)
-        for token in [b"Hello, world!", b"file = scarlet rust std", b"root$ "]:
+        for token in [b"Hello, world!", b"file = scarlet rust std", b"root# "]:
             pending = wait_for(fd, token, pending, deadline)
 
         os.write(fd, b"\x1dq")
