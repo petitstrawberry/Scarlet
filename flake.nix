@@ -529,6 +529,37 @@
 
             exec "$@"
           '';
+          # Scarlet's kernels, userspace and images, and its bundles for other
+          # projects' images.
+          scarletNix = import ./nix/packages.nix {
+            inherit pkgs scarlet-sdk;
+            rustNix = scarlet-rust-toolchain;
+            projects = {
+              inherit
+                sgfx
+                scarlet-ui
+                vulkan-loader
+                carmine
+                boxcraft
+                vellum
+                cadence
+                resonara
+                moonlight-scarlet
+                yt-for-scarlet
+                blitz
+                easyrpg-player-scarlet
+                scarlet-bundle-linux-games
+                ;
+            };
+            # What this repository's build scripts read
+            # (user/lib/scarlet-wpa/build.rs).
+            buildEnv = {
+              inherit (devEnv)
+                SCARLET_NATIVE_RUNTIME
+                SCARLET_NATIVE_CC
+                ;
+            };
+          };
         in
         rec {
           devShell = pkgs.mkShell (
@@ -588,39 +619,13 @@
             };
           };
 
+          inherit (scarletNix) bundles;
+
           packages = {
             scarlet-ca-certificates = pkgs.cacert;
             scarlet-native-runtime = scarlet-sdk.packages.${system}.scarlet-native-runtime;
           }
-          // import ./nix/packages.nix {
-            inherit pkgs scarlet-sdk;
-            rustNix = scarlet-rust-toolchain;
-            projects = {
-              inherit
-                sgfx
-                scarlet-ui
-                vulkan-loader
-                carmine
-                boxcraft
-                vellum
-                cadence
-                resonara
-                moonlight-scarlet
-                yt-for-scarlet
-                blitz
-                easyrpg-player-scarlet
-                scarlet-bundle-linux-games
-                ;
-            };
-            # What this repository's build scripts read
-            # (user/lib/scarlet-wpa/build.rs).
-            buildEnv = {
-              inherit (devEnv)
-                SCARLET_NATIVE_RUNTIME
-                SCARLET_NATIVE_CC
-                ;
-            };
-          }
+          // removeAttrs scarletNix [ "bundles" ]
           // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
             scarlet-dev-image = dockerImage;
             default = dockerImage;
@@ -743,6 +748,9 @@
         default = (mkSystem system).devShell;
       });
       packages = forAllSystems (system: (mkSystem system).packages);
+      # Scarlet's bundles as layer lists for scarlet-sdk's lib.mkImages, by
+      # system, architecture and name: bundles.<system>.aarch64.base.
+      bundles = forAllSystems (system: (mkSystem system).bundles);
       apps = forAllSystems (system: (mkSystem system).apps);
       checks = forAllSystems (system: {
         scarlet-libc = scarlet-sdk.checks.${system}.scarlet-libc;
