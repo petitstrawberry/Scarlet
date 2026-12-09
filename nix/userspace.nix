@@ -27,6 +27,8 @@ let
       defaultFeatures = true;
     }
     // spec
+    # Settings for one architecture only, under its name.
+    // spec.${arch} or { }
     // { bins = wanted.${name}.bins or [ ]; libs = wanted.${name}.libs or [ ]; }
   ) (import ./crates.nix);
   triple =

@@ -142,6 +142,7 @@ let
       "aarch64-limine-minimal"
       "aarch64-limine-full"
     ];
+    riscv32 = [ "riscv32-sbi-desktop" ];
   };
 
   # The bundles and project images of one architecture. `external` replaces or
@@ -207,13 +208,19 @@ rec {
     vendorHash = "sha256-GC2ZXT+6Sl+9/zmuf/RqCaJv5NSbAP3T6HD7r4CRBtA=";
   };
 
-  # projects/riscv32-sbi-desktop/images.nix has no output yet: no project
-  # publishes its Scarlet build for riscv32, and SGFX, which the desktop
-  # userspace links, has no 32-bit Scarlet API.
+  # The console-only initramfs and root filesystem QEMU boots with the
+  # kernel above, through OpenSBI.
+  scarlet-image-riscv32-sbi-desktop = image {
+    project = "riscv32-sbi-desktop";
+    arch = "riscv32";
+    target = "riscv32ima-unknown-none-elf";
+    kernel = scarlet-kernel-riscv32-sbi-desktop;
+  };
 
   # Every package of nix/crates.nix that some bundle or image installs from,
   # for building them together.
   scarlet-userspace-aarch64 = pkgs.linkFarm "scarlet-userspace-aarch64" (layout "aarch64" { }).built.crates;
+  scarlet-userspace-riscv32 = pkgs.linkFarm "scarlet-userspace-riscv32" (layout "riscv32" { }).built.crates;
 
   scarlet-image-aarch64-limine-minimal = image {
     project = "aarch64-limine-minimal";

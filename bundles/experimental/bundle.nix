@@ -2,8 +2,9 @@
 # Experimental features and applications for testing and development.
 # Android remains opt-in through bundles/android while its runtime matures.
 
+# SGFX has no 32-bit Scarlet API, so this is for 64-bit architectures only.
 s:
-[
+s.only [ "aarch64" "riscv64" ] [
   { kind = "copy"; source = s.here + "/fs"; to = "/"; }
   (s.published "moonlight-scarlet/moonlight" "/bin/moonlight")
   (s.bin "video-player-stateless" "video-player" "/bin/video-player")
