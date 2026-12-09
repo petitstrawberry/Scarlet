@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 gpu-raw = { path = "../../../../user/lib/gpu-raw", default-features = false, features = ["std"] }
 scarlet-os = { path = "../../../../user/lib/scarlet-os", default-features = false, features = ["std"] }
-scarlet-hosted-sgfx-protocol = { path = "../sgfx-protocol" }
+scarlet-hosted-sgfx-protocol = { path = "../../../shared/hosted/sgfx/protocol" }
 sgfx-backend-abi = { git = "https://github.com/petitstrawberry/sgfx", rev = "9a678fe961c3f97f41f3bfed0d17b1ef4e262166" }
 sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "3a6a987aaa5284056d4b1dcb0cd45326d30b3fe1", features = ["backend-abi"] }
 

@@ -1,12 +1,11 @@
 //! macOS registration for the shared Apple PCM backend.
-#[path = "../../../shared/hosted/audio/mod.rs"]
-mod shared;
 use scarlet::{
     device::audio::{
         AUDIO_DEVICE_KIND_UNKNOWN, AudioDeviceInfo, register_playback_device_with_info,
     },
     interrupt::InterruptId,
 };
+use scarlet_hosted_devices::audio as shared;
 use std::sync::Arc;
 
 pub const COMPLETION_IRQ: InterruptId = 18;

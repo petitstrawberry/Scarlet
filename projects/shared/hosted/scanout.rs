@@ -1,25 +1,14 @@
 //! CPU scanout through Scarlet's ordinary graphics discovery and display VMAs.
 use scarlet::{
-    arch::Trapframe,
-    device::{
-        Device, DeviceType,
-        graphics::{FramebufferConfig, GraphicsDevice, output::DisplayRegion},
-    },
+    device::graphics::{FramebufferConfig, GraphicsDevice, output::DisplayRegion},
     environment::PAGE_SIZE,
     mem::page::ContiguousPages,
-    object::capability::{
-        ControlOps, MemoryMappingInfo, MemoryMappingOps,
-        selectable::{ReadyInterest, SelectWaitOutcome, Selectable},
-    },
     vm::vmem::MemoryAttribute,
 };
-use std::{
-    any::Any,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 /// Only owned pixel snapshots cross to the event-loop thread.
-pub(crate) struct Frames {
+pub struct Frames {
     pixels: Vec<u8>,
     damage: Option<DisplayRegion>,
     stride: usize,
@@ -49,13 +38,13 @@ impl Frames {
     }
 }
 
-pub(crate) struct Scanout {
-    pub(crate) config: FramebufferConfig,
-    pub(crate) pages: ContiguousPages,
+pub struct Scanout {
+    pub config: FramebufferConfig,
+    pub pages: ContiguousPages,
     device_name: &'static str,
     display_name: &'static str,
     frames: Arc<Mutex<Frames>>,
-    pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Scanout {
@@ -82,56 +71,76 @@ impl Scanout {
     }
 }
 
-macro_rules! graphics_endpoint {
+/// Implement the device-object traits of a display that only Scarlet's display
+/// endpoint drives; `$name` maps the device to its name.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __graphics_endpoint {
     ($ty:ty, $name:expr) => {
-        impl Device for $ty {
-            fn device_type(&self) -> DeviceType {
-                DeviceType::Graphics
+        impl $crate::scanout::__private::Device for $ty {
+            fn device_type(&self) -> $crate::scanout::__private::DeviceType {
+                $crate::scanout::__private::DeviceType::Graphics
             }
             fn name(&self) -> &'static str {
                 ($name)(self)
             }
-            fn as_any(&self) -> &dyn Any {
+            fn as_any(&self) -> &dyn $crate::scanout::__private::Any {
                 self
             }
-            fn as_any_mut(&mut self) -> &mut dyn Any {
+            fn as_any_mut(&mut self) -> &mut dyn $crate::scanout::__private::Any {
                 self
             }
-            fn as_graphics_device(&self) -> Option<&dyn GraphicsDevice> {
+            fn as_graphics_device(
+                &self,
+            ) -> Option<&dyn $crate::scanout::__private::GraphicsDevice> {
                 Some(self)
             }
         }
-        impl ControlOps for $ty {
+        impl $crate::scanout::__private::ControlOps for $ty {
             fn control(&self, _: u32, _: usize) -> Result<i32, &'static str> {
                 Err("Use the display endpoint")
             }
         }
-        impl MemoryMappingOps for $ty {
+        impl $crate::scanout::__private::MemoryMappingOps for $ty {
             fn get_mapping_info(
                 &self,
                 _: usize,
                 _: usize,
-            ) -> Result<MemoryMappingInfo, &'static str> {
+            ) -> Result<$crate::scanout::__private::MemoryMappingInfo, &'static str> {
                 Err("Use the display endpoint")
             }
             fn supports_mmap(&self) -> bool {
                 false
             }
         }
-        impl Selectable for $ty {
+        impl $crate::scanout::__private::Selectable for $ty {
             fn wait_until_ready(
                 &self,
-                _: ReadyInterest,
-                _: &mut Trapframe,
+                _: $crate::scanout::__private::ReadyInterest,
+                _: &mut $crate::scanout::__private::Trapframe,
                 _: Option<u64>,
                 _: u64,
-            ) -> SelectWaitOutcome {
-                SelectWaitOutcome::Ready
+            ) -> $crate::scanout::__private::SelectWaitOutcome {
+                $crate::scanout::__private::SelectWaitOutcome::Ready
             }
         }
     };
 }
-pub(crate) use graphics_endpoint;
+pub use __graphics_endpoint as graphics_endpoint;
+
+#[doc(hidden)]
+pub mod __private {
+    pub use core::any::Any;
+    pub use scarlet::{
+        arch::Trapframe,
+        device::{Device, DeviceType, graphics::GraphicsDevice},
+        object::capability::{
+            ControlOps, MemoryMappingInfo, MemoryMappingOps,
+            selectable::{ReadyInterest, SelectWaitOutcome, Selectable},
+        },
+    };
+}
+
 graphics_endpoint!(Scanout, |scanout: &Scanout| scanout.device_name);
 impl GraphicsDevice for Scanout {
     fn get_display_name(&self) -> &'static str {
@@ -212,7 +221,7 @@ impl GraphicsDevice for Scanout {
     }
 }
 
-pub(crate) fn padded_size(config: &FramebufferConfig) -> Result<usize, &'static str> {
+pub fn padded_size(config: &FramebufferConfig) -> Result<usize, &'static str> {
     let page =
         scarlet_hosted_runtime::ram::host_page_size().map_err(|_| "Invalid host page size")?;
     config

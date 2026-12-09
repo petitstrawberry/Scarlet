@@ -1,7 +1,6 @@
 //! macOS registration for Scarlet's hosted Ethernet device.
 
-#[path = "../../../shared/hosted/network/mod.rs"]
-mod hosted_network;
+use scarlet_hosted_devices::network as hosted_network;
 
 use scarlet::interrupt::InterruptId;
 

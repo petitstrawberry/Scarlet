@@ -1,0 +1,40 @@
+[package]
+name = "scarlet-hosted-devices"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Host-side devices that more than one hosted BSP registers with the kernel.
+# Each BSP enables the devices its host provides.
+[lib]
+path = "lib.rs"
+
+[features]
+# Core Audio playback; Apple hosts only.
+audio = []
+# Ethernet through a host libslirp loaded at run time.
+network = ["scarlet/network", "dep:scarlet-abi"]
+# CPU scanout surfaces behind Scarlet's display endpoint.
+scanout = []
+# SGFX command execution on the host GPU through wgpu.
+sgfx = [
+    "dep:pollster",
+    "dep:wgpu",
+    "dep:scarlet-hosted-sgfx-protocol",
+    "dep:sgfx-backend-abi",
+    "dep:sgfx-backend-wgpu",
+    "dep:sgfx-core",
+]
+
+[dependencies]
+libc = "0.2"
+scarlet = { path = "../../../kernel", default-features = false, features = ["hosted"] }
+scarlet-abi = { path = "../../../user/lib/scarlet-abi", optional = true }
+scarlet-hosted-runtime = { path = "../../../kernel/hosted/runtime" }
+
+pollster = { version = "0.4", optional = true }
+wgpu = { version = "24", default-features = false, features = ["wgsl"], optional = true }
+scarlet-hosted-sgfx-protocol = { path = "sgfx/protocol", optional = true }
+sgfx-backend-wgpu = { path = "sgfx/wgpu", optional = true }
+sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "3a6a987aaa5284056d4b1dcb0cd45326d30b3fe1", features = ["backend-abi"], optional = true }
+sgfx-backend-abi = { git = "https://github.com/petitstrawberry/sgfx", rev = "040dbb5cf42b75489504e1765183d37f6131f54c", optional = true }

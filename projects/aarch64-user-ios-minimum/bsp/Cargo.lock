@@ -945,11 +945,8 @@ dependencies = [
  "pollster",
  "scarlet",
  "scarlet-abi",
+ "scarlet-hosted-devices",
  "scarlet-hosted-runtime",
- "scarlet-hosted-sgfx-protocol",
- "sgfx-backend-abi",
- "sgfx-backend-wgpu",
- "sgfx-core",
  "vt100",
  "wgpu",
 ]
@@ -957,6 +954,22 @@ dependencies = [
 [[package]]
 name = "scarlet-abi"
 version = "1.0.0"
+
+[[package]]
+name = "scarlet-hosted-devices"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "pollster",
+ "scarlet",
+ "scarlet-abi",
+ "scarlet-hosted-runtime",
+ "scarlet-hosted-sgfx-protocol",
+ "sgfx-backend-abi",
+ "sgfx-backend-wgpu",
+ "sgfx-core",
+ "wgpu",
+]
 
 [[package]]
 name = "scarlet-hosted-runtime"

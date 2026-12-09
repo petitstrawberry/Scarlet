@@ -1,8 +1,7 @@
 //! macOS configuration for the shared hosted SGFX backend.
-#[path = "../../../shared/hosted/sgfx/mod.rs"]
-mod common;
-pub use common::{Config, Endpoint, Host, Worker, create_scanout, upload_scanout};
 pub use common::run_offscreen as run_offscreen_configured;
+pub use common::{Config, Endpoint, Host, Worker, create_scanout, upload_scanout};
+use scarlet_hosted_devices::sgfx as common;
 
 pub(crate) fn config() -> Config {
     crate::latency_trace::init();
