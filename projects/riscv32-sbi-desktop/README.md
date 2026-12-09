@@ -6,7 +6,7 @@ an ext2 root filesystem containing the desktop, services, and applications.
 
 The kernel uses `riscv32ima-unknown-none-elf` with `linux-boot`, `network`,
 and `user-fpu`; native userspace uses `riscv32gc-unknown-scarlet` (`ilp32d`).
-The BSP links the in-tree kernel with `kernel/lds/riscv32_sbi.ld`.
+The BSP links the in-tree kernel with its copy of `kernel/lds/riscv32_sbi.ld`.
 
 ## Build and run
 
