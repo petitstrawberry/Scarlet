@@ -245,6 +245,7 @@ private struct DesktopKeyboardInput: UIViewRepresentable {
             }
         }
 
+        @discardableResult
         override func resignFirstResponder() -> Bool {
             let resigned = super.resignFirstResponder()
             // UIKit ends no presses for a responder that loses focus.
