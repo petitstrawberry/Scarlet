@@ -12,11 +12,11 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/4fc8f51c28700bcdf99d3e6a9df8efe7345ccef7";
     scarlet-sdk = {
-      url = "github:petitstrawberry/scarlet-sdk/f6be16d79552113392c51f8829f952c7e27c7dc1";
+      url = "github:petitstrawberry/scarlet-sdk/d0c41645f8d66d1f54336bf071c76194627a32b2";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
-    # Projects whose Scarlet artifacts the images bind as `input:external/...`.
+    # Projects that publish what the bundles install from them (`s.published`).
     sgfx = {
       url = "github:petitstrawberry/sgfx/9a678fe961c3f97f41f3bfed0d17b1ef4e262166";
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";

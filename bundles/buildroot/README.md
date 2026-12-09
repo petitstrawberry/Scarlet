@@ -6,7 +6,7 @@ Public Scarlet architecture names remain `aarch64` and `riscv64`.
 
 The bundle consumes the release archives from
 [`scarlet-bundle-linux`](https://github.com/petitstrawberry/scarlet-bundle-linux).
-`bundle.toml` pins the architecture-specific archives and their checksums,
+`bundle.nix` pins the architecture-specific archives and their checksums,
 including the Mozc runtime, so the generated rootfs is reproducible
 without storing the Linux userspace tree in this repository.
 

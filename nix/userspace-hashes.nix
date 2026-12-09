@@ -1,4 +1,4 @@
-# Fixed-output hashes for nix/artifacts.nix. Update an entry when its source
+# Fixed-output hashes for nix/userspace.nix. Update an entry when its source
 # changes; a missing lock entry builds with a fake hash and prints the real one.
 {
   skkDictionary = "sha256-x5H1eNG0BA/OKC2ym8IrLMfqRvg+Jp+rLg+neeKWfkA=";

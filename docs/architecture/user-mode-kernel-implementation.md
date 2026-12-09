@@ -21,7 +21,7 @@ Tasks, and scheduler entry before initial Task execution.
 
 The distribution reference is the
 [full project](../../projects/aarch64-limine-full/scarlet.toml) and the entire
-[`bundles/full` dependency graph](../../bundles/full/bundle.toml):
+[`bundles/full` dependency graph](../../bundles/full/bundle.nix):
 desktop, Debian userspace, experimental applications, native Rust toolchain,
 and rust-analyzer, including their architecture-filtered transitive bundles.
 Keep the pinned application contents, enabled modules, normal init/service
@@ -592,7 +592,7 @@ acceptance requirements.
 
 Implement [VideoDecodeBackend](../../kernel/src/device/video.rs) and use its
 normal registration, sessions, mapped-buffer requests, and completion notifier.
-The full [video-player build](../../bundles/experimental/bundle.toml) enables
+The full [video-player build](../../bundles/experimental/bundle.nix) enables
 device decode paths; supplying its installed binary without a usable decoder
 does not establish full media operation.
 
@@ -680,7 +680,7 @@ ABI. It converts recordings to a versioned wire format.
 
 Implement both BackendApi and DriverApi in this first full-system driver.
 The native Vulkan ICD installed by
-[`scarlet-vulkan`](../../user/lib/scarlet-vulkan/bundle.toml) requires the
+[`scarlet-vulkan`](../../user/lib/scarlet-vulkan/bundle.nix) requires the
 driver API. Cover resource creation/synchronization/retirement, buffer and
 texture readback, shared-image mapping, queue submission, and receipt
 cloning/release. Preserve programmable shaders, depth attachments, sampled

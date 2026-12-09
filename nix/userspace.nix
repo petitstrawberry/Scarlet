@@ -1,13 +1,6 @@
-# Scarlet userspace artifacts for one architecture, built by Nix instead of
-# legacy `kind = "cargo"`, `kind = "script"` and `kind = "app"` layers.
-#
-# nix/artifacts-<arch>.json (tools/artifacts/generate.py) lists what the
-# artifact bundles need. Only this repository's software is built here.
-# Software of other repositories is an `input:external/...` artifact that its
-# project publishes; the caller supplies those in `external`.
-#
-# `bindings` maps every `input:` identity and archive URL the bundles use to a
-# store path, for scarlet-sdk's lib.mkImage.
+# This repository's userspace for one architecture: the Cargo packages of
+# nix/crates.nix, the app bundles of their recipes and the few files that come
+# from elsewhere. bundles.nix turns these into the layers bundles install.
 {
   pkgs,
   sdk,
@@ -18,13 +11,24 @@
   arch,
   # Environment of the dev shell that build scripts read.
   buildEnv,
-  # Paths for `input:external/...` identities.
-  external ? { },
+  # The binaries and libraries to build of each package of nix/crates.nix:
+  # `{ <name> = { bins = [ ... ]; libs = [ ... ]; }; }`.
+  wanted,
 }:
 let
   inherit (pkgs) lib;
-  manifest = lib.importJSON ./artifacts-${arch}.json;
-  hashes = import ./artifact-hashes.nix;
+  hashes = import ./userspace-hashes.nix;
+  specs = lib.mapAttrs (
+    name: spec:
+    {
+      lock = null;
+      package = name;
+      features = [ ];
+      defaultFeatures = true;
+    }
+    // spec
+    // { bins = wanted.${name}.bins or [ ]; libs = wanted.${name}.libs or [ ]; }
+  ) (import ./crates.nix);
   triple =
     {
       aarch64 = "aarch64-unknown-scarlet";
@@ -36,7 +40,7 @@ let
   # One set of offline sources per lock file, shared by the groups built from
   # it. The ring fork generates its C headers only in a Git checkout, which a
   # vendored Git source no longer is; restore the marker its checkout had.
-  cargoDeps = lib.genAttrs (lib.unique (lib.remove null (lib.mapAttrsToList (_: spec: spec.lock) manifest.groups))) (
+  cargoDeps = lib.genAttrs (lib.unique (lib.remove null (lib.mapAttrsToList (_: spec: spec.lock) specs))) (
     lock:
     rustNix.lib.vendorCargoDeps {
       inherit pkgs;
@@ -66,20 +70,23 @@ let
       // args
     );
 
-  groups = lib.mapAttrs (name: spec: build name spec { }) manifest.groups;
+  # Only what some bundle or image installs from is built.
+  crates = lib.mapAttrs (name: spec: build name spec { }) (
+    lib.filterAttrs (_: spec: spec.bins != [ ] || spec.libs != [ ]) specs
+  );
 
   # Package an executable built elsewhere with its recipe's metadata and
   # resources, as the recipe's own build would have.
   app =
-    slug: spec: exec:
+    slug: recipe: exec:
     let
       python = pkgs.python3.withPackages (ps: [ ps.tomli-w ]);
     in
     pkgs.runCommand "${slug}-${arch}.app" { nativeBuildInputs = [ sdk python ]; } ''
-      cp -R ${src}/${dirOf spec.recipe} recipe
+      cp -R ${src}/${dirOf recipe} recipe
       chmod -R u+w recipe
       cp ${exec} recipe/.scarlet-prebuilt
-      python3 - recipe/${baseNameOf spec.recipe} <<'EOF'
+      python3 - recipe/${baseNameOf recipe} <<'EOF'
       import sys, tomllib, tomli_w
       path = sys.argv[1]
       with open(path, "rb") as f:
@@ -95,7 +102,7 @@ let
 
   # Storage's script recipe linked with its own flags and a link-only seed.
   storage =
-    build "storage" (manifest.groups.scarlet-std-bin // { bins = [ "storage" ]; libs = [ ]; })
+    build "storage" (specs.scarlet-std-bin // { bins = [ "storage" ]; libs = [ ]; })
       {
         rustcArgs = lib.concatStringsSep " " [
           "-C link-arg=-pie -C link-arg=--dynamic-linker=/bin/scarlet-ld"
@@ -113,15 +120,23 @@ let
         '';
       };
 
-  apps = lib.mapAttrs (
-    slug: spec:
-    if spec ? exec then
-      app slug spec (binding spec.exec)
-    else if slug == "storage" then
-      app slug spec "${storage}/bin/storage"
-    else
-      throw "no Nix build for the ${slug} app recipe (${spec.build})"
-  ) manifest.apps;
+  # The app bundle of a recipe, a path of this repository. A recipe that
+  # builds with Cargo names its package, which nix/crates.nix describes.
+  recipeOf = recipe: lib.importTOML "${src}/${recipe}";
+  appOf =
+    recipe:
+    let
+      parsed = recipeOf recipe;
+      inherit (parsed.app) slug;
+    in
+    "${
+      if parsed.build.kind == "cargo" then
+        app slug recipe "${crates.${parsed.build.package}}/bin/${parsed.build.bin}"
+      else if slug == "storage" then
+        app slug recipe "${storage}/bin/storage"
+      else
+        throw "no Nix build for the ${slug} app recipe (${parsed.build.kind})"
+    }/${slug}.app";
 
   skkDictionary = pkgs.runCommand "SKK-JISYO.L" { nativeBuildInputs = [ pkgs.libiconv ]; } ''
     iconv -f EUC-JP -t UTF-8 ${
@@ -132,55 +147,14 @@ let
     } > $out
   '';
 
-  scripts = {
-    ca-certificates = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-    skk-dictionary = skkDictionary;
-    # user/lib/scarlet-vulkan/install-runtime.sh, minus the loader's files.
-    # The external Vulkan-Loader artifact installs libvulkan.so.1, its
-    # libvulkan.so link and the licenses of what it links.
-    vulkan-runtime = "${src}/user/lib/scarlet-vulkan/files";
+  files = {
+    caCertificates = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+    skkDictionary = skkDictionary;
+    # The Vulkan runtime's own files. The Vulkan-Loader project installs
+    # libvulkan.so.1, its libvulkan.so link and the licenses of what it links.
+    vulkanRuntime = "${src}/user/lib/scarlet-vulkan/files";
   };
-
-  # Archive layers name their URL and SHA-256; composition reads them offline.
-  archives = lib.mapAttrs (
-    url: sha256:
-    pkgs.fetchurl {
-      inherit url sha256;
-    }
-  ) manifest.archives;
-
-  # The output path of one `input:` identity.
-  binding =
-    identity:
-    let
-      name = lib.removePrefix "input:" identity;
-      parts = lib.splitString "/" name;
-      group = builtins.head parts;
-      file = lib.concatStringsSep "/" (builtins.tail parts);
-    in
-    if lib.hasPrefix "app/" name then
-      "${apps.${lib.removeSuffix ".app" file}}/${file}"
-    else if groups ? ${group} then
-      "${groups.${group}}/${if lib.hasPrefix "lib" file && lib.hasSuffix ".so" file then "lib" else "bin"}/${file}"
-    else
-      scripts.${name} or (throw "no Nix build for ${identity}");
-
-  identities =
-    lib.concatLists (
-      lib.mapAttrsToList (
-        name: spec:
-        map (bin: "input:${name}/${bin}") spec.bins ++ map (lib: "input:${name}/lib${lib}.so") spec.libs
-      ) manifest.groups
-    )
-    ++ map (slug: "input:app/${slug}.app") (builtins.attrNames manifest.apps)
-    ++ map (name: "input:${name}") manifest.scripts;
 in
 {
-  inherit groups apps scripts archives;
-  # Identities other projects publish, for which `external` has no path yet.
-  missing = builtins.filter (identity: !(external ? ${identity})) (builtins.attrNames manifest.external);
-  bindings =
-    lib.genAttrs identities binding
-    // archives
-    // lib.filterAttrs (identity: _: manifest.external ? ${identity}) external;
+  inherit crates files recipeOf appOf;
 }

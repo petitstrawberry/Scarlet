@@ -1,0 +1,18 @@
+# Cargo packages of this repository that bundles install files from, by the
+# name bundles use. Which binaries and libraries a package builds follows from
+# the bundles and images that install them, so none are listed here.
+{
+  scarlet-app-demo = { dir = "user/app-demo"; lock = ".cargo/Cargo.lock"; };
+  scarlet-bluetooth = { dir = "user/bluetooth"; lock = "user/bluetooth/Cargo.lock"; };
+  scarlet-ld = { dir = "user/scarlet-ld"; lock = "user/scarlet-ld/Cargo.lock"; };
+  scarlet-std-bin = { dir = "user/std-bin"; lock = ".cargo/Cargo.lock"; };
+  scarlet-tonic-demo = { dir = "user/tonic-demo"; lock = ".cargo/Cargo.lock"; };
+  scarlet-websocket-demo = { dir = "user/websocket-demo"; lock = ".cargo/Cargo.lock"; };
+  scarlet-wpa-supplicant = { dir = "user/wpa-supplicant"; lock = "user/wpa-supplicant/Cargo.lock"; };
+  sws-client-c = { dir = "user/lib/sws-client-c"; };
+  userprogram = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; };
+  # The player with the stateless H.264 decoder as well.
+  video-player-stateless = { dir = "user/video_player"; lock = ".cargo/Cargo.lock"; package = "video_player"; features = [ "av1-stateful-hw" "h264-stateful-hw" "h264-stateless-hw" "mp4-aac" ]; defaultFeatures = false; };
+  video-player = { dir = "user/video_player"; lock = ".cargo/Cargo.lock"; package = "video_player"; features = [ "av1-stateful-hw" "h264-stateful-hw" "mp4-aac" ]; defaultFeatures = false; };
+  vulkan-canvas-demo = { dir = "user/vulkan-canvas-demo"; lock = ".cargo/Cargo.lock"; };
+}

@@ -36,7 +36,7 @@ set -euo pipefail
 #
 # This script is self-contained: running it with default options produces a
 # fully populated rootfs/systems/linux-<arch>/ tree for local artifact development.
-# Standard image builds consume the release archives pinned in bundle.toml.
+# Standard image builds consume the release archives pinned in bundle.nix.
 #
 # macOS note: Buildroot and kernel builds require a Linux host. Run inside
 # scarlet-dev Docker, a Linux VM, or a Linux Nix shell.

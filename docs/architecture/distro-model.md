@@ -11,6 +11,11 @@ bundles, userland, image recipes, boot configuration, and run workflows. The
 build and image tooling lives in `scarlet-sdk` and is consumed here through
 `cargo scarlet`.
 
+> Bundles and image contents are now Nix values (`bundle.nix`, `images.nix`);
+> see [bundles and images](../build-system/README.md#bundles-and-images). The
+> `bundle.toml` files and manifest image layers described below are the model
+> this replaced, kept here until the remaining projects are ported.
+
 ## Current Direction
 
 The model is project-centric:

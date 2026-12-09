@@ -152,7 +152,7 @@ The application implementation pins ScarletUI
 is aligned at the published clipboard foundation
 `74b92fe8c43ba71467dd70083411c4574de01079`, avoiding duplicate native runtime
 and handle types. The Vellum bundle pins
-the published editing/worker revision recorded in `bundles/desktop/bundle.toml`.
+the published editing/worker revision recorded in `bundles/desktop/bundle.nix`.
 The later title-only UI pin was checked independently; the 233-execution suite
 above remains explicitly associated with the earlier `3a05b023` pin.
 

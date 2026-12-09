@@ -23,8 +23,12 @@ nix run .#new-disk-aarch64-limine-full   # once
 nix run .#run-aarch64-limine-full
 ```
 
-The other projects still use `cargo scarlet`, from the Scarlet root in the
-[development environment](../development/README.md#development-environment):
+The other projects still build their kernels with `cargo scarlet`, from the
+Scarlet root in the
+[development environment](../development/README.md#development-environment).
+Their manifests still name `bundle.toml` bundles, which no longer exist: until
+a project has an `images.nix`, `cargo scarlet image` and `run` cannot compose
+its images. See [bundles and images](#bundles-and-images).
 
 ```sh
 # Kernel/BSP only.
@@ -174,6 +178,52 @@ Tables merge recursively; arrays append; other values are replaced by the local
 value, including a change of representation. This is not array deletion or a
 second lock file. Keep local overrides outside version control.
 
+## Bundles and images
+
+What an image contains is described in Nix and composed by scarlet-sdk's
+`lib.mkImages`:
+
+```text
+bundles/<name>/bundle.nix       # A bundle: the layers it installs
+projects/<project>/images.nix   # A project's images and their layers
+nix/crates.nix                  # Where each Cargo package of this repository lives
+nix/userspace.nix               # How those packages and the app bundles are built
+nix/bundles.nix                 # The scope `s` bundles and images are written in
+```
+
+A bundle is a function from the scope `s` to a list of layers. A layer says
+what is installed where, never how it is built:
+
+```nix
+s:
+[
+  { kind = "copy"; source = s.here + "/fs"; to = "/"; }
+  (s.bin "userprogram" "sh" "/bin/sh")
+  (s.only [ "aarch64" ] (s.lib "sws-client-c" "sws_client_c" "/lib/libsws_client_c.so"))
+  (s.published "sgfx/platforms/scarlet" "/")
+  s.bundles.cli-utils
+]
+```
+
+| In scope | Meaning |
+| --- | --- |
+| `s.here` | The directory of the file being written |
+| `s.bin package name to`, `s.lib package name to` | A binary or shared library of a package of `nix/crates.nix` |
+| `s.app recipe to` | The app bundle of an `app.toml` recipe of this repository |
+| `s.published name to` | What another project publishes for Scarlet in its flake, by `<repo>/<path>` |
+| `s.archive { url; sha256; format; to; }` | An archive; `{arch}` expands in `url` and `to`, and `sha256` may give one hash per architecture |
+| `s.files.<name>` | A file from outside the repository, such as the CA bundle |
+| `s.only arches layers` | The layers on those architectures only |
+| `s.bundles.<name>` | Another bundle, in place |
+
+Layers apply in order and lists nest, so a later layer replaces what an
+earlier one installed. `nix/crates.nix` lists no binaries: each package is
+built once per architecture with every binary and library that some bundle or
+image installs from it. Adding a program to an image is one `s.bin` line.
+
+`projects/<project>/images.nix` is the same kind of function, returning the
+image sections described below with those layers.
+
 ## Images and ordered layers
 
 Images use `[images.<name>]` with `format`, `output`, optional `deps`,
@@ -199,18 +249,9 @@ declaring the layer. Path templates include `{arch}`, `{target_triple}`, and
 
 ### Bundle
 
-A local bundle expands its `[[layers]]` at the point of declaration:
-
-```toml
-[[images.rootfs.layers]]
-kind = "bundle"
-path = "../../bundles/full/bundle.toml"
-```
-
-Git bundles use `source = { git = "...", rev = "<commit>" }`, optional
-`subdir`, and `bundle` (default `bundle.toml`). Nested bundle paths are
-relative to each declaring bundle. Pin a Git bundle revision when selecting
-release inputs; the expanded package lock does not itself lock the bundle.
+Bundles are Nix values, not manifests; see [bundles and images](#bundles-and-images).
+A `kind = "bundle"` layer in a project manifest is left from before that and
+has nothing to expand.
 
 ### Copy and archive
 
