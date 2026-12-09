@@ -110,19 +110,21 @@ let
       built;
 
   # What other projects publish for Scarlet in their flakes, by
-  # `<repo>/<path>`.
+  # `<repo>/<path>`. With a userspace ABI of nix/abi.nix, the projects' own
+  # recipes build them again from their sources with that ABI.
   published =
-    arch:
+    arch: abi:
     let
-      sgfx = projects.sgfx.packages.${system};
-      ui = projects.scarlet-ui.packages.${system};
-      vulkan = projects.vulkan-loader.packages.${system};
+      flakes = if abi == null then projects else lib.mapAttrs (_: abi.rebuildFlake) projects;
+      sgfx = flakes.sgfx.packages.${system};
+      ui = flakes.scarlet-ui.packages.${system};
+      vulkan = flakes.vulkan-loader.packages.${system};
       # A project's `scarlet-<arch>` output bound to identities, each at a path
       # inside it ("" for the whole tree), where the project publishes one.
       app =
         project: paths:
         let
-          packages = projects.${project}.packages.${system} or { };
+          packages = flakes.${project}.packages.${system} or { };
           out = packages."scarlet-${arch}";
         in
         lib.optionalAttrs (packages ? "scarlet-${arch}") (
@@ -175,12 +177,20 @@ let
 
   # The bundles and project images of one architecture. `external` replaces or
   # adds to what other projects publish, e.g. a local build while developing.
-  layout =
-    arch: external:
+  layout = arch: external: layoutWith { inherit arch external; };
+  # The same for a userspace ABI of nix/abi.nix (null for the target's own),
+  # the projects whose images use it and the further files they install.
+  layoutWith =
+    {
+      arch,
+      external ? { },
+      abi ? null,
+      projects ? imageProjects.${arch} or [ ],
+      files ? { },
+    }:
     import ./bundles.nix {
-      inherit pkgs root arch;
-      published = published arch // external;
-      projects = imageProjects.${arch} or [ ];
+      inherit pkgs root arch projects files;
+      published = published arch abi // external;
       src = lib.fileset.toSource {
         inherit root;
         fileset = lib.fileset.unions (
@@ -188,13 +198,13 @@ let
             (root + "/bundles")
             (root + "/user/lib/scarlet-vulkan")
           ]
-          ++ map projectFiles (imageProjects.${arch} or [ ])
+          ++ map projectFiles projects
         );
       };
       userspace =
         wanted:
         import ./userspace.nix {
-          inherit pkgs sdk rustNix arch buildEnv wanted;
+          inherit pkgs sdk rustNix arch buildEnv wanted abi;
           src = source [
             "/.cargo"
             "/user"
@@ -216,11 +226,13 @@ let
       # Image names to compose; all of the project's when empty.
       images ? [ ],
       name ? "scarlet-image-${project}",
+      # The layout to take the project's images from.
+      layout ? layoutWith { inherit arch external; },
     }:
     scarlet-sdk.lib.mkImages (
       {
         inherit pkgs sdk target name;
-        images = (layout arch external).images project;
+        images = layout.images project;
         select = images;
       }
       // lib.optionalAttrs (kernel != null) (

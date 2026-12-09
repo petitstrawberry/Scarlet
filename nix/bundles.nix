@@ -19,6 +19,8 @@
   published,
   # Projects whose images share this architecture's userspace builds.
   projects,
+  # Files those images install beyond the userspace's, as `s.files.<name>`.
+  files ? { },
 }:
 let
   inherit (pkgs) lib;
@@ -45,7 +47,7 @@ let
 
   scope = {
     inherit arch;
-    inherit (built) files;
+    files = built.files // files;
     # The layers, on the architectures named; nothing on the others.
     only = arches: layers: lib.optionals (lib.elem arch arches) (lib.toList layers);
     bin = from "bin" (name: "bin/${name}");
