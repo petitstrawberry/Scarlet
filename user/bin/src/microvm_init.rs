@@ -7,25 +7,30 @@ mod bootstrap;
 use std::{environment::HandleMapping, println};
 
 fn boot() -> Result<core::convert::Infallible, &'static str> {
-    let stdio = bootstrap::console()?;
+    // The same bootstrap as init: command line, console, root, Environment.
     let args = std::env::args_vec();
     let cmdline = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    let console = bootstrap::cmdline_value(cmdline, "init.console=").unwrap_or("/dev/tty0");
+    let stdio = bootstrap::console_at(console)?;
+    println!("microvm-init: console {}", console);
     let backing = bootstrap::backing(cmdline, true)?;
+    println!("microvm-init: root filesystem mounted");
     let (environment, _views) = bootstrap::environment(backing)?;
     let linux = environment
         .root("linux-aarch64")
         .map_err(|_| "Linux view is unavailable")?;
     let executable = linux
         .open("/usr/bin/firecracker", 0)
-        .map_err(|_| "missing firecracker")?;
+        .map_err(|_| "missing /usr/bin/firecracker in the Linux view")?;
     for path in [
         "/usr/bin/guest-Image",
         "/usr/bin/guest-initramfs.cpio.gz",
         "/etc/firecracker/scarlet-microvm-aarch64.json",
     ] {
-        linux
-            .open(path, 0)
-            .map_err(|_| "missing microvm guest artifact")?;
+        if linux.open(path, 0).is_err() {
+            println!("microvm-init: missing {} in the Linux view", path);
+            return Err("microvm guest artifacts are incomplete");
+        }
     }
     let handles = [
         HandleMapping {
@@ -41,6 +46,7 @@ fn boot() -> Result<core::convert::Infallible, &'static str> {
             target: 2,
         },
     ];
+    println!("microvm-init: starting /usr/bin/firecracker in the Linux Environment");
     environment
         .exec(
             &executable,

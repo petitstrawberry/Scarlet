@@ -173,6 +173,7 @@ let
       "aarch64-limine-full"
       "aarch64-user-linux-minimum"
       "aarch64-user-macos-full"
+      "aarch64-limine-microvm"
     ];
     riscv64 = [
       "riscv64-limine-full"
@@ -417,12 +418,12 @@ rec {
   };
 
   # The root filesystem a new disk starts from
-  # (`nix run .#new-disk-aarch64-limine-full`).
+  # (`nix run .#new-disk-aarch64-limine-full`). It holds no kernel.
   scarlet-rootfs-aarch64-limine-full = image {
     project = "aarch64-limine-full";
     arch = "aarch64";
     target = "aarch64-unknown-none-elf";
-    kernel = scarlet-kernel-aarch64-limine-full;
+    kernel = null;
     images = [ "rootfs" ];
     name = "scarlet-rootfs-aarch64-limine-full";
   };
@@ -493,6 +494,34 @@ rec {
     project = "aarch64-user-macos-full";
     arch = "aarch64";
     target = "aarch64-unknown-none-elf";
+  };
+
+  scarlet-kernel-aarch64-limine-microvm = kernel {
+    project = "aarch64-limine-microvm";
+    target = "aarch64-unknown-none-elf";
+    vendorHash = "sha256-jPc08tBvxLhEDY6Hlp7hkIanXTDFt++DCIYdlTnS3ZY=";
+  };
+
+  # `nix run .#run-aarch64-limine-microvm`: the hypervisor kernel and the
+  # initramfs whose /init starts Firecracker from the root disk.
+  scarlet-boot-aarch64-limine-microvm = image {
+    project = "aarch64-limine-microvm";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = scarlet-kernel-aarch64-limine-microvm;
+    images = [ "boot" ];
+    name = "scarlet-boot-aarch64-limine-microvm";
+  };
+
+  # The root filesystem a new microvm disk starts from: Scarlet userspace,
+  # Buildroot Linux, Firecracker and its guest.
+  scarlet-rootfs-aarch64-limine-microvm = image {
+    project = "aarch64-limine-microvm";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = null;
+    images = [ "rootfs" ];
+    name = "scarlet-rootfs-aarch64-limine-microvm";
   };
 }
 # Hosted kernels are host programs, built only on the host they run on.
