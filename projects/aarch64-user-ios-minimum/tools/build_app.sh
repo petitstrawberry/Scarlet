@@ -99,6 +99,9 @@ else
     done < "$inputs/catalog"
     install -m 0644 "$inputs/initramfs.cpio" "$app/initramfs.cpio"
     install -m 0644 "$inputs/root.ext2" "$app/root.ext2"
+    # The app updates a persisted disk once per bundled root image.
+    python3 -c 'import hashlib, sys; print(hashlib.file_digest(open(sys.argv[1], "rb"), "sha256").hexdigest())' \
+        "$app/root.ext2" > "$app/root.ext2.sha256"
     install -m 0755 "$executable" "$app/$app_name"
 fi
 bundle_id=${BUNDLE_ID:-"$default_id"}

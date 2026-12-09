@@ -947,6 +947,7 @@ dependencies = [
  "scarlet-abi",
  "scarlet-hosted-devices",
  "scarlet-hosted-runtime",
+ "sha2",
  "vt100",
  "wgpu",
 ]

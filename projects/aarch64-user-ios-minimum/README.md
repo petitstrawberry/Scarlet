@@ -26,7 +26,12 @@ To build without launching, use `image --release --locked` in place of
 `run --release --locked`. The project writes the app and an app path file
 under `.scarlet/images/`. First launch copies the bundled ext2 image
 to Application Support as `scarlet-root.ext2`. Later launches and app updates
-reuse that writable disk.
+reuse that writable disk. The first boot after an app update brings the disk
+up to date with the new bundled image. It replaces each ELF file that is no
+longer in the app's catalog with the bundled file at the same path, and adds
+bundled paths that the disk lacks. Other files that are already on the disk
+stay as they are, including configuration and accounts. The disk records the
+bundled image it last matched in `/.scarlet-seed`, so later boots skip this.
 
 ## Install on an iPhone or iPad
 
@@ -88,4 +93,5 @@ builds the BSP, then `tools/build_app.sh` converts those ELF files to signed
 frameworks. To package other inputs, set `SCARLET_IOS_INPUTS` to their
 directory. At exec or library load, Scarlet looks up the guest file by content
 hash in the app's catalog. Install an updated app package to run guest
-binaries that introduce new hashes.
+binaries that introduce new hashes. The packager also writes the root image's
+SHA-256 to `root.ext2.sha256`, which identifies the image for that update.

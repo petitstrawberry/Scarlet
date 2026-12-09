@@ -6,6 +6,7 @@ mod keyboard;
 mod display;
 mod metal;
 mod network;
+mod seed;
 mod touch;
 
 use scarlet_hosted_devices::{block, root_image, sgfx, terminal};
