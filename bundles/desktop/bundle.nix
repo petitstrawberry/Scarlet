@@ -27,7 +27,7 @@ s:
   (s.bin "userprogram" "mplayer" "/bin/mplayer")
   (s.bin "userprogram" "ui-demo" "/bin/ui-demo")
   (s.bin "userprogram" "ui-benchmark" "/bin/ui-benchmark")
-  (s.published "scarlet-ui/examples/widget-factory/scarlet-ui-widget-factory" "/bin/widget-factory")
+  (s.only [ "aarch64" ] (s.published "scarlet-ui/examples/widget-factory/scarlet-ui-widget-factory" "/bin/widget-factory"))
   (s.bin "scarlet-std-bin" "ui-sgfx-showcase" "/bin/ui-sgfx-showcase")
   (s.bin "userprogram" "settings" "/bin/settings")
   (s.bin "scarlet-std-bin" "task-manager" "/bin/task-manager")
@@ -53,14 +53,14 @@ s:
   (s.bin "userprogram" "mozc-server" "/bin/mozc-server")
   (s.bin "userprogram" "scarlet-mozc" "/bin/scarlet-mozc")
   (s.bin "userprogram" "dcp-flip-test" "/bin/dcp-flip-test")
-  (s.published "carmine/carmine" "/bin/carmine")
+  (s.only [ "aarch64" ] (s.published "carmine/carmine" "/bin/carmine"))
   s.bundles.myrica
-  (s.published "vellum/vellum" "/bin/vellum")
-  (s.published "boxcraft/boxcraft" "/bin/boxcraft")
+  (s.only [ "aarch64" ] (s.published "vellum/vellum" "/bin/vellum"))
+  (s.only [ "aarch64" ] (s.published "boxcraft/boxcraft" "/bin/boxcraft"))
   (s.bin "scarlet-std-bin" "remote-desktop" "/bin/remote-desktop")
 
   # Cadence owns its app recipe and preserves the PIC build and final ELF audit.
-  (s.published "cadence/platforms/scarlet" "/")
+  (s.only [ "aarch64" ] (s.published "cadence/platforms/scarlet" "/"))
   (s.bin "scarlet-std-bin" "soft-keyboard" "/bin/soft-keyboard")
 
   # Native app-format demo; source, metadata and resources live in user/app-demo.

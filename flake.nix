@@ -26,7 +26,7 @@
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
     vulkan-loader = {
-      url = "github:petitstrawberry/Vulkan-Loader/34e345ff4fc2d22b96e1a48767b3ec40d450a3be";
+      url = "github:petitstrawberry/Vulkan-Loader/a2006f811ca7fd571529dcf5dd49664ca5c7ebdf";
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
     carmine = {

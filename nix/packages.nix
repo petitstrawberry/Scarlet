@@ -264,7 +264,49 @@ rec {
 
   scarlet-userspace-riscv64 = pkgs.linkFarm "scarlet-userspace-riscv64" (layout "riscv64" { }).built.crates;
 
-  # The riscv64 images (projects/riscv64-limine-full/images.nix) are not
-  # outputs yet: Vulkan-Loader and the external applications publish no
-  # riscv64 builds, so they do not evaluate.
+  scarlet-image-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+  };
+
+  scarlet-initramfs-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+    images = [ "initramfs" ];
+    name = "scarlet-initramfs-riscv64-limine-full";
+  };
+
+  # The boot partition, with the kernel command line taking the root
+  # filesystem from the disk's second partition.
+  scarlet-esp-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+    images = [ "boot" ];
+    name = "scarlet-esp-riscv64-limine-full";
+  };
+
+  # The boot partition for a root filesystem on its own disk.
+  scarlet-boot-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+    images = [ "split-boot" ];
+    name = "scarlet-boot-riscv64-limine-full";
+  };
+
+  scarlet-rootfs-riscv64-limine-full = image {
+    project = "riscv64-limine-full";
+    arch = "riscv64";
+    target = "riscv64gc-unknown-none-elf";
+    kernel = scarlet-kernel-riscv64-limine-full;
+    images = [ "rootfs" ];
+    name = "scarlet-rootfs-riscv64-limine-full";
+  };
 }

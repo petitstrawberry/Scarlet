@@ -843,17 +843,17 @@
         "vulkan-headers": "vulkan-headers"
       },
       "locked": {
-        "lastModified": 1796721343,
-        "narHash": "sha256-9kCLK/ONvJbnGOnFdd0s1+8HrlGY+cH/8+Ek9FWHuHk=",
+        "lastModified": 1796737442,
+        "narHash": "sha256-wxF7ri7SuZHx81PTSQ+5Zt1tT8/yjcx7PCtZohiOjrc=",
         "owner": "petitstrawberry",
         "repo": "Vulkan-Loader",
-        "rev": "34e345ff4fc2d22b96e1a48767b3ec40d450a3be",
+        "rev": "a2006f811ca7fd571529dcf5dd49664ca5c7ebdf",
         "type": "github"
       },
       "original": {
         "owner": "petitstrawberry",
         "repo": "Vulkan-Loader",
-        "rev": "34e345ff4fc2d22b96e1a48767b3ec40d450a3be",
+        "rev": "a2006f811ca7fd571529dcf5dd49664ca5c7ebdf",
         "type": "github"
       }
     },
