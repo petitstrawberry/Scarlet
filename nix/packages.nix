@@ -141,6 +141,7 @@ let
     aarch64 = [
       "aarch64-limine-minimal"
       "aarch64-limine-full"
+      "aarch64-user-linux-minimum"
     ];
   };
 
@@ -178,7 +179,8 @@ let
       project,
       arch,
       target,
-      kernel,
+      # The kernel for a boot image; hosted projects pass theirs at run time.
+      kernel ? null,
       # Paths of other projects' published files, by `<repo>/<path>`, that
       # replace or add to the published ones.
       external ? { },
@@ -186,13 +188,17 @@ let
       images ? [ ],
       name ? "scarlet-image-${project}",
     }:
-    scarlet-sdk.lib.mkImages {
-      inherit pkgs sdk target name;
-      images = (layout arch external).images project;
-      select = images;
-      kernel = "${kernel}/kernel.elf";
-      limineEfi = limine.efi "BOOTAA64.EFI";
-    };
+    scarlet-sdk.lib.mkImages (
+      {
+        inherit pkgs sdk target name;
+        images = (layout arch external).images project;
+        select = images;
+      }
+      // lib.optionalAttrs (kernel != null) {
+        kernel = "${kernel}/kernel.elf";
+        limineEfi = limine.efi "BOOTAA64.EFI";
+      }
+    );
 in
 rec {
   scarlet-kernel-aarch64-limine-full = kernel {
@@ -246,5 +252,12 @@ rec {
     kernel = scarlet-kernel-aarch64-limine-full;
     images = [ "rootfs" ];
     name = "scarlet-rootfs-aarch64-limine-full";
+  };
+
+  # The initramfs and root filesystem the Linux hosted kernel boots.
+  scarlet-image-aarch64-user-linux-minimum = image {
+    project = "aarch64-user-linux-minimum";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
   };
 }
