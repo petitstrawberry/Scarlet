@@ -201,6 +201,10 @@ rec {
     vendorHash = "sha256-lnAgY8/tKYBr2Cz+TDxibug7FwOciIOj82/D5Uj5FmE=";
   };
 
+  # The bundles as plain layer lists, for other projects' lib.mkImages images
+  # (the flake's `bundles` output). Architectures evaluate only when used.
+  bundles = lib.genAttrs [ "aarch64" "riscv64" ] (arch: (layout arch { }).bundles);
+
   # Every package of nix/crates.nix that some bundle or image installs from,
   # for building them together.
   scarlet-userspace-aarch64 = pkgs.linkFarm "scarlet-userspace-aarch64" (layout "aarch64" { }).built.crates;
