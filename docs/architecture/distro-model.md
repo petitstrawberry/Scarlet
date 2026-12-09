@@ -7,26 +7,22 @@ split proposal. For executable CLI/layer details, use the
 
 Scarlet is treated as the official reference distribution of the Scarlet OS
 platform. This repository keeps the known-good composition of kernel, modules,
-bundles, userland, image recipes, boot configuration, and run workflows. The
-build and image tooling lives in `scarlet-sdk` and is consumed here through
-`cargo scarlet`.
-
-> Bundles and image contents are now Nix values (`bundle.nix`, `images.nix`);
-> see [bundles and images](../build-system/README.md#bundles-and-images). The
-> `bundle.toml` files and manifest image layers described below are the model
-> this replaced, kept here until the remaining projects are ported.
+bundles, userland, image recipes, boot configuration, and run workflows. Its
+flake builds all of them with Nix; the build and image tooling lives in
+`scarlet-sdk`, as `cargo scarlet` and the Nix functions `lib.mkKernel` and
+`lib.mkImages`.
 
 ## Current Direction
 
 The model is project-centric:
 
 - A project is the buildable Scarlet target and local BSP boundary.
-- `scarlet.toml` is the project manifest and the single source of truth.
-- `schema_version = 2` is the active manifest schema.
-- Images are composed from ordered layers.
-- Bundles are reusable ordered layer collections.
-- `scarlet.lock` is per project and records resolved layer revisions and content
-  hashes; Cargo dependency locks and external script inputs remain separate.
+- `scarlet.toml` is the project manifest for its BSP, kernel features,
+  modules, and runner; `schema_version = 2` is the active schema.
+- `images.nix` describes the project's images, composed from ordered layers.
+- Bundles (`bundle.nix`) are reusable ordered layer collections.
+- `flake.lock` pins every external input; Cargo locks are vendored with
+  recorded hashes.
 - `scarlet.local.toml` is a gitignored per-developer override file.
 
 The earlier `scarlet-config.toml`, `bsp.toml`, `kernel.toml`, standalone
@@ -41,32 +37,34 @@ petitstrawberry/Scarlet
   Contains kernel source today, in-tree userland, bundles, projects, and locks.
 
 petitstrawberry/scarlet-sdk
-  Build, check, clippy, image, update, scaffold, and run tooling.
-  Provides cargo-scarlet and image plugins through the development environment.
+  Build, check, clippy, scaffold, and run tooling, and the Nix functions that
+  build kernels and compose images. Provides cargo-scarlet and image plugins
+  through the development environment.
 
-petitstrawberry/scarlet-ui and petitstrawberry/sgfx
-  Already separate UI/graphics sources, consumed through Cargo and bundle layers.
+petitstrawberry/scarlet-ui, petitstrawberry/sgfx and the application projects
+  Separate sources, consumed through Cargo and through what their flakes
+  publish for Scarlet.
 
 Possible future splits
   Kernel, core utilities, other libraries, apps, drivers, and modules can
   become independent sources where their boundaries justify it.
 ```
 
-This keeps the convenient clone-and-run workflow while allowing the same
-manifest format to consume path, git, URL, and generated sources.
+This keeps the convenient clone-and-run workflow while every source, local or
+external, is pinned by the flake.
 
 ## Terms
 
 | Term | Meaning |
 |---|---|
-| Project | A directory with `scarlet.toml`, a selected BSP, image/runner configuration, generated `.scarlet/`, and optional project-local files. |
+| Project | A directory with `scarlet.toml`, a selected BSP, `images.nix`, a runner, generated `.scarlet/`, and optional project-local files. |
 | Project variant | A named project such as `aarch64-limine-full`, `riscv64-limine-full`, or `aarch64-limine-microvm`. |
 | BSP boundary | The executable Cargo package selected by `[bsp].path` (currently `bsp/`), with target, boot entry and linker scripts; image and runner policy remains in the project. |
-| Distro shape | The selected ordered layer composition for initramfs/rootfs/boot in a project manifest. |
-| Layer | One ordered composition operation: `bundle`, `cargo`, `copy`, `archive`, `script`, or `image`. |
-| Bundle | A reusable TOML file containing ordered `[[layers]]`. |
+| Distro shape | The selected ordered layer composition for initramfs/rootfs/boot in a project's `images.nix`. |
+| Layer | One ordered composition operation: `copy`, `archive`, or `image`. |
+| Bundle | A `bundle.nix`: a reusable, ordered list of layers. |
 | Boot image format | The packaging boundary: built-in filesystem/GPT formats or `limine-uefi` through the matching Limine plugin. |
-| Lock file | Project-local `scarlet.lock` with section hashes, layer hashes, and resolved git revisions. |
+| Lock file | `flake.lock`, pinning the flake's inputs, with the vendor hashes of the Cargo locks. |
 
 `microvm` is not a QEMU machine name in this model. It is a project/distro
 variant that happens to run on QEMU `virt` with virtualization enabled by the
@@ -89,33 +87,33 @@ Scarlet/
   drivers/
   bundles/
     base/
-      bundle.toml
+      bundle.nix
       fs/
     cli-utils/
-      bundle.toml
+      bundle.nix
     desktop/
-      bundle.toml
+      bundle.nix
       fs/
-      tools/
     experimental/
-      bundle.toml
+      bundle.nix
     buildroot/
-      bundle.toml
-      rootfs/
+      bundle.nix
+      tools/
     debian/
-      bundle.toml
+      bundle.nix
       fs/
     rust-toolchain/
-      bundle.toml
+      bundle.nix
       fs/
     full/
-      bundle.toml
+      bundle.nix
     full-buildroot/
-      bundle.toml
+      bundle.nix
+    ...
   projects/
     aarch64-limine-full/
       scarlet.toml
-      scarlet.lock
+      images.nix
       bsp/
         Cargo.toml
         Cargo.lock
@@ -125,10 +123,14 @@ Scarlet/
         lds/
       tools/
       .scarlet/
+    aarch64-limine-minimal/
     riscv64-limine-full/
     aarch64-limine-microvm/
+    ...
+  nix/
   docs/
   flake.nix
+  flake.lock
 ```
 
 There is intentionally no in-repository `cargo-scarlet/` implementation
@@ -136,9 +138,8 @@ directory in the current layout. The CLI is supplied by `scarlet-sdk`.
 
 ## Manifest Schema
 
-Every active project manifest uses schema version 2. This microvm excerpt shows
-the BSP and boot composition; see the
-[complete manifest](../../projects/aarch64-limine-microvm/scarlet.toml) for all images:
+Every active project manifest uses schema version 2. It names the BSP, the
+kernel's features, the static modules, and the runner:
 
 ```toml
 schema_version = 2
@@ -152,95 +153,75 @@ package = "scarlet"
 
 [bsp.kernel]
 source = { path = "../../kernel" }
-
-[bsp.kernel.features]
-network = true
-user-fpu = true
-user-vector = true
-hypervisor = true
-limine = true
-profiler = false
+features = ["network", "user-fpu", "user-vector", "hypervisor", "limine"]
 
 [modules]
 "scarlet-module-prototype" = { path = "../../modules/scarlet-module-prototype", enabled = false }
-
-[images]
-
-[images.initramfs]
-format = "newc"
-output = ".scarlet/images/initramfs-aarch64-microvm.cpio"
-
-[[images.initramfs.layers]]
-kind = "bundle"
-path = "../../bundles/base/bundle.toml"
-
-[[images.initramfs.layers]]
-kind = "cargo"
-source = "../../user/bin"
-package = "user-bin"
-bin = "microvm-init"
-to = "/init"
-
-[images.boot]
-format = "limine-uefi"
-output = ".scarlet/images/limine-aarch64-microvm.img"
-cmdline = "console=ttyAMA0"
-deps = ["initramfs"]
-
-[[images.boot.layers]]
-kind = "image"
-source = "initramfs"
-to = "/boot/initramfs"
 
 [runner]
 command = "tools/run_aarch64.sh"
 ```
 
-## Layers
+## Images
+
+A project's `images.nix` returns its images by name. This is the microvm
+project's initramfs and boot image:
+
+```nix
+s:
+{
+  initramfs = {
+    format = "newc";
+    output = ".scarlet/images/initramfs-aarch64-microvm.cpio";
+    layers = [
+      s.bundles.sgfx-native
+      s.bundles.base
+      (s.bin "userprogram" "microvm-init" "/init")
+    ];
+  };
+  boot = {
+    format = "limine-uefi";
+    output = ".scarlet/images/limine-aarch64-microvm.img";
+    cmdline = "console=ttyAMA0 root=/dev/vblk0 rootfstype=ext2 rootwait";
+    deps = [ "initramfs" ];
+    layers = [ { kind = "image"; source = "initramfs"; to = "/boot/initramfs"; } ];
+  };
+}
+```
 
 Layers are applied in declaration order. Later layers can overwrite files from
-earlier layers.
-
-Supported layer kinds:
+earlier layers, and lists of layers nest.
 
 | Kind | Purpose |
 |---|---|
-| `bundle` | Expand another `bundle.toml` at this exact position. |
-| `cargo` | Build a Cargo binary and install it into the image. |
-| `copy` | Copy a file or directory into the image. |
+| `copy` | Copy a file or directory, built or fetched by Nix, into the image. |
 | `archive` | Verify a SHA-256-pinned archive and extract it into the image. |
-| `script` | Run a script and install its declared output. |
 | `image` | Include another image output, such as initramfs in a boot image. |
 
-All relative paths are resolved from the TOML file where they appear. This lets
-project manifests and bundles remain relocatable.
+The scope `s` turns what a bundle names into these layers: a binary of a
+package of this repository (`s.bin`), an app recipe (`s.app`), or what another
+project publishes in its flake (`s.published`). Paths are relative to the file
+where they appear (`s.here`), so bundles and projects remain relocatable. See
+[bundles and images](../build-system/README.md#bundles-and-images).
 
 ## Bundles
 
 Bundles are the scalable replacement for hardcoded image package groups. They
 contain ordered layers, not packages:
 
-```toml
-# bundles/base/bundle.toml
-[[layers]]
-kind = "copy"
-source = "fs"
-to = "/"
-
-[[layers]]
-kind = "cargo"
-source = "../../user/bin"
-package = "user-bin"
-bin = "sh"
-to = "/bin/sh"
+```nix
+# bundles/base/bundle.nix (excerpt)
+s:
+[
+  { kind = "copy"; source = s.here + "/fs"; to = "/"; }
+  (s.bin "userprogram" "sh" "/bin/sh")
+]
 ```
 
-Projects reference bundles through image layers:
+Images and other bundles include them in place:
 
-```toml
-[[images.rootfs.layers]]
-kind = "bundle"
-path = "../../bundles/full/bundle.toml"
+```nix
+layers = [ s.bundles.full ];
 ```
 
 The current reference distro uses these bundle roles:
@@ -250,78 +231,57 @@ The current reference distro uses these bundle roles:
 | `base` | Minimal system files, core Scarlet services/commands, and the native ELF64 interpreter on supported architectures. |
 | `cli-utils` | Common command-line utilities. |
 | `desktop` | Native SGFX preparation/drivers, desktop shell, UI demos, media, input, and desktop support files. |
-| `buildroot` | Buildroot Linux userspace and guest-artifact helpers for AArch64 and RISC-V 64. |
+| `buildroot` | Buildroot Linux userspace for AArch64 and RISC-V 64. |
 | `debian` | Pinned Debian Linux userspace and compatibility overlays (currently AArch64 only). |
-| `experimental` | External or experimental apps, including git sources. |
+| `experimental` | External or experimental apps. |
 | `rust-toolchain` | Published Scarlet-native rustc, target libraries, codegen backend, and linkers. |
 | `full` | Composes desktop, Debian, experimental, and Rust toolchain layers. |
 | `full-buildroot` | Composes desktop, Buildroot, experimental, and Rust toolchain layers for AArch64 and RISC-V 64. |
 
+The flake also publishes the bundles as layer lists (`bundles.<system>.<arch>`)
+for other projects' images.
+
 ## Locking
 
-`cargo scarlet update --project <project>` resolves network sources and writes
-`scarlet.lock`.
-
-`cargo scarlet image` and `cargo scarlet run` use the project lock while
-composing images. Lock files are committed per project so each project can pin
-the exact source revisions and content hashes that belong to that image shape.
-Composition can resolve missing/changed inputs and save the resulting lock.
-`--locked` is the SDK's archive-input check and BSP-refresh control, not a
-blanket Cargo flag or network restriction. `--offline` has been removed; see
-[lock/cache scope](../build-system/README.md#locks-caches-and-network-access).
-
-The active lock format is section-based. This illustrative excerpt uses
-placeholder hashes, not a usable lock:
-
-```toml
-[sections.rootfs]
-hash = "sha256:..."
-
-[[sections.rootfs.layers]]
-kind = "cargo"
-package = "user-bin"
-bin = "sh"
-to = "/bin/sh"
-hash = "sha256:..."
-
-[sections.rootfs.layers.source]
-type = "path"
-path = "../../user/bin"
-```
-
-External git sources record `resolved_rev`.
-Git bundle definitions need their own pinned selector, and the BSP/userspace
-Cargo locks separately select transitive Rust dependencies.
+`flake.lock` pins scarlet-sdk, the Rust toolchain, nixpkgs, and every project
+whose published builds the bundles install; `nix flake lock` updates it.
+Cargo locks are vendored with the hashes recorded in
+`nix/userspace-hashes.nix` and, for kernels, `nix/packages.nix`. Archives and
+downloads carry their SHA-256. Building a revision twice gives the same image
+bytes.
 
 ## CLI
 
-Current commands are:
+Images and kernels are flake outputs:
+
+```sh
+nix build .#scarlet-kernel-aarch64-limine-full
+nix build .#scarlet-image-aarch64-limine-minimal
+nix run .#new-disk-aarch64-limine-full
+nix run .#run-aarch64-limine-full
+```
+
+`cargo scarlet` remains the kernel developer's frontend:
 
 ```sh
 cargo scarlet build --project projects/aarch64-limine-full
 cargo scarlet check --project projects/aarch64-limine-full
 cargo scarlet clippy --project projects/aarch64-limine-full
-cargo scarlet image --project projects/aarch64-limine-full
 cargo scarlet run --project projects/aarch64-limine-full --release
-cargo scarlet update --project projects/aarch64-limine-full
 cargo scarlet new --project my-board --target aarch64-unknown-none-elf
 cargo scarlet new --lsm my-module
 ```
 
-The standalone `scarlet` CLI can still be added later, but the current
-implementation path is to keep `cargo scarlet` as the operational frontend and
-share core logic from `scarlet-sdk`.
+The standalone `scarlet` CLI can still be added later.
 
 ## Build And Run Flow
 
 ```text
-cargo scarlet run --project projects/aarch64-limine-microvm --release
-  -> read scarlet.toml and scarlet.local.toml
-  -> resolve kernel, modules, image sections, and ordered layers
-  -> generate .scarlet/scarlet-modules/
-  -> build the project kernel
-  -> compose initramfs/rootfs/boot images
-  -> invoke the project runner from [runner]
+nix run .#run-aarch64-limine-microvm
+  -> build the kernel from the project's BSP and scarlet.toml (lib.mkKernel)
+  -> build the userspace packages the images install
+  -> compose the initramfs and the Limine boot image (lib.mkImages)
+  -> invoke the project runner with the boot image and the root disk
 ```
 
 For Limine projects, the boot image is built by the Limine plugin. The runner
@@ -336,13 +296,13 @@ Completed or effectively in place:
   environment.
 - [x] Project manifests use `schema_version = 2`.
 - [x] `scarlet-config.toml` has been removed from active projects.
-- [x] Image composition is manifest-driven via ordered layers.
+- [x] Image composition is ordered layers, described in Nix.
 - [x] Reusable bundles exist under `bundles/`.
 - [x] In-tree apps can be included or excluded by image layer selection.
-- [x] External git app sources can be included by layers.
-- [x] Per-project `scarlet.lock` files pin resolved sources and image hashes.
-- [x] AArch64 microvm has a project manifest and `cargo make run-aarch64-microvm`
-  dispatches to `cargo scarlet run --project projects/aarch64-limine-microvm`.
+- [x] External applications are included from what their flakes publish.
+- [x] Every project's kernel and images are built by Nix, pinned by
+  `flake.lock`.
+- [x] AArch64 microvm is run by `nix run .#run-aarch64-limine-microvm`.
 
 Remaining work:
 

@@ -80,19 +80,18 @@ included through resources, subject to the same target validation.
 
 ## Image layers
 
-Both source recipes and finished apps use the same packaging and validation:
+Both source recipes and finished apps use the same packaging and validation.
+A bundle or `images.nix` installs an app recipe of this repository with
+`s.app`, by its path from the repository root:
 
-```toml
-[[images.rootfs.layers]]
-kind = "app"
-source = "../../cadence/platforms/scarlet/app.toml"
-to = "/applications/cadence.app"
+```nix
+(s.app "user/app-demo/app.toml" "/applications/app-demo.app")
 ```
 
-A `kind = "app"` layer in a bundle uses paths relative to that bundle. Set its
-source to a prebuilt `.app` directory to stage it without rebuilding. The app
-layer records its finished content hash in `scarlet.lock`. Target selection
-comes from the image's native userspace target. No installer or live filesystem
+Nix builds the app bundle for the image's architecture, so target selection
+comes from the image's native userspace target. Another project's finished
+app is installed from what it publishes, with `s.published`; see
+[bundles and images](README.md#bundles-and-images). No installer or live filesystem
 cleanup is performed by this workflow.
 
 ## Discovery and reconciliation

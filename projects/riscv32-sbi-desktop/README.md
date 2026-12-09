@@ -26,18 +26,17 @@ nix build .#scarlet-image-riscv32-sbi-desktop    # initramfs and rootfs
 ```
 
 The image output holds `.scarlet/images/initramfs-riscv32-sbi-desktop.cpio`
-and `.scarlet/images/rootfs-riscv32-sbi-desktop.ext2`. The runner below still
-reads them from this project's own `.scarlet/images`, so copy them there
-(writable, since the root filesystem persists); there is no `nix run` app for
-this project yet.
+and `.scarlet/images/rootfs-riscv32-sbi-desktop.ext2`. The runner below reads
+them from this project's own `.scarlet/images`, writable, since the root
+filesystem persists; `cargo make image-riscv32` builds them and copies them
+there, replacing the ones in place. There is no `nix run` app for this
+project yet.
 
 The development environment must provide a `cargo-scarlet` with RV32 target
 selection and a Scarlet Rust toolchain containing RV32GC `std`. These are
 provided by `scarlet-sdk` and `scarlet-rust-nix`, respectively.
 
-`cargo make image-riscv32` no longer composes images: they are defined only in
-`images.nix`. With the images in place, from the repository root in
-`nix develop`:
+With the images in place, from the repository root in `nix develop`:
 
 ```sh
 cargo make run-riscv32
