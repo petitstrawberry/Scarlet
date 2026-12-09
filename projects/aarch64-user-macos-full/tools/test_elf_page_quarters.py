@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import pty
 import select
-import shutil
 import signal
 import struct
 import subprocess
@@ -13,10 +12,11 @@ import tempfile
 import time
 
 
-PROJECT = Path(__file__).resolve().parents[1]
-BSP = PROJECT / "bsp/target/aarch64-apple-darwin/release/scarlet"
-INITRAMFS = PROJECT / ".scarlet/images/initramfs-aarch64-full.cpio"
-LOADER = PROJECT / ".scarlet/staging/initramfs/bin/scarlet-ld"
+import outputs
+
+PROJECT = outputs.PROJECT
+BSP = outputs.kernel()
+INITRAMFS = outputs.images() / "initramfs-aarch64-full.cpio"
 SOURCE = PROJECT / "bsp/tests/fixtures/elf_page_quarters.c"
 PHDR = struct.Struct("<IIQQQQQQ")
 
@@ -55,7 +55,8 @@ def make_root(work, alignment, pagesz, relro):
     if relro:
         add_relro(image, data)
     image.write_bytes(data)
-    shutil.copy2(LOADER, root/"bin/scarlet-ld")
+    (root/"bin/scarlet-ld").write_bytes(outputs.initramfs_file("bin/scarlet-ld"))
+    (root/"bin/scarlet-ld").chmod(0o755)
     disk = work/"guest.ext2"
     with disk.open("wb") as f:
         f.truncate(12 << 20)

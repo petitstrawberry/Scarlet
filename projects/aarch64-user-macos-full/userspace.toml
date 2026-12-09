@@ -1,3 +1,0 @@
-# The macOS host reserves x18.
-[target.aarch64-unknown-scarlet]
-rustflags = ["-C", "target-feature=+reserve-x18"]

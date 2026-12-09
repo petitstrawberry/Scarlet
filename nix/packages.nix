@@ -65,30 +65,49 @@ let
       project,
       target,
       vendorHash,
+      # A hosted BSP is a host program: it builds for the host's own triple
+      # rather than a Scarlet target specification.
+      hosted ? false,
+      # Further sources the BSP depends on by path.
+      paths ? [ ],
     }:
     let
-      src = sourceWithProject project [
-        "/kernel"
-        "/modules"
-        # Userspace crates the kernel and its hosted runtime depend on.
-        "/user/lib/scarlet-abi"
-        "/user/lib/scarlet-loader-core"
-      ];
+      src = sourceWithProject project (
+        [
+          "/kernel"
+          "/modules"
+          # Userspace crates the kernel and its hosted runtime depend on.
+          "/user/lib/scarlet-abi"
+          "/user/lib/scarlet-loader-core"
+        ]
+        ++ paths
+      );
       vendor = rustNix.lib.vendorCargoDeps {
         inherit pkgs;
         name = "scarlet-kernel-${project}";
         lockFile = "${src}/projects/${project}/bsp/Cargo.lock";
         hash = vendorHash;
       };
+      built = scarlet-sdk.lib.mkKernel {
+        inherit pkgs sdk toolchain;
+        name = "scarlet-kernel-${project}";
+        project = "${src}/projects/${project}";
+        target = if hosted then target else "${src}/kernel/targets/${target}.json";
+        cargoConfig = "${vendor}/.cargo/config.toml";
+        cargoLock = "${src}/projects/${project}/bsp/Cargo.lock";
+      };
     in
-    scarlet-sdk.lib.mkKernel {
-      inherit pkgs sdk toolchain;
-      name = "scarlet-kernel-${project}";
-      project = "${src}/projects/${project}";
-      target = "${src}/kernel/targets/${target}.json";
-      cargoConfig = "${vendor}/.cargo/config.toml";
-      cargoLock = "${src}/projects/${project}/bsp/Cargo.lock";
-    };
+    # A macOS host program links against the system libraries of the SDK,
+    # which also tells rustc where it is.
+    if hosted && pkgs.stdenv.hostPlatform.isDarwin then
+      built.overrideAttrs (prev: {
+        buildInputs = (prev.buildInputs or [ ]) ++ [
+          pkgs.apple-sdk
+          pkgs.libiconv
+        ];
+      })
+    else
+      built;
 
   # What other projects publish for Scarlet in their flakes, by
   # `<repo>/<path>`.
@@ -147,6 +166,7 @@ let
       "aarch64-limine-minimal"
       "aarch64-limine-full"
       "aarch64-user-linux-minimum"
+      "aarch64-user-macos-full"
     ];
     riscv64 = [
       "riscv64-limine-full"
@@ -179,6 +199,7 @@ let
             "/.cargo"
             "/user"
           ];
+          sourceWith = paths: source ([ "/.cargo" "/user" ] ++ paths);
         };
     };
 
@@ -326,5 +347,24 @@ rec {
     project = "aarch64-user-linux-minimum";
     arch = "aarch64";
     target = "aarch64-unknown-none-elf";
+  };
+
+  # The initramfs and root filesystem the macOS hosted kernel boots.
+  scarlet-image-aarch64-user-macos-full = image {
+    project = "aarch64-user-macos-full";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+  };
+}
+# Hosted kernels are host programs, built only on the host they run on.
+// lib.optionalAttrs (system == "aarch64-darwin") {
+  # Scarlet as a macOS program, run by
+  # projects/aarch64-user-macos-full/tools/run_macos.sh.
+  scarlet-kernel-aarch64-user-macos-full = kernel {
+    project = "aarch64-user-macos-full";
+    target = "aarch64-apple-darwin";
+    hosted = true;
+    paths = [ "/projects/shared/hosted" ];
+    vendorHash = "sha256-D+twQjBVwbZKLOamnFKaPJpcwiu3JJzkXyUqzaqISSM=";
   };
 }

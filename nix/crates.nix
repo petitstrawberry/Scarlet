@@ -1,6 +1,7 @@
 # Cargo packages of this repository that bundles install files from, by the
 # name bundles use. Which binaries and libraries a package builds follows from
-# the bundles and images that install them, so none are listed here.
+# the bundles and images that install them, so none are listed here. A package
+# outside user/ names the further repository `paths` it builds from.
 {
   scarlet-app-demo = { dir = "user/app-demo"; lock = ".cargo/Cargo.lock"; };
   scarlet-bluetooth = { dir = "user/bluetooth"; lock = "user/bluetooth/Cargo.lock"; };
@@ -13,6 +14,14 @@
   userprogram = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; };
   # Console programs alone, without the UI suite; the hosted Linux /init.
   userprogram-console = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; package = "userprogram"; defaultFeatures = false; };
+  # The same with the hosted initramfs layout; the hosted macOS /init.
+  userprogram-hosted = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; package = "userprogram"; features = [ "hosted-init-layout" ]; defaultFeatures = false; };
+  # The guest half of the macOS hosted SGFX driver.
+  sgfx-hosted = {
+    dir = "projects/aarch64-user-macos-full/bsp/sgfx-driver";
+    lock = "projects/aarch64-user-macos-full/bsp/sgfx-driver/Cargo.lock";
+    paths = [ "/projects/aarch64-user-macos-full/bsp/sgfx-driver" "/projects/shared/hosted/sgfx/protocol" ];
+  };
   # The player with the stateless H.264 decoder as well.
   video-player-stateless = { dir = "user/video_player"; lock = ".cargo/Cargo.lock"; package = "video_player"; features = [ "av1-stateful-hw" "h264-stateful-hw" "h264-stateless-hw" "mp4-aac" ]; defaultFeatures = false; };
   video-player = { dir = "user/video_player"; lock = ".cargo/Cargo.lock"; package = "video_player"; features = [ "av1-stateful-hw" "h264-stateful-hw" "mp4-aac" ]; defaultFeatures = false; };
