@@ -202,14 +202,14 @@ private struct DesktopView: View {
         .accessibilityIdentifier("scarlet-display")
         .accessibilityLabel("Scarlet display")
         .background {
-            DesktopTabInput(active: active)
+            DesktopKeyboardInput(active: active)
                 .frame(width: 1, height: 1)
                 .accessibilityHidden(true)
         }
     }
 }
 
-private struct DesktopTabInput: UIViewRepresentable {
+private struct DesktopKeyboardInput: UIViewRepresentable {
     let active: Bool
 
     func makeUIView(context: Context) -> KeyView { KeyView() }
@@ -245,21 +245,41 @@ private struct DesktopTabInput: UIViewRepresentable {
             }
         }
 
+        @discardableResult
+        override func resignFirstResponder() -> Bool {
+            let resigned = super.resignFirstResponder()
+            // UIKit ends no presses for a responder that loses focus.
+            if resigned { scarlet_ios_desktop_keys_released() }
+            return resigned
+        }
+
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            guard active else {
-                super.pressesBegan(presses, with: event)
-                return
-            }
+            let unhandled = forward(presses, down: true)
+            if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
+        }
+
+        override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let unhandled = forward(presses, down: false)
+            if !unhandled.isEmpty { super.pressesEnded(unhandled, with: event) }
+        }
+
+        override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let unhandled = forward(presses, down: false)
+            if !unhandled.isEmpty { super.pressesCancelled(unhandled, with: event) }
+        }
+
+        /// Send hardware keys to Scarlet as USB HID usages and return the rest.
+        private func forward(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
+            guard active else { return presses }
             var unhandled = presses
             for press in presses {
-                guard let key = press.key, key.keyCode == .keyboardTab,
-                      key.modifierFlags.intersection([.command, .alternate, .control, .shift]).isEmpty else {
+                guard let key = press.key, let usage = UInt16(exactly: key.keyCode.rawValue) else {
                     continue
                 }
-                scarlet_ios_desktop_tab()
+                scarlet_ios_desktop_key(usage, down)
                 unhandled.remove(press)
             }
-            if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
+            return unhandled
         }
     }
 }

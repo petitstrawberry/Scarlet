@@ -31,7 +31,8 @@ typedef struct {
 
 void scarlet_ios_touch(const ScarletTouchContact *contacts, size_t count, bool cancelled,
                        uint64_t sample_age_ns);
-void scarlet_ios_desktop_tab(void);
+void scarlet_ios_desktop_key(uint16_t usage, bool down);
+void scarlet_ios_desktop_keys_released(void);
 typedef struct {
     uint32_t width;
     uint32_t height;
