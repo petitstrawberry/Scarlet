@@ -201,6 +201,16 @@ rec {
     vendorHash = "sha256-lnAgY8/tKYBr2Cz+TDxibug7FwOciIOj82/D5Uj5FmE=";
   };
 
+  scarlet-kernel-riscv32-sbi-desktop = kernel {
+    project = "riscv32-sbi-desktop";
+    target = "riscv32ima-unknown-none-elf";
+    vendorHash = "sha256-GC2ZXT+6Sl+9/zmuf/RqCaJv5NSbAP3T6HD7r4CRBtA=";
+  };
+
+  # projects/riscv32-sbi-desktop/images.nix has no output yet: no project
+  # publishes its Scarlet build for riscv32, and SGFX, which the desktop
+  # userspace links, has no 32-bit Scarlet API.
+
   # Every package of nix/crates.nix that some bundle or image installs from,
   # for building them together.
   scarlet-userspace-aarch64 = pkgs.linkFarm "scarlet-userspace-aarch64" (layout "aarch64" { }).built.crates;
