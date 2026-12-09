@@ -1,9 +1,10 @@
 # Scarlet Desktop on iOS
 
 This project packages the stock `bundles/desktop` distribution with the iOS
-Minimum project's BSP, initramfs fixtures, guest sysroot and compiler wrappers.
-Its userspace config includes the shared iOS ABI flags and SGFX's generated
-native-link config, prepared by the standard SGFX bundle in both images.
+Minimum project's BSP and initramfs fixtures. Its images (`images.nix`, the
+flake's `scarlet-image-aarch64-user-ios-desktop`) are built for the iOS
+userspace ABI of `nix/abi.nix`, like Minimum's; other projects' programs in
+the bundles are rebuilt from their sources for it.
 Minimum remains the Base + CLI distribution. There is no separate Desktop BSP
 or replacement guest desktop implementation.
 Both filesystem copies of `/init` use the existing `ios-init-pie` feature so
@@ -34,12 +35,12 @@ The packager includes the entitlement when the selected profile grants it.
 Desktop has a separate app container from Minimum, preserving its CLI disk.
 Its Info.plist sets the boolean `ScarletDefaultDisplay` to `true` for the Swift
 launch UI; Minimum defaults to `false`. The shared packager accepts
-`SCARLET_IOS_DEFAULT_DISPLAY=1`, which the Desktop packaging hook supplies.
-The hook also sets `SCARLET_IOS_DISPLAY_NAME="Scarlet Desktop"` for the Home
+`SCARLET_IOS_DEFAULT_DISPLAY=1`, which Desktop's `tools/scarlet_ios.sh`
+supplies. It also sets `SCARLET_IOS_DISPLAY_NAME="Scarlet Desktop"` for the Home
 screen label; Minimum keeps `Scarlet`.
 As with Minimum, an existing Desktop writable root is retained across installs.
 
-The image outputs and `iphonesimulator-release.app-path` live in this project's
+The app and `iphonesimulator-release.app-path` live in this project's
 `.scarlet/images/`. To run an already packaged app without rebuilding:
 
 ```sh
@@ -48,24 +49,11 @@ SCARLET_RELEASE=1 projects/aarch64-user-ios-desktop/tools/run_ios.sh --display -
 
 The rootfs contains the existing macOS guest driver at
 `/lib/sgfx/libsgfx_hosted.so` and its unchanged `hosted-wgpu.sgfx-driver`
-descriptor (`gpu_backend=scarlet-hosted`). The SDK builds that source for
-`aarch64-unknown-scarlet` through the shared x18-reserving Rust wrapper and
-16 KiB segment flags. Source-owned C/C++ recipes use the shared `-ffixed-x18`
-wrappers. No macOS host library is linked into the iOS app.
-Source-owned Cargo recipes default to the shared iOS BSP's target directory,
-keeping their rebuilt-sysroot artifacts separate from the ordinary userspace
-build cache. An explicit `CARGO_TARGET_DIR` is preserved; the wrapper resolves
-relative overrides against the caller's working directory before invoking the
-SDK. Packaging reads the BSP executable from that same directory, target and
-profile. Use the same override when repackaging directly. SDK-managed layers
-retain their project-local caches.
-The pinned SDK still checks the canonical BSP `target` path unless given
-`image --kernel-elf`. For custom target directories the wrapper supplies that
-argument. A custom-directory `run` performs this image step, then invokes
-`run --no-image`, preserving the application arguments. Default-directory
-commands and explicit `run --no-image` retain their normal SDK paths.
+descriptor (`gpu_backend=scarlet-hosted`), built for the iOS ABI. No macOS
+host library is linked into the iOS app.
 
-Packaging scans both staged filesystems, converts each unique ELF to a signed
+The flake's `scarlet-ios-inputs-aarch64-user-ios-desktop` scans both images
+for Scarlet ELF objects; packaging converts each unique one to a signed
 framework and lists it in `guest-images`. This includes the hosted DSO and the
 stock Desktop's other libraries. The runtime's existing digest-based trusted
 catalog resolves the guest DSO; packaging does not bypass its checks. The shared
@@ -82,17 +70,14 @@ Every other catalog/AOT failure remains fatal. No executable framework is
 registered for these three programs. Compatible upstream prebuilts are needed
 before they can join the signed catalog.
 
-The shared packaging API selects the image project with `SCARLET_IOS_PROJECT`;
-the SDK post-image hook supplies `SCARLET_PROJECT_DIR`, `SCARLET_TARGET_TRIPLE`
-and `SCARLET_PROFILE`. BSP and image output paths are read from `scarlet.toml`.
-To repackage already staged images and an existing BSP executable:
+The shared packaging script selects the project with `SCARLET_IOS_PROJECT`
+and takes the Nix-built inputs from `SCARLET_IOS_INPUTS` when set. After
+packaging, verify the app:
 
 ```sh
-SCARLET_TARGET_TRIPLE=aarch64-apple-ios-sim SCARLET_PROFILE=release \
-  projects/aarch64-user-ios-desktop/tools/package_image.sh
 python3 projects/aarch64-user-ios-desktop/tools/verify_package.py
 ```
 
-The verifier checks stock Desktop entrypoints, the driver descriptor, the
-hash-derived framework catalog, copied filesystem images and app signatures.
-It does not assert GPU rendering or guest service startup.
+The verifier checks stock Desktop entrypoints, the hosted driver's place in
+the hash-derived framework catalog, copied filesystem images and app
+signatures. It does not assert GPU rendering or guest service startup.

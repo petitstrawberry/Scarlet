@@ -2,7 +2,6 @@
 set -euo pipefail
 
 project=$(cd "$(dirname "$0")/.." && pwd)
-image_project=${SCARLET_IOS_PROJECT:-$project}
 repo=$(git -C "$project" rev-parse --show-toplevel)
 probe_src="$project/bsp/tests/native-execution"
 sdk=${1:-iphonesimulator}
@@ -62,15 +61,6 @@ if ! $probe; then
     cp -R "$network_dir/Resources/." "$app/"
 fi
 
-build_fixture() {
-    local source=$1 entry=$2 elf=$3
-    "$clang" -target aarch64-none-elf -c "$project/bsp/tests/$source.S" -o "$out/$source.o"
-    ld.lld -pie --no-dynamic-linker -z max-page-size=16384 -z separate-loadable-segments \
-        -e "$entry" "$out/$source.o" -o "$elf"
-    # Mark the freestanding ELF with Scarlet's OS ABI.
-    printf '\123' | dd of="$elf" bs=1 seek=7 conv=notrunc 2>/dev/null
-}
-
 package_guest() {
     local elf=$1 name=$2
     shift 2
@@ -94,29 +84,22 @@ if $probe; then
         -Wl,-install_name,@rpath/ScarletFixture.framework/ScarletFixture \
         "$probe_src/fixture.S" -lSystem -o "$framework/ScarletFixture"
 else
-    build_fixture scheduler_fixture _scarlet_scheduler_start "$app/scheduler.elf"
+    # What scarlet_ios.sh passes: the Nix-built inputs of the app
+    # (scarlet-ios-inputs-<project>) and the BSP executable.
+    inputs=${SCARLET_IOS_INPUTS:?SCARLET_IOS_INPUTS names the app inputs Nix builds}
+    executable=${SCARLET_IOS_EXECUTABLE:?SCARLET_IOS_EXECUTABLE names the BSP executable}
+    install -m 0644 "$inputs/scheduler.elf" "$app/scheduler.elf"
     package_guest "$app/scheduler.elf" ScarletGuest
-
-    staging="$image_project/.scarlet/staging"
-    initramfs=$(python3 "$project/tools/image_config.py" "$image_project" initramfs)
-    rootfs=$(python3 "$project/tools/image_config.py" "$image_project" rootfs)
-    executable=$(python3 "$project/tools/image_config.py" "$image_project" executable \
-        "$rust_target" "${SCARLET_PROFILE:-release}")
-    catalog_options=("$staging/initramfs" "$staging/rootfs")
-    if [[ -f "$image_project/ios-catalog-exclusions.json" ]]; then
-        catalog_options+=(--exclusions "$image_project/ios-catalog-exclusions.json")
-    fi
-    python3 "$project/tools/catalog_objects.py" "${catalog_options[@]}" > "$out/catalog"
     while IFS= read -r -d '' mode && IFS= read -r -d '' digest && IFS= read -r -d '' elf; do
         if [[ -n "$mode" ]]; then
             package_guest "$elf" "ScarletImage$digest" "$mode"
         else
             package_guest "$elf" "ScarletImage$digest"
         fi
-    done < "$out/catalog"
-    cp "$initramfs" "$app/initramfs.cpio"
-    cp "$rootfs" "$app/root.ext2"
-    cp "$executable" "$app/$app_name"
+    done < "$inputs/catalog"
+    install -m 0644 "$inputs/initramfs.cpio" "$app/initramfs.cpio"
+    install -m 0644 "$inputs/root.ext2" "$app/root.ext2"
+    install -m 0755 "$executable" "$app/$app_name"
 fi
 bundle_id=${BUNDLE_ID:-"$default_id"}
 if $probe; then

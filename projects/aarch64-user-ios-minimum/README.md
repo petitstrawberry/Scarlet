@@ -13,13 +13,14 @@ repository root, enter the Scarlet development shell and boot a Simulator.
 projects/aarch64-user-ios-minimum/tools/scarlet_ios.sh run --release --locked
 ```
 
-The runner builds, installs, and launches `org.scarletos.ios`. Tap the console
+The runner builds the BSP with Xcode, packages the app with the images Nix
+builds, and installs and launches `org.scarletos.ios`. Tap the console
 to focus input. Sign in as `root` with an empty password on a fresh Minimum
 disk. The console's Ctrl button applies to the next character.
 
 To build without launching, use `image --release --locked` in place of
-`run --release --locked`. The project writes its filesystem images and an app
-path file under `.scarlet/images/`. First launch copies the bundled ext2 image
+`run --release --locked`. The project writes the app and an app path file
+under `.scarlet/images/`. First launch copies the bundled ext2 image
 to Application Support as `scarlet-root.ext2`. Later launches and app updates
 reuse that writable disk.
 
@@ -68,9 +69,18 @@ catalog rejection in a separate Simulator app. Pass the path from
 
 ## How the guest runs
 
-`scarlet.toml` defines the BSP, initramfs, and ext2 image. The build wrapper
-selects an AArch64 guest toolchain that reserves x18 and uses 16 KiB load
-alignment. Packaging converts staged ELF executables and shared libraries to
-signed frameworks. At exec or library load, Scarlet looks up the guest file
-by content hash in the app's catalog. Install an updated app package to run
-guest binaries that introduce new hashes.
+`scarlet.toml` defines the BSP; `images.nix` defines the initramfs and ext2
+image, which the flake builds as `scarlet-image-aarch64-user-ios-minimum`.
+The guest code in them is built for the iOS userspace ABI of `nix/abi.nix`: it
+reserves x18, is position-independent, and keeps each loadable segment on its
+own 16 KiB pages. Other projects' programs are rebuilt from their sources for
+it, and prebuilt archives are installed unchanged.
+
+`scarlet-ios-inputs-aarch64-user-ios-minimum` holds what the app packages
+besides the BSP: both images, the scheduler fixture, and each Scarlet ELF of
+the images that the app signs, with their catalog. `tools/scarlet_ios.sh`
+builds the BSP, then `tools/build_app.sh` converts those ELF files to signed
+frameworks. To package other inputs, set `SCARLET_IOS_INPUTS` to their
+directory. At exec or library load, Scarlet looks up the guest file by content
+hash in the app's catalog. Install an updated app package to run guest
+binaries that introduce new hashes.
