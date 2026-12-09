@@ -21,6 +21,34 @@ establishes multivCPU operation, graphics or sandbox compatibility. The guest re
 PSCI shutdown after printing, but the runner stops QEMU at the success marker
 and does not validate shutdown completion.
 
+## Build with Nix
+
+The kernel and the images of two fixture profiles are derivations of the
+Scarlet flake:
+
+```sh
+nix build .#scarlet-kernel-aarch64-limine-crosvm
+nix build .#scarlet-image-aarch64-limine-crosvm         # minimal guest
+nix build .#scarlet-image-aarch64-limine-crosvm-linux   # Linux block check
+```
+
+Each result holds `.scarlet/images/` with a Limine ESP (`boot.img`) and an
+ext2 root (`rootfs.ext2`), prefixed `linux-` for the Linux profile; the
+initramfs is inside the ESP. [images.nix](images.nix) describes them. Nix
+builds the native init (its crosvm command line compiled in per profile),
+`scarlet-ld` and the minimal guest from `fixtures/guest.S`. crosvm with its
+glibc runtime, and the Linux 6.12 Image and static BusyBox of the Linux
+profile, come from
+[scarlet-bundle-linux](https://github.com/petitstrawberry/scarlet-bundle-linux)
+releases, which build them on Linux/arm64; the release and its hashes are
+pinned at the top of `images.nix`.
+
+There is no `nix run` app yet: `tools/run.py` also checks a profile's staging
+tree, which the Nix build does not produce, and `tools/run_aarch64.sh` reads
+images from this project's `.scarlet/images`.
+The Android and Cuttlefish profiles below need system images you download
+yourself and stay with the `tools/prepare-*.py` scripts and `tools/run.py`.
+
 ## Run
 
 Use the Scarlet development environment (`nix develop`) with Docker running.
@@ -34,18 +62,21 @@ From the repository root:
 
 ```sh
 python3 projects/aarch64-limine-crosvm/tools/build.py
-cargo scarlet image --release --project projects/aarch64-limine-crosvm
-cargo scarlet run --release --project projects/aarch64-limine-crosvm --no-image
+python3 projects/aarch64-limine-crosvm/tools/run.py \
+  --kernel projects/aarch64-limine-crosvm/bsp/target/aarch64-unknown-none-elf/release/scarlet \
+  --staging projects/aarch64-limine-crosvm/.scarlet/active/staging \
+  --output projects/aarch64-limine-crosvm/.scarlet/run
 ```
 
-`build.py`, `prepare-os.py` and `prepare-android.py` select their completed
-profile through `.scarlet/active`. The normal image command uses its minimal
-boot tree for initramfs and its staging tree for the ext2 root. Rebuild images
-after selecting a different profile. The runner consumes these project images;
-it does not rebuild a second set of boot disks.
+`scarlet.toml` no longer declares images, so `cargo scarlet image` composes
+nothing for this project; `run.py --kernel` prepares the image pair from the
+active profile's staging tree itself.
 
-For an isolated diagnostic run, `tools/run.py --kernel <ELF> --staging <tree>
---output <directory>` can prepare a separate image pair. Supply
+`build.py`, `prepare-os.py` and `prepare-android.py` select their completed
+profile through `.scarlet/active`. `run.py --kernel <ELF> --staging <tree>
+--output <directory>` prepares an image pair from any profile's staging tree.
+To rerun without rebuilding, pass that pair back with `--boot-image` and
+`--rootfs-image` instead of `--kernel`. Supply
 `--gdb-socket /tmp/scarlet-crosvm-gdb.sock` there to debug. Kernel-only builds use
 `cargo scarlet build --release --project projects/aarch64-limine-crosvm`; the release ELF is
 `bsp/target/aarch64-unknown-none-elf/release/scarlet` under this project.
@@ -64,12 +95,14 @@ variable store by default. Select HVF explicitly on an Apple Silicon host
 with Hypervisor.framework EL2 support and QEMU 11.1:
 
 ```sh
-SCARLET_QEMU_ACCEL=hvf SCARLET_CROSVM_SUCCESS_MARKER=SCARLET_CROSVM_LINUX_BLOCK_OK \
-  cargo scarlet run --release --project projects/aarch64-limine-crosvm --no-image
+python3 projects/aarch64-limine-crosvm/tools/run.py --accel hvf \
+  --kernel projects/aarch64-limine-crosvm/bsp/target/aarch64-unknown-none-elf/release/scarlet \
+  --staging projects/aarch64-limine-crosvm/.scarlet/active/staging \
+  --output projects/aarch64-limine-crosvm/.scarlet/run \
+  --success-marker SCARLET_CROSVM_LINUX_BLOCK_OK
 ```
 
-This example assumes the Linux block-check profile has been prepared and its
-images built. The private runner also accepts `--accel hvf`. It selects
+This example assumes the Linux block-check profile has been prepared. The private runner also accepts `--accel hvf`. It selects
 `-cpu host`, prefers the HVF firmware pair, and keeps `virtualization=on` and
 GICv3. Failure to initialize HVF is reported without a TCG fallback.
 The release Linux block-check image passes under TCG. Nested HVF execution
@@ -136,9 +169,11 @@ python3 projects/aarch64-limine-crosvm/tools/prepare-os.py \
   --output projects/aarch64-limine-crosvm/.scarlet/linux-verified \
   --image projects/aarch64-limine-crosvm/.scarlet/linux/guest/Image \
   --busybox projects/aarch64-limine-crosvm/.scarlet/linux/guest/busybox --block-check
-cargo scarlet image --release --project projects/aarch64-limine-crosvm
-SCARLET_CROSVM_SUCCESS_MARKER=SCARLET_CROSVM_LINUX_BLOCK_OK \
-  cargo scarlet run --release --project projects/aarch64-limine-crosvm --no-image
+python3 projects/aarch64-limine-crosvm/tools/run.py \
+  --kernel projects/aarch64-limine-crosvm/bsp/target/aarch64-unknown-none-elf/release/scarlet \
+  --staging projects/aarch64-limine-crosvm/.scarlet/linux-verified/staging \
+  --output projects/aarch64-limine-crosvm/.scarlet/run \
+  --success-marker SCARLET_CROSVM_LINUX_BLOCK_OK
 ```
 
 `build-linux-guest.sh` verifies the kernel tarball SHA-256 and records the
@@ -193,9 +228,11 @@ and retain its bundled notices. Preparation verifies the published SHA-1
 ```sh
 python3 projects/aarch64-limine-crosvm/tools/prepare-android.py \
   --sdk-zip /path/to/arm64-v8a-35_r02.zip --output projects/aarch64-limine-crosvm/.scarlet/android
-cargo scarlet image --release --project projects/aarch64-limine-crosvm
-SCARLET_CROSVM_TIMEOUT=900 SCARLET_CROSVM_SUCCESS_MARKER=SCARLET_ANDROID_BOOT_OK \
-  cargo scarlet run --release --project projects/aarch64-limine-crosvm --no-image
+python3 projects/aarch64-limine-crosvm/tools/run.py \
+  --kernel projects/aarch64-limine-crosvm/bsp/target/aarch64-unknown-none-elf/release/scarlet \
+  --staging projects/aarch64-limine-crosvm/.scarlet/android/staging \
+  --output projects/aarch64-limine-crosvm/.scarlet/android-run \
+  --timeout 900 --success-marker SCARLET_ANDROID_BOOT_OK
 ```
 
 Preparation needs Python `lz4`, `mkfs.ext4` and `debugfs`. Use a new output directory;

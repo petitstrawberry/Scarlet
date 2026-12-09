@@ -46,7 +46,7 @@ let
     };
 
   scope = {
-    inherit arch;
+    inherit arch pkgs;
     files = built.files // files;
     # The layers, on the architectures named; nothing on the others.
     only = arches: layers: lib.optionals (lib.elem arch arches) (lib.toList layers);
