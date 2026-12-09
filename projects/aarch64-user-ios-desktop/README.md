@@ -17,6 +17,9 @@ projects/aarch64-user-ios-desktop/tools/scarlet_ios.sh image --release --locked
 projects/aarch64-user-ios-desktop/tools/scarlet_ios.sh run --release --locked -- --display --tablet
 ```
 
+`nix run .#ios-aarch64-user-ios-desktop -- image --release --locked` runs the
+same script.
+
 The shared Apple BSP currently pins SGFX's WGPU backend at
 `c373416e8dc3d86e7ff1bc397d6b5383aa093409`, which provides shared color-target
 and sampled-image bindings. GitHub currently does not serve that revision.
