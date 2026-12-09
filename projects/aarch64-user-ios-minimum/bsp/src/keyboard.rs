@@ -61,9 +61,15 @@ impl HostKeyboard {
     fn apply(&self, held: &mut BTreeSet<u16>, event: Event) {
         match event {
             Event::Key(usage, down) => {
-                let Some(code) = translate_boot_key(usage) else { return };
+                let Some(code) = translate_boot_key(usage) else {
+                    return;
+                };
                 // iOS reports each press once; the compositor repeats held keys.
-                let changed = if down { held.insert(code) } else { held.remove(&code) };
+                let changed = if down {
+                    held.insert(code)
+                } else {
+                    held.remove(&code)
+                };
                 if changed {
                     let value = if down { KEY_PRESS } else { KEY_RELEASE };
                     self.device.push_events(&[(EV_KEY, code, value), SYNC]);
@@ -71,7 +77,8 @@ impl HostKeyboard {
             }
             Event::ReleaseAll => {
                 for code in std::mem::take(held) {
-                    self.device.push_events(&[(EV_KEY, code, KEY_RELEASE), SYNC]);
+                    self.device
+                        .push_events(&[(EV_KEY, code, KEY_RELEASE), SYNC]);
                 }
             }
         }
@@ -83,7 +90,10 @@ pub(super) fn register(devices: &DeviceManager) -> Result<(), &'static str> {
     // not claim an external keyboard and keeps the soft keyboard available.
     let device = Arc::new(EventDevice::new_with_metadata(
         "keyboard",
-        InputDeviceMetadata::new(InputDeviceKind::Keyboard, INPUT_CAP_INTERNAL | INPUT_CAP_KEY),
+        InputDeviceMetadata::new(
+            InputDeviceKind::Keyboard,
+            INPUT_CAP_INTERNAL | INPUT_CAP_KEY,
+        ),
     ));
     let keyboard = Arc::new(HostKeyboard {
         device: device.clone(),
@@ -95,7 +105,10 @@ pub(super) fn register(devices: &DeviceManager) -> Result<(), &'static str> {
     interrupts
         .register_interrupt_source(KEYBOARD_IRQ, source.clone())
         .map_err(|_| "Cannot register the iOS keyboard IRQ")?;
-    if interrupts.enable_external_interrupt(KEYBOARD_IRQ, 0).is_err() {
+    if interrupts
+        .enable_external_interrupt(KEYBOARD_IRQ, 0)
+        .is_err()
+    {
         interrupts.unregister_interrupt_source(KEYBOARD_IRQ, &source);
         return Err("Cannot enable the iOS keyboard IRQ");
     }
@@ -140,7 +153,9 @@ impl InterruptSource for HostKeyboard {
 /// Report a USB HID keyboard usage from the host.
 #[unsafe(no_mangle)]
 pub extern "C" fn scarlet_ios_desktop_key(usage: u16, down: bool) {
-    let (Some(keyboard), Ok(usage)) = (KEYBOARD.get(), u8::try_from(usage)) else { return };
+    let (Some(keyboard), Ok(usage)) = (KEYBOARD.get(), u8::try_from(usage)) else {
+        return;
+    };
     keyboard.send(Event::Key(usage, down));
 }
 
