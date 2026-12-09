@@ -389,6 +389,16 @@ rec {
   scarlet-ios-inputs-aarch64-user-ios-minimum = ios.inputs "aarch64-user-ios-minimum";
   scarlet-ios-inputs-aarch64-user-ios-desktop = ios.inputs "aarch64-user-ios-desktop";
 
+  # The hypervisor-enabled kernel of the crosvm bring-up project. Its images
+  # hold crosvm and guest profiles that tools/build.py and the prepare-*.py
+  # scripts build with Docker or from downloaded system images, so they are
+  # not composed here.
+  scarlet-kernel-aarch64-limine-crosvm = kernel {
+    project = "aarch64-limine-crosvm";
+    target = "aarch64-unknown-none-elf";
+    vendorHash = "sha256-lr1V3WFqlU0gOBiP54XNMJv0eVg1+Qy3e9Gp7jzsh0I=";
+  };
+
   scarlet-image-aarch64-limine-minimal = image {
     project = "aarch64-limine-minimal";
     arch = "aarch64";
