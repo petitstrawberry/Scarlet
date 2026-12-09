@@ -16,6 +16,8 @@
   # The binaries and libraries to build of each package of nix/crates.nix:
   # `{ <name> = { bins = [ ... ]; libs = [ ... ]; }; }`.
   wanted,
+  # A userspace ABI of nix/abi.nix, or null for the target's own.
+  abi ? null,
 }:
 let
   inherit (pkgs) lib;
@@ -61,22 +63,27 @@ let
     }
   );
 
+  # buildRustPackage's arguments for the ABI the userspace is built for.
+  withAbi = if abi == null then lib.id else abi.apply;
+
   build =
     name: spec: args:
     rustNix.lib.buildRustPackage (
-      {
-        inherit pkgs;
-        src = srcOf spec;
-        name = "${lib.strings.sanitizeDerivationName name}-${arch}";
-        target = triple;
-        inherit (spec) dir package features defaultFeatures;
-        lockFile = spec.lock;
-        cargoDeps = if spec.lock == null then null else cargoDeps.${spec.lock};
-        bins = spec.bins;
-        libraries = spec.libs;
-        env = buildEnv;
-      }
-      // args
+      withAbi (
+        {
+          inherit pkgs;
+          src = srcOf spec;
+          name = "${lib.strings.sanitizeDerivationName name}-${arch}";
+          target = triple;
+          inherit (spec) dir package features defaultFeatures;
+          lockFile = spec.lock;
+          cargoDeps = if spec.lock == null then null else cargoDeps.${spec.lock};
+          bins = spec.bins;
+          libraries = spec.libs;
+          env = buildEnv;
+        }
+        // args
+      )
     );
 
   # Only what some bundle or image installs from is built.
