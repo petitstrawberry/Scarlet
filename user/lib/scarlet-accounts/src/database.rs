@@ -240,6 +240,15 @@ fn authenticate_password(
     super::authenticate(text, name, password, console).map_err(|_| "invalid account database")
 }
 
+/// Return an account the trusted local seat may start without a password
+/// (configured autologin). Only accounts offered by the graphical chooser qualify.
+pub fn graphical_account(name: &[u8]) -> Option<super::Account> {
+    let data = load().ok()?;
+    super::graphical_lookup(core::str::from_utf8(&data).ok()?, name)
+        .ok()
+        .flatten()
+}
+
 /// Return an enabled account for public-key authentication. The caller must
 /// still verify both authorization for the key and proof of possession.
 pub fn lookup_local(name: &[u8]) -> Result<Option<super::Account>, &'static str> {

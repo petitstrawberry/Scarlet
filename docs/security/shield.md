@@ -251,6 +251,16 @@ root account overrides this default. With `initial_admin_setup = true` in
 the root password when the protected database contains only the factory
 console root record. The desktop bundle enables this option. After setup,
 subsequent graphical and console logins require the new password for root.
+Set `autologin = "NAME"` in `/etc/scarlet-seat.toml` to start NAME's
+session without the greeter. The broker accepts only an account the
+graphical chooser would offer: a password-protected, unlocked record.
+Console-only and locked accounts fall back to the greeter. So does a factory
+database, so pending initial admin setup always runs first and autologin takes
+effect once the account has a password. Autologin applies to the first
+session after the seat starts. Logout, or a failed autologin, returns to the
+greeter. The broker gains no authority from its arguments: a process that
+cannot read the protected account database or change identity cannot use
+autologin to start a session.
 SSH root login uses an authorized public key. Omit `password-hash-file` for a locked
 account. No default password is shipped. An administrator can update the
 database on a running writable filesystem. Rebuilding the image reapplies

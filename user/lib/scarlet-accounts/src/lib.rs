@@ -8,9 +8,9 @@ mod database;
 use alloc::{string::String, vec::Vec};
 #[cfg(target_os = "scarlet")]
 pub use database::{
-    authenticate_console, authenticate_local, authorized_keys, initial_admin_available,
-    login_available, login_names, login_uid_enabled, lookup_local, service_account,
-    set_initial_admin_password,
+    authenticate_console, authenticate_local, authorized_keys, graphical_account,
+    initial_admin_available, login_available, login_names, login_uid_enabled, lookup_local,
+    service_account, set_initial_admin_password,
 };
 
 #[cfg(any(test, target_os = "scarlet"))]
@@ -126,6 +126,14 @@ fn lookup_by(
     Ok((selected, verifier))
 }
 
+/// An account the graphical seat may start without a password: one the
+/// chooser would offer. Empty (console-only) and locked verifiers are refused.
+#[cfg(any(test, target_os = "scarlet"))]
+fn graphical_lookup(data: &str, name: &[u8]) -> Result<Option<Account>, ()> {
+    let (account, verifier) = lookup(data, name)?;
+    Ok(account.filter(|_| !verifier.is_empty() && verifier != "!"))
+}
+
 #[cfg(any(test, target_os = "scarlet"))]
 fn selectable_names(data: &str) -> Result<Vec<String>, ()> {
     lookup(data, b"")?;
@@ -173,6 +181,18 @@ alice:1000:1000::$2b$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u
 ";
         assert_eq!(selectable_names(db).unwrap(), ["alice"]);
         assert!(selectable_names(&alloc::format!("{db}bad")).is_err());
+    }
+    #[test]
+    fn graphical_lookup_refuses_console_and_locked_accounts() {
+        let db = "root:0:0::
+service:2:2::!
+alice:1000:1000::$2b$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u
+";
+        assert_eq!(graphical_lookup(db, b"alice").unwrap().unwrap().uid, 1000);
+        for name in [b"root".as_slice(), b"service", b"bob", b""] {
+            assert!(graphical_lookup(db, name).unwrap().is_none());
+        }
+        assert!(graphical_lookup(&alloc::format!("{db}bad"), b"alice").is_err());
     }
     #[test]
     fn empty_verifier_is_only_for_console_root() {

@@ -100,6 +100,10 @@ name = "hello"
 path = "src/hello.rs"
 
 [[bin]]
+name = "scarlet-bench"
+path = "src/scarlet_bench.rs"
+
+[[bin]]
 name = "cat"
 path = "src/cat.rs"
 
