@@ -17,7 +17,8 @@ images=${SCARLET_IMAGES:-$(nix build --no-link --print-out-paths \
 root=${SCARLET_ROOT_DISK:-$project/.scarlet/images/rootfs-aarch64-full.ext2}
 if [ ! -e "$root" ]; then
     mkdir -p "$(dirname -- "$root")"
-    cp -c "$images/rootfs-aarch64-full.ext2" "$root" 2>/dev/null ||
+    # The dev shell's GNU cp lacks Darwin's clone option.
+    /bin/cp -c "$images/rootfs-aarch64-full.ext2" "$root" 2>/dev/null ||
         cp "$images/rootfs-aarch64-full.ext2" "$root"
     chmod u+w "$root"
 fi

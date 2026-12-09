@@ -37,7 +37,11 @@ Run the native tests with:
 ```sh
 cargo test --locked --manifest-path kernel/hosted/runtime/Cargo.toml
 cargo test --locked --manifest-path projects/aarch64-user-macos-full/bsp/Cargo.toml
+cargo test --locked --manifest-path projects/aarch64-user-macos-full/bsp/Cargo.toml -p scarlet-hosted-devices
 ```
+
+The last command runs the unit tests of the hosted devices this BSP shares
+with the other hosted BSPs, from `projects/shared/hosted`.
 
 The tests cover migration between host threads, shared RAM aliases and
 invalidation, vCPU timer and IPI state, host wall-clock and entropy setup, and
