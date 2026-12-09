@@ -11,6 +11,8 @@
   scarlet-wpa-supplicant = { dir = "user/wpa-supplicant"; lock = "user/wpa-supplicant/Cargo.lock"; };
   sws-client-c = { dir = "user/lib/sws-client-c"; };
   userprogram = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; };
+  # Console programs alone, without the UI suite; the hosted Linux /init.
+  userprogram-console = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; package = "userprogram"; defaultFeatures = false; };
   # The player with the stateless H.264 decoder as well.
   video-player-stateless = { dir = "user/video_player"; lock = ".cargo/Cargo.lock"; package = "video_player"; features = [ "av1-stateful-hw" "h264-stateful-hw" "h264-stateless-hw" "mp4-aac" ]; defaultFeatures = false; };
   video-player = { dir = "user/video_player"; lock = ".cargo/Cargo.lock"; package = "video_player"; features = [ "av1-stateful-hw" "h264-stateful-hw" "mp4-aac" ]; defaultFeatures = false; };

@@ -34,10 +34,10 @@ def smoke():
     pid, fd = pty.fork()
     if pid == 0:
         try:
-            os.execvp("cargo", ["cargo", "scarlet", "run", "--project", str(PROJECT),
-                                "--release", "--locked", "--no-image"])
+            runner = PROJECT / "tools" / "run_linux.sh"
+            os.execve(runner, [str(runner)], {**os.environ, "SCARLET_RELEASE": "1"})
         except OSError as error:
-            os.write(2, f"Cannot launch cargo scarlet: {error}\n".encode())
+            os.write(2, f"Cannot launch {runner}: {error}\n".encode())
             os._exit(127)
 
     deadline = time.monotonic() + 90
