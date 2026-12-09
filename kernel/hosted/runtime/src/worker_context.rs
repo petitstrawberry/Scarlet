@@ -6,7 +6,7 @@ use crate::worker_memory::{Mapping, PatchedInstruction};
 #[cfg(target_os = "linux")]
 pub(super) mod linux;
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
 const NZCV: u32 = 0xf000_0000;
 const BREAKPOINT_CLASS: u32 = 0x3c;
 const SVC_CLASS: u64 = 0x15;
