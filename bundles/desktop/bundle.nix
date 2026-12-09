@@ -2,8 +2,9 @@
 # GUI and desktop environment components.
 # Composes sgfx-native + base + cli-utils + desktop-specific packages.
 
+# SGFX has no 32-bit Scarlet API, so this is for 64-bit architectures only.
 s:
-[
+s.only [ "aarch64" "riscv64" ] [
   # Prepare SGFX sources, userspace Cargo configuration, and native drivers
   # before any userspace packages from this bundle are built.
   s.bundles.sgfx-native
