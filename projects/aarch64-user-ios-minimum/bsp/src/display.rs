@@ -1,12 +1,10 @@
 //! Connect a UIKit view to Scarlet's ordinary display endpoint.
 
-#[path = "../../../shared/hosted/scanout.rs"]
-mod scanout;
+use scarlet_hosted_devices::scanout;
 
 use scarlet::{
-    arch::Trapframe,
     device::{
-        Device, DeviceType,
+        Device,
         graphics::{
             FramebufferConfig, GpuDisplayResource, GpuPresentOptions, GraphicsDevice, PixelFormat,
             PresentationOwners, PresentationWait,
@@ -20,18 +18,11 @@ use scarlet::{
         },
         manager::DeviceManager,
     },
-    object::capability::{
-        ControlOps, MemoryMappingInfo, MemoryMappingOps,
-        selectable::{ReadyInterest, SelectWaitOutcome, Selectable},
-    },
     vm::vmem::MemoryAttribute,
 };
-use std::{
-    any::Any,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
 };
 
 pub(crate) type Damage = extern "C" fn();

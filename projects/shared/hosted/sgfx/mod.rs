@@ -1,9 +1,9 @@
 //! Scarlet GPU capabilities and kernel-owned attachment/backing leases.
 //! The SGFX host owns its native graphics resources.
 //!
-//! Include this module from a BSP with the macOS BSP's pinned wgpu/SGFX
-//! dependencies and scarlet-hosted-sgfx-protocol path dependency. It requires
-//! no UI toolkit. One Endpoint may be registered per hosted kernel instance.
+//! A BSP enables it with this crate's `sgfx` feature and picks the wgpu
+//! backend for its host. It requires no UI toolkit. One Endpoint may be
+//! registered per hosted kernel instance.
 mod host;
 mod scale;
 mod scanout;

@@ -1,10 +1,12 @@
 //! Register the bundled native NAT transport at the hosted Ethernet boundary.
 
-#[path = "../../../shared/hosted/network/mod.rs"]
-mod hosted_network;
+use scarlet_hosted_devices::network as hosted_network;
 
 use scarlet::interrupt::InterruptId;
-use std::{path::{Path, PathBuf}, sync::OnceLock};
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 const ETHERNET_IRQ: InterruptId = 19;
 static LIBRARY: OnceLock<PathBuf> = OnceLock::new();
