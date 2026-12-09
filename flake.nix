@@ -775,8 +775,8 @@
               rootfs = "${packages.scarlet-rootfs-aarch64-limine-microvm}/.scarlet/images/rootfs-aarch64-microvm.ext2";
             }
             # The iOS apps: `nix run .#ios-<project> -- image|run [options]`
-            # from the repository in the development shell. The BSP builds
-            # there with Xcode; the rest of the app is these Nix-built inputs.
+            # from the repository. The BSP builds with the Scarlet toolchain
+            # and Xcode; the rest of the app is these Nix-built inputs.
             // pkgs.lib.optionalAttrs (system == "aarch64-darwin") (
               pkgs.lib.genAttrs' [ "aarch64-user-ios-minimum" "aarch64-user-ios-desktop" ] (
                 project:
@@ -784,6 +784,8 @@
                   app (
                     pkgs.writeShellApplication {
                       name = "ios-${project}";
+                      # Xcode's xcrun and codesign stay on the inherited PATH.
+                      runtimeInputs = [ rustToolchain cargo-scarlet pkgs.git pkgs.python3 pkgs.meson pkgs.ninja pkgs.pkg-config pkgs.llvmPackages.llvm ];
                       text = ''
                         repository=$(git rev-parse --show-toplevel)
                         export SCARLET_IOS_INPUTS=${packages."scarlet-ios-inputs-${project}"}
