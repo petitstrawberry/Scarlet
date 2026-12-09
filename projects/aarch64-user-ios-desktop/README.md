@@ -10,15 +10,16 @@ or replacement guest desktop implementation.
 Both filesystem copies of `/init` use the existing `ios-init-pie` feature so
 the catalog never receives Base's fixed-address bootstrap executable.
 
-From the repository root in the Scarlet development shell:
+From the repository root:
 
 ```sh
-projects/aarch64-user-ios-desktop/tools/scarlet_ios.sh image --release --locked
-projects/aarch64-user-ios-desktop/tools/scarlet_ios.sh run --release --locked -- --display --tablet
+nix run .#ios-aarch64-user-ios-desktop -- image --release --locked
+nix run .#ios-aarch64-user-ios-desktop -- run --release --locked -- --display --tablet
 ```
 
-`nix run .#ios-aarch64-user-ios-desktop -- image --release --locked` runs the
-same script.
+The app brings its own toolchain, so no development shell is needed. Inside
+the development shell, `projects/aarch64-user-ios-desktop/tools/scarlet_ios.sh`
+takes the same arguments.
 
 The shared Apple BSP currently pins SGFX's WGPU backend at
 `c373416e8dc3d86e7ff1bc397d6b5383aa093409`, which provides shared color-target

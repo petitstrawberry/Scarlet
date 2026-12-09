@@ -6,15 +6,16 @@ use [Scarlet Desktop on iOS](../aarch64-user-ios-desktop/README.md).
 
 ## Run in Simulator
 
-Use an Apple silicon Mac with Xcode and an iOS Simulator runtime. From the
-repository root, enter the Scarlet development shell and boot a Simulator.
+Use an Apple silicon Mac with Xcode and an iOS Simulator runtime. Boot a
+Simulator, then from the repository root:
 
 ```sh
-projects/aarch64-user-ios-minimum/tools/scarlet_ios.sh run --release --locked
+nix run .#ios-aarch64-user-ios-minimum -- run --release --locked
 ```
 
-`nix run .#ios-aarch64-user-ios-minimum -- run --release --locked` does the
-same with the inputs that flake evaluation selects.
+The app brings its own toolchain, so no development shell is needed. Inside
+the development shell, `projects/aarch64-user-ios-minimum/tools/scarlet_ios.sh`
+takes the same arguments.
 
 The runner builds the BSP with Xcode, packages the app with the images Nix
 builds, and installs and launches `org.scarletos.ios`. Tap the console
@@ -35,7 +36,8 @@ that includes the device and covers `org.scarletos.ios`. [Apple's device setup
 guide](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices)
 
 Set `device` to the identifier printed by `xcrun devicectl list devices`. Run
-these commands from the repository root in the development shell.
+these commands from the repository root in the development shell, or replace
+`"$project/tools/scarlet_ios.sh"` with `nix run .#ios-aarch64-user-ios-minimum --`.
 
 ```sh
 project=projects/aarch64-user-ios-minimum
