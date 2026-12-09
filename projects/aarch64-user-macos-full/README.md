@@ -7,20 +7,26 @@ applications, Rust toolchain, rust-analyzer, and prototype static module. Its
 BSP targets Apple Silicon macOS and supplies host primitives for the
 [user-mode kernel](../../docs/architecture/user-mode-kernel.md).
 
-From the repository root on Apple Silicon, enter the repository's Nix dev
-shell and build the project with Cargo Scarlet:
+The repository flake builds the kernel and the images. From the repository
+root on Apple Silicon, run:
 
 ```sh
-cargo scarlet image --project projects/aarch64-user-macos-full --release --locked
-cargo scarlet run --project projects/aarch64-user-macos-full --release --locked --no-image
+projects/aarch64-user-macos-full/tools/run_macos.sh
 ```
 
-`image` builds the native BSP, resolves the guest layers, and writes the CPIO
-and ext2 files under this project's `.scarlet/images`. The `run` command
-dispatches to the project's manifest runner, which passes those outputs to
-Scarlet. Normal boot schedules `/init` in a native address-space worker.
+The runner builds `scarlet-kernel-aarch64-user-macos-full` and
+`scarlet-image-aarch64-user-macos-full` with Nix, or takes the kernel from
+`SCARLET_KERNEL` and the images from `SCARLET_IMAGES`. The images are defined
+in this project's `images.nix`. The guest writes to its root filesystem, so the
+runner boots a copy at `.scarlet/images/rootfs-aarch64-full.ext2`. It keeps
+the copy across boots; remove it to start from a new root filesystem.
+`cargo scarlet run --project projects/aarch64-user-macos-full --no-image`
+dispatches to the same runner. To run a BSP that Cargo built in place, set
+`SCARLET_KERNEL` to its
+`projects/aarch64-user-macos-full/bsp/target/aarch64-apple-darwin/release/scarlet`.
+Normal boot schedules `/init` in a native address-space worker.
 It mounts the ext2 root and starts `/bin/stemd` under `scarlet-ld`.
-Append `-- --inspect-root` to check both images through the guest ELF loader.
+Pass `--inspect-root` to the runner to check both images through the guest ELF loader.
 The default runner opens a macOS window and attaches keyboard and pointer
 input. The serial console remains available in the launching terminal.
 Set `SCARLET_HOSTED_GUI=0` to run with the serial console alone. The BSP
@@ -42,8 +48,9 @@ IRQ path and checks timer wakeups and IPI acknowledgements. Runtime tests
 hold a secondary CPU at the startup gate and exercise failures on both sides
 of the preparation boundary.
 
-After building the release image, run the full console regression from the
-repository root. It boots a private copy twice, signs in through tty0, checks
+Run the full console regression from the repository root. Like the runner,
+the project's test tools take the kernel and images from Nix or from
+`SCARLET_KERNEL` and `SCARLET_IMAGES`. It boots a private copy twice, signs in through tty0, checks
 a native file write after reopening the disk, executes a Debian shell
 pipeline, and closes each instance through the host terminal escape.
 
@@ -103,9 +110,8 @@ subrange with `mach_vm_protect` changed permissions for all 16 KiB. Native
 instructions also lost a live x18 value across host preemption, without a
 guest syscall or explicit breakpoint. The
 worker keeps guest x18 in the saved thread context for instructions it
-rewrites. The project's userspace Cargo config also reserves x18 for newly
-compiled Scarlet Rust code. Existing ELF files do not require this build
-flag. Compatibility with mixed-permission host pages and the full range of
+rewrites. The images therefore carry the ordinary Scarlet AArch64 binaries,
+compiled without reserving x18. Compatibility with mixed-permission host pages and the full range of
 guest instructions still needs verification.
 
 The hosted ELF loader selects 16 KiB initial load pages for Scarlet

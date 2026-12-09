@@ -8,6 +8,8 @@
   rustNix,
   # Tracked .cargo and user trees of this repository.
   src,
+  # The same trees with further repository paths, for a package outside them.
+  sourceWith,
   arch,
   # Environment of the dev shell that build scripts read.
   buildEnv,
@@ -25,6 +27,8 @@ let
       package = name;
       features = [ ];
       defaultFeatures = true;
+      # Repository paths beyond .cargo and user the package builds from.
+      paths = [ ];
     }
     // spec
     // { bins = wanted.${name}.bins or [ ]; libs = wanted.${name}.libs or [ ]; }
@@ -37,6 +41,10 @@ let
     }
     .${arch};
 
+  # A package outside .cargo and user reads only its own paths beyond them,
+  # so editing it rebuilds that package alone.
+  srcOf = spec: if spec.paths == [ ] then src else sourceWith spec.paths;
+
   # One set of offline sources per lock file, shared by the groups built from
   # it. The ring fork generates its C headers only in a Git checkout, which a
   # vendored Git source no longer is; restore the marker its checkout had.
@@ -45,7 +53,7 @@ let
     rustNix.lib.vendorCargoDeps {
       inherit pkgs;
       name = lib.strings.sanitizeDerivationName "scarlet-${dirOf lock}";
-      lockFile = "${src}/${lock}";
+      lockFile = "${srcOf (lib.findFirst (spec: spec.lock == lock) null (lib.attrValues specs))}/${lock}";
       hash = hashes.locks.${lock} or (lib.warn "no vendor hash for ${lock}" lib.fakeHash);
       fixup = ''
         for ring in $vendor/source-git-*/ring-*; do touch "$ring/.git"; done
@@ -57,7 +65,8 @@ let
     name: spec: args:
     rustNix.lib.buildRustPackage (
       {
-        inherit pkgs src;
+        inherit pkgs;
+        src = srcOf spec;
         name = "${lib.strings.sanitizeDerivationName name}-${arch}";
         target = triple;
         inherit (spec) dir package features defaultFeatures;

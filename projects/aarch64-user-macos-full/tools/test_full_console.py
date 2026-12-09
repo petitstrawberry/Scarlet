@@ -11,9 +11,7 @@ import tempfile
 import time
 
 
-PROJECT = Path(__file__).resolve().parents[1]
-IMAGES = PROJECT / ".scarlet/images"
-BSP = PROJECT / "bsp/target/aarch64-apple-darwin/release/scarlet"
+import outputs
 
 
 def wait_for(fd, token, pending):
@@ -78,18 +76,22 @@ def boot(executable, initramfs, root, first_boot):
 
 def main():
     # Keep the test root on the same volume so macOS can clone it cheaply.
-    with tempfile.TemporaryDirectory(dir=IMAGES) as directory:
+    images = outputs.images()
+    outputs.WORK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=outputs.WORK) as directory:
         # Workers exec the parent binary again for each address space. Keep both
         # boots on the same binary and initramfs during a concurrent build.
         executable = Path(directory) / "scarlet"
         initramfs = Path(directory) / "initramfs.cpio"
-        os.link(BSP, executable)
-        shutil.copyfile(IMAGES / "initramfs-aarch64-full.cpio", initramfs)
+        shutil.copyfile(outputs.kernel(), executable)
+        executable.chmod(0o755)
+        shutil.copyfile(images / "initramfs-aarch64-full.cpio", initramfs)
         root = Path(directory) / "root.ext2"
-        source = IMAGES / "rootfs-aarch64-full.ext2"
+        source = images / "rootfs-aarch64-full.ext2"
         # The Nix shell also supplies GNU cp. Use the Darwin clone option.
         if subprocess.run(["/bin/cp", "-c", source, root]).returncode:
             shutil.copyfile(source, root)
+        root.chmod(0o644)
         boot(executable, initramfs, root, first_boot=True)
         boot(executable, initramfs, root, first_boot=False)
     print("Passed native file persistence, Debian pipe, and console shutdown on both boots.")
