@@ -141,6 +141,7 @@ let
     aarch64 = [
       "aarch64-limine-minimal"
       "aarch64-limine-full"
+      "aarch64-limine-crosvm"
     ];
   };
 
@@ -169,6 +170,8 @@ let
           src = source [
             "/.cargo"
             "/user"
+            # The crosvm project's native init, a package of nix/crates.nix.
+            "/projects/aarch64-limine-crosvm/init"
           ];
         };
     };
@@ -205,14 +208,29 @@ rec {
   # for building them together.
   scarlet-userspace-aarch64 = pkgs.linkFarm "scarlet-userspace-aarch64" (layout "aarch64" { }).built.crates;
 
-  # The hypervisor-enabled kernel of the crosvm bring-up project. Its images
-  # hold crosvm and guest profiles that tools/build.py and the prepare-*.py
-  # scripts build with Docker or from downloaded system images, so they are
-  # not composed here.
+  # The hypervisor-enabled kernel of the crosvm bring-up project.
   scarlet-kernel-aarch64-limine-crosvm = kernel {
     project = "aarch64-limine-crosvm";
     target = "aarch64-unknown-none-elf";
     vendorHash = "sha256-lr1V3WFqlU0gOBiP54XNMJv0eVg1+Qy3e9Gp7jzsh0I=";
+  };
+
+  # Its fixture profiles (projects/aarch64-limine-crosvm/images.nix): the
+  # minimal guest, and Linux with a virtio-block disk.
+  scarlet-image-aarch64-limine-crosvm = image {
+    project = "aarch64-limine-crosvm";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = scarlet-kernel-aarch64-limine-crosvm;
+    images = [ "boot" "rootfs" ];
+  };
+  scarlet-image-aarch64-limine-crosvm-linux = image {
+    project = "aarch64-limine-crosvm";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = scarlet-kernel-aarch64-limine-crosvm;
+    images = [ "linux-boot" "linux-rootfs" ];
+    name = "scarlet-image-aarch64-limine-crosvm-linux";
   };
 
   scarlet-image-aarch64-limine-minimal = image {

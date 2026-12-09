@@ -65,7 +65,7 @@ let
         cargoDeps = if spec.lock == null then null else cargoDeps.${spec.lock};
         bins = spec.bins;
         libraries = spec.libs;
-        env = buildEnv;
+        env = buildEnv // spec.env or { };
       }
       // args
     );
