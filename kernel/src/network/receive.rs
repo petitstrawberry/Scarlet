@@ -2,16 +2,24 @@
 
 use crate::{
     device::network::DevicePacket,
-    network::get_network_manager,
+    network::NetworkManager,
     sync::{IrqSpinLock, Lazy},
 };
-use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    collections::VecDeque,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const RX_WORKER_QUEUE_LIMIT: usize = 1024;
 const RX_WORKER_BUDGET: usize = 64;
 
 struct QueuedRxPacket {
+    /// Network domain that owns the ingress interface. A queued packet does
+    /// not keep a retired domain alive.
+    network: Weak<NetworkManager>,
     interface_name: Arc<str>,
     packet: DevicePacket,
 }
@@ -53,15 +61,22 @@ fn rx_worker_entry() {
     }
 }
 
-fn drain_queued_rx_packets(budget: usize) -> usize {
-    let manager = crate::network::get_network_manager();
+/// Wake the ingress worker for work queued outside its packet queue.
+pub(crate) fn wake_rx_worker() {
+    RX_PACKET_WAKER.wake_one();
+}
+
+pub(crate) fn drain_queued_rx_packets(budget: usize) -> usize {
+    crate::network::veth::retire_detached();
     crate::network::tcp::begin_rx_batch();
     let mut processed = 0usize;
     while processed < budget {
         let Some(queued) = pop_queued_rx_packet() else {
             break;
         };
-        manager.handle_received_packet(&queued.interface_name, &queued.packet);
+        if let Some(network) = queued.network.upgrade() {
+            network.handle_received_packet(&queued.interface_name, &queued.packet);
+        }
         processed += 1;
         if processed.is_multiple_of(crate::network::tcp::TX_ACK_INPUT_BATCH_SIZE) {
             crate::network::tcp::flush_ack_input();
@@ -79,7 +94,23 @@ fn pop_queued_rx_packet() -> Option<QueuedRxPacket> {
 }
 
 /// Prepare received packets and enqueue them for bounded Task-context delivery.
-pub fn enqueue_rx_packets(interface_name: Arc<str>, mut packets: Vec<DevicePacket>) -> usize {
+///
+/// Device drivers register their interfaces in the root network.
+pub fn enqueue_rx_packets(interface_name: Arc<str>, packets: Vec<DevicePacket>) -> usize {
+    enqueue_rx_packets_in(NetworkManager::root(), interface_name, packets)
+}
+
+/// Enqueue packets received on `interface_name` of `network`.
+///
+/// # Returns
+///
+/// The number of packets queued; the rest were refused by the interface or
+/// dropped because the queue is full.
+pub(crate) fn enqueue_rx_packets_in(
+    network: &Arc<NetworkManager>,
+    interface_name: Arc<str>,
+    mut packets: Vec<DevicePacket>,
+) -> usize {
     if packets.is_empty() {
         return 0;
     }
@@ -88,7 +119,7 @@ pub fn enqueue_rx_packets(interface_name: Arc<str>, mut packets: Vec<DevicePacke
 
     // Stamp the packet before deferring delivery, preserving the link epoch
     // even when a controlled interface changes state before the worker runs.
-    let Some(interface) = get_network_manager().get_interface(&interface_name) else {
+    let Some(interface) = network.get_interface(&interface_name) else {
         return 0;
     };
     packets.retain_mut(|packet| interface.prepare_receive(packet));
@@ -103,6 +134,7 @@ pub fn enqueue_rx_packets(interface_name: Arc<str>, mut packets: Vec<DevicePacke
             }
 
             queue.push_back(QueuedRxPacket {
+                network: Arc::downgrade(network),
                 interface_name: interface_name.clone(),
                 packet,
             });

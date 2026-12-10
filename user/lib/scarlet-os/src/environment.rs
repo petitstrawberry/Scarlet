@@ -415,6 +415,25 @@ impl Environment {
         // SAFETY: no pointer arguments.
         result(unsafe { syscall1(Syscall::EnvironmentIsolateNetwork, self.raw()) }).map(|_| ())
     }
+    /// Link the caller's network to this Environment's with a veth pair.
+    ///
+    /// `outer` is created in the caller's network and `inner` in the
+    /// Environment's; neither is configured. Requires network management
+    /// authority and an Environment with a network of its own.
+    pub fn create_veth(&self, outer: &str, inner: &str) -> HandleResult<()> {
+        let outer = cstring(outer)?;
+        let inner = cstring(inner)?;
+        // SAFETY: both names are live through the call.
+        result(unsafe {
+            syscall3(
+                Syscall::EnvironmentCreateVeth,
+                self.raw(),
+                outer.as_ptr() as usize,
+                inner.as_ptr() as usize,
+            )
+        })
+        .map(|_| ())
+    }
     pub fn seal(&self) -> HandleResult<()> {
         // SAFETY: no pointer arguments.
         result(unsafe { syscall1(Syscall::EnvironmentSeal, self.raw()) }).map(|_| ())

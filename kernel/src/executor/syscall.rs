@@ -194,6 +194,25 @@ handler!(sys_environment_isolate_network, |task, tf| {
     env.set_network(crate::network::NetworkManager::new_domain())?;
     Ok(0)
 });
+handler!(sys_environment_create_veth, |task, tf| {
+    // Links the caller's network to the Environment's: authority over the
+    // caller's side and a writable handle to the Environment are both needed.
+    let env = environment(&task, tf.get_arg(0), true)?;
+    let outer = text_arg(&task, tf.get_arg(1))?;
+    let inner = text_arg(&task, tf.get_arg(2))?;
+    if !crate::shield::authorization::permits_management(
+        &task,
+        crate::shield::authorization::Management::Network,
+    ) {
+        return Err("network management authority required");
+    }
+    let local = task.network().ok_or("caller has no network")?;
+    let remote = env
+        .network()
+        .ok_or("Environment has no network of its own")?;
+    crate::network::veth::create_pair(&local, &outer, &remote, &inner)?;
+    Ok(0)
+});
 handler!(sys_environment_current, |task, tf| {
     let env = task
         .execution_environment

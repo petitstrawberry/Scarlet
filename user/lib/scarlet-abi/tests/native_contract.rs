@@ -375,7 +375,7 @@ fn native_syscall_numbers() {
         EnvironmentRemoveRoot = 1302, EnvironmentSeal = 1303,
         EnvironmentCurrent = 1304, EnvironmentGetRoot = 1305,
         EnvironmentSpawn = 1306, EnvironmentExec = 1307,
-        EnvironmentIsolateNetwork = 1308,
+        EnvironmentIsolateNetwork = 1308, EnvironmentCreateVeth = 1309,
         MountNamespaceCurrent = 533,
         MountNamespaceJoin = 534,
         MountNamespaceIdentity = 535,

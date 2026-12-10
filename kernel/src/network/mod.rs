@@ -51,6 +51,7 @@ pub mod tcp;
 pub mod traffic;
 pub mod traffic_policy;
 pub mod udp;
+pub mod veth;
 #[cfg(all(test, target_arch = "riscv64"))]
 pub mod virtio_net_tests;
 
