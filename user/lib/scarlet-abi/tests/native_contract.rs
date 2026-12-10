@@ -315,7 +315,7 @@ fn native_syscall_numbers() {
     }
     check_numbers! {
         Invalid = 0, Exit = 1, Clone = 2, Execve = 3, ExecveABI = 4,
-        Waitpid = 5, Kill = 6, Getpid = 7, Getppid = 8, Brk = 12, Sbrk = 13,
+        Waitpid = 5, Kill = 6, Getpid = 7, Getppid = 8, WaitChild = 9, Brk = 12, Sbrk = 13,
         Putchar = 16, Getchar = 17, Sleep = 20, Yield = 21, GetRandom = 22,
         ExitGroup = 23, GetTaskInfoCount = 24, GetTaskInfoList = 25,
         CreateSession = 26, GetSessionId = 27, GetProcessGroupId = 28,

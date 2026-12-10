@@ -514,6 +514,28 @@ pub enum TaskType {
     User,
 }
 
+/// What a waiter learns about a child: an exit with its status, an end by a
+/// signal, or a stop. Signals are POSIX numbers whichever ABI caused them;
+/// each ABI encodes the outcome for its own waiters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    Exited(i32),
+    Signaled(u8),
+    Stopped(u8),
+}
+
+impl WaitOutcome {
+    /// The outcome of a child that ended with `status`, killed by `signal` if
+    /// one ended it. A child may exit with 128 plus a signal number without
+    /// being killed, so the status alone never decides.
+    pub fn ended(status: i32, signal: Option<u8>) -> Self {
+        match signal {
+            Some(signal) => Self::Signaled(signal),
+            None => Self::Exited(status),
+        }
+    }
+}
+
 /// How a task's exit status is exposed after the task stops executing.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[repr(u8)]
@@ -857,10 +879,11 @@ pub struct Task {
     termination_signal: AtomicUsize,
     /// Published before an exit snapshots `children`.
     exiting: AtomicBool,
-    /// Set when a process-control stop should be observable by waitpid.
-    process_control_stopped: AtomicBool,
-    /// Set after the current process-control stop has been reported once.
-    process_control_stop_reported: AtomicBool,
+    /// The POSIX signal that stopped this task, whichever ABI stopped it, or
+    /// zero while it runs. A waiter reports each stop once.
+    stop_signal: AtomicU8,
+    /// Set after the current stop has been reported once.
+    stop_reported: AtomicBool,
     /// Program break shared by every task using this address space.
     pub brk: Arc<AtomicUsize>,
     /// Serializes compound brk updates, including page map/unmap changes.
@@ -1175,8 +1198,8 @@ impl Task {
             exit_event_parent: AtomicUsize::new(0),
             termination_signal: AtomicUsize::new(0),
             exiting: AtomicBool::new(false),
-            process_control_stopped: AtomicBool::new(false),
-            process_control_stop_reported: AtomicBool::new(false),
+            stop_signal: AtomicU8::new(0),
+            stop_reported: AtomicBool::new(false),
             brk: vm_manager.brk_handle(),
             brk_transaction: vm_manager.brk_transaction_handle(),
             // IRQ reader-writer spin lock fields
@@ -2007,28 +2030,30 @@ impl Task {
         self.state.load(Ordering::SeqCst)
     }
 
-    /// Mark this task as stopped by a process-control event.
-    pub fn mark_process_control_stopped(&self) {
-        self.process_control_stopped.store(true, Ordering::SeqCst);
-        self.process_control_stop_reported
-            .store(false, Ordering::SeqCst);
+    /// Mark this task as stopped by `signal`, the POSIX number of the stop
+    /// (SIGSTOP, SIGTSTP, SIGTTIN or SIGTTOU), whichever ABI stopped it.
+    pub fn mark_stopped(&self, signal: u8) {
+        debug_assert_ne!(signal, 0);
+        self.stop_signal.store(signal, Ordering::SeqCst);
+        self.stop_reported.store(false, Ordering::SeqCst);
     }
 
-    /// Clear process-control stopped state after a continue event.
-    pub fn clear_process_control_stopped(&self) {
-        self.process_control_stopped.store(false, Ordering::SeqCst);
-        self.process_control_stop_reported
-            .store(false, Ordering::SeqCst);
+    /// Clear the stopped state after a continue or an exit.
+    pub fn clear_stopped(&self) {
+        self.stop_signal.store(0, Ordering::SeqCst);
+        self.stop_reported.store(false, Ordering::SeqCst);
     }
 
-    /// Return whether this task has an unreported process-control stop.
-    pub fn take_process_control_stop_report(&self) -> bool {
-        if !self.process_control_stopped.load(Ordering::SeqCst) {
-            return false;
+    /// The signal of a stop no waiter has reported yet, reporting it.
+    pub fn take_stop_report(&self) -> Option<u8> {
+        let signal = self.stop_signal.load(Ordering::SeqCst);
+        if signal == 0 {
+            return None;
         }
-        self.process_control_stop_reported
+        self.stop_reported
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
+            .then_some(signal)
     }
 
     /// Get the size of the task.
@@ -2652,6 +2677,12 @@ impl Task {
     pub(crate) fn termination_signal(&self) -> Option<u8> {
         let signal = self.termination_signal.load(Ordering::SeqCst);
         (signal != 0).then_some(signal as u8)
+    }
+
+    /// How this task ended, from its exit status and the signal, if any,
+    /// that ended it. Each ABI encodes this for its waiters.
+    pub(crate) fn exit_outcome(&self, status: i32) -> WaitOutcome {
+        WaitOutcome::ended(status, self.termination_signal())
     }
 
     /// Request exit after the current ABI mutable borrow has been released.
@@ -3378,7 +3409,7 @@ impl Task {
         }
         crate::breadcrumb::drop(crate::breadcrumb::EXIT_HANDLES_DONE, self.id as u64, 0);
         self.trace_fork_exit_phase("exit-handles-done", 0);
-        self.clear_process_control_stopped();
+        self.clear_stopped();
         // Let current ABI perform exit-time cleanup (Linux: clear_child_tid, robust list, etc.)
         // Use take/restore to avoid aliasing &mut self and &mut field
         self.with_default_abi_mut(|abi, task| abi.on_task_exit(task));
@@ -3428,7 +3459,7 @@ impl Task {
     fn exit_non_current_thread_group_member(&self, status: i32, waitable: bool) {
         self.begin_exit();
         self.handle_table.close_all();
-        self.clear_process_control_stopped();
+        self.clear_stopped();
         self.clear_linux_child_tid_on_exit();
         self.reparent_children();
         if self.exit_status_policy() == ExitStatusPolicy::Retain {
@@ -3569,7 +3600,7 @@ impl Task {
             return;
         }
 
-        self.clear_process_control_stopped();
+        self.clear_stopped();
         self.with_default_abi_mut(|abi, task| abi.on_task_exit(task));
         self.release_process_memory_maps_if_sole_owner();
         self.reparent_children();
@@ -5533,18 +5564,31 @@ mod tests {
     }
 
     #[test_case]
-    fn test_process_control_stop_report_latches_once() {
+    fn test_stop_report_latches_once_with_its_signal() {
         let mut task = super::new_user_task("StopReportTask".to_string(), 0);
         task.init();
 
-        assert!(!task.take_process_control_stop_report());
+        assert_eq!(task.take_stop_report(), None);
 
-        task.mark_process_control_stopped();
-        assert!(task.take_process_control_stop_report());
-        assert!(!task.take_process_control_stop_report());
+        task.mark_stopped(20);
+        assert_eq!(task.take_stop_report(), Some(20));
+        assert_eq!(task.take_stop_report(), None);
 
-        task.clear_process_control_stopped();
-        assert!(!task.take_process_control_stop_report());
+        // A later stop is reported again, with its own signal.
+        task.mark_stopped(19);
+        assert_eq!(task.take_stop_report(), Some(19));
+
+        task.clear_stopped();
+        assert_eq!(task.take_stop_report(), None);
+    }
+
+    #[test_case]
+    fn test_exit_outcome_separates_status_from_signal() {
+        let task = super::new_user_task("ExitOutcomeTask".to_string(), 0);
+        assert_eq!(task.exit_outcome(127), super::WaitOutcome::Exited(127));
+        assert_eq!(task.exit_outcome(137), super::WaitOutcome::Exited(137));
+        task.mark_signal_termination(9);
+        assert_eq!(task.exit_outcome(137), super::WaitOutcome::Signaled(9));
     }
 
     #[test_case]

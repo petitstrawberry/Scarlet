@@ -21,6 +21,7 @@ pub mod shared_image;
 pub mod shield;
 pub mod tls;
 pub mod video_image;
+pub mod wait;
 pub mod wireless;
 
 /// Raw kernel object handle value used at the Scarlet Native ABI boundary.
@@ -1017,6 +1018,7 @@ pub enum Syscall {
     Execve = 3,
     ExecveABI = 4,
     Waitpid = 5,
+    WaitChild = 9,
     Kill = 6,
     Getpid = 7,
     Getppid = 8,

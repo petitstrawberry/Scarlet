@@ -1602,16 +1602,21 @@ pub fn sys_wait4(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
 /// Linux wait4's packed status is not Scarlet's shell-style exit status.
 fn linux_wait_status(status: i32, signal: Option<u8>) -> i32 {
-    match signal {
-        Some(signal) => i32::from(signal) & 0x7f,
-        None => (status & 0xff) << 8,
+    use crate::task::WaitOutcome;
+    match WaitOutcome::ended(status, signal) {
+        WaitOutcome::Signaled(signal) => i32::from(signal) & 0x7f,
+        WaitOutcome::Exited(status) => (status & 0xff) << 8,
+        WaitOutcome::Stopped(signal) => i32::from(signal) << 8 | 0x7f,
     }
 }
 
 fn linux_waitid_status(status: i32, signal: Option<u8>) -> (i32, i32) {
-    match signal {
-        Some(signal) => (2, i32::from(signal)), // CLD_KILLED; no core was written.
-        None => (1, status & 0xff),             // CLD_EXITED
+    use crate::task::WaitOutcome;
+    match WaitOutcome::ended(status, signal) {
+        // CLD_KILLED; no core was written.
+        WaitOutcome::Signaled(signal) => (2, i32::from(signal)),
+        WaitOutcome::Exited(status) => (1, status & 0xff), // CLD_EXITED
+        WaitOutcome::Stopped(signal) => (5, i32::from(signal)), // CLD_STOPPED
     }
 }
 

@@ -24,7 +24,7 @@
 //! ## Current Implementation Status
 //!
 //! ### Process Management (1-99)
-//! - Exit (1), Clone (2), Execve (3), ExecveABI (4), Waitpid (5)
+//! - Exit (1), Clone (2), Execve (3), ExecveABI (4), Waitpid (5), WaitChild (9)
 //! - Getpid (7), Getppid (8), Brk (12), Sbrk (13)
 //! - Session/Process Groups: CreateSession (26), GetSessionId (27),
 //!   GetProcessGroupId (28), SetProcessGroup (29)
@@ -129,7 +129,7 @@ use crate::task::syscall::{
     sys_register_abi_zone, sys_sbrk, sys_set_process_group, sys_set_scheduler_attr,
     sys_set_task_cpu_affinity, sys_set_task_deadline, sys_set_task_nice, sys_set_task_util_min,
     sys_set_tid_address, sys_set_tls, sys_shutdown, sys_sleep, sys_system_time, sys_thread_detach,
-    sys_thread_exit_cleanup, sys_unregister_abi_zone, sys_waitpid, sys_yield,
+    sys_thread_exit_cleanup, sys_unregister_abi_zone, sys_wait_child, sys_waitpid, sys_yield,
 };
 
 #[macro_use]
@@ -299,6 +299,7 @@ syscall_table! {
     Kill = 6 => sys_kill,
     Getpid = 7 => sys_getpid,
     Getppid = 8 => sys_getppid,
+    WaitChild = 9 => sys_wait_child,
     Brk = 12 => sys_brk,
     Sbrk = 13 => sys_sbrk,
     // BASIC I/O

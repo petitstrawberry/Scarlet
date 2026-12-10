@@ -681,10 +681,11 @@ pub fn execve_abi_with_flags(
 /// Return immediately from [`waitpid`] if no matching child changed state.
 pub const WAIT_NOHANG: i32 = 0x1;
 
-/// Report children stopped by Scarlet process-control events.
+/// Report children stopped by a signal or a Scarlet process-control event.
 pub const WAIT_STOPPED: i32 = 0x2;
 
-/// Status returned when a child is stopped by a Scarlet process-control event.
+/// Status [`waitpid`] returns when a child is stopped. Exit status 127 is the
+/// same value; [`wait_child`] tells them apart.
 pub const WAIT_STOPPED_STATUS: i32 = 0x7f;
 
 /// Waits for a child process to exit or, with [`WAIT_STOPPED`], stop.
@@ -710,6 +711,35 @@ pub fn waitpid(pid: i32, options: i32) -> (i32, i32) {
         )
     };
     (pid as i32, status)
+}
+
+pub use scarlet_abi::wait::WaitStatus;
+
+/// Waits for a child as [`waitpid`] does, and reports how it changed state:
+/// an exit with its status, an end by a signal, or (with [`WAIT_STOPPED`]) a
+/// stop. Unlike [`waitpid`], exit status 127 is not mistaken for a stop, nor
+/// an exit with 128 plus a number for a signal.
+///
+/// # Arguments
+/// * `pid` - Process ID of the child to wait for, or -1 for any child.
+/// * `options` - Bitmask of `WAIT_*` options.
+///
+/// # Return Value
+/// The child's PID and its status. With [`WAIT_NOHANG`], PID 0 means no
+/// child changed state and the status is `None`; so it is when the call fails
+/// (PID -1).
+pub fn wait_child(pid: i32, options: i32) -> (i32, Option<WaitStatus>) {
+    let mut bytes = [0u8; WaitStatus::ENCODED_SIZE];
+    // SAFETY: bytes is an exclusive eight-byte output valid until return; pid and options are scalar values.
+    let pid = unsafe {
+        syscall3(
+            Syscall::WaitChild,
+            pid as usize,
+            bytes.as_mut_ptr() as usize,
+            options as usize,
+        )
+    } as i32;
+    (pid, (pid > 0).then(|| WaitStatus::decode(&bytes)).flatten())
 }
 
 /// Waits for any child process to exit.
