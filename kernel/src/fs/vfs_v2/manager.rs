@@ -15,7 +15,7 @@ use crate::object::KernelObject;
 
 use super::{
     core::{DirectoryEntryInternal, FileSystemOperations, VfsEntry},
-    mount_tree::{MountPoint, MountTree, VfsEntryRef, VfsManagerId, VfsResult},
+    mount_tree::{MountPoint, MountRestrictions, MountTree, VfsEntryRef, VfsManagerId, VfsResult},
 };
 
 /// Filesystem ID type
@@ -359,6 +359,7 @@ impl VfsManager {
         target_path: &str,
         recursive: bool,
     ) -> Result<(), FileSystemError> {
+        let added = MountRestrictions::default();
         let mut topology = super::propagation::transaction()?;
         // Resolve the target mount point
         let (target_entry, target_mount_point) = self.resolve_path(target_path)?;
@@ -382,6 +383,7 @@ impl VfsManager {
         self.bind_mount_entry(
             &mut topology,
             recursive,
+            added,
             source_entry,
             source_mount_point,
             target_entry,
@@ -419,6 +421,25 @@ impl VfsManager {
         target_path: &str,
         recursive: bool,
     ) -> Result<(), FileSystemError> {
+        self.bind_mount_from_restricted(
+            source_vfs,
+            source_path,
+            target_path,
+            recursive,
+            MountRestrictions::default(),
+        )
+    }
+
+    /// Bind as `bind_mount_from_recursive` does, adding `added` to the
+    /// restrictions of every mount the bind makes visible.
+    pub fn bind_mount_from_restricted(
+        &self,
+        source_vfs: &Arc<VfsManager>,
+        source_path: &str,
+        target_path: &str,
+        recursive: bool,
+        added: MountRestrictions,
+    ) -> Result<(), FileSystemError> {
         let mut topology = super::propagation::transaction()?;
         // Resolve the source and target paths
         let (source_entry, source_mount_point) = source_vfs.resolve_path(source_path)?;
@@ -428,6 +449,7 @@ impl VfsManager {
         self.bind_mount_entry(
             &mut topology,
             recursive,
+            added,
             source_entry,
             source_mount_point,
             target_entry,
@@ -446,6 +468,7 @@ impl VfsManager {
         self.bind_mount_entry(
             &mut topology,
             false,
+            MountRestrictions::default(),
             source_entry,
             source_mount_point,
             target_entry,
@@ -462,7 +485,7 @@ impl VfsManager {
         let mut topology = super::propagation::transaction()?;
         let new = Arc::new(Self::new());
         let root = source.mount_tree.root_mount.read().clone();
-        let root = topology.copy_tree(&root, &new.view, true, 0)?;
+        let root = topology.copy_tree(&root, &new.view, true, Default::default(), 0)?;
         new.mount_tree.replace_root(root);
         *new.mounted_filesystems.write() = source.mounted_filesystems.read().clone();
         *new.dependencies.write() = source.dependencies.read().clone();
@@ -477,7 +500,7 @@ impl VfsManager {
         path: &str,
     ) -> Result<Arc<VfsManager>, FileSystemError> {
         let (entry, mount) = source.resolve_path(path)?;
-        Self::view_rooted_at_entry(source, entry, &mount)
+        Self::view_rooted_at_entry(source, entry, &mount, MountRestrictions::default())
     }
 
     /// Make a view whose root is an already resolved directory, without
@@ -487,6 +510,7 @@ impl VfsManager {
         source: &Arc<VfsManager>,
         entry: Arc<VfsEntry>,
         mount: &Arc<MountPoint>,
+        added: MountRestrictions,
     ) -> Result<Arc<VfsManager>, FileSystemError> {
         if entry.node().metadata()?.file_type != FileType::Directory {
             return Err(vfs_error(
@@ -498,7 +522,7 @@ impl VfsManager {
         new.mount_tree.replace_root(MountPoint::new_bind(
             "/".to_string(),
             entry,
-            mount.restrictions,
+            mount.restrictions.with(added),
         ));
         *new.mounted_filesystems.write() = source.mounted_filesystems.read().clone();
         new.set_cwd_by_path("/")?;
@@ -510,6 +534,7 @@ impl VfsManager {
         &self,
         topology: &mut super::propagation::Topology,
         recursive: bool,
+        added: MountRestrictions,
         source_entry: Arc<VfsEntry>,
         source_mount_point: Arc<MountPoint>,
         target_entry: Arc<VfsEntry>,
@@ -532,7 +557,7 @@ impl VfsManager {
         let bind_mount = MountPoint::new_bind(
             target_entry.name(),
             source_entry.clone(),
-            source_mount_point.restrictions,
+            source_mount_point.restrictions.with(added),
         );
         if recursive {
             let children: Vec<_> = source_mount_point
@@ -546,7 +571,7 @@ impl VfsManager {
                     vfs_error(FileSystemErrorKind::InvalidPath, "Orphan bind source mount")
                 })?;
                 if super::propagation::Topology::contains_entry(&source_entry, &entry) {
-                    let copy = topology.copy_tree(&child, &self.view, true, 0)?;
+                    let copy = topology.copy_tree(&child, &self.view, true, added, 0)?;
                     bind_mount.add_child(&entry, copy)?;
                 }
             }
@@ -643,7 +668,9 @@ impl VfsManager {
         let (entry, mount_point) = self.resolve_path(path)?;
         let node = entry.node();
         let grant = access::FileGrant::acquire(node.as_ref(), access)?;
-        Self::check_device_open(&mount_point, &node.file_type()?)?;
+        let file_type = node.file_type()?;
+        Self::check_device_open(&mount_point, &file_type)?;
+        Self::check_write_open(&mount_point, &file_type, flags)?;
         let filesystem = node.filesystem().and_then(|w| w.upgrade()).ok_or_else(|| {
             FileSystemError::new(FileSystemErrorKind::NotSupported, "No filesystem reference")
         })?;
@@ -726,6 +753,7 @@ impl VfsManager {
         };
         let file_type = node.file_type()?;
         Self::check_device_open(&mount_point, &file_type)?;
+        Self::check_write_open(&mount_point, &file_type, flags)?;
         if flags & O_DIRECTORY != 0 && file_type != FileType::Directory {
             return Err(vfs_error(
                 FileSystemErrorKind::NotADirectory,
@@ -831,6 +859,7 @@ impl VfsManager {
                             "Cannot create a directory with open",
                         ));
                     }
+                    mount.check_writable()?;
                     let parent_node = entry.node();
                     let filesystem = parent_node
                         .filesystem()
@@ -934,6 +963,7 @@ impl VfsManager {
             ));
         }
         let (parent_entry, mount_point) = self.resolve_path(&parent_path)?;
+        mount_point.check_writable()?;
         let parent_node = parent_entry.node();
         let filesystem = parent_node
             .filesystem()
@@ -995,6 +1025,20 @@ impl VfsManager {
         Ok(KernelObject::File(Arc::new(file)))
     }
 
+    /// Opening a stored file to change it needs a writable mount. Directories
+    /// cannot be opened for writing at all; device, FIFO and socket nodes
+    /// only name an endpoint stored elsewhere.
+    fn check_write_open(
+        mount: &MountPoint,
+        file_type: &FileType,
+        flags: u32,
+    ) -> Result<(), FileSystemError> {
+        if (flags & O_ACCMODE != 0 || flags & O_TRUNC != 0) && *file_type == FileType::RegularFile {
+            mount.check_writable()?;
+        }
+        Ok(())
+    }
+
     fn create_child(
         filesystem: &Arc<dyn FileSystemOperations>,
         parent_node: &Arc<dyn super::core::VfsNode>,
@@ -1018,7 +1062,9 @@ impl VfsManager {
 
     pub fn chmod(&self, path: &str, mode: u32) -> Result<(), FileSystemError> {
         let _guard = lock_namespace_mutations()?;
-        self.resolve_path(path)?.0.node().set_mode(mode)
+        let (entry, mount) = self.resolve_path(path)?;
+        mount.check_writable()?;
+        entry.node().set_mode(mode)
     }
 
     /// Create a file at the specified path
@@ -1070,7 +1116,8 @@ impl VfsManager {
         let (parent_path, filename) = self.split_parent_child(path)?;
 
         // Resolve parent directory using MountTreeV2
-        let parent_entry = self.resolve_path(&parent_path)?.0;
+        let (parent_entry, parent_mount) = self.resolve_path(&parent_path)?;
+        parent_mount.check_writable()?;
         let parent_node = parent_entry.node();
         debug_assert!(
             parent_node.filesystem().is_some(),
@@ -1225,6 +1272,7 @@ impl VfsManager {
         // but not the final component (like POSIX rm behavior)
         let options = PathResolutionOptions::no_follow();
         let (entry_to_remove, mount_point) = self.resolve_path_with_options(lookup, &options)?;
+        mount_point.check_writable()?;
         if let Some(directory) = directory {
             let is_directory = entry_to_remove.node().is_directory()?;
             if (path.ends_with('/') || directory) && !is_directory {
@@ -1766,7 +1814,8 @@ impl VfsManager {
         let (target_parent_path, target_filename) = self.split_parent_child(target_path)?;
 
         // Resolve target parent directory
-        let (target_parent_entry, _target_mount) = self.resolve_path(&target_parent_path)?;
+        let (target_parent_entry, target_mount) = self.resolve_path(&target_parent_path)?;
+        target_mount.check_writable()?;
         let target_parent_node = target_parent_entry.node();
 
         access::check(target_parent_node.as_ref(), WRITE | EXECUTE)?;
@@ -1915,6 +1964,8 @@ impl VfsManager {
         // Resolve parent directories (follow symlinks in intermediate components)
         let (old_parent_entry, old_parent_mount) = self.resolve_path(&old_parent_path)?;
         let (new_parent_entry, new_parent_mount) = self.resolve_path(&new_parent_path)?;
+        old_parent_mount.check_writable()?;
+        new_parent_mount.check_writable()?;
 
         if Arc::ptr_eq(&old_entry, &old_mount.root) {
             return Err(vfs_error(
@@ -2152,7 +2203,9 @@ impl VfsManager {
         let (entry, mount_point) = self.resolve_path_from(base_entry, base_mount, path)?;
         let node = entry.node();
         let grant = access::FileGrant::acquire(node.as_ref(), access::open_access(flags)?)?;
-        Self::check_device_open(&mount_point, &node.file_type()?)?;
+        let file_type = node.file_type()?;
+        Self::check_device_open(&mount_point, &file_type)?;
+        Self::check_write_open(&mount_point, &file_type, flags)?;
         let filesystem = node.filesystem().and_then(|w| w.upgrade()).ok_or_else(|| {
             FileSystemError::new(FileSystemErrorKind::NotSupported, "No filesystem reference")
         })?;

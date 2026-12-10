@@ -1,6 +1,7 @@
 //! Linux extended-attribute ABI over native inode storage.
 //! Native named access ACLs are evaluated by Shield on either ABI.
 use super::{LinuxAbi, errno};
+use crate::fs::vfs_v2::mount_tree::MountPoint;
 use crate::{
     arch::Trapframe,
     fs::vfs_v2::{
@@ -57,7 +58,7 @@ fn node(
     target: usize,
     fd: bool,
     no_follow: bool,
-) -> Result<Arc<dyn VfsNode>, usize> {
+) -> Result<(Arc<dyn VfsNode>, Arc<MountPoint>), usize> {
     if fd {
         let handle = abi.get_handle(target).ok_or(errno::EBADF)?;
         let object = task.handle_table.get(handle).ok_or(errno::EBADF)?;
@@ -66,7 +67,7 @@ fn node(
             .as_any()
             .downcast_ref::<VfsFileObject>()
             .ok_or(errno::EOPNOTSUPP)?;
-        return Ok(file.get_vfs_entry().node());
+        return Ok((file.get_vfs_entry().node(), file.get_mount_point().clone()));
     }
     let path = parse_c_string_from_userspace(task, target, 4096).map_err(|e| match e {
         StringConversionError::ExceedsMaxLength => errno::ENAMETOOLONG,
@@ -76,10 +77,10 @@ fn node(
         return Err(errno::ENOENT);
     }
     let vfs = task.get_vfs().ok_or(errno::EIO)?;
-    let (entry, _) = vfs
+    let (entry, mount) = vfs
         .resolve_path_with_options(&path, &PathResolutionOptions { no_follow })
         .map_err(|e| errno::from_fs_error(&e))?;
-    Ok(entry.node())
+    Ok((entry.node(), mount))
 }
 
 fn supported_name(node: &dyn VfsNode, name: &[u8], write: bool) -> Result<(), usize> {
@@ -123,11 +124,12 @@ mod tests {
     }
 }
 
-fn writable(node: &dyn VfsNode) -> Result<(), usize> {
+fn writable(node: &dyn VfsNode, mount: &MountPoint) -> Result<(), usize> {
     if node
         .filesystem()
         .and_then(|fs| fs.upgrade())
         .is_some_and(|fs| fs.is_read_only())
+        || !mount.restrictions.allows_writes()
     {
         Err(errno::EROFS)
     } else {
@@ -195,7 +197,7 @@ fn dispatch(
         } else {
             Vec::new()
         };
-        let node = node(&task, abi, a[0], fd, no_follow)?;
+        let (node, mount) = node(&task, abi, a[0], fd, no_follow)?;
         if !matches!(op, Operation::List) {
             supported_name(
                 node.as_ref(),
@@ -209,7 +211,7 @@ fn dispatch(
                 return output(&task, a[2], a[3], &value?);
             }
         } else if !native_acl && matches!(op, Operation::Set | Operation::Remove) {
-            writable(node.as_ref())?;
+            writable(node.as_ref(), &mount)?;
             if let Some(result) = abi.extensions.change_xattr(
                 &task,
                 node.as_ref(),
@@ -226,7 +228,7 @@ fn dispatch(
         }
         match op {
             Operation::Set => {
-                writable(node.as_ref())?;
+                writable(node.as_ref(), &mount)?;
                 node.set_xattr(&attribute, &value, mode).map_err(error)?;
                 Ok(0)
             }
@@ -250,7 +252,7 @@ fn dispatch(
                 output(&task, a[1], a[2], &list)
             }
             Operation::Remove => {
-                writable(node.as_ref())?;
+                writable(node.as_ref(), &mount)?;
                 node.remove_xattr(&attribute).map_err(error)?;
                 Ok(0)
             }

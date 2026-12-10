@@ -4431,7 +4431,13 @@ fn owner_node_from_fd(
     task: &crate::task::Task,
     abi: &LinuxAbi,
     fd: usize,
-) -> Result<Option<alloc::sync::Arc<dyn crate::fs::vfs_v2::core::VfsNode>>, usize> {
+) -> Result<
+    Option<(
+        alloc::sync::Arc<dyn crate::fs::vfs_v2::core::VfsNode>,
+        alloc::sync::Arc<crate::fs::vfs_v2::mount_tree::MountPoint>,
+    )>,
+    usize,
+> {
     let object = abi
         .get_handle(fd)
         .and_then(|handle| task.handle_table.get(handle))
@@ -4440,7 +4446,7 @@ fn owner_node_from_fd(
     Ok(file
         .as_any()
         .downcast_ref::<crate::fs::vfs_v2::core::VfsFileObject>()
-        .map(|file| file.get_vfs_entry().node()))
+        .map(|file| (file.get_vfs_entry().node(), file.get_mount_point().clone())))
 }
 pub fn sys_fchownat(abi: &mut LinuxAbi, tf: &mut Trapframe) -> usize {
     let Some(task) = mytask() else {
@@ -4461,7 +4467,7 @@ pub fn sys_fchownat(abi: &mut LinuxAbi, tf: &mut Trapframe) -> usize {
         let path = parse_c_string_from_userspace(&task, address, MAX_PATH_LENGTH)
             .map_err(|_| errno::EFAULT)?;
         let vfs = task.get_vfs().ok_or(errno::EIO)?;
-        let node = if path.is_empty() && flags & 0x1000 != 0 && dirfd as i32 != -100 {
+        let (node, mount) = if path.is_empty() && flags & 0x1000 != 0 && dirfd as i32 != -100 {
             owner_node_from_fd(&task, abi, dirfd)?.ok_or(errno::EOPNOTSUPP)?
         } else {
             let path = if path.is_empty() && flags & 0x1000 != 0 {
@@ -4475,10 +4481,12 @@ pub fn sys_fchownat(abi: &mut LinuxAbi, tf: &mut Trapframe) -> usize {
                     no_follow: flags & 0x100 != 0,
                 },
             )
+            .map(|(entry, mount)| (entry.node(), mount))
             .map_err(|error| errno::from_fs_error(&error))?
-            .0
-            .node()
         };
+        if !mount.restrictions.allows_writes() {
+            return Err(errno::EROFS);
+        }
         set_node_owner(node.as_ref(), owner, group).map(|_| 0)
     })()
     .unwrap_or_else(errno::to_result)
@@ -4493,7 +4501,8 @@ pub fn sys_fchown(abi: &mut LinuxAbi, tf: &mut Trapframe) -> usize {
     tf.increment_pc_next(&task);
     (|| {
         match owner_node_from_fd(&task, abi, fd)? {
-            Some(node) => set_node_owner(node.as_ref(), owner, group),
+            Some((_, mount)) if !mount.restrictions.allows_writes() => Err(errno::EROFS),
+            Some((node, _)) => set_node_owner(node.as_ref(), owner, group),
             None => fixed_root_ownership(owner, group),
         }
         .map(|_| 0)
@@ -4665,20 +4674,33 @@ fn linux_access_path(
     let options = crate::fs::vfs_v2::manager::PathResolutionOptions {
         no_follow: flags & ACCESS_AT_SYMLINK_NOFOLLOW != 0,
     };
-    let (entry, _) = vfs
+    let (entry, mount) = vfs
         .resolve_path_with_options(path, &options)
         .map_err(|error| errno::from_fs_error(&error))?;
     let node = entry.node();
-    linux_access_node(node.as_ref(), mode)
+    linux_access_node(node.as_ref(), &mount, mode)
 }
 
-fn linux_access_node(node: &dyn crate::fs::vfs_v2::core::VfsNode, mode: i32) -> Result<(), usize> {
+fn linux_access_node(
+    node: &dyn crate::fs::vfs_v2::core::VfsNode,
+    mount: &crate::fs::vfs_v2::mount_tree::MountPoint,
+    mode: i32,
+) -> Result<(), usize> {
     crate::shield::access::check(node, mode as u32).map_err(|e| errno::from_fs_error(&e))?;
     if mode & 2 != 0
-        && node
+        && (node
             .filesystem()
             .and_then(|fs| fs.upgrade())
             .is_some_and(|fs| fs.is_read_only())
+            || !mount.restrictions.allows_writes()
+                && node.file_type().is_ok_and(|kind| {
+                    matches!(
+                        kind,
+                        crate::fs::FileType::RegularFile
+                            | crate::fs::FileType::Directory
+                            | crate::fs::FileType::SymbolicLink(_)
+                    )
+                }))
     {
         return Err(errno::EROFS);
     }
@@ -4729,9 +4751,13 @@ fn faccessat(abi: &LinuxAbi, trapframe: &mut Trapframe, flags: i32) -> usize {
             .as_any()
             .downcast_ref::<crate::fs::vfs_v2::core::VfsFileObject>()
         {
-            return linux_access_node(file.get_vfs_entry().node().as_ref(), mode)
-                .err()
-                .map_or(0, errno::to_result);
+            return linux_access_node(
+                file.get_vfs_entry().node().as_ref(),
+                file.get_mount_point(),
+                mode,
+            )
+            .err()
+            .map_or(0, errno::to_result);
         }
         return linux_access_metadata(&metadata, false, mode)
             .err()
@@ -6356,6 +6382,9 @@ pub fn sys_fchmod(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     else {
         return errno::to_result(errno::EINVAL);
     };
+    if !vfs_file.get_mount_point().restrictions.allows_writes() {
+        return errno::to_result(errno::EROFS);
+    }
     vfs_file
         .get_vfs_entry()
         .node()

@@ -2218,11 +2218,9 @@ impl FileSystemDriver for TmpFSDriver {
                 continue;
             }
             // The remaining options are mount security flags the VFS enforces
-            // through its own mount constraints, plus root identity.
-            if matches!(
-                option,
-                "nodev" | "noexec" | "nosuid" | "relatime" | "rw" | "ro"
-            ) {
+            // through its own mount constraints, plus root identity. A
+            // read-only mount is a mount restriction, not a tmpfs option.
+            if matches!(option, "nodev" | "noexec" | "nosuid" | "relatime" | "rw") {
                 continue;
             }
             let mut parse = |prefix: &str, radix: u32| -> Result<u32, FileSystemError> {

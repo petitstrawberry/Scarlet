@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 pub use scarlet_abi::environment::SpawnPlacement;
 use scarlet_abi::{RawEnvironmentExec, RawEnvironmentHandleMapping, RawEnvironmentSpawn};
-use scarlet_sys::{Syscall, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5};
+use scarlet_sys::{Syscall, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 /// One file capability to publish in a View. Access is 1 for read, 2 for write,
 /// or 3 for both; the kernel rejects authority absent from the source handle.
@@ -158,13 +158,16 @@ impl VfsView {
     }
     /// Make a new view rooted at a directory opened through any view, without
     /// recursive bind mounts. Requires this view to be a writable builder.
-    pub fn rooted_at_directory(&self, directory: &Handle) -> HandleResult<Self> {
+    /// `restrictions` (`scarlet_abi::fs::VFS_MOUNT_*`) are added to those the
+    /// directory's mount already has.
+    pub fn rooted_at_directory(&self, directory: &Handle, restrictions: u32) -> HandleResult<Self> {
         // SAFETY: both handles are borrowed for the synchronous call.
         handle(unsafe {
-            syscall2(
+            syscall3(
                 Syscall::VfsViewRootDirectory,
                 self.raw(),
                 directory.as_raw() as usize,
+                restrictions as usize,
             )
         })
         .map(Self)
@@ -294,6 +297,33 @@ impl VfsView {
                 target.as_ptr() as usize,
                 source.raw(),
                 path.as_ptr() as usize,
+            )
+        })
+        .map(|_| ())
+    }
+    /// Bind, adding `restrictions` (`scarlet_abi::fs::VFS_MOUNT_*`) to every
+    /// mount the bind makes visible. With `recursive`, submounts are bound
+    /// too, each restricted.
+    pub fn bind_restricted(
+        &self,
+        target: &str,
+        source: &Self,
+        source_path: &str,
+        restrictions: u32,
+        recursive: bool,
+    ) -> HandleResult<()> {
+        let target = cstring(target)?;
+        let path = cstring(source_path)?;
+        // SAFETY: both capabilities and pathnames stay live throughout the call.
+        result(unsafe {
+            syscall6(
+                Syscall::VfsViewBindRestricted,
+                self.raw(),
+                target.as_ptr() as usize,
+                source.raw(),
+                path.as_ptr() as usize,
+                restrictions as usize,
+                usize::from(recursive),
             )
         })
         .map(|_| ())

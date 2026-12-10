@@ -326,6 +326,7 @@ handler!(sys_vfs_view_root_directory, |task, tf| {
     // Roots a view at a directory the caller opened, possibly through
     // another task's view: holding the handle shows that directory may be
     // reached. Building the view still needs a writable builder view.
+    // Restrictions in the third argument are added to the root mount.
     let builder = view(&task, tf.get_arg(0), true)?;
     let directory = object(&task, tf.get_arg(1))?;
     let file = directory.as_file().ok_or("directory handle required")?;
@@ -337,10 +338,15 @@ handler!(sys_vfs_view_root_directory, |task, tf| {
         return Err("directory must be open for reading");
     }
     let _guard = VIEW_COMPOSITION.lock();
+    let added = crate::fs::vfs_v2::mount_tree::MountRestrictions::from_bits(
+        u32::try_from(tf.get_arg(2)).map_err(|_| "invalid mount restrictions")?,
+    )
+    .map_err(|_| "unsupported mount restrictions")?;
     let rooted = VfsManager::view_rooted_at_entry(
         &builder,
         file.get_vfs_entry().clone(),
         file.get_mount_point(),
+        added,
     )
     .map_err(|_| "invalid root directory")?;
     add_dependency(&rooted.view(), &builder.view())?;
@@ -512,7 +518,30 @@ handler!(sys_vfs_view_bind, |task, tf| {
 handler!(sys_vfs_view_bind_recursive, |task, tf| {
     bind_view(&task, tf, true)
 });
+handler!(sys_vfs_view_bind_restricted, |task, tf| {
+    // (target View, target path, source View, source path, restrictions,
+    // recursive). Restrictions are added to every mount the bind makes
+    // visible; a bind can never lift one.
+    let restrictions = crate::fs::vfs_v2::mount_tree::MountRestrictions::from_bits(
+        u32::try_from(tf.get_arg(4)).map_err(|_| "invalid mount restrictions")?,
+    )
+    .map_err(|_| "unsupported mount restrictions")?;
+    let recursive = match tf.get_arg(5) {
+        0 => false,
+        1 => true,
+        _ => return Err("invalid recursion flag"),
+    };
+    bind_view_restricted(&task, tf, recursive, restrictions)
+});
 fn bind_view(task: &Task, tf: &Trapframe, recursive: bool) -> Result<usize> {
+    bind_view_restricted(task, tf, recursive, Default::default())
+}
+fn bind_view_restricted(
+    task: &Task,
+    tf: &Trapframe,
+    recursive: bool,
+    added: crate::fs::vfs_v2::mount_tree::MountRestrictions,
+) -> Result<usize> {
     let target = view(&task, tf.get_arg(0), true)?;
     let target_path = text_arg(&task, tf.get_arg(1))?;
     let source = view(&task, tf.get_arg(2), false)?;
@@ -525,7 +554,7 @@ fn bind_view(task: &Task, tf: &Trapframe, recursive: bool) -> Result<usize> {
         add_dependency(&target.view(), &source.view())?;
     }
     target
-        .bind_mount_from_recursive(&source, &source_path, &target_path, recursive)
+        .bind_mount_from_restricted(&source, &source_path, &target_path, recursive, added)
         .map_err(|_| "view bind failed")?;
     Ok(0)
 }

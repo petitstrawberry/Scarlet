@@ -80,11 +80,17 @@ pub struct MountOptionsV2 {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MountRestrictions(u32);
 impl MountRestrictions {
+    /// Nothing reached through the mount may be changed: no file data,
+    /// names, attributes or extended attributes. Device, FIFO and socket
+    /// nodes keep working; they are not stored in the mounted filesystem.
+    pub const READ_ONLY: u32 = 1;
     pub const NO_PRIVILEGE_GAIN: u32 = 2;
     pub const NO_DEVICES: u32 = 4;
     pub const NO_EXECUTE: u32 = 8;
     pub fn from_bits(bits: u32) -> VfsResult<Self> {
-        if bits & !(Self::NO_PRIVILEGE_GAIN | Self::NO_DEVICES | Self::NO_EXECUTE) != 0 {
+        if bits & !(Self::READ_ONLY | Self::NO_PRIVILEGE_GAIN | Self::NO_DEVICES | Self::NO_EXECUTE)
+            != 0
+        {
             return Err(vfs_error(
                 FileSystemErrorKind::NotSupported,
                 "Unsupported mount restrictions",
@@ -94,6 +100,13 @@ impl MountRestrictions {
     }
     pub fn bits(self) -> u32 {
         self.0
+    }
+    /// These restrictions and `other`'s. Restrictions only ever accumulate.
+    pub fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    pub fn allows_writes(self) -> bool {
+        self.0 & Self::READ_ONLY == 0
     }
     pub fn allows_execution(self) -> bool {
         self.0 & Self::NO_EXECUTE == 0
@@ -129,6 +142,15 @@ pub struct MountPoint {
 }
 
 impl MountPoint {
+    /// Fail with `ReadOnly` if the mount forbids changes.
+    pub fn check_writable(&self) -> VfsResult<()> {
+        if self.restrictions.allows_writes() {
+            Ok(())
+        } else {
+            Err(vfs_error(FileSystemErrorKind::ReadOnly, "Read-only mount"))
+        }
+    }
+
     /// Create a new regular mount point
     pub fn new_regular(
         path: String,

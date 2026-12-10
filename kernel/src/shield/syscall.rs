@@ -1212,10 +1212,11 @@ pub fn sys_shield_file_acl(tf: &mut Trapframe) -> usize {
             Error::Io => 5,
         };
         if tf.get_arg(1) != 0
-            && node
+            && (node
                 .filesystem()
                 .and_then(|f| f.upgrade())
                 .is_some_and(|f| f.is_read_only())
+                || !file.get_mount_point().restrictions.allows_writes())
         {
             return Err(30);
         }

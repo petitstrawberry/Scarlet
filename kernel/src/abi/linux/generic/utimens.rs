@@ -22,12 +22,14 @@ fn timestamp(sec: i64, nsec: i64, now: Option<u64>) -> Result<Option<u64>, usize
 
 fn set_times(
     node: &dyn crate::fs::vfs_v2::core::VfsNode,
+    mount: &crate::fs::vfs_v2::mount_tree::MountPoint,
     times: FileTimeUpdate,
 ) -> Result<(), usize> {
     if node
         .filesystem()
         .and_then(|fs| fs.upgrade())
         .is_some_and(|fs| fs.is_read_only())
+        || !mount.restrictions.allows_writes()
     {
         return Err(errno::EROFS);
     }
@@ -109,10 +111,10 @@ pub fn sys_utimensat(abi: &mut LinuxAbi, tf: &mut Trapframe) -> usize {
             no_follow: flags & AT_SYMLINK_NOFOLLOW != 0,
         };
         if dirfd == AT_FDCWD || path.as_ref().is_some_and(|path| path.starts_with('/')) {
-            let (entry, _) = vfs
+            let (entry, mount) = vfs
                 .resolve_path_with_options(path.as_deref().unwrap_or("."), &options)
                 .map_err(|error| errno::from_fs_error(&error))?;
-            return set_times(entry.node().as_ref(), times);
+            return set_times(entry.node().as_ref(), &mount, times);
         }
         let handle = (dirfd >= 0)
             .then(|| abi.get_handle(dirfd as usize))
@@ -138,13 +140,17 @@ pub fn sys_utimensat(abi: &mut LinuxAbi, tf: &mut Trapframe) -> usize {
             {
                 return Err(errno::ENOTDIR);
             }
-            let (entry, _) = vfs
+            let (entry, mount) = vfs
                 .resolve_path_from_with_options(entry, file.get_mount_point(), &path, &options)
                 .map_err(|error| errno::from_fs_error(&error))?;
-            set_times(entry.node().as_ref(), times)
+            set_times(entry.node().as_ref(), &mount, times)
         } else {
             // Use the open inode, not its old pathname (rename/unlink safe).
-            set_times(file.get_vfs_entry().node().as_ref(), times)
+            set_times(
+                file.get_vfs_entry().node().as_ref(),
+                file.get_mount_point(),
+                times,
+            )
         }
     })();
     match result {
