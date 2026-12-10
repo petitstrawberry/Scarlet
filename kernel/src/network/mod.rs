@@ -371,19 +371,30 @@ impl NetworkManager {
 
     /// Get the global NetworkManager instance
     pub fn get_manager() -> &'static NetworkManager {
-        GLOBAL_NETWORK_MANAGER.call_once(|| NetworkManager::new())
+        Self::root()
     }
 
-    /// Initialize the global NetworkManager
+    /// The root network, which owns the system's interfaces.
+    pub fn root() -> &'static Arc<NetworkManager> {
+        GLOBAL_NETWORK_MANAGER.call_once(|| Arc::new(NetworkManager::new()))
+    }
+
+    /// Initialize the root network and its protocol layers.
+    pub fn init() -> &'static NetworkManager {
+        let manager = Self::root();
+        manager.init_protocol_layers();
+        manager
+    }
+
+    /// Create this network's protocol layers and attach them to it.
     ///
-    /// Initializes all protocol layers in dependency order:
+    /// Initializes the layers in dependency order:
     /// 1. Ethernet (no dependencies)
     /// 2. IPv4, ARP (depend on Ethernet)
     /// 3. ICMP, UDP, TCP (depend on IPv4)
-    pub fn init() -> &'static NetworkManager {
-        let manager = GLOBAL_NETWORK_MANAGER.call_once(|| NetworkManager::new());
+    pub fn init_protocol_layers(self: &Arc<Self>) {
+        let manager = self;
 
-        // Initialize protocol layers in dependency order
         // Layer 1: Ethernet (no dependencies)
         crate::network::ethernet::EthernetLayer::init(manager);
 
@@ -395,8 +406,6 @@ impl NetworkManager {
         crate::network::icmp::IcmpLayer::init(manager);
         crate::network::udp::UdpLayer::init(manager);
         crate::network::tcp::TcpLayer::init(manager);
-
-        manager
     }
 
     // ===================================================================
@@ -1336,7 +1345,7 @@ impl NetworkManager {
 }
 
 /// Global network manager instance
-static GLOBAL_NETWORK_MANAGER: Once<NetworkManager> = Once::new();
+static GLOBAL_NETWORK_MANAGER: Once<Arc<NetworkManager>> = Once::new();
 
 /// Get the global network manager
 pub fn get_network_manager() -> &'static NetworkManager {

@@ -131,6 +131,8 @@ pub struct EthernetLayer {
     protocols: IrqRwSpinLock<BTreeMap<u16, Arc<dyn NetworkLayer>>>,
     /// Statistics
     stats: IrqRwSpinLock<NetworkLayerStats>,
+    /// The network this layer belongs to
+    network: crate::network::protocol_stack::LayerNetwork,
 }
 
 impl EthernetLayer {
@@ -142,6 +144,7 @@ impl EthernetLayer {
             default_interface: IrqRwSpinLock::new(None),
             protocols: IrqRwSpinLock::new(BTreeMap::new()),
             stats: IrqRwSpinLock::new(NetworkLayerStats::default()),
+            network: crate::network::protocol_stack::LayerNetwork::new(),
         })
     }
 
@@ -149,8 +152,9 @@ impl EthernetLayer {
     ///
     /// This is the first layer to be initialized as it has no dependencies.
     /// Other layers (IPv4, ARP) will register their protocols with this layer.
-    pub fn init(network_manager: &crate::network::NetworkManager) {
+    pub fn init(network_manager: &Arc<crate::network::NetworkManager>) {
         let layer = Self::new();
+        layer.network.attach(network_manager);
         network_manager.register_layer("ethernet", layer);
     }
 
@@ -280,8 +284,10 @@ impl EthernetLayer {
                 ]);
 
                 // Look up in ARP cache via NetworkManager (interface-aware)
-                if let Some(arp_layer) =
-                    crate::network::protocol_stack::get_network_manager().get_layer("arp")
+                if let Some(arp_layer) = self
+                    .network
+                    .get()
+                    .and_then(|network| network.get_layer("arp"))
                 {
                     if let Some(arp) = arp_layer
                         .as_any()
@@ -420,8 +426,10 @@ impl NetworkLayer for EthernetLayer {
                         ]);
 
                         // Queue packet in ARP layer for later transmission
-                        if let Some(arp_layer) =
-                            crate::network::protocol_stack::get_network_manager().get_layer("arp")
+                        if let Some(arp_layer) = self
+                            .network
+                            .get()
+                            .and_then(|network| network.get_layer("arp"))
                         {
                             if let Some(arp) = arp_layer
                                 .as_any()

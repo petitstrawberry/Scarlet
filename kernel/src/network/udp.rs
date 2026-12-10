@@ -10,7 +10,6 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use crate::network::Ipv4Address;
-use crate::network::protocol_stack::get_network_manager;
 use crate::network::protocol_stack::{LayerContext, NetworkLayer, NetworkLayerStats, SocketConfig};
 use crate::network::socket::{
     Inet4SocketAddress, SocketAddress, SocketControl, SocketError, SocketObject, SocketProtocol,
@@ -24,12 +23,12 @@ const MAX_SOCKET_TIMEOUT_MS: usize = i32::MAX as usize;
 
 /// Select a source address and interface for a UDP destination.
 fn select_local_endpoint(
+    network: Option<&crate::network::NetworkManager>,
     bound_interface: Option<&str>,
     bound_address: Option<[u8; 4]>,
     destination: [u8; 4],
 ) -> ([u8; 4], Option<String>) {
-    let manager = get_network_manager();
-    let ip_layer = manager.get_layer("ip");
+    let ip_layer = network.and_then(|network| network.get_layer("ip"));
     let ipv4 = ip_layer.as_ref().and_then(|layer| {
         layer
             .as_any()
@@ -60,7 +59,7 @@ fn select_local_endpoint(
         return (address.as_bytes(), Some(interface));
     }
 
-    if let Some(interface) = manager.get_default_interface() {
+    if let Some(interface) = network.and_then(|network| network.get_default_interface()) {
         let address = ipv4
             .and_then(|layer| layer.get_primary_ip(interface.name()))
             .map_or([0; 4], |address| address.as_bytes());
@@ -241,7 +240,13 @@ impl UdpSocket {
     /// [`SocketError::AddressNotAvailable`].
     pub fn bind_interface(&self, interface: &str) -> Result<(), SocketError> {
         let _binding = self.binding_lock.lock();
-        if get_network_manager().get_interface(interface).is_none() {
+        if self
+            .udp_layer
+            .network
+            .get()
+            .and_then(|network| network.get_interface(interface))
+            .is_none()
+        {
             return Err(SocketError::AddressNotAvailable);
         }
         // The port registry includes interface scope. Keep it immutable once bound.
@@ -301,8 +306,13 @@ impl UdpSocket {
             _ => None,
         };
         let requested_interface = self.bound_interface.read().clone();
-        let (source_address, _selected_interface) =
-            select_local_endpoint(requested_interface.as_deref(), bound_address, destination);
+        let network = self.udp_layer.network.get();
+        let (source_address, _selected_interface) = select_local_endpoint(
+            network.as_deref(),
+            requested_interface.as_deref(),
+            bound_address,
+            destination,
+        );
         if source_address == [0; 4] {
             return Err(SocketError::NoRoute);
         }
@@ -777,6 +787,8 @@ pub struct UdpLayer {
     /// Statistics
     stats: IrqRwSpinLock<NetworkLayerStats>,
     self_weak: Weak<UdpLayer>,
+    /// The network this layer belongs to.
+    network: crate::network::protocol_stack::LayerNetwork,
 }
 
 impl UdpLayer {
@@ -787,6 +799,7 @@ impl UdpLayer {
             next_ephemeral_port: IrqSpinLock::new(49152),
             stats: IrqRwSpinLock::new(NetworkLayerStats::default()),
             self_weak: weak.clone(),
+            network: crate::network::protocol_stack::LayerNetwork::new(),
         })
     }
 
@@ -798,8 +811,9 @@ impl UdpLayer {
     /// # Panics
     ///
     /// Panics if Ipv4Layer is not registered (must be initialized first).
-    pub fn init(network_manager: &crate::network::NetworkManager) {
+    pub fn init(network_manager: &Arc<crate::network::NetworkManager>) {
         let layer = Self::new();
+        layer.network.attach(network_manager);
         network_manager.register_layer("udp", layer.clone());
 
         // Register with IPv4 layer for UDP packets (protocol 17)
@@ -955,8 +969,13 @@ impl UdpLayer {
             }
         };
         drop(binding);
-        let (src_ip_bytes, selected_interface) =
-            select_local_endpoint(bound_interface.as_deref(), bound_address, dest_ip);
+        let network = self.network.get();
+        let (src_ip_bytes, selected_interface) = select_local_endpoint(
+            network.as_deref(),
+            bound_interface.as_deref(),
+            bound_address,
+            dest_ip,
+        );
 
         let total_length = (8 + data.len()) as u16;
 
@@ -1007,7 +1026,7 @@ impl UdpLayer {
             dest_ip[3]
         );
 
-        if let Some(ip_layer) = get_network_manager().get_layer("ip") {
+        if let Some(ip_layer) = network.as_ref().and_then(|network| network.get_layer("ip")) {
             match ip_layer.send(&udp_packet, &ip_context, &[]) {
                 Ok(()) | Err(SocketError::WouldBlock) => {}
                 Err(err) => return Err(err),

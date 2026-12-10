@@ -46,7 +46,13 @@
 //! - Route based on protocol numbers
 
 use crate::sync::IrqRwSpinLock;
-use alloc::{collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    string::String,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
 
 use super::socket::{SocketDomain, SocketError, SocketObject, SocketProtocol, SocketType};
 use crate::device::network::DevicePacket;
@@ -826,6 +832,52 @@ pub fn get_network_manager() -> &'static crate::network::NetworkManager {
     crate::network::get_network_manager()
 }
 
+/// The network that owns a protocol layer instance.
+///
+/// A layer reaches the other layers and the interfaces of its own network
+/// through this, never through the root network, so the instances of separate
+/// networks stay apart. The network owns its layers, so this reference is weak.
+pub struct LayerNetwork(crate::sync::Once<Weak<crate::network::NetworkManager>>);
+
+impl LayerNetwork {
+    /// A layer not yet attached to a network.
+    pub const fn new() -> Self {
+        Self(crate::sync::Once::new())
+    }
+
+    /// Record the network that registered this layer.
+    ///
+    /// A layer belongs to one network for its whole life; a second attach
+    /// is ignored.
+    pub fn attach(&self, network: &Arc<crate::network::NetworkManager>) {
+        let attached = self.0.call_once(|| Arc::downgrade(network));
+        debug_assert!(
+            Weak::ptr_eq(attached, &Arc::downgrade(network)),
+            "a protocol layer was attached to a second network"
+        );
+    }
+
+    /// The network this layer belongs to.
+    ///
+    /// # Returns
+    ///
+    /// The attaching network while it exists, or `None` once it is gone. A
+    /// layer that was never attached, such as one a unit test builds
+    /// directly, belongs to the root network.
+    pub fn get(&self) -> Option<Arc<crate::network::NetworkManager>> {
+        match self.0.get() {
+            Some(network) => network.upgrade(),
+            None => Some(crate::network::NetworkManager::root().clone()),
+        }
+    }
+}
+
+impl Default for LayerNetwork {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,6 +885,24 @@ mod tests {
     use crate::sync::IrqRwSpinLock;
     use crate::sync::counter::SaturatingCounter;
     use alloc::{string::ToString, sync::Arc};
+
+    #[test_case]
+    fn a_layer_reaches_the_network_it_was_attached_to() {
+        let unattached = LayerNetwork::new();
+        assert!(Arc::ptr_eq(
+            &unattached.get().unwrap(),
+            NetworkManager::root()
+        ));
+
+        let network = Arc::new(NetworkManager::new());
+        let layer = LayerNetwork::new();
+        layer.attach(&network);
+        assert!(Arc::ptr_eq(&layer.get().unwrap(), &network));
+        assert!(!Arc::ptr_eq(&layer.get().unwrap(), NetworkManager::root()));
+
+        drop(network);
+        assert!(layer.get().is_none());
+    }
 
     #[test_case]
     fn test_protocol_stack_manager_creation() {
