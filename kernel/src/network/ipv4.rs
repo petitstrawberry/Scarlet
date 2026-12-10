@@ -19,9 +19,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::network::packet::{IPV4_ETHERNET_HEADROOM, PacketBuffer};
-use crate::network::protocol_stack::{
-    LayerContext, NetworkLayer, NetworkLayerStats, get_network_manager,
-};
+use crate::network::protocol_stack::{LayerContext, NetworkLayer, NetworkLayerStats};
 use crate::network::socket::SocketError;
 use crate::println;
 
@@ -253,6 +251,8 @@ pub struct Ipv4Layer {
     stats: IrqRwSpinLock<NetworkLayerStats>,
     /// Default TTL
     default_ttl: u8,
+    /// The network this layer belongs to
+    network: crate::network::protocol_stack::LayerNetwork,
 }
 
 impl Ipv4Layer {
@@ -266,6 +266,7 @@ impl Ipv4Layer {
             global_traffic_policy: IrqRwSpinLock::new(None),
             stats: IrqRwSpinLock::new(NetworkLayerStats::default()),
             default_ttl: 64,
+            network: crate::network::protocol_stack::LayerNetwork::new(),
         })
     }
 
@@ -277,8 +278,9 @@ impl Ipv4Layer {
     /// # Panics
     ///
     /// Panics if EthernetLayer is not registered (must be initialized first).
-    pub fn init(network_manager: &crate::network::NetworkManager) {
+    pub fn init(network_manager: &alloc::sync::Arc<crate::network::NetworkManager>) {
         let layer = Self::new();
+        layer.network.attach(network_manager);
         network_manager.register_layer("ip", layer.clone());
 
         // Register with Ethernet layer for IPv4 packets (EtherType 0x0800)
@@ -722,6 +724,17 @@ impl Ipv4Layer {
             .any(|ips| ips.iter().any(|a| a.address == ip))
     }
 
+    /// Whether `ip` is assigned to an interface or is the broadcast address
+    /// of one of the interfaces' subnets.
+    pub fn is_local_or_broadcast(&self, ip: Ipv4Address) -> bool {
+        self.addresses.read().values().flatten().any(|info| {
+            let broadcast = info.broadcast.unwrap_or(Ipv4Address::from_bytes(
+                (info.address.to_u32_be() | !info.netmask.to_u32_be()).to_be_bytes(),
+            ));
+            info.address == ip || broadcast == ip
+        })
+    }
+
     /// Get protocol handler for a protocol number
     pub fn get_protocol_handler(
         &self,
@@ -786,8 +799,9 @@ impl NetworkLayer for Ipv4Layer {
                     .map(Cow::Borrowed)
                     .or_else(|| self.interface_for_address(source_address).map(Cow::Owned))
                     .or_else(|| {
-                        get_network_manager()
-                            .get_default_interface()
+                        self.network
+                            .get()
+                            .and_then(|network| network.get_default_interface())
                             .map(|i| Cow::Owned(String::from(i.name())))
                     })
                     .ok_or(SocketError::NoRoute)?;
@@ -875,7 +889,11 @@ impl NetworkLayer for Ipv4Layer {
         // Forward to Ethernet layer
         if !next_layers.is_empty() {
             next_layers[0].send_owned(packet, &eth_context, &next_layers[1..])?;
-        } else if let Some(eth_layer) = get_network_manager().get_layer("ethernet") {
+        } else if let Some(eth_layer) = self
+            .network
+            .get()
+            .and_then(|network| network.get_layer("ethernet"))
+        {
             eth_layer.send_owned(packet, &eth_context, &[])?;
         }
 
@@ -994,7 +1012,8 @@ impl NetworkLayer for Ipv4Layer {
     }
 }
 
-fn checksum_from_bytes(header_bytes: &[u8]) -> u16 {
+/// The IPv4 header checksum of `header_bytes`, ignoring its checksum field.
+pub(crate) fn checksum_from_bytes(header_bytes: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut i = 0;
 

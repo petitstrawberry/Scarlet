@@ -158,6 +158,26 @@ fn native_fallthrough(word: u32) -> bool {
         && platform_register::decode(word).is_some()
 }
 
+/// HINT-space instructions a slot runs unchanged. None reads x18 or changes
+/// the PC: the pointer-authentication hints sign or check x30 or x17 against
+/// SP or x16, and BTI marks a landing pad. They must run as the host runs them
+/// natively, or a return signed in one mode would fail to authenticate in
+/// the other. Debian's AArch64 code starts most functions with PACIASP or BTI.
+/// The wait and event hints are left to stop the guest.
+pub(super) fn pass_through_hint(word: u32) -> bool {
+    word & 0xffff_f01f == 0xd503_201f && PASS_THROUGH_HINTS.contains(&(word >> 5 & 0x7f))
+}
+
+#[rustfmt::skip]
+const PASS_THROUGH_HINTS: [u32; 20] = [
+    0, 1,                           // NOP, YIELD
+    7,                              // XPACLRI
+    8, 10, 12, 14,                  // PACIA1716, PACIB1716, AUTIA1716, AUTIB1716
+    20,                             // CSDB
+    24, 25, 26, 27, 28, 29, 30, 31, // PACIAZ, PACIASP, PACIBZ, PACIBSP, AUTIAZ, ...
+    32, 34, 36, 38,                 // BTI, BTI c, BTI j, BTI jc
+];
+
 pub(super) fn lower(
     word: u32,
     regs: &mut Registers,
@@ -265,7 +285,7 @@ pub(super) fn lower(
                 word & !0xf00,
                 0xd503_309f | 0xd503_30bf | 0xd503_30df | 0xd503_305f
             );
-        if !native_fallthrough(word) && !brk && !maintenance && word != 0xd503_201f {
+        if !native_fallthrough(word) && !brk && !maintenance && !pass_through_hint(word) {
             return Fetch::Undefined;
         }
         let mut words = Vec::new();
@@ -310,6 +330,53 @@ pub(super) fn lower(
     }
     regs.pc = next;
     Fetch::Advanced
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::{Fetch, lower, pass_through_hint};
+    use crate::worker_context::Registers;
+
+    #[test]
+    fn pointer_authentication_and_landing_pads_run_unchanged() {
+        for word in [
+            0xd503_201f, // NOP
+            0xd503_233f, // PACIASP
+            0xd503_23bf, // AUTIASP
+            0xd503_237f, // PACIBSP
+            0xd503_23ff, // AUTIBSP
+            0xd503_20ff, // XPACLRI
+            0xd503_211f, // PACIA1716
+            0xd503_241f, // BTI
+            0xd503_245f, // BTI c
+            0xd503_249f, // BTI j
+            0xd503_24df, // BTI jc
+        ] {
+            assert!(pass_through_hint(word), "{word:#x}");
+            let mut registers = Registers::default();
+            registers.pc = 0x1000;
+            match lower(word, &mut registers, &mut 0, |_| None) {
+                Fetch::Native {
+                    word: lowered,
+                    scratch: None,
+                    writes_x18: false,
+                    ..
+                } => {
+                    assert_eq!(lowered, word)
+                }
+                _ => panic!("{word:#x} was not run unchanged"),
+            }
+        }
+        // WFE, WFI, SEV and SEVL still stop the guest.
+        for word in [0xd503_205f, 0xd503_207f, 0xd503_209f, 0xd503_20bf] {
+            assert!(!pass_through_hint(word), "{word:#x}");
+            let mut registers = Registers::default();
+            assert!(matches!(
+                lower(word, &mut registers, &mut 0, |_| None),
+                Fetch::Undefined
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

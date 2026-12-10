@@ -280,6 +280,8 @@ struct Service {
     session_controller: bool,
     ready_notify: bool,
     ready_timeout_ms: u32,
+    /// Administrator grant (`/etc/stemd.d/capabilities`) the service runs with.
+    capability: Option<String>,
 }
 
 /// Running application tracking
@@ -350,6 +352,7 @@ impl ConfigParser {
                 let mut session_controller = false;
                 let mut ready_notify = false;
                 let mut ready_timeout_ms = 5000u32;
+                let mut capability = None;
 
                 // Parse service properties
                 i += 1;
@@ -426,6 +429,12 @@ impl ConfigParser {
                                     ready_timeout_ms = v;
                                 }
                             }
+                            "capability" => {
+                                let id = Self::unquote(value);
+                                if !id.is_empty() {
+                                    capability = Some(id);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -446,6 +455,7 @@ impl ConfigParser {
                         session_controller,
                         ready_notify,
                         ready_timeout_ms,
+                        capability,
                     });
                 }
 
@@ -1056,6 +1066,21 @@ fn launch_service(service: &Service, user_session: bool) -> Result<i32, &'static
         }
         argv.splice(0..0, ["/bin/run-as".to_owned(), name.clone()]);
     }
+    if let Some(id) = &service.capability {
+        let pid = launch_capability_service(service, id, &argv).map_err(|error| {
+            println!(
+                "stemd: Failed to launch service '{}': {}",
+                service.name, error
+            );
+            error
+        })?;
+        add_running_service(service.name.clone(), pid, service.exec.clone());
+        println!(
+            "stemd: Service '{}' launched with capability '{}' PID={}",
+            service.name, id, pid
+        );
+        return Ok(pid);
+    }
     let log_unit = (service.name != "logd").then_some(service.name.as_str());
     let pid = spawn_command(
         &argv,
@@ -1078,6 +1103,38 @@ fn launch_service(service: &Service, user_session: bool) -> Result<i32, &'static
         service.name, pid, service.exec
     );
     Ok(pid)
+}
+
+/// Start a service through its administrator grant, so it receives the
+/// grant's Views. The service's exec line must match the grant's argv.
+fn launch_capability_service(
+    service: &Service,
+    id: &str,
+    argv: &[String],
+) -> Result<i32, &'static str> {
+    if service.user.is_some() || service.tty.is_some() {
+        return Err("capability services take no user or tty");
+    }
+    let grant = capability_launch::find(id, argv)?.ok_or("capability grant not found")?;
+    let transition = POWER_TRANSITION.lock().expect("stemd mutex poisoned");
+    if *transition {
+        return Err("system power transition in progress");
+    }
+    let child = capability_launch::spawn(grant, &application_environment(None))?;
+    drop(transition);
+    start_log_forwarder(
+        child.stdout,
+        service.name.clone(),
+        child.pid,
+        LogStream::Stdout,
+    );
+    start_log_forwarder(
+        child.stderr,
+        service.name.clone(),
+        child.pid,
+        LogStream::Stderr,
+    );
+    Ok(child.pid)
 }
 
 /// Topological sort for dependency resolution
@@ -2157,6 +2214,13 @@ tty = "/dev/tty0"
         thread::yield_now();
     }
     println!("stemd: IPC service ready");
+
+    // Grants are loaded once, and only when a service runs with one.
+    if services.iter().any(|service| service.capability.is_some())
+        && let Err(error) = capability_launch::initialize()
+    {
+        eprintln!("stemd: Application capability configuration failed: {error}");
+    }
 
     // Resolve dependencies and get launch order
     let launch_order = resolve_dependencies(&services);

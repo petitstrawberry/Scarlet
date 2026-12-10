@@ -87,6 +87,76 @@ fn local_socket_registry_name(addr: &LocalSocketAddress) -> String {
     }
 }
 
+/// The address a bind published, withdrawn again if the bind fails.
+enum Published {
+    Path(super::SocketPathBinding),
+    Abstract(Arc<NetworkManager>),
+}
+
+/// Publish a local address for `socket` and bind the socket to it.
+///
+/// An abstract name enters the current network domain's abstract registry. A
+/// pathname creates a socket
+/// inode in `vfs`, which identifies the socket for later connections.
+///
+/// # Arguments
+///
+/// * `socket` - Socket being bound. Its handle-table `Arc` is published.
+/// * `address` - Abstract name or pathname.
+/// * `vfs` - Filesystem view that resolves a pathname.
+/// * `replace_stale` - Replace a socket inode that no live socket is bound
+///   to. Native binding keeps this behavior; Linux reports `EADDRINUSE`.
+///
+/// # Returns
+///
+/// `Ok(())` once the address is published and the socket is bound. On error
+/// neither the address nor the socket state is changed.
+pub(crate) fn bind_local_address(
+    socket: &Arc<dyn SocketObject>,
+    address: &LocalSocketAddress,
+    vfs: &crate::fs::vfs_v2::manager::VfsManager,
+    replace_stale: bool,
+) -> Result<(), SocketError> {
+    if socket.state() != SocketState::Unconnected {
+        return Err(SocketError::AlreadyConnected);
+    }
+    // Pathnames are reached through the filesystem from any network domain,
+    // as on Linux; abstract names belong to the binding task's domain.
+    let manager = NetworkManager::get_manager();
+    let name = local_socket_registry_name(address);
+    let binding = if address.is_abstract() {
+        // A task without network has no abstract namespace.
+        let network = NetworkManager::current().ok_or(SocketError::AddressNotAvailable)?;
+        let local = LocalSocket::from_socket_object(socket.as_ref())
+            .ok_or(SocketError::InvalidOperation)?;
+        {
+            // The first bind attempt names the domain; a racing bind of the
+            // same socket fails in socket.bind below.
+            let mut name_network = local.name_network.write();
+            if name_network.is_none() {
+                *name_network = Some(Arc::downgrade(&network));
+            }
+        }
+        network.register_named_socket(&name, Arc::clone(socket))?;
+        Published::Abstract(network)
+    } else {
+        Published::Path(manager.bind_socket_path(vfs, address.path(), socket, replace_stale)?)
+    };
+    if let Err(error) = socket.bind(&SocketAddress::Local(address.clone())) {
+        // A concurrent bind of the same socket may own another address;
+        // withdraw only the one published here.
+        match binding {
+            Published::Path(binding) => {
+                manager.release_socket_path(binding, socket.as_ref());
+                let _ = vfs.remove(address.path());
+            }
+            Published::Abstract(network) => network.unregister_named_socket(&name, socket.as_ref()),
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn local_socket_address_from_registry_name(name: &str) -> LocalSocketAddress {
     if let Some(abstract_name) = name.strip_prefix('\0') {
         LocalSocketAddress::from_abstract(abstract_name)
@@ -467,6 +537,9 @@ pub struct LocalSocket {
     /// Local address (if bound)
     local_addr: IrqRwSpinLock<Option<String>>,
 
+    /// Network domain that holds this socket's abstract name, if it has one.
+    name_network: IrqRwSpinLock<Option<Weak<NetworkManager>>>,
+
     /// Peer address (if connected)
     peer_addr: IrqRwSpinLock<Option<String>>,
 
@@ -582,6 +655,7 @@ impl LocalSocket {
             local_addr: IrqRwSpinLock::new(None),
             peer_addr: IrqRwSpinLock::new(None),
             security_label: label.map(crate::shield::socket::Label::from_subject),
+            name_network: IrqRwSpinLock::new(None),
             peer_security_label: IrqRwSpinLock::new(None),
             owner_credentials: IrqRwSpinLock::new(None),
             peer_credentials: IrqRwSpinLock::new(None),
@@ -613,6 +687,11 @@ impl LocalSocket {
             .map(|cred| cred.process_id)
             .filter(|pid| *pid != 0)
     }
+    /// The network domain holding this socket's abstract name, while both exist.
+    pub(crate) fn name_network(&self) -> Option<Arc<NetworkManager>> {
+        self.name_network.read().as_ref()?.upgrade()
+    }
+
     pub fn security_label(&self) -> Option<crate::shield::Subject> {
         self.security_label
             .as_ref()
@@ -1062,6 +1141,7 @@ impl LocalSocket {
             local_addr: IrqRwSpinLock::new(Some(local_addr.clone())),
             peer_addr: IrqRwSpinLock::new(Some(peer_addr.clone())),
             security_label: label.clone(),
+            name_network: IrqRwSpinLock::new(None),
             peer_security_label: IrqRwSpinLock::new(label.clone()),
             owner_credentials: IrqRwSpinLock::new(Some(owner.clone())),
             peer_credentials: IrqRwSpinLock::new(Some(owner.clone())),
@@ -1091,6 +1171,7 @@ impl LocalSocket {
             local_addr: IrqRwSpinLock::new(Some(peer_addr)),
             peer_addr: IrqRwSpinLock::new(Some(local_addr)),
             security_label: label.clone(),
+            name_network: IrqRwSpinLock::new(None),
             peer_security_label: IrqRwSpinLock::new(label.clone()),
             owner_credentials: IrqRwSpinLock::new(Some(owner.clone())),
             peer_credentials: IrqRwSpinLock::new(Some(owner.clone())),
@@ -1527,7 +1608,7 @@ impl LocalSocket {
     fn close_internal(&self) {
         if self.is_datagram() {
             if let Some(path) = self.local_addr.read().as_ref() {
-                NetworkManager::get_manager().unregister_named_socket(path, self);
+                NetworkManager::get_manager().release_local_name(path, self);
             }
             *self.state.write() = SocketState::Closed;
             self.datagrams.close();
@@ -1543,7 +1624,7 @@ impl LocalSocket {
             && let Some(path) = self.local_addr.read().as_ref()
             && !path.is_empty()
         {
-            NetworkManager::get_manager().unregister_named_socket(path, self);
+            NetworkManager::get_manager().release_local_name(path, self);
         }
 
         // Publish closure before waking either endpoint.
@@ -1658,18 +1739,15 @@ impl SocketControl for LocalSocket {
         }
         drop(state);
 
-        // Extract registry name from address.
-        let name = match address {
-            SocketAddress::Local(addr) => local_socket_registry_name(addr),
+        let address = match address {
+            SocketAddress::Local(addr) => addr,
             _ => return Err(SocketError::InvalidAddress),
         };
 
-        // Lookup listening socket in NetworkManager
+        // A pathname resolves in the connecting task's filesystem view.
         let manager = NetworkManager::get_manager();
-        let server_socket = match manager.lookup_named_socket(&name) {
-            Ok(socket) => socket,
-            Err(e) => return Err(e),
-        };
+        let server_socket = manager.lookup_local_socket(address)?;
+        let name = local_socket_registry_name(address);
 
         // Check server is listening
         if server_socket.state() != SocketState::Listening {
@@ -1708,6 +1786,7 @@ impl SocketControl for LocalSocket {
             local_addr: IrqRwSpinLock::new(Some(name.clone())),
             peer_addr: IrqRwSpinLock::new(Some(local_addr.clone())),
             security_label: server_local.security_label.clone(),
+            name_network: IrqRwSpinLock::new(None),
             peer_security_label: IrqRwSpinLock::new(self.security_label.clone()),
             owner_credentials: IrqRwSpinLock::new(server_credentials.clone()),
             peer_credentials: IrqRwSpinLock::new(Some(client_credentials.clone())),
@@ -2336,11 +2415,13 @@ mod tests {
     fn accepted_seqpacket_preserves_type_and_write_boundaries() {
         let listener =
             local_socket_factory(SocketType::SeqPacket, SocketProtocol::Default).unwrap();
-        let name = format!(
+        let abstract_name = format!(
             "seqpacket-accept-{}",
             listener.as_ref() as *const dyn SocketObject as *const () as usize
         );
-        let address = SocketAddress::Local(LocalSocketAddress::from_path(name.clone()).unwrap());
+        let name = format!("\0{}", abstract_name);
+        let address =
+            SocketAddress::Local(LocalSocketAddress::from_abstract(&abstract_name).unwrap());
         NetworkManager::get_manager()
             .register_named_socket(&name, Arc::clone(&listener))
             .unwrap();

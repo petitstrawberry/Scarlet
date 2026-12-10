@@ -408,6 +408,148 @@ fn atomic(
     Some(Result::Done)
 }
 
+/// Host aliases of the at most two guest pages `n` bytes at `address` span,
+/// as (alias, offset in the transfer, length). A denied second page must not
+/// change any byte in the first or advance a pre/post-indexed base register,
+/// so every page is checked before any is touched.
+fn chunks(
+    task: &Task,
+    tx: &MappingTransaction<'_>,
+    address: usize,
+    n: usize,
+    load: bool,
+) -> core::result::Result<[(usize, usize, usize); 2], usize> {
+    let mut chunks = [(0, 0, 0); 2];
+    let mut done = 0;
+    for chunk in &mut chunks {
+        if done == n {
+            break;
+        }
+        let va = address + done;
+        let count = (PAGE_SIZE - va % PAGE_SIZE).min(n - done);
+        let op = if load {
+            AccessOp::Load
+        } else {
+            AccessOp::Store
+        };
+        let alias = alias(task, tx, va, count, op).ok_or(va)?;
+        *chunk = (alias, done, count);
+        done += count;
+    }
+    Ok(chunks)
+}
+
+/// An AdvSIMD single-structure transfer of one register: LD1 or ST1 of one
+/// lane, or LD1R, which loads one element into every lane.
+struct Lane {
+    register: usize,
+    address: u64,
+    size: usize,
+    /// The lane, or None for LD1R.
+    lane: Option<usize>,
+    /// Bytes of the register LD1R fills: 8, clearing the upper half, or 16.
+    bytes: usize,
+    load: bool,
+    writeback: Option<(usize, u64)>,
+}
+
+fn decode_lane(word: u32, tf: &Trapframe) -> Option<Lane> {
+    // 0 Q 0011010 L 0 00000 opcode S size Rn Rt, and the post-indexed form
+    // with bit 23 set and Rm in bits 20:16. R (bit 21) selects two or four
+    // registers, and odd opcodes three: only one register is decoded here.
+    if word & 0xbf20_0000 != 0x0d00_0000 || (word >> 13) & 1 != 0 {
+        return None;
+    }
+    let q = ((word >> 30) & 1) as usize;
+    let load = word & (1 << 22) != 0;
+    let s = ((word >> 12) & 1) as usize;
+    let size = ((word >> 10) & 3) as usize;
+    let (element, lane) = match (word >> 14) & 3 {
+        0 => (1, Some(q << 3 | s << 2 | size)),
+        1 if size & 1 == 0 => (2, Some(q << 2 | s << 1 | size >> 1)),
+        2 if size == 0 => (4, Some(q << 1 | s)),
+        2 if size == 1 && s == 0 => (8, Some(q)),
+        3 if load && s == 0 => (1 << size, None),
+        _ => return None,
+    };
+    let rn = ((word >> 5) & 31) as usize;
+    let base = tf.regs.reg.get(rn).map_or(tf.sp, |&n| n as u64);
+    let writeback = if word & (1 << 23) != 0 {
+        let rm = ((word >> 16) & 31) as usize;
+        let step = tf.regs.reg.get(rm).map_or(element as u64, |&n| n as u64);
+        Some((rn, base.wrapping_add(step)))
+    } else if (word >> 16) & 31 != 0 {
+        return None;
+    } else {
+        None
+    };
+    Some(Lane {
+        register: (word & 31) as usize,
+        address: base,
+        size: element,
+        lane,
+        bytes: 8 << q,
+        load,
+        writeback,
+    })
+}
+
+fn complete_lane(
+    word: u32,
+    t: Lane,
+    task: &Task,
+    tf: &mut Trapframe,
+    tx: &MappingTransaction<'_>,
+) -> Result {
+    let address = data_address(t.address);
+    if !(address..address + t.size).contains(&data_address(tf.far_el1))
+        || t.load == (tf.esr_el1 & (1 << 6) != 0)
+    {
+        return Result::Unsupported(word);
+    }
+    let chunks = match chunks(task, tx, address, t.size, t.load) {
+        Ok(chunks) => chunks,
+        Err(denied) => return Result::Fault(denied),
+    };
+    let mut vector = reg_value(task, tf, t.register, true).to_le_bytes();
+    let mut element = [0u8; 8];
+    let offset = t.lane.unwrap_or(0) * t.size;
+    if !t.load {
+        element[..t.size].copy_from_slice(&vector[offset..offset + t.size]);
+    }
+    for (alias, start, len) in chunks {
+        if len == 0 {
+            break;
+        }
+        // An aligned element is one native access, as the CPU makes it.
+        unsafe { transfer(alias as *mut u8, &mut element[start..start + len], t.load) };
+    }
+    if t.load {
+        match t.lane {
+            Some(_) => vector[offset..offset + t.size].copy_from_slice(&element[..t.size]),
+            None => {
+                vector = [0; 16];
+                for lane in vector[..t.bytes].chunks_exact_mut(t.size) {
+                    lane.copy_from_slice(&element[..t.size]);
+                }
+            }
+        }
+        task.vcpu.lock().fpu.v[t.register] = {
+            let value = u128::from_le_bytes(vector);
+            [value as u64, (value >> 64) as u64]
+        };
+    }
+    if let Some((rn, value)) = t.writeback {
+        if rn == 31 {
+            tf.sp = value;
+        } else {
+            tf.regs.reg[rn] = value as usize;
+        }
+    }
+    tf.elr += 4;
+    Result::Done
+}
+
 pub(super) fn complete(
     task: &Task,
     tf: &mut Trapframe,
@@ -434,6 +576,9 @@ pub(super) fn complete(
     if let Some(result) = atomic(word, task, tf, tx) {
         return result;
     }
+    if let Some(lane) = decode_lane(word, tf) {
+        return complete_lane(word, lane, task, tf, tx);
+    }
     let Some(t) = decode(word, tf) else {
         return Result::Unsupported(word);
     };
@@ -450,28 +595,10 @@ pub(super) fn complete(
     if t.ordered && address % t.width != 0 {
         return Result::Unsupported(word);
     }
-    // At most two guest pages. A denied second quarter must not change any
-    // byte in the first quarter or advance a pre/post-indexed base register.
-    let mut chunks = [(0, 0, 0); 2];
-    let mut done = 0;
-    for chunk in &mut chunks {
-        if done == n {
-            break;
-        }
-        let va = address + done;
-        let count = (PAGE_SIZE - va % PAGE_SIZE).min(n - done);
-        let op = if t.load {
-            AccessOp::Load
-        } else {
-            AccessOp::Store
-        };
-        let alias = alias(task, tx, va, count, op);
-        let Some(alias) = alias else {
-            return Result::Fault(va);
-        };
-        *chunk = (alias, done, count);
-        done += count;
-    }
+    let chunks = match chunks(task, tx, address, n, t.load) {
+        Ok(chunks) => chunks,
+        Err(denied) => return Result::Fault(denied),
+    };
     let mut bytes = [0u8; 64];
     if !t.load {
         for (i, &reg) in registers.iter().enumerate() {

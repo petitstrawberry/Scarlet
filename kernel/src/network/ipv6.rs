@@ -19,9 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::network::packet::PacketBuffer;
-use crate::network::protocol_stack::{
-    LayerContext, NetworkLayer, NetworkLayerStats, get_network_manager,
-};
+use crate::network::protocol_stack::{LayerContext, NetworkLayer, NetworkLayerStats};
 use crate::network::socket::SocketError;
 use crate::sync::IrqRwSpinLock;
 
@@ -471,6 +469,7 @@ pub struct Ipv6Layer {
     global_traffic_policy: IrqRwSpinLock<Option<Arc<super::traffic_policy::Policy>>>,
     stats: IrqRwSpinLock<NetworkLayerStats>,
     default_hop_limit: u8,
+    network: crate::network::protocol_stack::LayerNetwork,
 }
 
 impl Ipv6Layer {
@@ -483,6 +482,7 @@ impl Ipv6Layer {
             global_traffic_policy: IrqRwSpinLock::new(None),
             stats: IrqRwSpinLock::new(NetworkLayerStats::default()),
             default_hop_limit: 64,
+            network: crate::network::protocol_stack::LayerNetwork::new(),
         })
     }
 
@@ -1072,7 +1072,11 @@ impl NetworkLayer for Ipv6Layer {
             .filter(|mac| mac.len() >= 6)
             .ok_or(SocketError::NoRoute)?;
 
-        if let Some(interface) = get_network_manager().get_interface(&interface_name) {
+        if let Some(interface) = self
+            .network
+            .get()
+            .and_then(|network| network.get_interface(&interface_name))
+        {
             let mtu = usize::try_from(interface.mtu()).unwrap_or(0);
             let required = packet
                 .len()
@@ -1135,7 +1139,11 @@ impl NetworkLayer for Ipv6Layer {
 
         if let Some(layer) = next_layers.first() {
             layer.send_owned(packet, &lower_context, &next_layers[1..])?;
-        } else if let Some(ethernet) = get_network_manager().get_layer("ethernet") {
+        } else if let Some(ethernet) = self
+            .network
+            .get()
+            .and_then(|network| network.get_layer("ethernet"))
+        {
             ethernet.send_owned(packet, &lower_context, &[])?;
         } else {
             return Err(SocketError::NoRoute);

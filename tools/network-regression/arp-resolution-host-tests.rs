@@ -110,8 +110,16 @@ impl FakeManager {
         Some(ethernet())
     }
 }
+/// Stands in for `LayerNetwork`: the layer's own network domain.
+struct FakeLayerNetwork;
+impl FakeLayerNetwork {
+    fn get(&self) -> Option<&'static FakeManager> {
+        Some(&MANAGER)
+    }
+}
 /* PRODUCTION_ARP_TYPES */
 struct ArpLayer {
+    network: FakeLayerNetwork,
     cache: IrqRwSpinLock<BTreeMap<ArpCacheKey, ArpCacheEntry>>,
     pending: IrqRwSpinLock<BTreeMap<ArpPendingKey, ArpPendingEntry>>,
     packet_counter: AtomicU32,
@@ -122,6 +130,7 @@ impl ArpLayer {
         ethernet().sent.lock().unwrap().clear();
         ethernet().retire_on_send.store(false, Ordering::SeqCst);
         Self {
+            network: FakeLayerNetwork,
             cache: IrqRwSpinLock::new(BTreeMap::new()),
             pending: IrqRwSpinLock::new(BTreeMap::new()),
             packet_counter: AtomicU32::new(0),

@@ -184,7 +184,10 @@ pub fn sys_vfs_set_times(tf: &mut Trapframe) -> usize {
             &options,
         )
     };
-    match resolved.and_then(|(entry, _)| entry.node().set_times(times)) {
+    match resolved.and_then(|(entry, mount)| {
+        mount.check_writable()?;
+        entry.node().set_times(times)
+    }) {
         Ok(()) => 0,
         Err(error) => fs_errno(error),
     }

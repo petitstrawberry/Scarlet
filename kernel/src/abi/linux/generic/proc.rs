@@ -117,23 +117,54 @@ pub fn sys_unshare(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     trapframe.increment_pc_next(&task);
 
-    unshare_filesystem(&task, flags).map_or_else(errno::to_result, |_| 0)
+    unshare(&task, flags).map_or_else(errno::to_result, |_| 0)
 }
 
-pub(crate) fn unshare_filesystem(task: &Task, flags: usize) -> Result<(), usize> {
+/// Apply the supported `unshare(2)` flags to `task`.
+///
+/// `CLONE_NEWNET` gives the task a fresh network domain holding only
+/// loopback. Every flag is checked before any namespace changes.
+pub(crate) fn unshare(task: &Task, flags: usize) -> Result<(), usize> {
+    const CLONE_NEWNET: usize = 0x4000_0000;
+    let filesystem = flags & !CLONE_NEWNET;
+    if flags & CLONE_NEWNET != 0 {
+        validate_filesystem_unshare(task, filesystem)?;
+        if !crate::shield::authorization::permits_management(
+            task,
+            crate::shield::authorization::Management::Network,
+        ) {
+            return Err(errno::EPERM);
+        }
+    }
+    unshare_filesystem(task, filesystem)?;
+    if flags & CLONE_NEWNET != 0 {
+        task.set_network(crate::network::NetworkManager::new_domain());
+    }
+    Ok(())
+}
+
+fn validate_filesystem_unshare(task: &Task, flags: usize) -> Result<(), usize> {
     const CLONE_FS: usize = 0x200;
     const CLONE_NEWNS: usize = 0x20000;
     if flags & !(CLONE_FS | CLONE_NEWNS) != 0 {
         return Err(errno::EOPNOTSUPP);
     }
-    if flags & CLONE_NEWNS != 0 {
-        if !task
+    if flags & CLONE_NEWNS != 0
+        && !task
             .credentials
             .read()
             .permits(crate::shield::identity::MANAGE_MOUNTS)
-        {
-            return Err(errno::EPERM);
-        }
+    {
+        return Err(errno::EPERM);
+    }
+    Ok(())
+}
+
+pub(crate) fn unshare_filesystem(task: &Task, flags: usize) -> Result<(), usize> {
+    const CLONE_FS: usize = 0x200;
+    const CLONE_NEWNS: usize = 0x20000;
+    validate_filesystem_unshare(task, flags)?;
+    if flags & CLONE_NEWNS != 0 {
         let (namespace, fs) = task.prepare_mount_namespace().map_err(|_| errno::ENOMEM)?;
         task.install_mount_namespace(namespace, fs);
     } else if flags & CLONE_FS != 0 {
@@ -1302,6 +1333,17 @@ pub fn sys_clone(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         trapframe.increment_pc_next(&parent_task);
         return errno::to_result(errno::EINVAL);
     }
+    // A child in a new network domain needs the same authority as unshare.
+    const CLONE_NEWNET: usize = 0x4000_0000;
+    if flags & CLONE_NEWNET != 0
+        && !crate::shield::authorization::permits_management(
+            &parent_task,
+            crate::shield::authorization::Management::Network,
+        )
+    {
+        trapframe.increment_pc_next(&parent_task);
+        return errno::to_result(errno::EPERM);
+    }
 
     let parent_tid_opt = (!parent_tid_ptr.is_null()).then_some(parent_tid_ptr as usize);
     let child_tid_opt = (!child_tid_ptr.is_null()).then_some(child_tid_ptr as usize);
@@ -1368,6 +1410,9 @@ pub fn sys_clone(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     let ret = match parent_task.clone_task(cflags) {
         Ok(mut child_task) => {
+            if flags & CLONE_NEWNET != 0 {
+                child_task.set_network(crate::network::NetworkManager::new_domain());
+            }
             child_task
                 .parent_exit_event
                 .store(flags & 0xff == 17, core::sync::atomic::Ordering::Release);

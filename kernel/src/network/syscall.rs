@@ -213,14 +213,14 @@ pub fn sys_network_set_ipv4(tf: &mut Trapframe) -> usize {
     };
     let ip = Ipv4Address::from_bytes(req.addr);
 
-    if crate::network::get_network_manager()
-        .get_interface(&iface)
-        .is_none()
-    {
+    let Some(network) = task.network() else {
+        return usize::MAX;
+    };
+    if network.get_interface(&iface).is_none() {
         return usize::MAX;
     }
 
-    match crate::network::config::set_interface_ip(&iface, ip) {
+    match crate::network::config::set_interface_ip(&network, &iface, ip) {
         Ok(()) => 0,
         Err(_) => usize::MAX,
     }
@@ -244,7 +244,10 @@ pub fn sys_network_set_gateway(tf: &mut Trapframe) -> usize {
         Some(addr) => addr,
         None => return usize::MAX,
     };
-    crate::network::get_network_manager().set_default_gateway(gateway);
+    let Some(network) = task.network() else {
+        return usize::MAX;
+    };
+    network.set_default_gateway(gateway);
     0
 }
 
@@ -266,7 +269,9 @@ pub fn sys_network_set_netmask(tf: &mut Trapframe) -> usize {
         Some(addr) => addr,
         None => return usize::MAX,
     };
-    let manager = crate::network::get_network_manager();
+    let Some(manager) = task.network() else {
+        return usize::MAX;
+    };
     let mut config = manager.get_config();
     config.subnet_mask = mask;
     manager.set_config(config);
@@ -288,7 +293,9 @@ pub fn sys_network_list_interfaces(tf: &mut Trapframe) -> usize {
         return usize::MAX;
     }
 
-    let network_manager = crate::network::get_network_manager();
+    let Some(network_manager) = task.network() else {
+        return usize::MAX;
+    };
     let interface_names = network_manager.list_interfaces();
     let config = network_manager.get_config();
 
@@ -377,50 +384,64 @@ pub fn sys_network_configure_ipv4(tf: &mut Trapframe) -> usize {
         return usize::MAX;
     }
 
-    let request_ptr = tf.get_arg(0);
-    let mut request_bytes = [0u8; core::mem::size_of::<NetworkConfigureIpv4Request>()];
-    if copy_from_user(&task, request_ptr, &mut request_bytes).is_err() {
+    let Some(network) = task.network() else {
         return usize::MAX;
-    }
+    };
+    configure_ipv4_request(&task, tf.get_arg(0), &network).map_or(usize::MAX, |_| 0)
+}
+
+/// Apply a user `NetworkConfigureIpv4Request` to an interface of `network`.
+///
+/// # Arguments
+///
+/// * `task` - Task whose memory holds the request and interface name.
+/// * `request_ptr` - User pointer to the request.
+/// * `network` - Domain owning the interface.
+///
+/// # Returns
+///
+/// `Ok(())` once the configuration is installed, `Err(())` if the request is
+/// unreadable or invalid or the interface rejects it.
+pub(crate) fn configure_ipv4_request(
+    task: &crate::task::Task,
+    request_ptr: usize,
+    network: &crate::network::NetworkManager,
+) -> Result<(), ()> {
+    let mut request_bytes = [0u8; core::mem::size_of::<NetworkConfigureIpv4Request>()];
+    copy_from_user(task, request_ptr, &mut request_bytes).map_err(|_| ())?;
     // SAFETY: `request_bytes` has exactly the size of the fixed-layout request,
     // and `read_unaligned` does not require the byte array to share its alignment.
     let request = unsafe {
         core::ptr::read_unaligned(request_bytes.as_ptr() as *const NetworkConfigureIpv4Request)
     };
     if request.flags & !(NETWORK_CONFIGURE_HAS_GATEWAY | NETWORK_CONFIGURE_MAKE_DEFAULT) != 0 {
-        return usize::MAX;
+        return Err(());
     }
-    let interface = match read_user_string(request.iface_ptr, request.iface_len) {
-        Some(interface) => interface,
-        None => return usize::MAX,
-    };
-
+    let interface = read_user_string(request.iface_ptr, request.iface_len).ok_or(())?;
     let address = Ipv4Address::from_bytes(request.address);
     if address.is_any() || address.is_broadcast() {
-        return usize::MAX;
+        return Err(());
     }
     let netmask = Ipv4Address::from_bytes(request.netmask);
     let gateway = if request.flags & NETWORK_CONFIGURE_HAS_GATEWAY != 0 {
         let gateway = Ipv4Address::from_bytes(request.gateway);
         if gateway.is_any() || gateway.is_broadcast() {
-            return usize::MAX;
+            return Err(());
         }
         Some(gateway)
     } else {
         None
     };
-
-    match crate::network::config::configure_interface_ipv4(
+    crate::network::config::configure_interface_ipv4(
+        network,
         &interface,
         address,
         netmask,
         gateway,
         request.metric,
         request.flags & NETWORK_CONFIGURE_MAKE_DEFAULT != 0,
-    ) {
-        Ok(()) => 0,
-        Err(_) => usize::MAX,
-    }
+    )
+    .map_err(|_| ())
 }
 
 /// List interface-local IPv4 configuration records.
@@ -447,7 +468,9 @@ pub fn sys_network_list_interfaces_v2(tf: &mut Trapframe) -> usize {
         return usize::MAX;
     }
 
-    let manager = crate::network::get_network_manager();
+    let Some(manager) = task.network() else {
+        return usize::MAX;
+    };
     let default_interface = manager.default_interface_name();
     let ip_layer = manager.get_layer("ip");
     let ipv4 = ip_layer.as_ref().and_then(|layer| {
@@ -538,7 +561,10 @@ pub fn sys_network_clear_ipv4(tf: &mut Trapframe) -> usize {
         Some(interface) => interface,
         None => return usize::MAX,
     };
-    match crate::network::config::clear_interface_ipv4(&interface) {
+    let Some(network) = task.network() else {
+        return usize::MAX;
+    };
+    match crate::network::config::clear_interface_ipv4(&network, &interface) {
         Ok(()) => 0,
         Err(_) => usize::MAX,
     }
@@ -615,7 +641,10 @@ pub fn sys_socket_create(tf: &mut Trapframe) -> usize {
             socket as Arc<dyn SocketObject>
         }
         SocketDomain::Inet4 | SocketDomain::Inet6 => {
-            let manager = NetworkManager::get_manager();
+            // An Internet socket lives in its creator's network domain.
+            let Some(manager) = NetworkManager::current() else {
+                return usize::MAX;
+            };
             let socket = match protocol {
                 SocketProtocol::Tcp => manager.get_layer("tcp").map(|layer| {
                     let tcp = layer
@@ -735,66 +764,22 @@ pub fn sys_socket_bind(tf: &mut Trapframe) -> usize {
     if copy_from_user(&task, path_ptr, &mut path_bytes).is_err() {
         return usize::MAX;
     }
-    let (local_addr, registry_name, is_abstract) =
-        match local_socket_address_from_user_bytes(&path_bytes) {
-            Ok(addr) => addr,
-            Err(()) => return usize::MAX,
-        };
+    let (local_addr, _, _) = match local_socket_address_from_user_bytes(&path_bytes) {
+        Ok(addr) => addr,
+        Err(()) => return usize::MAX,
+    };
 
-    // Bind updates the socket's internal state
-    if let Err(error) = socket_arc.bind(&SocketAddress::Local(local_addr.clone())) {
-        return socket_error_result(error);
-    }
-
-    // Register the same Arc in NetworkManager's named socket namespace
-    // This ensures the registered socket and the one in handle_table are identical
-    if NetworkManager::get_manager()
-        .register_named_socket(&registry_name, Arc::clone(socket_arc.as_arc()))
-        .is_err()
-    {
+    // A pathname creates a socket inode in the caller's filesystem view.
+    let Some(vfs) = task
+        .get_vfs()
+        .or_else(crate::fs::vfs_v2::manager::get_global_vfs_manager_safe)
+    else {
         return usize::MAX;
-    }
-
-    if is_abstract {
-        return 0;
-    }
-
-    // Get the socket ID from NetworkManager for VFS integration
-    let socket_id = match NetworkManager::get_manager().get_socket_id(socket_arc.as_arc()) {
-        Some(id) => id,
-        None => return usize::MAX, // Socket not found in NetworkManager
     };
-
-    // Create socket file in VFS for filesystem visibility
-    // Note: This is optional - the socket is already functional via named_sockets
-    let vfs = match task.get_vfs() {
-        Some(vfs) => vfs,
-        None => {
-            // Use global VFS if task doesn't have its own
-            crate::fs::vfs_v2::manager::get_global_vfs_manager()
-        }
-    };
-
-    let socket_file_type = crate::fs::FileType::Socket(crate::fs::SocketFileInfo { socket_id });
-
-    // Attempt to create the socket file in VFS
-    // This may fail if:
-    // - Parent directory doesn't exist
-    // - File already exists
-    // - Path is invalid
-    // - Filesystem doesn't support socket files
-    // Since the socket is already bound and registered in named_sockets,
-    // we treat VFS file creation as optional and don't fail the bind operation
-    if let Err(e) = vfs.create_file(local_addr.path(), socket_file_type) {
-        // Log the error for debugging but continue - socket is still usable
-        crate::println!(
-            "[socket_bind] Warning: Failed to create VFS socket file at '{}': {:?}",
-            local_addr.path(),
-            e
-        );
+    match crate::network::local::bind_local_address(socket_arc.as_arc(), &local_addr, &vfs, true) {
+        Ok(()) => 0,
+        Err(error) => socket_error_result(error),
     }
-
-    0
 }
 
 /// Bind an IPv4 datagram socket to a registered network interface.
@@ -821,13 +806,6 @@ pub fn sys_socket_bind_interface(tf: &mut Trapframe) -> usize {
         Some(interface) => interface,
         None => return usize::MAX,
     };
-    if crate::network::get_network_manager()
-        .get_interface(&interface)
-        .is_none()
-    {
-        return usize::MAX;
-    }
-
     let socket = match task.handle_table.get_arc_clone(handle_id) {
         Some(KernelObject::Socket(socket)) => socket,
         _ => return usize::MAX,
@@ -1411,7 +1389,10 @@ pub fn sys_network_list_links_v1(tf: &mut Trapframe) -> usize {
     tf.increment_pc_next(&task);
     let ptr = tf.get_arg(0);
     let capacity = tf.get_arg(1);
-    let records = NetworkManager::get_manager().link_snapshot();
+    let Some(network) = task.network() else {
+        return usize::MAX;
+    };
+    let records = network.link_snapshot();
     if capacity < records.len() || capacity == 0 {
         return records.len();
     }
@@ -1474,7 +1455,10 @@ pub fn sys_network_read_link_statistics_v1(tf: &mut Trapframe) -> usize {
         return native_errno(EINVAL);
     }
 
-    let response = match NetworkManager::get_manager().read_link_statistics(request) {
+    let Some(network) = task.network() else {
+        return usize::MAX;
+    };
+    let response = match network.read_link_statistics(request) {
         Ok(response) => response,
         Err(error) => return link_statistics_error(error),
     };
@@ -1516,7 +1500,10 @@ pub fn sys_network_update_ipv4_v1(tf: &mut Trapframe) -> usize {
     if copy_from_user(&task, tf.get_arg(0), bytes).is_err() {
         return usize::MAX;
     }
-    match NetworkManager::get_manager().update_link_ipv4(request) {
+    let Some(network) = task.network() else {
+        return usize::MAX;
+    };
+    match network.update_link_ipv4(request) {
         Ok(()) => 0,
         Err(_) => usize::MAX,
     }
@@ -1550,7 +1537,9 @@ pub fn sys_network_traffic_configure_v1(tf: &mut Trapframe) -> usize {
         // foreign packet programs or socket-tag accounting.
         return traffic_query(&request).unwrap_or(usize::MAX);
     }
-    let manager = NetworkManager::get_manager();
+    let Some(manager) = task.network() else {
+        return usize::MAX;
+    };
     let result = match request.operation {
         scarlet_abi::network::TRAFFIC_CONFIGURE_METER_SET => request
             .subject_name()
@@ -1583,6 +1572,74 @@ pub fn sys_network_traffic_configure_v1(tf: &mut Trapframe) -> usize {
             .ok_or("Invalid traffic meter")
             .and_then(|meter| manager.clear_link_traffic_meter(meter)),
         _ => Err("Unknown traffic operation"),
+    };
+    result.map_or(usize::MAX, |_| 0)
+}
+
+/// Configure IPv4 forwarding and masquerade in the caller's network.
+///
+/// # Arguments
+///
+/// * `arg0` - Pointer to a `NetworkForwardingConfigureV1` request.
+///
+/// # Returns
+///
+/// 0 on success, `usize::MAX` on failure.
+pub fn sys_network_forwarding_configure_v1(tf: &mut Trapframe) -> usize {
+    use scarlet_abi::network as abi;
+
+    let Some(task) = mytask() else {
+        return usize::MAX;
+    };
+    tf.increment_pc_next(&task);
+    if !crate::shield::authorization::permits_management(
+        &task,
+        crate::shield::authorization::Management::Network,
+    ) {
+        return usize::MAX;
+    }
+    let mut request = abi::NetworkForwardingConfigureV1::default();
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut request as *mut abi::NetworkForwardingConfigureV1).cast::<u8>(),
+            core::mem::size_of::<abi::NetworkForwardingConfigureV1>(),
+        )
+    };
+    if copy_from_user(&task, tf.get_arg(0), bytes).is_err()
+        || request.version != abi::FORWARDING_CONFIGURE_VERSION_V1
+    {
+        return usize::MAX;
+    }
+    let Some(network) = task.network() else {
+        return usize::MAX;
+    };
+    let forwarding = network.ipv4_forwarding();
+    let rule = || {
+        if request.reserved != [0; 3] {
+            return None;
+        }
+        Some(crate::network::forward::MasqueradeRule {
+            source: crate::network::ipv4::Ipv4Address::from_bytes(request.source),
+            prefix_len: request.prefix_len,
+            interface: String::from(request.interface_name()?),
+        })
+    };
+    let result = match request.operation {
+        abi::FORWARDING_CONFIGURE_ENABLE if request.has_empty_payload() => {
+            forwarding.set_enabled(true);
+            Ok(())
+        }
+        abi::FORWARDING_CONFIGURE_DISABLE if request.has_empty_payload() => {
+            forwarding.set_enabled(false);
+            Ok(())
+        }
+        abi::FORWARDING_CONFIGURE_MASQUERADE_ADD => rule()
+            .ok_or("Invalid masquerade rule")
+            .and_then(|rule| forwarding.add_masquerade(rule)),
+        abi::FORWARDING_CONFIGURE_MASQUERADE_REMOVE => rule()
+            .ok_or("Invalid masquerade rule")
+            .and_then(|rule| forwarding.remove_masquerade(&rule)),
+        _ => Err("Unknown forwarding operation"),
     };
     result.map_or(usize::MAX, |_| 0)
 }

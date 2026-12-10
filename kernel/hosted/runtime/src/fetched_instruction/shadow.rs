@@ -86,7 +86,7 @@ impl Window {
                 // BR and RET use the canonical value in the guest register.
                 !matches!((word >> 5) & 31, 18 | 31)
             } else {
-                (super::native_fallthrough(word) || word == 0xd503_201f)
+                (super::native_fallthrough(word) || super::pass_through_hint(word))
                     && platform_register::plan(word, &mut Vec::new()).is_none()
             };
             if native {

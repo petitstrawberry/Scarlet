@@ -10,6 +10,21 @@ use crate::{
 struct EnvironmentState {
     sealed: bool,
     roots: BTreeMap<String, Arc<VfsView>>,
+    /// Network domain processes enter with this Environment. `None` leaves
+    /// each process in the network it already acts in.
+    network: Option<Arc<crate::network::NetworkManager>>,
+    /// User session processes are placed in when they are spawned or
+    /// explicitly exec'd into this Environment. `None` keeps the caller's
+    /// identity and authority.
+    identity: Option<SessionIdentity>,
+}
+
+/// An unprivileged identity: principal, primary group and supplementary groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionIdentity {
+    pub principal: u32,
+    pub group: u32,
+    pub supplementary: Vec<u32>,
 }
 
 /// Sealing freezes the ABI mapping, not file contents or authorized mounts.
@@ -24,6 +39,8 @@ impl Environment {
             state: IrqRwSpinLock::new(EnvironmentState {
                 sealed: false,
                 roots: BTreeMap::new(),
+                network: None,
+                identity: None,
             }),
         })
     }
@@ -50,6 +67,46 @@ impl Environment {
         }
         state.roots.remove(abi).ok_or("ABI root not registered")?;
         Ok(())
+    }
+
+    /// Give processes entering this Environment `network`.
+    pub fn set_network(
+        &self,
+        network: Arc<crate::network::NetworkManager>,
+    ) -> Result<(), &'static str> {
+        let mut state = self.state.write();
+        if state.sealed {
+            return Err("environment is sealed");
+        }
+        if state.network.is_some() {
+            return Err("environment network already set");
+        }
+        state.network = Some(network);
+        Ok(())
+    }
+
+    /// The network domain processes enter with this Environment, if any.
+    pub fn network(&self) -> Option<Arc<crate::network::NetworkManager>> {
+        self.state.read().network.clone()
+    }
+
+    /// Place processes entering this Environment in `identity`, with no
+    /// authority.
+    pub fn set_identity(&self, identity: SessionIdentity) -> Result<(), &'static str> {
+        let mut state = self.state.write();
+        if state.sealed {
+            return Err("environment is sealed");
+        }
+        if state.identity.is_some() {
+            return Err("environment identity already set");
+        }
+        state.identity = Some(identity);
+        Ok(())
+    }
+
+    /// The identity processes enter with this Environment, if any.
+    pub fn identity(&self) -> Option<SessionIdentity> {
+        self.state.read().identity.clone()
     }
 
     pub fn seal(&self) -> Result<(), &'static str> {

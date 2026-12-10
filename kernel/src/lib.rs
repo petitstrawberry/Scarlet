@@ -1063,6 +1063,8 @@ fn start_prepared_kernel(boot: PreparedBoot<'_, impl FnOnce()>) -> ! {
         .expect("Failed to set initial working directory");
     let init_cmdline = boot.cmdline;
     task.bootstrap_environment.store(true, Ordering::Release);
+    // Init holds the root network; every other task inherits a domain from it.
+    task.set_network(crate::network::NetworkManager::root().clone());
     let init_path = init_cmdline
         .split_whitespace()
         .find_map(|word| word.strip_prefix("init="))

@@ -26,7 +26,8 @@ fn error(kind: FileSystemErrorKind) -> FileSystemError {
 
 pub struct Export {
     name: String,
-    file: Arc<dyn FileObject>,
+    /// `None` publishes an empty directory, a place to mount beneath.
+    file: Option<Arc<dyn FileObject>>,
     access: u32,
     // Retain source storage, not its mount topology. A VfsFileObject retained
     // beneath its own source mount would make a strong reference cycle.
@@ -38,14 +39,7 @@ impl Export {
         mut file: Arc<dyn FileObject>,
         access: u32,
     ) -> Result<Self, FileSystemError> {
-        if name.is_empty()
-            || name.len() > 255
-            || name == "."
-            || name == ".."
-            || name.bytes().any(|b| b == 0 || b == b'/')
-            || access == 0
-            || access & !3 != 0
-        {
+        if !valid_name(&name) || access == 0 || access & !3 != 0 {
             return Err(error(FileSystemErrorKind::InvalidOperation));
         }
         let metadata = file
@@ -75,11 +69,32 @@ impl Export {
         }
         Ok(Self {
             name,
-            file,
+            file: Some(file),
             access,
             _backing: backing,
         })
     }
+
+    /// An empty directory named `name`, a place to mount beneath.
+    pub fn directory(name: String) -> Result<Self, FileSystemError> {
+        if !valid_name(&name) {
+            return Err(error(FileSystemErrorKind::InvalidOperation));
+        }
+        Ok(Self {
+            name,
+            file: None,
+            access: 1,
+            _backing: Vec::new(),
+        })
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name.len() > 255
+        || name == "."
+        || name == ".."
+        || name.bytes().any(|b| b == 0 || b == b'/'))
 }
 struct Node {
     id: u64,
@@ -127,8 +142,11 @@ impl CapabilityFiles {
         }
         Ok(node)
     }
+    fn is_directory(&self, id: u64) -> bool {
+        id == 1 || self.exports[id as usize - 2].file.is_none()
+    }
     fn metadata(&self, id: u64) -> Result<FileMetadata, FileSystemError> {
-        if id == 1 {
+        if self.is_directory(id) {
             return Ok(FileMetadata {
                 file_type: FileType::Directory,
                 size: 0,
@@ -140,13 +158,15 @@ impl CapabilityFiles {
                 created_time: 0,
                 modified_time: 0,
                 accessed_time: 0,
-                file_id: 1,
+                file_id: id,
                 link_count: 1,
             });
         }
         let export = &self.exports[id as usize - 2];
         let mut meta = export
             .file
+            .as_ref()
+            .ok_or_else(|| error(FileSystemErrorKind::IoError))?
             .metadata()
             .map_err(|_| error(FileSystemErrorKind::IoError))?;
         meta.file_id = id;
@@ -202,8 +222,12 @@ impl FileSystemOperations for CapabilityFiles {
         parent: &Arc<dyn VfsNode>,
         name: &String,
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
-        if self.node(parent)?.id != 1 {
+        let id = self.node(parent)?.id;
+        if !self.is_directory(id) {
             return Err(error(FileSystemErrorKind::NotADirectory));
+        }
+        if id != 1 {
+            return Err(error(FileSystemErrorKind::NotFound));
         }
         let i = self
             .exports
@@ -216,8 +240,12 @@ impl FileSystemOperations for CapabilityFiles {
         &self,
         node: &Arc<dyn VfsNode>,
     ) -> Result<Vec<DirectoryEntryInternal>, FileSystemError> {
-        if self.node(node)?.id != 1 {
+        let id = self.node(node)?.id;
+        if !self.is_directory(id) {
             return Err(error(FileSystemErrorKind::NotADirectory));
+        }
+        if id != 1 {
+            return Ok(Vec::new());
         }
         self.exports
             .iter()
@@ -240,12 +268,12 @@ impl FileSystemOperations for CapabilityFiles {
         if flags & !(3 | 0x80000 | 0x800 | 0x10000 | 0x20000) != 0 {
             return Err(error(FileSystemErrorKind::NotSupported));
         }
-        if id == 1 {
+        if self.is_directory(id) {
             if flags & 3 != 0 {
                 return Err(error(FileSystemErrorKind::IsADirectory));
             }
             return Ok(Arc::new(Directory {
-                metadata: self.metadata(1)?,
+                metadata: self.metadata(id)?,
                 entries: self.readdir(node)?,
                 cursor: IrqSpinLock::new(0),
             }));
@@ -264,7 +292,10 @@ impl FileSystemOperations for CapabilityFiles {
             return Err(error(FileSystemErrorKind::PermissionDenied));
         }
         Ok(Arc::new(Published {
-            inner: export.file.clone(),
+            inner: export
+                .file
+                .clone()
+                .ok_or_else(|| error(FileSystemErrorKind::IoError))?,
             access,
             metadata: self.metadata(id)?,
             _backing: export._backing.clone(),
@@ -597,5 +628,35 @@ mod tests {
                 .unwrap(),
             "event0"
         );
+    }
+    #[test_case]
+    fn published_directories_are_empty_and_accept_mounts_beneath() {
+        let vfs = VfsManager::new();
+        vfs.create_dir("/dev").unwrap();
+        let source = vfs.open_at(None, "/null", 0x42, 0o600).unwrap();
+        let KernelObject::File(source) = source else {
+            panic!("file expected")
+        };
+        let files = CapabilityFiles::new(vec![
+            Export::new("null".into(), source, 1).unwrap(),
+            Export::directory("pts".into()).unwrap(),
+        ])
+        .unwrap();
+        assert!(Export::directory("a/b".into()).is_err());
+        vfs.mount(files, "/dev", 10).unwrap();
+        assert!(vfs.open("/dev/null", 0).is_ok());
+        let pts = vfs.open("/dev/pts", 0x10000).unwrap();
+        let mut bytes = [0; 280];
+        assert_eq!(pts.as_stream().unwrap().read(&mut bytes).unwrap(), 0);
+        assert!(vfs.open("/dev/pts/x", 0).is_err());
+        assert!(
+            vfs.create_file("/dev/pts/x", FileType::RegularFile)
+                .is_err()
+        );
+        vfs.mount(crate::fs::drivers::tmpfs::TmpFS::new(0), "/dev/pts", 0)
+            .unwrap();
+        vfs.create_file("/dev/pts/x", FileType::RegularFile)
+            .unwrap();
+        assert!(vfs.open("/dev/pts/x", 0).is_ok());
     }
 }

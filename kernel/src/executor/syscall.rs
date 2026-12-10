@@ -181,6 +181,89 @@ handler!(sys_environment_seal, |task, tf| {
     environment(&task, tf.get_arg(0), true)?.seal()?;
     Ok(0)
 });
+handler!(sys_environment_isolate_network, |task, tf| {
+    // Processes entering the Environment get a network domain of their own,
+    // with only loopback until a link is attached.
+    let env = environment(&task, tf.get_arg(0), true)?;
+    if !crate::shield::authorization::permits_management(
+        &task,
+        crate::shield::authorization::Management::Network,
+    ) {
+        return Err("network management authority required");
+    }
+    env.set_network(crate::network::NetworkManager::new_domain())?;
+    Ok(0)
+});
+handler!(sys_environment_create_veth, |task, tf| {
+    // Links the caller's network to the Environment's: authority over the
+    // caller's side and a writable handle to the Environment are both needed.
+    let env = environment(&task, tf.get_arg(0), true)?;
+    let outer = text_arg(&task, tf.get_arg(1))?;
+    let inner = text_arg(&task, tf.get_arg(2))?;
+    if !crate::shield::authorization::permits_management(
+        &task,
+        crate::shield::authorization::Management::Network,
+    ) {
+        return Err("network management authority required");
+    }
+    let local = task.network().ok_or("caller has no network")?;
+    let remote = env
+        .network()
+        .ok_or("Environment has no network of its own")?;
+    crate::network::veth::create_pair(&local, &outer, &remote, &inner)?;
+    Ok(0)
+});
+handler!(sys_environment_set_identity, |task, tf| {
+    // Processes later placed in the Environment run as this user with no
+    // authority. Naming another user needs the authority to become it.
+    use crate::shield::identity::{CHANGE_GROUPS, CHANGE_PRINCIPAL, MAX_GROUPS};
+    let env = environment(&task, tf.get_arg(0), true)?;
+    if !task
+        .credentials
+        .read()
+        .permits(CHANGE_PRINCIPAL | CHANGE_GROUPS)
+    {
+        return Err("identity authority required");
+    }
+    let principal = u32::try_from(tf.get_arg(1)).map_err(|_| "invalid principal")?;
+    let group = u32::try_from(tf.get_arg(2)).map_err(|_| "invalid group")?;
+    let count = tf.get_arg(4);
+    if count > MAX_GROUPS {
+        return Err("too many groups");
+    }
+    let mut bytes = alloc::vec![0u8; count * 4];
+    if count != 0 {
+        crate::library::std::usercopy::copy_from_user(&task, tf.get_arg(3), &mut bytes)
+            .map_err(|_| "invalid groups")?;
+    }
+    let supplementary = bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_ne_bytes(word.try_into().unwrap()))
+        .collect();
+    env.set_identity(super::environment::SessionIdentity {
+        principal,
+        group,
+        supplementary,
+    })?;
+    Ok(0)
+});
+handler!(sys_environment_configure_ipv4, |task, tf| {
+    // Configures an interface inside the Environment's network, such as the
+    // inner end of a veth pair, without entering it.
+    let env = environment(&task, tf.get_arg(0), true)?;
+    if !crate::shield::authorization::permits_management(
+        &task,
+        crate::shield::authorization::Management::Network,
+    ) {
+        return Err("network management authority required");
+    }
+    let network = env
+        .network()
+        .ok_or("Environment has no network of its own")?;
+    crate::network::syscall::configure_ipv4_request(&task, tf.get_arg(1), &network)
+        .map_err(|_| "IPv4 configuration failed")?;
+    Ok(0)
+});
 handler!(sys_environment_current, |task, tf| {
     let env = task
         .execution_environment
@@ -237,6 +320,36 @@ handler!(sys_vfs_view_root, |task, tf| {
     let _guard = VIEW_COMPOSITION.lock();
     let rooted = VfsManager::view_rooted_at(&fs, &path).map_err(|_| "invalid root directory")?;
     add_dependency(&rooted.view(), &fs.view())?;
+    insert_view(&task, rooted, true)
+});
+handler!(sys_vfs_view_root_directory, |task, tf| {
+    // Roots a view at a directory the caller opened, possibly through
+    // another task's view: holding the handle shows that directory may be
+    // reached. Building the view still needs a writable builder view.
+    // Restrictions in the third argument are added to the root mount.
+    let builder = view(&task, tf.get_arg(0), true)?;
+    let directory = object(&task, tf.get_arg(1))?;
+    let file = directory.as_file().ok_or("directory handle required")?;
+    let file = file
+        .as_any()
+        .downcast_ref::<crate::fs::vfs_v2::core::VfsFileObject>()
+        .ok_or("directory handle required")?;
+    if !file.readable() {
+        return Err("directory must be open for reading");
+    }
+    let _guard = VIEW_COMPOSITION.lock();
+    let added = crate::fs::vfs_v2::mount_tree::MountRestrictions::from_bits(
+        u32::try_from(tf.get_arg(2)).map_err(|_| "invalid mount restrictions")?,
+    )
+    .map_err(|_| "unsupported mount restrictions")?;
+    let rooted = VfsManager::view_rooted_at_entry(
+        &builder,
+        file.get_vfs_entry().clone(),
+        file.get_mount_point(),
+        added,
+    )
+    .map_err(|_| "invalid root directory")?;
+    add_dependency(&rooted.view(), &builder.view())?;
     insert_view(&task, rooted, true)
 });
 handler!(sys_vfs_view_open, |task, tf| {
@@ -309,6 +422,10 @@ fn publication_files(
             task,
             usize::try_from(name).map_err(|_| "invalid name address")?,
         )?;
+        if handle == u32::MAX && access == 0 {
+            exports.push(Export::directory(name).map_err(|_| "invalid directory publication")?);
+            continue;
+        }
         let (source, metadata) = task
             .handle_table
             .get_arc_clone_with_metadata(handle)
@@ -401,7 +518,30 @@ handler!(sys_vfs_view_bind, |task, tf| {
 handler!(sys_vfs_view_bind_recursive, |task, tf| {
     bind_view(&task, tf, true)
 });
+handler!(sys_vfs_view_bind_restricted, |task, tf| {
+    // (target View, target path, source View, source path, restrictions,
+    // recursive). Restrictions are added to every mount the bind makes
+    // visible; a bind can never lift one.
+    let restrictions = crate::fs::vfs_v2::mount_tree::MountRestrictions::from_bits(
+        u32::try_from(tf.get_arg(4)).map_err(|_| "invalid mount restrictions")?,
+    )
+    .map_err(|_| "unsupported mount restrictions")?;
+    let recursive = match tf.get_arg(5) {
+        0 => false,
+        1 => true,
+        _ => return Err("invalid recursion flag"),
+    };
+    bind_view_restricted(&task, tf, recursive, restrictions)
+});
 fn bind_view(task: &Task, tf: &Trapframe, recursive: bool) -> Result<usize> {
+    bind_view_restricted(task, tf, recursive, Default::default())
+}
+fn bind_view_restricted(
+    task: &Task,
+    tf: &Trapframe,
+    recursive: bool,
+    added: crate::fs::vfs_v2::mount_tree::MountRestrictions,
+) -> Result<usize> {
     let target = view(&task, tf.get_arg(0), true)?;
     let target_path = text_arg(&task, tf.get_arg(1))?;
     let source = view(&task, tf.get_arg(2), false)?;
@@ -414,7 +554,7 @@ fn bind_view(task: &Task, tf: &Trapframe, recursive: bool) -> Result<usize> {
         add_dependency(&target.view(), &source.view())?;
     }
     target
-        .bind_mount_from_recursive(&source, &source_path, &target_path, recursive)
+        .bind_mount_from_restricted(&source, &source_path, &target_path, recursive, added)
         .map_err(|_| "view bind failed")?;
     Ok(0)
 }
@@ -628,6 +768,7 @@ handler!(sys_environment_spawn, |task, tf| {
     );
     place_spawn_child(&task, &child, options.placement)?;
     *child.process_scope.write() = task.process_scope.read().clone();
+    *child.network.write() = task.network.read().clone();
     child.set_scheduler_affinity_config(
         task.scheduler_affinity_kind(),
         task.requested_cpu_affinity_mask(),

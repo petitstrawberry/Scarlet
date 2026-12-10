@@ -213,6 +213,7 @@ impl Topology {
         old: &Arc<MountPoint>,
         view: &Arc<VfsView>,
         recursive: bool,
+        added: super::mount_tree::MountRestrictions,
         depth: usize,
     ) -> VfsResult<Arc<MountPoint>> {
         if depth > 256 {
@@ -223,7 +224,7 @@ impl Topology {
         }
         let copy = Arc::new(MountPoint {
             id: MountId::new(),
-            restrictions: old.restrictions,
+            restrictions: old.restrictions.with(added),
             mount_type: old.mount_type.clone(),
             path: crate::sync::IrqRwSpinLock::new(old.path.read().clone()),
             root: old.root.clone(),
@@ -244,7 +245,7 @@ impl Topology {
                     .read()
                     .clone()
                     .ok_or_else(|| error(FileSystemErrorKind::InvalidPath, "Orphan mount"))?;
-                let new = self.copy_tree(&child, view, true, depth + 1)?;
+                let new = self.copy_tree(&child, view, true, added, depth + 1)?;
                 copy.add_child(&entry, new)?;
             }
         }
@@ -372,7 +373,7 @@ impl Topology {
             let child = if receiver.id == parent.id {
                 new.clone()
             } else {
-                self.copy_tree(new, &owner, true, 0)?
+                self.copy_tree(new, &owner, true, Default::default(), 0)?
             };
             let info = if let Some(origin_group) = self.info(parent).peer_group {
                 self.child_info(parent_info, origin_group, source_info, &mut branches)

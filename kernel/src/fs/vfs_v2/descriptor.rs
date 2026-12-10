@@ -71,6 +71,9 @@ pub fn sys_file_set_mode(tf: &mut Trapframe) -> usize {
             return Err(negative(ERRNO_EINVAL));
         }
         let file = vfs_file(&object).ok_or(negative(ERRNO_EOPNOTSUPP))?;
+        file.get_mount_point()
+            .check_writable()
+            .map_err(super::syscall::fs_errno)?;
         file.get_vfs_entry()
             .node()
             .set_mode(mode as u32)

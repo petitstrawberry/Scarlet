@@ -844,6 +844,9 @@ impl FileObject for VfsFileObject {
     }
 
     fn set_times(&self, times: crate::fs::FileTimeUpdate) -> Result<(), StreamError> {
+        self.mount_point
+            .check_writable()
+            .map_err(StreamError::from)?;
         self.vfs_entry
             .node()
             .set_times(times)

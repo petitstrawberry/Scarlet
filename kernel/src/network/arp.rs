@@ -11,7 +11,6 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::network::ipv4::Ipv4Address;
 use crate::network::packet::PacketBuffer;
-use crate::network::protocol_stack::get_network_manager;
 use crate::network::protocol_stack::{LayerContext, NetworkLayer, NetworkLayerStats};
 use crate::network::socket::SocketError;
 use crate::println;
@@ -252,6 +251,8 @@ pub struct ArpLayer {
     stats: IrqRwSpinLock<NetworkLayerStats>,
     /// Counter for packet queueing
     packet_counter: AtomicU32,
+    /// The network this layer belongs to
+    network: crate::network::protocol_stack::LayerNetwork,
 }
 
 impl ArpLayer {
@@ -264,6 +265,7 @@ impl ArpLayer {
             cache_timeout: 60000, // 1 minute
             stats: IrqRwSpinLock::new(NetworkLayerStats::default()),
             packet_counter: AtomicU32::new(0),
+            network: crate::network::protocol_stack::LayerNetwork::new(),
         })
     }
 
@@ -275,8 +277,9 @@ impl ArpLayer {
     /// # Panics
     ///
     /// Panics if EthernetLayer is not registered (must be initialized first).
-    pub fn init(network_manager: &crate::network::NetworkManager) {
+    pub fn init(network_manager: &Arc<crate::network::NetworkManager>) {
         let layer = Self::new();
+        layer.network.attach(network_manager);
         network_manager.register_layer("arp", layer.clone());
 
         // Register with Ethernet layer for ARP packets (EtherType 0x0806)
@@ -288,29 +291,38 @@ impl ArpLayer {
 
     /// Get local MAC address for an interface from EthernetLayer
     fn get_local_mac_for_interface(&self, interface: &str) -> Option<[u8; 6]> {
-        get_network_manager().get_layer("ethernet").and_then(|eth| {
-            eth.as_any()
-                .downcast_ref::<crate::network::ethernet::EthernetLayer>()
-                .and_then(|e| e.get_mac(interface).map(|m| *m.as_bytes()))
-        })
+        self.network
+            .get()
+            .and_then(|network| network.get_layer("ethernet"))
+            .and_then(|eth| {
+                eth.as_any()
+                    .downcast_ref::<crate::network::ethernet::EthernetLayer>()
+                    .and_then(|e| e.get_mac(interface).map(|m| *m.as_bytes()))
+            })
     }
 
     /// Get local IP address for an interface from Ipv4Layer
     fn get_local_ip_for_interface(&self, interface: &str) -> Option<Ipv4Address> {
-        get_network_manager().get_layer("ip").and_then(|ip| {
-            ip.as_any()
-                .downcast_ref::<crate::network::ipv4::Ipv4Layer>()
-                .and_then(|i| i.get_primary_ip(interface))
-        })
+        self.network
+            .get()
+            .and_then(|network| network.get_layer("ip"))
+            .and_then(|ip| {
+                ip.as_any()
+                    .downcast_ref::<crate::network::ipv4::Ipv4Layer>()
+                    .and_then(|i| i.get_primary_ip(interface))
+            })
     }
 
     /// Get default interface name from EthernetLayer
     fn get_default_interface(&self) -> Option<alloc::string::String> {
-        get_network_manager().get_layer("ethernet").and_then(|eth| {
-            eth.as_any()
-                .downcast_ref::<crate::network::ethernet::EthernetLayer>()
-                .and_then(|e| e.get_default_interface())
-        })
+        self.network
+            .get()
+            .and_then(|network| network.get_layer("ethernet"))
+            .and_then(|eth| {
+                eth.as_any()
+                    .downcast_ref::<crate::network::ethernet::EthernetLayer>()
+                    .and_then(|e| e.get_default_interface())
+            })
     }
 
     /// Look up MAC address for an IP on a specific interface
@@ -495,7 +507,11 @@ impl ArpLayer {
             stats.bytes_sent += (28 + 14) as u64; // ARP (28) + Ethernet header (14)
         } else {
             // Fallback: Send directly through default interface's Ethernet layer
-            if let Some(eth_layer) = get_network_manager().get_layer("ethernet") {
+            if let Some(eth_layer) = self
+                .network
+                .get()
+                .and_then(|network| network.get_layer("ethernet"))
+            {
                 eth_layer.send(&arp_bytes, &eth_context, &[])?;
 
                 // Update statistics
@@ -527,8 +543,9 @@ impl ArpLayer {
             .map(alloc::string::String::from)
             .or_else(|| self.get_default_interface())
             .or_else(|| {
-                get_network_manager()
-                    .get_default_interface()
+                self.network
+                    .get()
+                    .and_then(|network| network.get_default_interface())
                     .map(|i| alloc::string::String::from(i.name()))
             }) {
             Some(name) => name,
@@ -553,7 +570,11 @@ impl ArpLayer {
                     let mut queue = pending_entry.packet_queue.lock();
                     core::mem::take(&mut *queue)
                 };
-                if let Some(eth_layer) = get_network_manager().get_layer("ethernet") {
+                if let Some(eth_layer) = self
+                    .network
+                    .get()
+                    .and_then(|network| network.get_layer("ethernet"))
+                {
                     if let Some(src_mac) = local_mac {
                         for packet_bytes in queued_packets {
                             let mut eth_context = LayerContext::new();
@@ -600,7 +621,11 @@ impl ArpLayer {
                     );
 
                     // Get Ethernet layer from NetworkManager
-                    if let Some(eth_layer) = get_network_manager().get_layer("ethernet") {
+                    if let Some(eth_layer) = self
+                        .network
+                        .get()
+                        .and_then(|network| network.get_layer("ethernet"))
+                    {
                         let reply_bytes = reply.to_bytes();
                         eth_layer.send(&reply_bytes, &eth_context, &[])?;
                     }
@@ -651,7 +676,11 @@ impl ArpLayer {
                             arp_packet.sender_mac[5]
                         );
                     }
-                    if let Some(eth_layer) = get_network_manager().get_layer("ethernet") {
+                    if let Some(eth_layer) = self
+                        .network
+                        .get()
+                        .and_then(|network| network.get_layer("ethernet"))
+                    {
                         if let Some(src_mac) = local_mac {
                             for packet_bytes in queued_packets {
                                 let mut eth_context = LayerContext::new();
@@ -725,8 +754,10 @@ impl ArpLayer {
         // Serialize admission with clear_interface's pending-map lock. A packet
         // racing retirement cannot recreate an old-generation pending queue.
         if let Some(token) = packet.link_token() {
-            if get_network_manager()
-                .get_interface(interface)
+            if self
+                .network
+                .get()
+                .and_then(|network| network.get_interface(interface))
                 .and_then(|i| i.packet_token().ok())
                 .flatten()
                 != Some(token)
@@ -741,7 +772,9 @@ impl ArpLayer {
         if let Some(mac) = self.lookup_on_interface(interface, ip_address) {
             drop(pending);
             if let (Some(eth), Some(src)) = (
-                get_network_manager().get_layer("ethernet"),
+                self.network
+                    .get()
+                    .and_then(|network| network.get_layer("ethernet")),
                 self.get_local_mac_for_interface(interface),
             ) {
                 let mut context = LayerContext::new();

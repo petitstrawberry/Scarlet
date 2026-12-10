@@ -1,0 +1,3 @@
+scontainerd's builder View is rooted here. The daemon never reads it:
+holding a writable View is what lets it build containers' Views, and each
+container's root comes from a directory handle that scrun sends.

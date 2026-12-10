@@ -552,8 +552,9 @@ fn close_all_closes_named_socket_while_inflight_clone_survives() {
 
     let manager = NetworkManager::get_manager();
     manager.allocate_socket_id(Arc::clone(&socket)).unwrap();
+    let vfs = crate::fs::vfs_v2::manager::VfsManager::new();
     manager
-        .register_named_socket(path, Arc::clone(&socket))
+        .bind_socket_path(&vfs, path, &socket, false)
         .unwrap();
     let handle = table
         .insert(KernelObject::from_socket_object(Arc::clone(&socket)))
@@ -564,7 +565,7 @@ fn close_all_closes_named_socket_while_inflight_clone_survives() {
 
     assert_eq!(socket.state(), SocketState::Closed);
     assert!(matches!(
-        manager.lookup_named_socket(path),
+        manager.lookup_socket_path(&vfs, path),
         Err(SocketError::ConnectionRefused)
     ));
     assert_eq!(table.open_count(), 0);
@@ -595,8 +596,9 @@ fn duplicated_socket_reference_defers_final_listener_close() {
 
     let manager = NetworkManager::get_manager();
     manager.allocate_socket_id(Arc::clone(&socket)).unwrap();
+    let vfs = crate::fs::vfs_v2::manager::VfsManager::new();
     manager
-        .register_named_socket(path, Arc::clone(&socket))
+        .bind_socket_path(&vfs, path, &socket, false)
         .unwrap();
     let handle = table
         .insert(KernelObject::from_socket_object(Arc::clone(&socket)))
@@ -606,13 +608,13 @@ fn duplicated_socket_reference_defers_final_listener_close() {
     table.close_all();
     assert_eq!(socket.state(), SocketState::Listening);
     assert!(Arc::ptr_eq(
-        &manager.lookup_named_socket(path).unwrap(),
+        &manager.lookup_socket_path(&vfs, path).unwrap(),
         &socket
     ));
 
     drop(duplicate);
     assert_eq!(socket.state(), SocketState::Closed);
-    assert!(manager.lookup_named_socket(path).is_err());
+    assert!(manager.lookup_socket_path(&vfs, path).is_err());
 }
 
 #[test_case]

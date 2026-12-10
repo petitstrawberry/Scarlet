@@ -150,7 +150,47 @@ impl NetworkTrafficConfigureV1 {
     }
 }
 
+pub const FORWARDING_CONFIGURE_VERSION_V1: u32 = 1;
+/// Route IPv4 packets not addressed to this network. All payload fields
+/// must be zero.
+pub const FORWARDING_CONFIGURE_ENABLE: u32 = 1;
+/// Stop routing; masqueraded flows already open still receive replies.
+pub const FORWARDING_CONFIGURE_DISABLE: u32 = 2;
+/// Rewrite the source of packets from `source/prefix_len` leaving
+/// `interface` to that interface's primary address.
+pub const FORWARDING_CONFIGURE_MASQUERADE_ADD: u32 = 3;
+pub const FORWARDING_CONFIGURE_MASQUERADE_REMOVE: u32 = 4;
+
+/// IPv4 forwarding and source-NAT request for the caller's network.
+/// `interface` is UTF-8 and NUL-padded.
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkForwardingConfigureV1 {
+    pub version: u32,
+    pub operation: u32,
+    pub source: [u8; 4],
+    pub prefix_len: u8,
+    pub reserved: [u8; 3],
+    pub interface: [u8; 32],
+}
+
+impl NetworkForwardingConfigureV1 {
+    pub fn interface_name(&self) -> Option<&str> {
+        let end = self.interface.iter().position(|byte| *byte == 0)?;
+        core::str::from_utf8(&self.interface[..end]).ok()
+    }
+
+    /// Whether every field after `operation` is zero.
+    pub fn has_empty_payload(&self) -> bool {
+        self.source == [0; 4]
+            && self.prefix_len == 0
+            && self.reserved == [0; 3]
+            && self.interface == [0; 32]
+    }
+}
+
 const _: () = {
+    assert!(core::mem::size_of::<NetworkForwardingConfigureV1>() == 48);
     assert!(core::mem::size_of::<NetworkLinkInfoV1>() == 64);
     assert!(core::mem::offset_of!(NetworkLinkInfoV1, mtu) == 56);
     assert!(core::mem::size_of::<NetworkReadLinkStatisticsV1>() == 64);

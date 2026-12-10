@@ -81,7 +81,9 @@ const _: () = {
     assert!(core::mem::offset_of!(RawFileTimes, modified) == 16);
 };
 
-/// Per-mount restrictions. Read-only mounts are not currently implemented.
+/// Per-mount restrictions. A read-only mount refuses every change to what is
+/// stored beneath it; device, FIFO and socket nodes keep working.
+pub const VFS_MOUNT_READ_ONLY: u32 = 1;
 pub const VFS_MOUNT_NO_PRIVILEGE_GAIN: u32 = 2;
 pub const VFS_MOUNT_NO_DEVICES: u32 = 4;
 pub const VFS_MOUNT_NO_EXECUTE: u32 = 8;

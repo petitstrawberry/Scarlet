@@ -116,6 +116,23 @@ impl Credentials {
         Ok(())
     }
 
+    /// Whether these credentials are exactly the session `enter_user_session`
+    /// would produce for these identities: no authority left to drop.
+    pub(crate) fn is_user_session(
+        &self,
+        principal: Principal,
+        group: Group,
+        supplementary: &[Group],
+    ) -> bool {
+        self.principals == Identities::all(principal)
+            && self.groups == Identities::all(group)
+            && self.supplementary == supplementary
+            && self.permitted == 0
+            && self.active == 0
+            && self.inheritable == 0
+            && self.delegable == 0
+    }
+
     pub fn principals(&self) -> Identities<Principal> {
         self.principals
     }

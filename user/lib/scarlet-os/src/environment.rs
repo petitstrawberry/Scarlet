@@ -18,13 +18,14 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 pub use scarlet_abi::environment::SpawnPlacement;
 use scarlet_abi::{RawEnvironmentExec, RawEnvironmentHandleMapping, RawEnvironmentSpawn};
-use scarlet_sys::{Syscall, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5};
+use scarlet_sys::{Syscall, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 /// One file capability to publish in a View. Access is 1 for read, 2 for write,
 /// or 3 for both; the kernel rejects authority absent from the source handle.
+/// Without a file the entry is an empty directory, a place to mount beneath.
 pub struct FilePublication<'a> {
     pub name: &'a str,
-    pub file: &'a Handle,
+    pub file: Option<&'a Handle>,
     pub access: u32,
 }
 
@@ -155,6 +156,22 @@ impl VfsView {
         handle(unsafe { syscall2(Syscall::VfsViewRoot, self.raw(), path.as_ptr() as usize) })
             .map(Self)
     }
+    /// Make a new view rooted at a directory opened through any view, without
+    /// recursive bind mounts. Requires this view to be a writable builder.
+    /// `restrictions` (`scarlet_abi::fs::VFS_MOUNT_*`) are added to those the
+    /// directory's mount already has.
+    pub fn rooted_at_directory(&self, directory: &Handle, restrictions: u32) -> HandleResult<Self> {
+        // SAFETY: both handles are borrowed for the synchronous call.
+        handle(unsafe {
+            syscall3(
+                Syscall::VfsViewRootDirectory,
+                self.raw(),
+                directory.as_raw() as usize,
+                restrictions as usize,
+            )
+        })
+        .map(Self)
+    }
     /// Create a two-layer overlay root. Compose these to add more lower layers.
     pub fn overlay(
         lower: &Self,
@@ -284,6 +301,33 @@ impl VfsView {
         })
         .map(|_| ())
     }
+    /// Bind, adding `restrictions` (`scarlet_abi::fs::VFS_MOUNT_*`) to every
+    /// mount the bind makes visible. With `recursive`, submounts are bound
+    /// too, each restricted.
+    pub fn bind_restricted(
+        &self,
+        target: &str,
+        source: &Self,
+        source_path: &str,
+        restrictions: u32,
+        recursive: bool,
+    ) -> HandleResult<()> {
+        let target = cstring(target)?;
+        let path = cstring(source_path)?;
+        // SAFETY: both capabilities and pathnames stay live throughout the call.
+        result(unsafe {
+            syscall6(
+                Syscall::VfsViewBindRestricted,
+                self.raw(),
+                target.as_ptr() as usize,
+                source.raw(),
+                path.as_ptr() as usize,
+                restrictions as usize,
+                usize::from(recursive),
+            )
+        })
+        .map(|_| ())
+    }
     /// Non-recursive bind. Shared submounts must be bound explicitly.
     pub fn bind(&self, target: &str, source: &Self, source_path: &str) -> HandleResult<()> {
         let target = cstring(target)?;
@@ -318,8 +362,8 @@ impl VfsView {
             .zip(&names)
             .map(|(file, name)| scarlet_abi::RawFilePublication {
                 name: name.as_ptr() as u64,
-                handle: file.file.as_raw() as u32,
-                access: file.access,
+                handle: file.file.map_or(u32::MAX, |handle| handle.as_raw() as u32),
+                access: if file.file.is_some() { file.access } else { 0 },
             })
             .collect();
         // SAFETY: all source handles, C strings and initialized records remain
@@ -360,6 +404,24 @@ pub struct SpawnOptions<'a> {
 }
 
 impl Environment {
+    /// Run processes later placed in this Environment as `principal` and
+    /// `group` with these supplementary groups and no authority. Requires
+    /// the authority to change identity.
+    pub fn set_identity(&self, principal: u32, group: u32, groups: &[u32]) -> HandleResult<()> {
+        // SAFETY: the group slice is borrowed through the synchronous copy.
+        result(unsafe {
+            syscall5(
+                Syscall::EnvironmentSetIdentity,
+                self.raw(),
+                principal as usize,
+                group as usize,
+                groups.as_ptr() as usize,
+                groups.len(),
+            )
+        })
+        .map(|_| ())
+    }
+
     /// Adopt a transferred Environment handle without changing its authority.
     pub fn from_handle(handle: Handle) -> HandleResult<Self> {
         if handle.object_info().object_type
@@ -404,6 +466,65 @@ impl Environment {
                 Syscall::EnvironmentRemoveRoot,
                 self.raw(),
                 abi.as_ptr() as usize,
+            )
+        })
+        .map(|_| ())
+    }
+    /// Give processes entering this Environment a network domain of their own,
+    /// holding only loopback. Requires network management authority and an
+    /// unsealed Environment.
+    pub fn isolate_network(&self) -> HandleResult<()> {
+        // SAFETY: no pointer arguments.
+        result(unsafe { syscall1(Syscall::EnvironmentIsolateNetwork, self.raw()) }).map(|_| ())
+    }
+    /// Link the caller's network to this Environment's with a veth pair.
+    ///
+    /// `outer` is created in the caller's network and `inner` in the
+    /// Environment's; neither is configured. Requires network management
+    /// authority and an Environment with a network of its own.
+    pub fn create_veth(&self, outer: &str, inner: &str) -> HandleResult<()> {
+        let outer = cstring(outer)?;
+        let inner = cstring(inner)?;
+        // SAFETY: both names are live through the call.
+        result(unsafe {
+            syscall3(
+                Syscall::EnvironmentCreateVeth,
+                self.raw(),
+                outer.as_ptr() as usize,
+                inner.as_ptr() as usize,
+            )
+        })
+        .map(|_| ())
+    }
+    /// Configure an interface in this Environment's own network, such as the
+    /// inner end of a veth pair. Requires network management authority.
+    pub fn configure_ipv4(
+        &self,
+        interface: &str,
+        address: crate::network::Ipv4Address,
+        netmask: crate::network::Ipv4Address,
+        gateway: Option<crate::network::Ipv4Address>,
+    ) -> HandleResult<()> {
+        if interface.is_empty() {
+            return Err(HandleError::InvalidParameter);
+        }
+        let request = scarlet_abi::RawNetworkConfigureIpv4Request {
+            iface_ptr: interface.as_ptr() as usize,
+            iface_len: interface.len(),
+            address: address.0,
+            netmask: netmask.0,
+            gateway: gateway.map_or([0; 4], |gateway| gateway.0),
+            // HAS_GATEWAY and MAKE_DEFAULT: the only link is the default.
+            flags: if gateway.is_some() { 0b11 } else { 0b10 },
+            metric: 0,
+        };
+        // SAFETY: the request and the interface name it points to stay
+        // borrowed through the synchronous call.
+        result(unsafe {
+            syscall2(
+                Syscall::EnvironmentConfigureIpv4,
+                self.raw(),
+                &request as *const scarlet_abi::RawNetworkConfigureIpv4Request as usize,
             )
         })
         .map(|_| ())

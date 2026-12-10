@@ -14,7 +14,6 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use crate::println;
 
 use crate::network::ipv4::Ipv4Address;
-use crate::network::protocol_stack::get_network_manager;
 use crate::network::protocol_stack::{LayerContext, NetworkLayer, NetworkLayerStats};
 use crate::network::socket::SocketError;
 use crate::network::socket::{
@@ -190,6 +189,8 @@ pub struct IcmpLayer {
     /// Identifier allocator
     next_identifier: AtomicU16,
     self_weak: Weak<IcmpLayer>,
+    /// The network this layer belongs to.
+    network: crate::network::protocol_stack::LayerNetwork,
 }
 
 impl IcmpLayer {
@@ -226,6 +227,7 @@ impl IcmpLayer {
             sockets: IrqRwSpinLock::new(BTreeMap::new()),
             next_identifier: AtomicU16::new(1),
             self_weak: weak.clone(),
+            network: crate::network::protocol_stack::LayerNetwork::new(),
         })
     }
 
@@ -237,8 +239,9 @@ impl IcmpLayer {
     /// # Panics
     ///
     /// Panics if Ipv4Layer is not registered (must be initialized first).
-    pub fn init(network_manager: &crate::network::NetworkManager) {
+    pub fn init(network_manager: &Arc<crate::network::NetworkManager>) {
         let layer = Self::new();
+        layer.network.attach(network_manager);
         network_manager.register_layer("icmp", layer.clone());
 
         // Register with IPv4 layer for ICMP packets (protocol 1)
@@ -300,7 +303,11 @@ impl IcmpLayer {
         // Send through IP layer
         if !next_layers.is_empty() {
             next_layers[0].send(&icmp_packet, &ip_context, &next_layers[1..])?;
-        } else if let Some(ip_layer) = get_network_manager().get_layer("ip") {
+        } else if let Some(ip_layer) = self
+            .network
+            .get()
+            .and_then(|network| network.get_layer("ip"))
+        {
             ip_layer.send(&icmp_packet, &ip_context, &[])?;
 
             // Update statistics
@@ -372,7 +379,11 @@ impl IcmpLayer {
         // Send through IP layer
         if !next_layers.is_empty() {
             next_layers[0].send(&icmp_packet, &ip_context, &next_layers[1..])?;
-        } else if let Some(ip_layer) = get_network_manager().get_layer("ip") {
+        } else if let Some(ip_layer) = self
+            .network
+            .get()
+            .and_then(|network| network.get_layer("ip"))
+        {
             ip_layer.send(&icmp_packet, &ip_context, &[])?;
 
             // Update statistics
@@ -448,7 +459,11 @@ impl IcmpLayer {
                     identifier, sequence
                 );
 
-                if let Some(ip_layer) = get_network_manager().get_layer("ip") {
+                if let Some(ip_layer) = self
+                    .network
+                    .get()
+                    .and_then(|network| network.get_layer("ip"))
+                {
                     let _ = self.send_ping_reply_from(
                         Some(dst_ip),
                         src_ip,
@@ -493,6 +508,8 @@ impl IcmpLayer {
 }
 
 pub struct IcmpSocket {
+    /// Keeps the socket's network domain alive while the socket exists.
+    _network: Option<Arc<crate::network::NetworkManager>>,
     icmp_layer: Weak<IcmpLayer>,
     identifier: u16,
     sequence: AtomicU16,
@@ -506,7 +523,9 @@ pub struct IcmpSocket {
 
 impl IcmpSocket {
     fn new(icmp_layer: Weak<IcmpLayer>, identifier: u16) -> Arc<Self> {
+        let network = icmp_layer.upgrade().and_then(|layer| layer.network.get());
         Arc::new(Self {
+            _network: network,
             icmp_layer,
             identifier,
             sequence: AtomicU16::new(0),
@@ -590,7 +609,12 @@ impl SocketObject for IcmpSocket {
         self.expected_sequence.store(sequence, Ordering::SeqCst);
         let dest_ip = Ipv4Address::from_bytes(target.addr);
 
-        if let Some(ip_layer) = get_network_manager().get_layer("ip") {
+        if let Some(ip_layer) = self
+            .icmp_layer
+            .upgrade()
+            .and_then(|layer| layer.network.get())
+            .and_then(|network| network.get_layer("ip"))
+        {
             if let Some(ipv4) = ip_layer
                 .as_any()
                 .downcast_ref::<crate::network::ipv4::Ipv4Layer>()

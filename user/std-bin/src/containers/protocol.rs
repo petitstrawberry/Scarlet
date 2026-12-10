@@ -1,0 +1,89 @@
+//! Wire format between `scrun` and `scontainerd`.
+//!
+//! The client sends one JSON [`Request`] record per connection. Requests that
+//! create a container carry handles: the request record carries the client's
+//! stdin, and the records after it carry stdout, stderr, the root filesystem
+//! directory and the source directory of each bind mount, in the order the
+//! bundle's configuration lists them. The daemon answers with one JSON
+//! [`Reply`] line. A `run` request is answered once the container's process
+//! has exited, and closing its connection early kills the container.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Socket the daemon listens on. Only its owner may connect.
+pub const SOCKET_PATH: &str = "/tmp/scontainerd.sock";
+
+/// Largest request record the daemon accepts.
+pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Request {
+    /// Prepare a container without starting its process.
+    Create(Creation),
+    /// Create a container, start it and wait for its process to exit, then
+    /// delete it.
+    Run(Creation),
+    Start {
+        id: String,
+    },
+    State {
+        id: String,
+    },
+    Kill {
+        id: String,
+        signal: i32,
+    },
+    Delete {
+        id: String,
+        force: bool,
+    },
+    List,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Creation {
+    pub id: String,
+    /// Absolute bundle path as the client sees it, reported in the state.
+    pub bundle: String,
+    /// The bundle's `config.json`, unparsed.
+    pub config: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    Done,
+    State(ContainerState),
+    List(Vec<ContainerState>),
+    /// The container's process exited with this status.
+    Exited(i32),
+    Error(String),
+}
+
+/// The OCI runtime state of a container.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerState {
+    pub oci_version: String,
+    pub id: String,
+    /// `created`, `running` or `stopped`.
+    pub status: String,
+    /// The container's process, once it is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    pub bundle: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub annotations: BTreeMap<String, String>,
+}
+
+/// Whether `id` is a valid container ID.
+pub fn is_container_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}

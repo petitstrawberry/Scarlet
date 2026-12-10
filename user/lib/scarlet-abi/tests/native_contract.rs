@@ -294,6 +294,10 @@ fn network_management_v1_layouts() {
     assert_layout!(abi::network::NetworkTrafficConfigureV1, 80, 8, {
         version: 0, operation: 4, remaining: 8, subject: 16, meter: 48,
     });
+    assert_layout!(abi::network::NetworkForwardingConfigureV1, 48, 8, {
+        version: 0, operation: 4, source: 8, prefix_len: 12, reserved: 13,
+        interface: 16,
+    });
 }
 
 #[test]
@@ -350,6 +354,7 @@ fn native_syscall_numbers() {
         VfsViewOpen = 523, VfsViewMount = 524, VfsViewBind = 525, VfsViewPublishFiles = 536,
         VfsViewOverlay = 526, VfsViewUnmount = 527,
         VfsViewCreateDirectory = 528, VfsViewRoot = 529,
+        VfsViewRootDirectory = 538, VfsViewBindRestricted = 539,
         Pipe = 600, EventSendDirect = 615,
         EventSendGroup = 616, SharedMemoryCreate = 620, SharedMemoryResize = 621, InputChannelCreate = 625,
         SocketSendHandle = 630, SocketRecvHandle = 631,
@@ -368,6 +373,7 @@ fn native_syscall_numbers() {
         SocketGetLocalAddress = 918, SocketGetPeerAddress = 919,
         NetworkListLinksV1 = 920, NetworkUpdateIpv4V1 = 921,
         NetworkTrafficConfigureV1 = 922, NetworkReadLinkStatisticsV1 = 923,
+        NetworkForwardingConfigureV1 = 924,
         GetCpuDebugInfo = 997, GetTaskDebugInfo = 998, ProfilerDump = 999,
         Shutdown = 1000, ShvVmCreate = 1100, ShvVcpuCreate = 1101,
         ShvVcpuRun = 1102, LsmLoad = 1200, LsmUnload = 1201, LsmList = 1202,
@@ -375,6 +381,9 @@ fn native_syscall_numbers() {
         EnvironmentRemoveRoot = 1302, EnvironmentSeal = 1303,
         EnvironmentCurrent = 1304, EnvironmentGetRoot = 1305,
         EnvironmentSpawn = 1306, EnvironmentExec = 1307,
+        EnvironmentIsolateNetwork = 1308, EnvironmentCreateVeth = 1309,
+        EnvironmentConfigureIpv4 = 1360,
+        EnvironmentSetIdentity = 1361,
         MountNamespaceCurrent = 533,
         MountNamespaceJoin = 534,
         MountNamespaceIdentity = 535,

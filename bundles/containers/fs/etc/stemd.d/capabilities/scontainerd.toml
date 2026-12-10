@@ -1,0 +1,11 @@
+# The container daemon builds a View for each container, rooted at the bundle
+# directory that scrun opens and sends it. Building Views needs a writable
+# View; the daemon receives one of an empty directory as handle 3, and
+# nothing else of the filesystem.
+[[application]]
+id = "scontainerd"
+argv = ["/bin/scontainerd"]
+
+[[application.view]]
+root = "/var/lib/scontainerd"
+target = 3

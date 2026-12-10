@@ -18,7 +18,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 use crate::network::ipv4::Ipv4Address;
-use crate::network::protocol_stack::get_network_manager;
 use crate::network::protocol_stack::{LayerContext, NetworkLayer, NetworkLayerStats};
 use crate::network::socket::SocketError;
 use crate::network::socket::{
@@ -608,6 +607,9 @@ impl crate::timer::TimerHandler for PersistTimer {
 
 /// TCP socket (full implementation)
 pub struct TcpSocket {
+    /// Keeps the socket's network domain alive while the socket exists.
+    _network: Option<Arc<crate::network::NetworkManager>>,
+
     /// TCP connection state
     state: IrqSpinLock<TcpState>,
 
@@ -775,7 +777,9 @@ impl TcpSocket {
 
     /// Create a new TCP socket
     pub fn new(tcp_layer: Weak<TcpLayer>) -> Arc<Self> {
+        let network = tcp_layer.upgrade().and_then(|layer| layer.network.get());
         Arc::new_cyclic(|weak| Self {
+            _network: network,
             state: IrqSpinLock::new(TcpState::Closed),
             local_ip: IrqSpinLock::new(None),
             local_port: AtomicU16::new(0),
@@ -924,7 +928,9 @@ impl TcpSocket {
             return;
         }
 
-        let manager = get_network_manager();
+        let Some(manager) = self.network() else {
+            return;
+        };
         if let Some(default_iface) = manager.get_default_interface() {
             if let Some(ip_layer) = manager.get_layer("ip") {
                 if let Some(ip) = ip_layer
@@ -939,14 +945,18 @@ impl TcpSocket {
         }
     }
 
+    /// The network of this socket's TCP layer.
+    fn network(&self) -> Option<Arc<crate::network::NetworkManager>> {
+        self.tcp_layer.upgrade()?.network.get()
+    }
+
     fn ensure_local_ip_for_destination(&self, destination: Ipv4Address) {
         let mut local_ip = self.local_ip.lock();
         if local_ip.as_ref().is_some_and(|ip| !ip.is_any()) {
             return;
         }
 
-        let manager = get_network_manager();
-        if let Some(ip_layer) = manager.get_layer("ip")
+        if let Some(ip_layer) = self.network().and_then(|manager| manager.get_layer("ip"))
             && let Some(ipv4) = ip_layer
                 .as_any()
                 .downcast_ref::<crate::network::ipv4::Ipv4Layer>()
@@ -2261,7 +2271,7 @@ impl TcpSocket {
         ip_context.set("ip_dst", &dest_ip.0);
         ip_context.set("ip_src", &local_ip.0);
         ip_context.set("ip_protocol", &[6]); // TCP protocol
-        let ip_layer = get_network_manager().get_layer("ip");
+        let ip_layer = self.network().and_then(|manager| manager.get_layer("ip"));
         if let Some(ipv4) = ip_layer.as_ref().and_then(|layer| {
             layer
                 .as_any()
@@ -2272,9 +2282,7 @@ impl TcpSocket {
         }
 
         // Send through IP layer
-        let ip_layer = get_network_manager()
-            .get_layer("ip")
-            .ok_or(SocketError::NoRoute)?;
+        let ip_layer = ip_layer.ok_or(SocketError::NoRoute)?;
         let segment_len = segment.len();
         let ip_profile = net_profile::begin(net_profile::Stage::TcpTxIp, segment_len, 0);
         let result = if let Some(packet) = data_segment.take() {
@@ -3512,6 +3520,8 @@ pub struct TcpLayer {
     /// Statistics
     stats: IrqRwSpinLock<NetworkLayerStats>,
     self_weak: Weak<TcpLayer>,
+    /// The network this layer belongs to.
+    network: crate::network::protocol_stack::LayerNetwork,
 }
 
 impl TcpLayer {
@@ -3521,6 +3531,7 @@ impl TcpLayer {
             port_map: IrqRwSpinLock::new(BTreeMap::new()),
             stats: IrqRwSpinLock::new(NetworkLayerStats::default()),
             self_weak: weak.clone(),
+            network: crate::network::protocol_stack::LayerNetwork::new(),
         })
     }
 
@@ -3532,8 +3543,9 @@ impl TcpLayer {
     /// # Panics
     ///
     /// Panics if Ipv4Layer is not registered (must be initialized first).
-    pub fn init(network_manager: &crate::network::NetworkManager) {
+    pub fn init(network_manager: &Arc<crate::network::NetworkManager>) {
         let layer = Self::new();
+        layer.network.attach(network_manager);
         network_manager.register_layer("tcp", layer.clone());
 
         // Register with IPv4 layer for TCP packets (protocol 6)

@@ -280,7 +280,7 @@ impl NetworkManager {
         if links.records.get(name).is_none_or(|link| link.id != id) {
             return Err("Link replaced");
         }
-        super::config::clear_interface_ipv4(name)?;
+        super::config::clear_interface_ipv4(self, name)?;
         links.refresh(self);
         Ok(())
     }
@@ -310,7 +310,7 @@ impl NetworkManager {
             {
                 return Err("Invalid clear request");
             }
-            return super::config::clear_interface_ipv4(name);
+            return super::config::clear_interface_ipv4(self, name);
         }
         if request.flags & IPV4_HAS_GATEWAY == 0 && request.gateway != [0; 4] {
             return Err("Unexpected gateway");
@@ -319,6 +319,7 @@ impl NetworkManager {
             return Err("Link not ready");
         }
         super::config::configure_interface_ipv4(
+            self,
             name,
             Ipv4Address::from_bytes(request.address),
             Ipv4Address::from_bytes(request.netmask),

@@ -935,6 +935,13 @@ pub enum Syscall {
     VfsViewUnmount = 527,
     VfsViewCreateDirectory = 528,
     VfsViewRoot = 529,
+    /// Root a new view at an open directory handle
+    /// (builder View, directory handle, restrictions added to the root mount).
+    VfsViewRootDirectory = 538,
+    /// Bind adding mount restrictions to every mount made visible
+    /// (target View, target path, source View, source path, restrictions,
+    /// recursive 0 or 1).
+    VfsViewBindRestricted = 539,
     MountNamespaceCurrent = 533,
     MountNamespaceJoin = 534,
     MountNamespaceIdentity = 535,
@@ -998,6 +1005,12 @@ pub enum Syscall {
     EnvironmentGetRoot = 1305,
     EnvironmentSpawn = 1306,
     EnvironmentExec = 1307,
+    EnvironmentIsolateNetwork = 1308,
+    EnvironmentCreateVeth = 1309,
+    /// Configure an interface in an Environment's own network.
+    EnvironmentConfigureIpv4 = 1360,
+    /// Run processes placed in an Environment as an unprivileged user.
+    EnvironmentSetIdentity = 1361,
     Invalid = 0,
     Exit = 1,
     Clone = 2,
@@ -1237,6 +1250,8 @@ pub enum Syscall {
     NetworkTrafficConfigureV1 = 922,
     /// Read one link's counters using its `(id, generation)` from native 920.
     NetworkReadLinkStatisticsV1 = 923,
+    /// Configure IPv4 forwarding and masquerade in the caller's network.
+    NetworkForwardingConfigureV1 = 924,
     /// Write the socket's local IPv4 address to an eight-byte native address buffer.
     SocketGetLocalAddress = 918,
     /// Write the socket's peer IPv4 address to an eight-byte native address buffer.
@@ -1263,6 +1278,7 @@ pub enum Syscall {
 
 /// Native 64-bit record for VfsViewPublishFiles. No ownership transfers: the
 /// kernel retains each source on success. Name is a bounded NUL-terminated string.
+/// Handle `u32::MAX` with access 0 publishes an empty directory instead.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RawFilePublication {

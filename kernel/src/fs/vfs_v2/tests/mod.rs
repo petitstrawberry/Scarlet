@@ -223,42 +223,44 @@ fn test_vfs_manager_creation() {
     let _manager_arc = Arc::new(manager);
 }
 
-/// Removing a socket node must also release its local-socket registry name.
+/// Unlinking a socket's name stops pathname lookups but leaves the socket
+/// bound to its inode, so a new socket can bind the same pathname.
 #[cfg(feature = "network")]
 #[test_case]
-fn test_remove_socket_file_unregisters_named_socket() {
-    use crate::fs::{FileType, SocketFileInfo};
+fn test_remove_socket_file_keeps_socket_bound_to_its_inode() {
     use crate::network::local::LocalSocket;
-    use crate::network::{
-        LocalSocketAddress, NetworkManager, SocketAddress, SocketError, SocketObject,
-        SocketProtocol, SocketType,
-    };
+    use crate::network::{NetworkManager, SocketError, SocketObject, SocketProtocol, SocketType};
 
     let vfs = VfsManager::new();
     let path = "/vfs-remove-named-socket-test";
-    let socket: Arc<dyn SocketObject> = Arc::new(LocalSocket::new(
+    let first: Arc<dyn SocketObject> = Arc::new(LocalSocket::new(
         SocketType::Stream,
         SocketProtocol::Default,
     ));
-    socket
-        .bind(&SocketAddress::Local(
-            LocalSocketAddress::from_path(path).unwrap(),
-        ))
-        .unwrap();
+    let second: Arc<dyn SocketObject> = Arc::new(LocalSocket::new(
+        SocketType::Stream,
+        SocketProtocol::Default,
+    ));
 
     let network = NetworkManager::get_manager();
-    let socket_id = network.allocate_socket_id(Arc::clone(&socket)).unwrap();
-    network
-        .register_named_socket(path, Arc::clone(&socket))
-        .unwrap();
-    vfs.create_file(path, FileType::Socket(SocketFileInfo { socket_id }))
-        .unwrap();
+    network.bind_socket_path(&vfs, path, &first, false).unwrap();
 
     vfs.remove(path).unwrap();
     assert!(matches!(
-        network.lookup_named_socket(path),
+        network.lookup_socket_path(&vfs, path),
         Err(SocketError::ConnectionRefused)
     ));
+
+    network
+        .bind_socket_path(&vfs, path, &second, false)
+        .unwrap();
+    // Releasing the unlinked socket must not touch the new inode's binding.
+    network.unbind_socket_path(first.as_ref());
+    assert!(Arc::ptr_eq(
+        &network.lookup_socket_path(&vfs, path).unwrap(),
+        &second
+    ));
+    network.unbind_socket_path(second.as_ref());
 }
 
 /// Test mount options

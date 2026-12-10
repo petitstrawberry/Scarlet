@@ -461,6 +461,28 @@ impl TransparentExecutor {
         }
         image.set_vfs(vfs);
         *image.mount_namespace.write() = mount_namespace;
+        // An Environment with its own network places the process there;
+        // otherwise the process keeps the network it already acts in.
+        if let Some(network) = environment.as_ref().and_then(|env| env.network()) {
+            image.set_network(network);
+        }
+        // An Environment with an identity takes the authority of processes
+        // placed in it. A process already in that session keeps it.
+        if explicit_transition {
+            if let Some(identity) = environment.as_ref().and_then(|env| env.identity()) {
+                use crate::shield::identity::{Group, Principal};
+                let principal = Principal(identity.principal);
+                let group = Group(identity.group);
+                let supplementary: Vec<Group> =
+                    identity.supplementary.iter().copied().map(Group).collect();
+                let mut credentials = image.credentials.write();
+                if !credentials.is_user_session(principal, group, &supplementary) {
+                    credentials
+                        .enter_user_session(principal, group, supplementary)
+                        .map_err(|_| failure("cannot enter the Environment identity"))?;
+                }
+            }
+        }
         *image.execution_environment.write() = environment;
         if let Some(handles) = handles {
             for mapping in handles {
@@ -600,6 +622,7 @@ impl TransparentExecutor {
             &mut *task.execution_environment.write(),
             &mut *image.execution_environment.write(),
         );
+        core::mem::swap(&mut *task.network.write(), &mut *image.network.write());
         task.text_size
             .store(image.text_size.load(Ordering::Relaxed), Ordering::Relaxed);
         task.stack_size
