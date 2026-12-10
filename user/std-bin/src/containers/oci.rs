@@ -590,6 +590,33 @@ pub fn plan(spec: &Spec) -> Result<Plan, String> {
     })
 }
 
+/// The paths to try, in order, for the program a container runs. As runc
+/// does, a name without a slash is looked up in the process's PATH, and a
+/// relative path is taken from the working directory.
+pub fn executable_candidates(plan: &Plan) -> Vec<String> {
+    let program = &plan.args[0];
+    let join = |directory: &str| format!("{}/{program}", directory.trim_end_matches('/'));
+    if program.starts_with('/') {
+        return vec![program.clone()];
+    }
+    if program.contains('/') {
+        return vec![join(&plan.cwd)];
+    }
+    let path = plan
+        .env
+        .iter()
+        .rev()
+        .find_map(|entry| entry.strip_prefix("PATH="))
+        .unwrap_or(DEFAULT_PATH);
+    path.split(':')
+        .filter(|directory| directory.starts_with('/'))
+        .map(join)
+        .collect()
+}
+
+/// The search path when the process names none.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,5 +814,32 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.contains("clean absolute path"), "{error}");
+    }
+
+    #[test]
+    fn programs_are_found_through_path_or_the_working_directory() {
+        let mut spec = example();
+        let process = spec.process.as_mut().unwrap();
+        process.env = vec![String::from("PATH=/opt/bin::relative:/usr/bin/")];
+        process.cwd = String::from("/work/");
+        process.args = vec![String::from("sleep")];
+        assert_eq!(
+            executable_candidates(&plan(&spec).unwrap()),
+            ["/opt/bin/sleep", "/usr/bin/sleep"]
+        );
+        spec.process.as_mut().unwrap().args = vec![String::from("./run")];
+        assert_eq!(
+            executable_candidates(&plan(&spec).unwrap()),
+            ["/work/./run"]
+        );
+        spec.process.as_mut().unwrap().args = vec![String::from("/bin/true")];
+        assert_eq!(executable_candidates(&plan(&spec).unwrap()), ["/bin/true"]);
+        let process = spec.process.as_mut().unwrap();
+        process.env.clear();
+        process.args = vec![String::from("sh")];
+        assert_eq!(
+            executable_candidates(&plan(&spec).unwrap())[0],
+            "/usr/local/sbin/sh"
+        );
     }
 }

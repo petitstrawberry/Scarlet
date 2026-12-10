@@ -16,7 +16,11 @@ scrun list
 
 A bundle is a directory holding `config.json` and the root filesystem it
 names; it may be anywhere the caller can read. The bundle defaults to the
-current directory. The container's process gets `scrun`'s standard streams.
+current directory. As with runc, a program named without a slash is looked
+up in the `PATH` of `process.env` inside the root filesystem. The container's
+process gets `scrun`'s standard streams. When one is a terminal, it is not
+the container's controlling terminal: a shell there runs without job
+control, as it would under runc with `terminal` false.
 `run` waits for it, deletes the container and exits with its status, or 125
 if the container could not be started.
 

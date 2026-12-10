@@ -413,10 +413,10 @@ impl Daemon {
         environment
             .seal()
             .map_err(|_| "cannot seal the Environment")?;
-        let program = &plan.args[0];
-        let executable = view
-            .open(program, 0)
-            .map_err(|_| format!("{program}: not found in the root filesystem"))?;
+        let executable = oci::executable_candidates(&plan)
+            .iter()
+            .find_map(|path| view.open(path, 0).ok())
+            .ok_or_else(|| format!("{}: not found in the root filesystem", plan.args[0]))?;
         let container = Container {
             bundle: creation.bundle.clone(),
             annotations: plan.annotations.clone(),
@@ -676,10 +676,12 @@ fn listen() -> Result<Socket, &'static str> {
         .map_err(|_| "cannot bind the socket")?;
     // Starting a container needs the daemon's authority: only its owner
     // may connect.
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(SOCKET_PATH, std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| "cannot restrict the socket")?;
+    let node = VfsView::current()
+        .and_then(|view| view.open(SOCKET_PATH, 0))
+        .map_err(|_| "cannot open the socket")?;
+    // SAFETY: the handle is live for the call, and the mode is a scalar.
+    if unsafe { syscall2(Syscall::FileSetMode, node.as_raw() as usize, 0o600) } != 0 {
+        return Err("cannot restrict the socket");
     }
     server.listen(8).map_err(|_| "cannot listen")?;
     Ok(server)
