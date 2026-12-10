@@ -903,7 +903,9 @@ pub struct Task {
     /// Namespace-local copies of views; Environment and Binder identity persist.
     pub(crate) mount_namespace: IrqRwSpinLock<Arc<crate::fs::vfs_v2::namespace::MountNamespace>>,
     /// Network domain the task's new sockets and network management act in.
-    /// `None` is the root network. Inherited across clone, spawn and exec.
+    /// Init is given the root network and every other task inherits its
+    /// creator's across clone, spawn and exec. `None` is no network, so a
+    /// creation path that forgets to pass the domain on fails closed.
     pub(crate) network: IrqRwSpinLock<Option<Arc<crate::network::NetworkManager>>>,
     /// Ordinary processes belong to a sealed execution environment.
     pub execution_environment:
@@ -3770,22 +3772,15 @@ impl Task {
         self.vfs.read().clone()
     }
 
-    /// The network domain this task acts in.
-    pub fn network(&self) -> Arc<crate::network::NetworkManager> {
-        self.network
-            .read()
-            .clone()
-            .unwrap_or_else(|| crate::network::NetworkManager::root().clone())
+    /// The network domain this task acts in, or `None` if it has no network.
+    pub fn network(&self) -> Option<Arc<crate::network::NetworkManager>> {
+        self.network.read().clone()
     }
 
     /// Move this task into `network` for its future sockets and network
     /// management. Sockets it already holds stay in their own domain.
     pub(crate) fn set_network(&self, network: Arc<crate::network::NetworkManager>) {
-        *self.network.write() = if network.is_root() {
-            None
-        } else {
-            Some(network)
-        };
+        *self.network.write() = Some(network);
     }
 
     /// Allocate an unpublished image with this process's identity, but no

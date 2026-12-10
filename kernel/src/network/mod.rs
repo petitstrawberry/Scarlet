@@ -394,12 +394,16 @@ impl NetworkManager {
         Arc::ptr_eq(self, Self::root())
     }
 
-    /// The network domain the current task acts in, or the root network
-    /// outside task context.
-    pub fn current() -> Arc<NetworkManager> {
+    /// The network domain the current task acts in.
+    ///
+    /// # Returns
+    ///
+    /// The task's domain, `None` for a task without network, or the root
+    /// network for kernel work outside task context.
+    pub fn current() -> Option<Arc<NetworkManager>> {
         match crate::task::mytask() {
             Some(task) => task.network(),
-            None => Self::root().clone(),
+            None => Some(Self::root().clone()),
         }
     }
 
@@ -1147,7 +1151,9 @@ impl NetworkManager {
             // Abstract names belong to the caller's network domain.
             let mut name = String::from("\0");
             name.push_str(address.path());
-            return Self::current().lookup_named_socket(&name);
+            return Self::current()
+                .ok_or(SocketError::ConnectionRefused)?
+                .lookup_named_socket(&name);
         }
         let vfs = current_vfs().ok_or(SocketError::ConnectionRefused)?;
         self.lookup_socket_path(&vfs, address.path())
@@ -1685,6 +1691,38 @@ mod tests {
         drop(tcp);
         // Nothing else retains a domain: no cycle through its layers.
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test_case]
+    fn a_task_given_no_network_reaches_none_and_passes_none_on() {
+        use crate::task::{
+            CloneFlags, Task, TaskType, clear_mock_current_task, set_mock_current_task,
+        };
+        let orphan = Task::new("netns-orphan".into(), 1, TaskType::User);
+        assert!(orphan.network().is_none());
+        let orphan = Arc::new(orphan);
+        let address = LocalSocketAddress::from_abstract("netns-orphan-test").unwrap();
+        let socket: Arc<dyn SocketObject> = Arc::new(LocalSocket::new(
+            SocketType::Stream,
+            SocketProtocol::Default,
+        ));
+        let view = VfsManager::new();
+        set_mock_current_task(orphan.clone());
+        let current = NetworkManager::current();
+        let bound = local::bind_local_address(&socket, &address, &view, false);
+        let looked_up = NetworkManager::root().lookup_local_socket(&address);
+        clear_mock_current_task();
+        assert!(current.is_none());
+        assert_eq!(bound, Err(SocketError::AddressNotAvailable));
+        assert!(looked_up.is_err());
+
+        // Only an explicit grant gives a network, and children inherit it.
+        orphan.set_network(NetworkManager::root().clone());
+        let child = orphan.clone_task(CloneFlags::default()).unwrap();
+        assert!(Arc::ptr_eq(
+            &child.network().unwrap(),
+            NetworkManager::root()
+        ));
     }
 
     #[test_case]

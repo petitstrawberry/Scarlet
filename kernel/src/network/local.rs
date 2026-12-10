@@ -125,7 +125,8 @@ pub(crate) fn bind_local_address(
     let manager = NetworkManager::get_manager();
     let name = local_socket_registry_name(address);
     let binding = if address.is_abstract() {
-        let network = NetworkManager::current();
+        // A task without network has no abstract namespace.
+        let network = NetworkManager::current().ok_or(SocketError::AddressNotAvailable)?;
         let local = LocalSocket::from_socket_object(socket.as_ref())
             .ok_or(SocketError::InvalidOperation)?;
         {

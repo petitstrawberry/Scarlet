@@ -549,7 +549,9 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         }
         SocketDomain::Inet4 | SocketDomain::Inet6 => {
             // An Internet socket lives in its creator's network domain.
-            let network = NetworkManager::current();
+            let Some(network) = NetworkManager::current() else {
+                return errno::to_result(errno::EAFNOSUPPORT);
+            };
             let socket = match scarlet_protocol {
                 SocketProtocol::Tcp => network.get_layer("tcp").map(|layer| {
                     let tcp = layer

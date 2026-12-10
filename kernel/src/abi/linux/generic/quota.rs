@@ -55,7 +55,7 @@ fn metadata(name: &str, size: usize) -> FileMetadata {
 
 pub(super) fn path_metadata(path: &str) -> Option<FileMetadata> {
     let name = name(path)?;
-    let meter = crate::network::NetworkManager::current().traffic_meter(name)?;
+    let meter = crate::network::NetworkManager::current()?.traffic_meter(name)?;
     Some(metadata(
         name,
         format!("{}\n", meter.snapshot().remaining).len(),
@@ -161,7 +161,9 @@ pub(super) fn open_proc_quota_file(
     flags: i32,
 ) -> Option<usize> {
     let name = name(path)?;
-    let Some(meter) = crate::network::NetworkManager::current().traffic_meter(name) else {
+    let Some(meter) =
+        crate::network::NetworkManager::current().and_then(|network| network.traffic_meter(name))
+    else {
         return Some(errno::to_result(errno::ENOENT));
     };
     if flags & 3 == 3 {

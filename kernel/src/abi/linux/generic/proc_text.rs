@@ -529,7 +529,7 @@ fn network_path(path: &str) -> Option<NetworkPath> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return None;
     }
-    let link = crate::network::NetworkManager::current()
+    let link = crate::network::NetworkManager::current()?
         .link_snapshot()
         .into_iter()
         .find(|link| link.interface_name() == Some(name))?;
@@ -575,7 +575,9 @@ fn network_root_directory_entries(links: &[NetworkLinkInfoV1]) -> Vec<ProcDirect
 fn network_directory_entries(path: &str) -> Option<Vec<ProcDirectoryEntry>> {
     match network_path(path)? {
         NetworkPath::Root => Some(network_root_directory_entries(
-            &crate::network::NetworkManager::current().link_snapshot(),
+            &crate::network::NetworkManager::current()
+                .map(|network| network.link_snapshot())
+                .unwrap_or_default(),
         )),
         NetworkPath::Interface => {
             let mut entries = base_directory_entries();
@@ -600,7 +602,7 @@ fn network_statistic_content(
     link: NetworkLinkInfoV1,
     statistic: NetworkStatistic,
 ) -> Option<Vec<u8>> {
-    let statistics = crate::network::NetworkManager::current()
+    let statistics = crate::network::NetworkManager::current()?
         .read_link_statistics(NetworkReadLinkStatisticsV1::query(link.id, link.generation))
         .ok()?;
     Some(format!("{}\n", statistic.value(&statistics)).into_bytes())

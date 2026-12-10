@@ -390,11 +390,11 @@ fn environment_network_is_entered_on_exec_and_inherited_by_clones() {
     )
     .unwrap();
     task.finish_exec_dispatch();
-    assert!(Arc::ptr_eq(&task.network(), &network));
-    assert!(!task.network().is_root());
+    assert!(Arc::ptr_eq(&task.network().unwrap(), &network));
+    assert!(!network.is_root());
 
     let child = task.clone_task(crate::task::CloneFlags::default()).unwrap();
-    assert!(Arc::ptr_eq(&child.network(), &network));
+    assert!(Arc::ptr_eq(&child.network().unwrap(), &network));
 }
 
 #[test_case]
@@ -405,7 +405,7 @@ fn unshare_newnet_requires_network_authority_and_enters_a_fresh_domain() {
     let root_tcp = crate::network::NetworkManager::root().get_layer("tcp");
 
     unshare(&task, CLONE_NEWNET).unwrap();
-    let first = task.network();
+    let first = task.network().unwrap();
     assert!(!first.is_root());
     let tcp = first.get_layer("tcp").unwrap();
     assert!(root_tcp.is_none_or(|root| !Arc::ptr_eq(&root, &tcp)));
@@ -413,7 +413,7 @@ fn unshare_newnet_requires_network_authority_and_enters_a_fresh_domain() {
 
     task.credentials.write().set_authority(0, 0).unwrap();
     assert_eq!(unshare(&task, CLONE_NEWNET), Err(errno::EPERM));
-    assert!(Arc::ptr_eq(&task.network(), &first));
+    assert!(Arc::ptr_eq(&task.network().unwrap(), &first));
 }
 
 #[test_case]
