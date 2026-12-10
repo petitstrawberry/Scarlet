@@ -7,8 +7,8 @@
 use crate::sync::IrqSpinLock;
 use alloc::string::String;
 
-use crate::network::get_network_manager;
 use crate::network::ipv4::{Ipv4Address, Ipv4AddressInfo};
+use crate::network::{NetworkManager, get_network_manager};
 
 #[derive(Debug, Default)]
 struct PendingNetworkConfig {
@@ -121,20 +121,26 @@ pub fn apply_cmdline_config(cmdline: &str) {
 ///
 /// # Arguments
 ///
+/// * `network` - Network domain that owns the interface.
 /// * `name` - Interface name to configure.
 /// * `ip` - Primary IPv4 address.
 ///
 /// # Returns
 ///
 /// `Ok(())` after the address is installed or deferred, otherwise an error.
-pub fn set_interface_ip(name: &str, ip: Ipv4Address) -> Result<(), &'static str> {
-    set_interface_ip_with_mask(name, ip, Ipv4Address::new(255, 255, 255, 0))
+pub fn set_interface_ip(
+    network: &NetworkManager,
+    name: &str,
+    ip: Ipv4Address,
+) -> Result<(), &'static str> {
+    set_interface_ip_with_mask(network, name, ip, Ipv4Address::new(255, 255, 255, 0))
 }
 
 /// Set an IP address and netmask on a network interface.
 ///
 /// # Arguments
 ///
+/// * `network` - Network domain that owns the interface.
 /// * `name` - Interface name to configure.
 /// * `ip` - Primary IPv4 address.
 /// * `netmask` - Contiguous IPv4 netmask.
@@ -142,7 +148,9 @@ pub fn set_interface_ip(name: &str, ip: Ipv4Address) -> Result<(), &'static str>
 /// # Returns
 ///
 /// `Ok(())` after the address is installed or deferred, otherwise an error.
+/// Only the root network defers an address for an interface not yet present.
 pub fn set_interface_ip_with_mask(
+    network: &NetworkManager,
     name: &str,
     ip: Ipv4Address,
     netmask: Ipv4Address,
@@ -151,13 +159,10 @@ pub fn set_interface_ip_with_mask(
         return Err("Invalid IPv4 netmask");
     }
 
-    let network_manager = get_network_manager();
+    let network_manager = network;
 
     // Ensure network stack is initialized (NetworkManager::init sets up all layers)
-    if crate::network::protocol_stack::get_network_manager()
-        .get_layer("ip")
-        .is_none()
-    {
+    if network_manager.get_layer("ip").is_none() {
         // Layers are already initialized by NetworkManager::init()
         // If not present, something is wrong with initialization order
         return Err("Network stack not initialized");
@@ -168,9 +173,7 @@ pub fn set_interface_ip_with_mask(
         interface.set_ip_address(ip);
 
         // Add address to Ipv4Layer
-        if let Some(ip_layer) =
-            crate::network::protocol_stack::get_network_manager().get_layer("ip")
-        {
+        if let Some(ip_layer) = network_manager.get_layer("ip") {
             if let Some(ipv4) = ip_layer
                 .as_any()
                 .downcast_ref::<crate::network::ipv4::Ipv4Layer>()
@@ -216,6 +219,10 @@ pub fn set_interface_ip_with_mask(
         return Ok(());
     }
 
+    if !core::ptr::eq(network_manager, get_network_manager()) {
+        return Err("Network interface not found");
+    }
+
     // Interface not ready yet, save for later
     let mut pending = PENDING_CONFIG.lock();
     pending.ip = Some(ip);
@@ -239,6 +246,7 @@ fn is_valid_netmask(mask: Ipv4Address) -> bool {
 ///
 /// # Arguments
 ///
+/// * `network` - Network domain that owns the interface.
 /// * `name` - Interface name to configure.
 /// * `ip` - Primary IPv4 address.
 /// * `netmask` - Contiguous IPv4 network mask.
@@ -250,6 +258,7 @@ fn is_valid_netmask(mask: Ipv4Address) -> bool {
 ///
 /// `Ok(())` when the complete configuration is installed, otherwise an error.
 pub fn configure_interface_ipv4(
+    network: &NetworkManager,
     name: &str,
     ip: Ipv4Address,
     netmask: Ipv4Address,
@@ -257,9 +266,9 @@ pub fn configure_interface_ipv4(
     metric: u32,
     make_default: bool,
 ) -> Result<(), &'static str> {
-    set_interface_ip_with_mask(name, ip, netmask)?;
+    set_interface_ip_with_mask(network, name, ip, netmask)?;
 
-    let network_manager = get_network_manager();
+    let network_manager = network;
     if make_default {
         network_manager.set_default_interface(name);
     }
@@ -282,13 +291,14 @@ pub fn configure_interface_ipv4(
 ///
 /// # Arguments
 ///
+/// * `network` - Network domain that owns the interface.
 /// * `name` - Registered interface name to clear.
 ///
 /// # Returns
 ///
 /// `Ok(())` after the address and routes are removed, otherwise an error.
-pub fn clear_interface_ipv4(name: &str) -> Result<(), &'static str> {
-    let network_manager = get_network_manager();
+pub fn clear_interface_ipv4(network: &NetworkManager, name: &str) -> Result<(), &'static str> {
+    let network_manager = network;
     let interface = network_manager
         .get_interface(name)
         .ok_or("Network interface not found")?;
@@ -367,8 +377,10 @@ pub fn apply_pending_ip_for_interface(name: &str) {
     drop(pending);
 
     if let Some(ip) = ip {
-        let make_default = gateway.is_some()
-            || get_network_manager().default_interface_name().as_deref() == Some(name);
-        let _ = configure_interface_ipv4(name, ip, netmask, gateway, 100, make_default);
+        // Boot configuration names interfaces of the root network.
+        let network = get_network_manager();
+        let make_default =
+            gateway.is_some() || network.default_interface_name().as_deref() == Some(name);
+        let _ = configure_interface_ipv4(network, name, ip, netmask, gateway, 100, make_default);
     }
 }

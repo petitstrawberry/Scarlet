@@ -168,6 +168,8 @@ impl UdpHeader {
 ///
 /// Implements SocketObject for UDP datagram communication.
 pub struct UdpSocket {
+    /// Keeps the socket's network domain alive while the socket exists.
+    _network: Option<Arc<crate::network::NetworkManager>>,
     /// Serializes bind, connect autobind and first send with interface selection.
     binding_lock: IrqSpinLock<()>,
     /// Local address
@@ -201,7 +203,9 @@ pub struct UdpSocket {
 impl UdpSocket {
     /// Create a new UDP socket
     pub fn new(udp_layer: Arc<UdpLayer>) -> Arc<Self> {
+        let network = udp_layer.network.get();
         Arc::new_cyclic(|weak| Self {
+            _network: network,
             binding_lock: IrqSpinLock::new(()),
             local_addr: IrqRwSpinLock::new(None),
             remote_addr: IrqRwSpinLock::new(None),

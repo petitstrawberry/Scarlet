@@ -408,6 +408,13 @@ impl Environment {
         })
         .map(|_| ())
     }
+    /// Give processes entering this Environment a network domain of their own,
+    /// holding only loopback. Requires network management authority and an
+    /// unsealed Environment.
+    pub fn isolate_network(&self) -> HandleResult<()> {
+        // SAFETY: no pointer arguments.
+        result(unsafe { syscall1(Syscall::EnvironmentIsolateNetwork, self.raw()) }).map(|_| ())
+    }
     pub fn seal(&self) -> HandleResult<()> {
         // SAFETY: no pointer arguments.
         result(unsafe { syscall1(Syscall::EnvironmentSeal, self.raw()) }).map(|_| ())

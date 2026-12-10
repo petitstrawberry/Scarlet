@@ -607,6 +607,9 @@ impl crate::timer::TimerHandler for PersistTimer {
 
 /// TCP socket (full implementation)
 pub struct TcpSocket {
+    /// Keeps the socket's network domain alive while the socket exists.
+    _network: Option<Arc<crate::network::NetworkManager>>,
+
     /// TCP connection state
     state: IrqSpinLock<TcpState>,
 
@@ -774,7 +777,9 @@ impl TcpSocket {
 
     /// Create a new TCP socket
     pub fn new(tcp_layer: Weak<TcpLayer>) -> Arc<Self> {
+        let network = tcp_layer.upgrade().and_then(|layer| layer.network.get());
         Arc::new_cyclic(|weak| Self {
+            _network: network,
             state: IrqSpinLock::new(TcpState::Closed),
             local_ip: IrqSpinLock::new(None),
             local_port: AtomicU16::new(0),

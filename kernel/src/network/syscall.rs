@@ -213,14 +213,11 @@ pub fn sys_network_set_ipv4(tf: &mut Trapframe) -> usize {
     };
     let ip = Ipv4Address::from_bytes(req.addr);
 
-    if crate::network::get_network_manager()
-        .get_interface(&iface)
-        .is_none()
-    {
+    if NetworkManager::current().get_interface(&iface).is_none() {
         return usize::MAX;
     }
 
-    match crate::network::config::set_interface_ip(&iface, ip) {
+    match crate::network::config::set_interface_ip(&NetworkManager::current(), &iface, ip) {
         Ok(()) => 0,
         Err(_) => usize::MAX,
     }
@@ -244,7 +241,7 @@ pub fn sys_network_set_gateway(tf: &mut Trapframe) -> usize {
         Some(addr) => addr,
         None => return usize::MAX,
     };
-    crate::network::get_network_manager().set_default_gateway(gateway);
+    NetworkManager::current().set_default_gateway(gateway);
     0
 }
 
@@ -266,7 +263,7 @@ pub fn sys_network_set_netmask(tf: &mut Trapframe) -> usize {
         Some(addr) => addr,
         None => return usize::MAX,
     };
-    let manager = crate::network::get_network_manager();
+    let manager = NetworkManager::current();
     let mut config = manager.get_config();
     config.subnet_mask = mask;
     manager.set_config(config);
@@ -288,7 +285,7 @@ pub fn sys_network_list_interfaces(tf: &mut Trapframe) -> usize {
         return usize::MAX;
     }
 
-    let network_manager = crate::network::get_network_manager();
+    let network_manager = NetworkManager::current();
     let interface_names = network_manager.list_interfaces();
     let config = network_manager.get_config();
 
@@ -411,6 +408,7 @@ pub fn sys_network_configure_ipv4(tf: &mut Trapframe) -> usize {
     };
 
     match crate::network::config::configure_interface_ipv4(
+        &NetworkManager::current(),
         &interface,
         address,
         netmask,
@@ -447,7 +445,7 @@ pub fn sys_network_list_interfaces_v2(tf: &mut Trapframe) -> usize {
         return usize::MAX;
     }
 
-    let manager = crate::network::get_network_manager();
+    let manager = NetworkManager::current();
     let default_interface = manager.default_interface_name();
     let ip_layer = manager.get_layer("ip");
     let ipv4 = ip_layer.as_ref().and_then(|layer| {
@@ -538,7 +536,7 @@ pub fn sys_network_clear_ipv4(tf: &mut Trapframe) -> usize {
         Some(interface) => interface,
         None => return usize::MAX,
     };
-    match crate::network::config::clear_interface_ipv4(&interface) {
+    match crate::network::config::clear_interface_ipv4(&NetworkManager::current(), &interface) {
         Ok(()) => 0,
         Err(_) => usize::MAX,
     }
@@ -615,7 +613,8 @@ pub fn sys_socket_create(tf: &mut Trapframe) -> usize {
             socket as Arc<dyn SocketObject>
         }
         SocketDomain::Inet4 | SocketDomain::Inet6 => {
-            let manager = NetworkManager::get_manager();
+            // An Internet socket lives in its creator's network domain.
+            let manager = NetworkManager::current();
             let socket = match protocol {
                 SocketProtocol::Tcp => manager.get_layer("tcp").map(|layer| {
                     let tcp = layer
@@ -777,7 +776,7 @@ pub fn sys_socket_bind_interface(tf: &mut Trapframe) -> usize {
         Some(interface) => interface,
         None => return usize::MAX,
     };
-    if crate::network::get_network_manager()
+    if NetworkManager::current()
         .get_interface(&interface)
         .is_none()
     {
@@ -1367,7 +1366,7 @@ pub fn sys_network_list_links_v1(tf: &mut Trapframe) -> usize {
     tf.increment_pc_next(&task);
     let ptr = tf.get_arg(0);
     let capacity = tf.get_arg(1);
-    let records = NetworkManager::get_manager().link_snapshot();
+    let records = NetworkManager::current().link_snapshot();
     if capacity < records.len() || capacity == 0 {
         return records.len();
     }
@@ -1430,7 +1429,7 @@ pub fn sys_network_read_link_statistics_v1(tf: &mut Trapframe) -> usize {
         return native_errno(EINVAL);
     }
 
-    let response = match NetworkManager::get_manager().read_link_statistics(request) {
+    let response = match NetworkManager::current().read_link_statistics(request) {
         Ok(response) => response,
         Err(error) => return link_statistics_error(error),
     };
@@ -1472,7 +1471,7 @@ pub fn sys_network_update_ipv4_v1(tf: &mut Trapframe) -> usize {
     if copy_from_user(&task, tf.get_arg(0), bytes).is_err() {
         return usize::MAX;
     }
-    match NetworkManager::get_manager().update_link_ipv4(request) {
+    match NetworkManager::current().update_link_ipv4(request) {
         Ok(()) => 0,
         Err(_) => usize::MAX,
     }
@@ -1506,7 +1505,7 @@ pub fn sys_network_traffic_configure_v1(tf: &mut Trapframe) -> usize {
         // foreign packet programs or socket-tag accounting.
         return traffic_query(&request).unwrap_or(usize::MAX);
     }
-    let manager = NetworkManager::get_manager();
+    let manager = NetworkManager::current();
     let result = match request.operation {
         scarlet_abi::network::TRAFFIC_CONFIGURE_METER_SET => request
             .subject_name()

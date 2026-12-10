@@ -461,6 +461,11 @@ impl TransparentExecutor {
         }
         image.set_vfs(vfs);
         *image.mount_namespace.write() = mount_namespace;
+        // An Environment with its own network places the process there;
+        // otherwise the process keeps the network it already acts in.
+        if let Some(network) = environment.as_ref().and_then(|env| env.network()) {
+            image.set_network(network);
+        }
         *image.execution_environment.write() = environment;
         if let Some(handles) = handles {
             for mapping in handles {
@@ -600,6 +605,7 @@ impl TransparentExecutor {
             &mut *task.execution_environment.write(),
             &mut *image.execution_environment.write(),
         );
+        core::mem::swap(&mut *task.network.write(), &mut *image.network.write());
         task.text_size
             .store(image.text_size.load(Ordering::Relaxed), Ordering::Relaxed);
         task.stack_size

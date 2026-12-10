@@ -351,7 +351,69 @@ fn explicit_exec_checks_seal_and_abi_and_uses_only_mapped_handles() {
         &env
     ));
     assert!(!task.bootstrap_environment.load(Ordering::Acquire));
+    // An Environment without its own network leaves the process where it was.
+    assert!(task.network.read().is_none());
     task.finish_exec_dispatch();
+}
+
+#[test_case]
+fn environment_network_is_entered_on_exec_and_inherited_by_clones() {
+    use crate::network::NetworkManager;
+    let (task, source, _, handle) = fixture();
+    let target = Arc::new(VfsManager::new());
+    target.create_dir("/next").unwrap();
+    let env = Environment::new();
+    env.set_root(TestImageAbi::name().to_string(), target.view())
+        .unwrap();
+    let network = NetworkManager::new_domain();
+    env.set_network(network.clone()).unwrap();
+    assert!(env.set_network(NetworkManager::new_domain()).is_err());
+    env.seal().unwrap();
+    assert!(Arc::ptr_eq(&env.network().unwrap(), &network));
+
+    let executable = source.open("/txn-image", 0).unwrap();
+    let mut tf = Trapframe::new();
+    let mappings = [HandleMapping {
+        source: handle,
+        target: 7,
+    }];
+    TransparentExecutor::execute_in_environment(
+        env.clone(),
+        &executable,
+        &["/txn-image"],
+        &[],
+        "/next",
+        &mappings,
+        &task,
+        &task,
+        &mut tf,
+    )
+    .unwrap();
+    task.finish_exec_dispatch();
+    assert!(Arc::ptr_eq(&task.network(), &network));
+    assert!(!task.network().is_root());
+
+    let child = task.clone_task(crate::task::CloneFlags::default()).unwrap();
+    assert!(Arc::ptr_eq(&child.network(), &network));
+}
+
+#[test_case]
+fn unshare_newnet_requires_network_authority_and_enters_a_fresh_domain() {
+    use crate::abi::linux::generic::{errno, proc::unshare};
+    const CLONE_NEWNET: usize = 0x4000_0000;
+    let (task, _, _, _) = fixture();
+    let root_tcp = crate::network::NetworkManager::root().get_layer("tcp");
+
+    unshare(&task, CLONE_NEWNET).unwrap();
+    let first = task.network();
+    assert!(!first.is_root());
+    let tcp = first.get_layer("tcp").unwrap();
+    assert!(root_tcp.is_none_or(|root| !Arc::ptr_eq(&root, &tcp)));
+    assert!(first.list_interfaces().is_empty());
+
+    task.credentials.write().set_authority(0, 0).unwrap();
+    assert_eq!(unshare(&task, CLONE_NEWNET), Err(errno::EPERM));
+    assert!(Arc::ptr_eq(&task.network(), &first));
 }
 
 #[test_case]
@@ -524,14 +586,18 @@ fn mount_namespace_explicit_spawn_inherits_current_mappings_and_repeated_splits(
 #[test_case]
 fn unshare_rejects_unknown_flags_without_changes_and_private_mounts_stay_private() {
     use crate::abi::linux::generic::{
-        errno, fs::change_mount_propagation, proc::unshare_filesystem,
+        errno,
+        fs::change_mount_propagation,
+        proc::{unshare, unshare_filesystem},
     };
     let (task, fs, _, _) = fixture();
     let namespace = task.mount_namespace.read().clone();
+    assert_eq!(unshare(&task, 0x20000 | 0x04000000), Err(errno::EOPNOTSUPP));
     assert_eq!(
-        unshare_filesystem(&task, 0x20000 | 0x40000000),
+        unshare(&task, 0x20000 | 0x04000000 | 0x40000000),
         Err(errno::EOPNOTSUPP)
     );
+    assert!(task.network.read().is_none());
     assert!(Arc::ptr_eq(&namespace, &task.mount_namespace.read()));
     assert!(Arc::ptr_eq(&fs, &task.get_vfs().unwrap()));
     unshare_filesystem(&task, 0x200).unwrap();

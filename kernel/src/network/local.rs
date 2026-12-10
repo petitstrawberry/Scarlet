@@ -87,9 +87,16 @@ fn local_socket_registry_name(addr: &LocalSocketAddress) -> String {
     }
 }
 
+/// The address a bind published, withdrawn again if the bind fails.
+enum Published {
+    Path(super::SocketPathBinding),
+    Abstract(Arc<NetworkManager>),
+}
+
 /// Publish a local address for `socket` and bind the socket to it.
 ///
-/// An abstract name enters the abstract registry. A pathname creates a socket
+/// An abstract name enters the current network domain's abstract registry. A
+/// pathname creates a socket
 /// inode in `vfs`, which identifies the socket for later connections.
 ///
 /// # Arguments
@@ -113,23 +120,36 @@ pub(crate) fn bind_local_address(
     if socket.state() != SocketState::Unconnected {
         return Err(SocketError::AlreadyConnected);
     }
+    // Pathnames are reached through the filesystem from any network domain,
+    // as on Linux; abstract names belong to the binding task's domain.
     let manager = NetworkManager::get_manager();
     let name = local_socket_registry_name(address);
     let binding = if address.is_abstract() {
-        manager.register_named_socket(&name, Arc::clone(socket))?;
-        None
+        let network = NetworkManager::current();
+        let local = LocalSocket::from_socket_object(socket.as_ref())
+            .ok_or(SocketError::InvalidOperation)?;
+        {
+            // The first bind attempt names the domain; a racing bind of the
+            // same socket fails in socket.bind below.
+            let mut name_network = local.name_network.write();
+            if name_network.is_none() {
+                *name_network = Some(Arc::downgrade(&network));
+            }
+        }
+        network.register_named_socket(&name, Arc::clone(socket))?;
+        Published::Abstract(network)
     } else {
-        Some(manager.bind_socket_path(vfs, address.path(), socket, replace_stale)?)
+        Published::Path(manager.bind_socket_path(vfs, address.path(), socket, replace_stale)?)
     };
     if let Err(error) = socket.bind(&SocketAddress::Local(address.clone())) {
         // A concurrent bind of the same socket may own another address;
         // withdraw only the one published here.
         match binding {
-            Some(binding) => {
+            Published::Path(binding) => {
                 manager.release_socket_path(binding, socket.as_ref());
                 let _ = vfs.remove(address.path());
             }
-            None => manager.unregister_named_socket(&name, socket.as_ref()),
+            Published::Abstract(network) => network.unregister_named_socket(&name, socket.as_ref()),
         }
         return Err(error);
     }
@@ -516,6 +536,9 @@ pub struct LocalSocket {
     /// Local address (if bound)
     local_addr: IrqRwSpinLock<Option<String>>,
 
+    /// Network domain that holds this socket's abstract name, if it has one.
+    name_network: IrqRwSpinLock<Option<Weak<NetworkManager>>>,
+
     /// Peer address (if connected)
     peer_addr: IrqRwSpinLock<Option<String>>,
 
@@ -631,6 +654,7 @@ impl LocalSocket {
             local_addr: IrqRwSpinLock::new(None),
             peer_addr: IrqRwSpinLock::new(None),
             security_label: label.map(crate::shield::socket::Label::from_subject),
+            name_network: IrqRwSpinLock::new(None),
             peer_security_label: IrqRwSpinLock::new(None),
             owner_credentials: IrqRwSpinLock::new(None),
             peer_credentials: IrqRwSpinLock::new(None),
@@ -662,6 +686,11 @@ impl LocalSocket {
             .map(|cred| cred.process_id)
             .filter(|pid| *pid != 0)
     }
+    /// The network domain holding this socket's abstract name, while both exist.
+    pub(crate) fn name_network(&self) -> Option<Arc<NetworkManager>> {
+        self.name_network.read().as_ref()?.upgrade()
+    }
+
     pub fn security_label(&self) -> Option<crate::shield::Subject> {
         self.security_label
             .as_ref()
@@ -1111,6 +1140,7 @@ impl LocalSocket {
             local_addr: IrqRwSpinLock::new(Some(local_addr.clone())),
             peer_addr: IrqRwSpinLock::new(Some(peer_addr.clone())),
             security_label: label.clone(),
+            name_network: IrqRwSpinLock::new(None),
             peer_security_label: IrqRwSpinLock::new(label.clone()),
             owner_credentials: IrqRwSpinLock::new(Some(owner.clone())),
             peer_credentials: IrqRwSpinLock::new(Some(owner.clone())),
@@ -1140,6 +1170,7 @@ impl LocalSocket {
             local_addr: IrqRwSpinLock::new(Some(peer_addr)),
             peer_addr: IrqRwSpinLock::new(Some(local_addr)),
             security_label: label.clone(),
+            name_network: IrqRwSpinLock::new(None),
             peer_security_label: IrqRwSpinLock::new(label.clone()),
             owner_credentials: IrqRwSpinLock::new(Some(owner.clone())),
             peer_credentials: IrqRwSpinLock::new(Some(owner.clone())),
@@ -1754,6 +1785,7 @@ impl SocketControl for LocalSocket {
             local_addr: IrqRwSpinLock::new(Some(name.clone())),
             peer_addr: IrqRwSpinLock::new(Some(local_addr.clone())),
             security_label: server_local.security_label.clone(),
+            name_network: IrqRwSpinLock::new(None),
             peer_security_label: IrqRwSpinLock::new(self.security_label.clone()),
             owner_credentials: IrqRwSpinLock::new(server_credentials.clone()),
             peer_credentials: IrqRwSpinLock::new(Some(client_credentials.clone())),

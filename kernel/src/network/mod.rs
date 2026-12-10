@@ -281,6 +281,16 @@ fn bind_error(error: FileSystemError) -> SocketError {
     }
 }
 
+/// Withdraw `socket`'s abstract `name` from the domain it was bound in,
+/// which need not be the closing task's.
+fn release_abstract_name(name: &str, socket: &dyn SocketObject) {
+    if let Some(network) =
+        local::LocalSocket::from_socket_object(socket).and_then(|local| local.name_network())
+    {
+        network.unregister_named_socket(name, socket);
+    }
+}
+
 /// The filesystem view in which the current task names local sockets.
 fn current_vfs() -> Option<Arc<VfsManager>> {
     crate::task::mytask()
@@ -377,6 +387,31 @@ impl NetworkManager {
     /// The root network, which owns the system's interfaces.
     pub fn root() -> &'static Arc<NetworkManager> {
         GLOBAL_NETWORK_MANAGER.call_once(|| Arc::new(NetworkManager::new()))
+    }
+
+    /// Whether this is the root network, which owns the system's interfaces.
+    pub fn is_root(self: &Arc<Self>) -> bool {
+        Arc::ptr_eq(self, Self::root())
+    }
+
+    /// The network domain the current task acts in, or the root network
+    /// outside task context.
+    pub fn current() -> Arc<NetworkManager> {
+        match crate::task::mytask() {
+            Some(task) => task.network(),
+            None => Self::root().clone(),
+        }
+    }
+
+    /// Create an isolated network domain.
+    ///
+    /// The domain has its own protocol layers, ports, routes and abstract
+    /// local-socket names, and no interfaces: only loopback traffic reaches
+    /// it until a link is attached.
+    pub fn new_domain() -> Arc<NetworkManager> {
+        let network = Arc::new(NetworkManager::new());
+        network.init_protocol_layers();
+        network
     }
 
     /// Initialize the root network and its protocol layers.
@@ -476,7 +511,7 @@ impl NetworkManager {
         let interface = self.get_interface(name)?;
         // Clear routing while the interface still exists, so default selection
         // and compatibility configuration are updated together.
-        let _ = crate::network::config::clear_interface_ipv4(name);
+        let _ = crate::network::config::clear_interface_ipv4(self, name);
         self.interfaces.write().remove(name);
         links.remove(name);
         if let Some(layer) = self.get_layer("ip")
@@ -1065,6 +1100,9 @@ impl NetworkManager {
         if !matches!(node.file_type(), Ok(FileType::Socket(_))) {
             return Err(SocketError::ConnectionRefused);
         }
+        // Reaching a socket through its name writes to it, as on Linux.
+        crate::shield::access::check(node.as_ref(), crate::shield::access::WRITE)
+            .map_err(|_| SocketError::PermissionDenied)?;
         let key = socket_node_key(&node)?;
         self.path_bindings
             .read()
@@ -1106,9 +1144,10 @@ impl NetworkManager {
         address: &LocalSocketAddress,
     ) -> Result<Arc<dyn SocketObject>, SocketError> {
         if address.is_abstract() {
+            // Abstract names belong to the caller's network domain.
             let mut name = String::from("\0");
             name.push_str(address.path());
-            return self.lookup_named_socket(&name);
+            return Self::current().lookup_named_socket(&name);
         }
         let vfs = current_vfs().ok_or(SocketError::ConnectionRefused)?;
         self.lookup_socket_path(&vfs, address.path())
@@ -1123,7 +1162,7 @@ impl NetworkManager {
     ///   left intact.
     pub fn release_local_name(&self, name: &str, socket: &dyn SocketObject) {
         if name.starts_with('\0') {
-            self.unregister_named_socket(name, socket);
+            release_abstract_name(name, socket);
         } else {
             self.unbind_socket_path(socket);
         }
@@ -1234,7 +1273,7 @@ impl NetworkManager {
             if address.is_abstract() {
                 let mut name = String::from("\0");
                 name.push_str(address.path());
-                self.unregister_named_socket(&name, socket.as_ref());
+                release_abstract_name(&name, socket.as_ref());
             } else {
                 self.unbind_socket_path(socket.as_ref());
             }
@@ -1541,6 +1580,145 @@ mod tests {
             manager.lookup_socket_path(&view, "/missing"),
             Err(SocketError::ConnectionRefused)
         ));
+    }
+
+    #[test_case]
+    fn connecting_by_pathname_requires_write_access_to_the_socket_inode() {
+        use crate::shield::identity::{Identities, Principal};
+        use crate::task::{Task, TaskType, clear_mock_current_task, set_mock_current_task};
+        let manager = NetworkManager::new();
+        let view = VfsManager::new();
+        let socket: Arc<dyn SocketObject> = Arc::new(LocalSocket::new(
+            SocketType::Stream,
+            SocketProtocol::Default,
+        ));
+        let _binding = manager
+            .bind_socket_path(&view, "/private.sock", &socket, false)
+            .unwrap();
+        view.chmod("/private.sock", 0o600).unwrap();
+
+        let stranger = Arc::new(Task::new("socket-stranger".into(), 1, TaskType::User));
+        stranger
+            .credentials
+            .write()
+            .set_principals(Identities::all(Principal(4321)))
+            .unwrap();
+        stranger.credentials.write().set_authority(0, 0).unwrap();
+        set_mock_current_task(stranger);
+        let refused = manager.lookup_socket_path(&view, "/private.sock");
+        clear_mock_current_task();
+        assert!(matches!(refused, Err(SocketError::PermissionDenied)));
+
+        view.chmod("/private.sock", 0o666).unwrap();
+        let stranger = Arc::new(Task::new("socket-stranger".into(), 1, TaskType::User));
+        stranger
+            .credentials
+            .write()
+            .set_principals(Identities::all(Principal(4321)))
+            .unwrap();
+        stranger.credentials.write().set_authority(0, 0).unwrap();
+        set_mock_current_task(stranger);
+        let reached = manager.lookup_socket_path(&view, "/private.sock");
+        clear_mock_current_task();
+        assert!(Arc::ptr_eq(&reached.unwrap(), &socket));
+    }
+
+    fn tcp_layer_of(network: &NetworkManager) -> Arc<dyn NetworkLayer> {
+        network.get_layer("tcp").unwrap()
+    }
+
+    #[test_case]
+    fn network_domains_keep_loopback_ports_apart() {
+        use crate::network::socket::{Inet4SocketAddress, SocketControl};
+        let first = NetworkManager::new_domain();
+        let second = NetworkManager::new_domain();
+        assert!(!first.is_root() && !second.is_root());
+        assert!(first.list_interfaces().is_empty());
+        let first_layer = tcp_layer_of(&first);
+        let first_tcp = first_layer
+            .as_any()
+            .downcast_ref::<tcp::TcpLayer>()
+            .unwrap();
+        let second_layer = tcp_layer_of(&second);
+        let second_tcp = second_layer
+            .as_any()
+            .downcast_ref::<tcp::TcpLayer>()
+            .unwrap();
+        let address = SocketAddress::Inet(Inet4SocketAddress::new([127, 0, 0, 1], 24_682));
+
+        let listener = first_tcp.create_socket();
+        SocketControl::bind(listener.as_ref(), &address).unwrap();
+        SocketControl::listen(listener.as_ref(), 4).unwrap();
+        assert!(first_tcp.find_listening_socket(24_682).is_some());
+        assert!(second_tcp.find_listening_socket(24_682).is_none());
+
+        let client = first_tcp.create_socket();
+        SocketControl::connect(client.as_ref(), &address).unwrap();
+        assert!(SocketControl::accept(listener.as_ref()).is_ok());
+
+        // The port is still free in the other domain.
+        let other = second_tcp.create_socket();
+        SocketControl::bind(other.as_ref(), &address).unwrap();
+    }
+
+    #[test_case]
+    fn a_socket_keeps_its_network_domain_alive() {
+        let domain = NetworkManager::new_domain();
+        let udp_layer = domain.get_layer("udp").unwrap();
+        let udp = udp_layer
+            .as_any()
+            .downcast_ref::<udp::UdpLayer>()
+            .unwrap()
+            .create_socket();
+        let tcp_layer = tcp_layer_of(&domain);
+        let tcp = tcp_layer
+            .as_any()
+            .downcast_ref::<tcp::TcpLayer>()
+            .unwrap()
+            .create_socket();
+        drop((udp_layer, tcp_layer));
+        let weak = Arc::downgrade(&domain);
+        drop(domain);
+        assert!(weak.upgrade().is_some());
+        drop(udp);
+        assert!(weak.upgrade().is_some());
+        drop(tcp);
+        // Nothing else retains a domain: no cycle through its layers.
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test_case]
+    fn abstract_names_belong_to_the_binding_task_s_domain() {
+        use crate::task::{Task, TaskType, clear_mock_current_task, set_mock_current_task};
+        let domain = NetworkManager::new_domain();
+        let inside = Arc::new(Task::new("netns-inside".into(), 1, TaskType::User));
+        inside.set_network(domain.clone());
+        let address = LocalSocketAddress::from_abstract("netns-abstract-test").unwrap();
+        let name = "\0netns-abstract-test";
+        let socket: Arc<dyn SocketObject> = Arc::new(LocalSocket::new(
+            SocketType::Stream,
+            SocketProtocol::Default,
+        ));
+        let view = VfsManager::new();
+
+        set_mock_current_task(inside);
+        let bound = local::bind_local_address(&socket, &address, &view, false);
+        let found_inside = NetworkManager::root().lookup_local_socket(&address);
+        clear_mock_current_task();
+        bound.unwrap();
+        assert!(Arc::ptr_eq(&found_inside.unwrap(), &socket));
+
+        // Outside the domain the name does not exist, and it can be bound anew.
+        assert!(
+            NetworkManager::root()
+                .lookup_local_socket(&address)
+                .is_err()
+        );
+        assert!(NetworkManager::root().lookup_named_socket(name).is_err());
+
+        // Closing from another domain withdraws the name from its own domain.
+        NetworkManager::root().unregister_bound_socket_handle(&socket);
+        assert!(domain.lookup_named_socket(name).is_err());
     }
 
     #[test_case]

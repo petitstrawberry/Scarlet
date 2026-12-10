@@ -508,6 +508,8 @@ impl IcmpLayer {
 }
 
 pub struct IcmpSocket {
+    /// Keeps the socket's network domain alive while the socket exists.
+    _network: Option<Arc<crate::network::NetworkManager>>,
     icmp_layer: Weak<IcmpLayer>,
     identifier: u16,
     sequence: AtomicU16,
@@ -521,7 +523,9 @@ pub struct IcmpSocket {
 
 impl IcmpSocket {
     fn new(icmp_layer: Weak<IcmpLayer>, identifier: u16) -> Arc<Self> {
+        let network = icmp_layer.upgrade().and_then(|layer| layer.network.get());
         Arc::new(Self {
+            _network: network,
             icmp_layer,
             identifier,
             sequence: AtomicU16::new(0),

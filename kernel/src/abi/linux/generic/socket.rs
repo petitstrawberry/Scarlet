@@ -548,36 +548,30 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             local_socket as Arc<dyn crate::network::SocketObject>
         }
         SocketDomain::Inet4 | SocketDomain::Inet6 => {
+            // An Internet socket lives in its creator's network domain.
+            let network = NetworkManager::current();
             let socket = match scarlet_protocol {
-                SocketProtocol::Tcp => {
-                    NetworkManager::get_manager().get_layer("tcp").map(|layer| {
-                        let tcp = layer
-                            .as_any()
-                            .downcast_ref::<crate::network::tcp::TcpLayer>()
-                            .expect("tcp layer type mismatch");
-                        tcp.create_socket() as Arc<dyn crate::network::SocketObject>
-                    })
-                }
-                SocketProtocol::Udp => {
-                    NetworkManager::get_manager().get_layer("udp").map(|layer| {
-                        let udp = layer
-                            .as_any()
-                            .downcast_ref::<crate::network::udp::UdpLayer>()
-                            .expect("udp layer type mismatch");
-                        udp.create_socket() as Arc<dyn crate::network::SocketObject>
-                    })
-                }
-                SocketProtocol::Icmp => {
-                    NetworkManager::get_manager()
-                        .get_layer("icmp")
-                        .map(|layer| {
-                            let icmp = layer
-                                .as_any()
-                                .downcast_ref::<crate::network::icmp::IcmpLayer>()
-                                .expect("icmp layer type mismatch");
-                            icmp.create_socket() as Arc<dyn crate::network::SocketObject>
-                        })
-                }
+                SocketProtocol::Tcp => network.get_layer("tcp").map(|layer| {
+                    let tcp = layer
+                        .as_any()
+                        .downcast_ref::<crate::network::tcp::TcpLayer>()
+                        .expect("tcp layer type mismatch");
+                    tcp.create_socket() as Arc<dyn crate::network::SocketObject>
+                }),
+                SocketProtocol::Udp => network.get_layer("udp").map(|layer| {
+                    let udp = layer
+                        .as_any()
+                        .downcast_ref::<crate::network::udp::UdpLayer>()
+                        .expect("udp layer type mismatch");
+                    udp.create_socket() as Arc<dyn crate::network::SocketObject>
+                }),
+                SocketProtocol::Icmp => network.get_layer("icmp").map(|layer| {
+                    let icmp = layer
+                        .as_any()
+                        .downcast_ref::<crate::network::icmp::IcmpLayer>()
+                        .expect("icmp layer type mismatch");
+                    icmp.create_socket() as Arc<dyn crate::network::SocketObject>
+                }),
                 _ => None,
             };
 

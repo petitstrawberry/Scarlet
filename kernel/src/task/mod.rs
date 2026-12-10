@@ -902,6 +902,9 @@ pub struct Task {
     pub vfs: IrqRwSpinLock<Option<Arc<VfsManager>>>,
     /// Namespace-local copies of views; Environment and Binder identity persist.
     pub(crate) mount_namespace: IrqRwSpinLock<Arc<crate::fs::vfs_v2::namespace::MountNamespace>>,
+    /// Network domain the task's new sockets and network management act in.
+    /// `None` is the root network. Inherited across clone, spawn and exec.
+    pub(crate) network: IrqRwSpinLock<Option<Arc<crate::network::NetworkManager>>>,
     /// Ordinary processes belong to a sealed execution environment.
     pub execution_environment:
         IrqRwSpinLock<Option<Arc<crate::executor::environment::Environment>>>,
@@ -1182,6 +1185,7 @@ impl Task {
             task_pages: vm_manager.task_pages_handle(),
             vfs: IrqRwSpinLock::new(None),
             mount_namespace: IrqRwSpinLock::new(crate::fs::vfs_v2::namespace::MountNamespace::new()),
+            network: IrqRwSpinLock::new(None),
             execution_environment: IrqRwSpinLock::new(None),
             bootstrap_environment: AtomicBool::new(false),
             process_scope: IrqRwSpinLock::new(None),
@@ -3216,6 +3220,7 @@ impl Task {
             *child.vfs.write() = Some(VfsManager::clone_with_shared_mount_namespace(&vfs));
         }
         *child.execution_environment.write() = self.execution_environment.read().clone();
+        *child.network.write() = self.network.read().clone();
         *child.mount_namespace.write() = self.mount_namespace.read().clone();
         *child.process_scope.write() = self.process_scope.read().clone();
         child.resource_membership = if flags.is_set(CloneFlagsDef::Thread) {
@@ -3765,6 +3770,24 @@ impl Task {
         self.vfs.read().clone()
     }
 
+    /// The network domain this task acts in.
+    pub fn network(&self) -> Arc<crate::network::NetworkManager> {
+        self.network
+            .read()
+            .clone()
+            .unwrap_or_else(|| crate::network::NetworkManager::root().clone())
+    }
+
+    /// Move this task into `network` for its future sockets and network
+    /// management. Sockets it already holds stay in their own domain.
+    pub(crate) fn set_network(&self, network: Arc<crate::network::NetworkManager>) {
+        *self.network.write() = if network.is_root() {
+            None
+        } else {
+            Some(network)
+        };
+    }
+
     /// Allocate an unpublished image with this process's identity, but no
     /// shared address space, handles, filesystem context or scheduler state.
     pub(crate) fn new_exec_image(&self) -> Self {
@@ -3782,6 +3805,7 @@ impl Task {
         image.group_exit = self.group_exit.clone();
         image.resource_membership.retire();
         *image.process_scope.write() = self.process_scope.read().clone();
+        *image.network.write() = self.network.read().clone();
         *image.security_subject.write() = self.security_subject.read().clone();
         *image.credentials.write() = self.credentials.read().clone();
         // Exec preserves the process preference and inherited permission ceiling.

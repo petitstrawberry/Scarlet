@@ -282,6 +282,7 @@ syscall_table! {
     EnvironmentGetRoot = 1305 => crate::executor::syscall::sys_environment_get_root,
     EnvironmentSpawn = 1306 => crate::executor::syscall::sys_environment_spawn,
     EnvironmentExec = 1307 => crate::executor::syscall::sys_environment_exec,
+    EnvironmentIsolateNetwork = 1308 => crate::executor::syscall::sys_environment_isolate_network,
     Invalid = 0 => |_: &mut Trapframe| {
         0
     },

@@ -10,6 +10,9 @@ use crate::{
 struct EnvironmentState {
     sealed: bool,
     roots: BTreeMap<String, Arc<VfsView>>,
+    /// Network domain processes enter with this Environment. `None` leaves
+    /// each process in the network it already acts in.
+    network: Option<Arc<crate::network::NetworkManager>>,
 }
 
 /// Sealing freezes the ABI mapping, not file contents or authorized mounts.
@@ -24,6 +27,7 @@ impl Environment {
             state: IrqRwSpinLock::new(EnvironmentState {
                 sealed: false,
                 roots: BTreeMap::new(),
+                network: None,
             }),
         })
     }
@@ -50,6 +54,27 @@ impl Environment {
         }
         state.roots.remove(abi).ok_or("ABI root not registered")?;
         Ok(())
+    }
+
+    /// Give processes entering this Environment `network`.
+    pub fn set_network(
+        &self,
+        network: Arc<crate::network::NetworkManager>,
+    ) -> Result<(), &'static str> {
+        let mut state = self.state.write();
+        if state.sealed {
+            return Err("environment is sealed");
+        }
+        if state.network.is_some() {
+            return Err("environment network already set");
+        }
+        state.network = Some(network);
+        Ok(())
+    }
+
+    /// The network domain processes enter with this Environment, if any.
+    pub fn network(&self) -> Option<Arc<crate::network::NetworkManager>> {
+        self.state.read().network.clone()
     }
 
     pub fn seal(&self) -> Result<(), &'static str> {

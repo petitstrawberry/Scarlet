@@ -181,6 +181,19 @@ handler!(sys_environment_seal, |task, tf| {
     environment(&task, tf.get_arg(0), true)?.seal()?;
     Ok(0)
 });
+handler!(sys_environment_isolate_network, |task, tf| {
+    // Processes entering the Environment get a network domain of their own,
+    // with only loopback until a link is attached.
+    let env = environment(&task, tf.get_arg(0), true)?;
+    if !crate::shield::authorization::permits_management(
+        &task,
+        crate::shield::authorization::Management::Network,
+    ) {
+        return Err("network management authority required");
+    }
+    env.set_network(crate::network::NetworkManager::new_domain())?;
+    Ok(0)
+});
 handler!(sys_environment_current, |task, tf| {
     let env = task
         .execution_environment
@@ -628,6 +641,7 @@ handler!(sys_environment_spawn, |task, tf| {
     );
     place_spawn_child(&task, &child, options.placement)?;
     *child.process_scope.write() = task.process_scope.read().clone();
+    *child.network.write() = task.network.read().clone();
     child.set_scheduler_affinity_config(
         task.scheduler_affinity_kind(),
         task.requested_cpu_affinity_mask(),

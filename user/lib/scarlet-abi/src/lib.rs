@@ -998,6 +998,7 @@ pub enum Syscall {
     EnvironmentGetRoot = 1305,
     EnvironmentSpawn = 1306,
     EnvironmentExec = 1307,
+    EnvironmentIsolateNetwork = 1308,
     Invalid = 0,
     Exit = 1,
     Clone = 2,
