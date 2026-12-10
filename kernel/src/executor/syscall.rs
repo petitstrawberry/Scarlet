@@ -416,6 +416,10 @@ fn publication_files(
             task,
             usize::try_from(name).map_err(|_| "invalid name address")?,
         )?;
+        if handle == u32::MAX && access == 0 {
+            exports.push(Export::directory(name).map_err(|_| "invalid directory publication")?);
+            continue;
+        }
         let (source, metadata) = task
             .handle_table
             .get_arc_clone_with_metadata(handle)

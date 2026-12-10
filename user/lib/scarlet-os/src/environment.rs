@@ -22,9 +22,10 @@ use scarlet_sys::{Syscall, syscall0, syscall1, syscall2, syscall3, syscall4, sys
 
 /// One file capability to publish in a View. Access is 1 for read, 2 for write,
 /// or 3 for both; the kernel rejects authority absent from the source handle.
+/// Without a file the entry is an empty directory, a place to mount beneath.
 pub struct FilePublication<'a> {
     pub name: &'a str,
-    pub file: &'a Handle,
+    pub file: Option<&'a Handle>,
     pub access: u32,
 }
 
@@ -331,8 +332,8 @@ impl VfsView {
             .zip(&names)
             .map(|(file, name)| scarlet_abi::RawFilePublication {
                 name: name.as_ptr() as u64,
-                handle: file.file.as_raw() as u32,
-                access: file.access,
+                handle: file.file.map_or(u32::MAX, |handle| handle.as_raw() as u32),
+                access: if file.file.is_some() { file.access } else { 0 },
             })
             .collect();
         // SAFETY: all source handles, C strings and initialized records remain

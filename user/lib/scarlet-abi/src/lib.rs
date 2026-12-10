@@ -1273,6 +1273,7 @@ pub enum Syscall {
 
 /// Native 64-bit record for VfsViewPublishFiles. No ownership transfers: the
 /// kernel retains each source on success. Name is a bounded NUL-terminated string.
+/// Handle `u32::MAX` with access 0 publishes an empty directory instead.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RawFilePublication {

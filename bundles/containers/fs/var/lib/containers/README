@@ -1,3 +1,0 @@
-Each directory here is a Linux root filesystem that scrun can run:
-
-    scrun [--net] IMAGE PROGRAM [ARG]...
