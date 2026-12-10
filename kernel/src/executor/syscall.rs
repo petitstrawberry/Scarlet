@@ -213,6 +213,40 @@ handler!(sys_environment_create_veth, |task, tf| {
     crate::network::veth::create_pair(&local, &outer, &remote, &inner)?;
     Ok(0)
 });
+handler!(sys_environment_set_identity, |task, tf| {
+    // Processes later placed in the Environment run as this user with no
+    // authority. Naming another user needs the authority to become it.
+    use crate::shield::identity::{CHANGE_GROUPS, CHANGE_PRINCIPAL, MAX_GROUPS};
+    let env = environment(&task, tf.get_arg(0), true)?;
+    if !task
+        .credentials
+        .read()
+        .permits(CHANGE_PRINCIPAL | CHANGE_GROUPS)
+    {
+        return Err("identity authority required");
+    }
+    let principal = u32::try_from(tf.get_arg(1)).map_err(|_| "invalid principal")?;
+    let group = u32::try_from(tf.get_arg(2)).map_err(|_| "invalid group")?;
+    let count = tf.get_arg(4);
+    if count > MAX_GROUPS {
+        return Err("too many groups");
+    }
+    let mut bytes = alloc::vec![0u8; count * 4];
+    if count != 0 {
+        crate::library::std::usercopy::copy_from_user(&task, tf.get_arg(3), &mut bytes)
+            .map_err(|_| "invalid groups")?;
+    }
+    let supplementary = bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_ne_bytes(word.try_into().unwrap()))
+        .collect();
+    env.set_identity(super::environment::SessionIdentity {
+        principal,
+        group,
+        supplementary,
+    })?;
+    Ok(0)
+});
 handler!(sys_environment_configure_ipv4, |task, tf| {
     // Configures an interface inside the Environment's network, such as the
     // inner end of a veth pair, without entering it.

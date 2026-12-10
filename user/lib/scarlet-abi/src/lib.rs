@@ -1004,6 +1004,8 @@ pub enum Syscall {
     EnvironmentCreateVeth = 1309,
     /// Configure an interface in an Environment's own network.
     EnvironmentConfigureIpv4 = 1360,
+    /// Run processes placed in an Environment as an unprivileged user.
+    EnvironmentSetIdentity = 1361,
     Invalid = 0,
     Exit = 1,
     Clone = 2,

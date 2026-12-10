@@ -466,6 +466,23 @@ impl TransparentExecutor {
         if let Some(network) = environment.as_ref().and_then(|env| env.network()) {
             image.set_network(network);
         }
+        // An Environment with an identity takes the authority of processes
+        // placed in it. A process already in that session keeps it.
+        if explicit_transition {
+            if let Some(identity) = environment.as_ref().and_then(|env| env.identity()) {
+                use crate::shield::identity::{Group, Principal};
+                let principal = Principal(identity.principal);
+                let group = Group(identity.group);
+                let supplementary: Vec<Group> =
+                    identity.supplementary.iter().copied().map(Group).collect();
+                let mut credentials = image.credentials.write();
+                if !credentials.is_user_session(principal, group, &supplementary) {
+                    credentials
+                        .enter_user_session(principal, group, supplementary)
+                        .map_err(|_| failure("cannot enter the Environment identity"))?;
+                }
+            }
+        }
         *image.execution_environment.write() = environment;
         if let Some(handles) = handles {
             for mapping in handles {

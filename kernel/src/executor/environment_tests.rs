@@ -1246,3 +1246,53 @@ fn resource_exec_conditions_enforce_file_identity_principal_nosuid_and_transacti
     .unwrap();
     assert_eq!(task.security_subject.read().as_ref().unwrap().label(), 2);
 }
+
+#[test_case]
+fn environment_identity_drops_authority_on_explicit_entry_and_survives_reentry() {
+    use super::environment::SessionIdentity;
+    use crate::shield::identity::{Credentials, Group, Identities, Principal};
+    let (task, source, _, _) = fixture();
+    *task.credentials.write() = Credentials::bootstrap();
+    let target = Arc::new(VfsManager::new());
+    target.create_dir("/next").unwrap();
+    let env = Environment::new();
+    env.set_root(TestImageAbi::name().to_string(), target.view())
+        .unwrap();
+    let identity = SessionIdentity {
+        principal: 0,
+        group: 0,
+        supplementary: alloc::vec![10],
+    };
+    env.set_identity(identity.clone()).unwrap();
+    assert!(env.set_identity(identity).is_err());
+    env.seal().unwrap();
+    let executable = source.open("/txn-image", 0).unwrap();
+    let enter = |task: &Task| {
+        let mut tf = Trapframe::new();
+        TransparentExecutor::execute_in_environment(
+            env.clone(),
+            &executable,
+            &["/txn-image"],
+            &[],
+            "/next",
+            &[],
+            task,
+            task,
+            &mut tf,
+        )
+    };
+    enter(&task).unwrap();
+    task.finish_exec_dispatch();
+    {
+        let credentials = task.credentials.read();
+        assert_eq!(credentials.principals(), Identities::all(Principal(0)));
+        assert_eq!(credentials.groups(), Identities::all(Group(0)));
+        assert_eq!(credentials.supplementary(), &[Group(10)]);
+        assert_eq!(credentials.active_authority(), 0);
+        assert_eq!(credentials.permitted_authority(), 0);
+    }
+    // A process already in the session may place another there.
+    enter(&task).unwrap();
+    task.finish_exec_dispatch();
+    assert_eq!(task.credentials.read().active_authority(), 0);
+}

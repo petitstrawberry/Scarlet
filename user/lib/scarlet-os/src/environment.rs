@@ -373,6 +373,24 @@ pub struct SpawnOptions<'a> {
 }
 
 impl Environment {
+    /// Run processes later placed in this Environment as `principal` and
+    /// `group` with these supplementary groups and no authority. Requires
+    /// the authority to change identity.
+    pub fn set_identity(&self, principal: u32, group: u32, groups: &[u32]) -> HandleResult<()> {
+        // SAFETY: the group slice is borrowed through the synchronous copy.
+        result(unsafe {
+            syscall5(
+                Syscall::EnvironmentSetIdentity,
+                self.raw(),
+                principal as usize,
+                group as usize,
+                groups.as_ptr() as usize,
+                groups.len(),
+            )
+        })
+        .map(|_| ())
+    }
+
     /// Adopt a transferred Environment handle without changing its authority.
     pub fn from_handle(handle: Handle) -> HandleResult<Self> {
         if handle.object_info().object_type

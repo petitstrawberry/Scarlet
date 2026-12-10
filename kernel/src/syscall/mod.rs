@@ -286,6 +286,7 @@ syscall_table! {
     EnvironmentIsolateNetwork = 1308 => crate::executor::syscall::sys_environment_isolate_network,
     EnvironmentCreateVeth = 1309 => crate::executor::syscall::sys_environment_create_veth,
     EnvironmentConfigureIpv4 = 1360 => crate::executor::syscall::sys_environment_configure_ipv4,
+    EnvironmentSetIdentity = 1361 => crate::executor::syscall::sys_environment_set_identity,
     Invalid = 0 => |_: &mut Trapframe| {
         0
     },

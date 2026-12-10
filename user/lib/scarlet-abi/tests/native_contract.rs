@@ -383,6 +383,7 @@ fn native_syscall_numbers() {
         EnvironmentSpawn = 1306, EnvironmentExec = 1307,
         EnvironmentIsolateNetwork = 1308, EnvironmentCreateVeth = 1309,
         EnvironmentConfigureIpv4 = 1360,
+        EnvironmentSetIdentity = 1361,
         MountNamespaceCurrent = 533,
         MountNamespaceJoin = 534,
         MountNamespaceIdentity = 535,
