@@ -1040,6 +1040,20 @@ impl VfsManager {
         file_type: FileType,
         mode: u32,
     ) -> Result<(), FileSystemError> {
+        self.create_node_with_mode(path, file_type, mode)
+            .map(|_| ())
+    }
+
+    /// Create a file and return the node published at `path`.
+    ///
+    /// Callers that bind state to the new inode use the returned node instead
+    /// of resolving `path` again, which a concurrent rename could redirect.
+    pub fn create_node_with_mode(
+        &self,
+        path: &str,
+        file_type: FileType,
+        mode: u32,
+    ) -> Result<Arc<dyn super::core::VfsNode>, FileSystemError> {
         let _namespace_guard = lock_namespace_mutations()?;
         // Split path into parent and filename
         let (parent_path, filename) = self.split_parent_child(path)?;
@@ -1068,7 +1082,7 @@ impl VfsManager {
         let new_entry = VfsEntry::new(
             Some(Arc::downgrade(&parent_entry)),
             filename.clone(),
-            new_node,
+            new_node.clone(),
         );
 
         parent_entry.add_child(filename.clone(), new_entry);
@@ -1080,7 +1094,7 @@ impl VfsManager {
             0,
         );
 
-        Ok(())
+        Ok(new_node)
     }
 
     /// Create a directory at the specified path
@@ -1221,29 +1235,6 @@ impl VfsManager {
                 ));
             }
         }
-        #[cfg(feature = "network")]
-        let socket_id = entry_to_remove
-            .node()
-            .metadata()
-            .ok()
-            .and_then(|metadata| match metadata.file_type {
-                FileType::Socket(info) => Some(info.socket_id),
-                _ => None,
-            });
-        // Persistent filesystems store a socket's inode type, but cannot store
-        // its live NetworkManager ID. Capture the current pathname owner before
-        // unlink so its later cleanup cannot remove a replacement registration.
-        #[cfg(feature = "network")]
-        let named_socket = socket_id
-            .filter(|id| *id == crate::fs::UNBOUND_SOCKET_ID)
-            .and_then(|_| {
-                let name = self.build_absolute_path(&entry_to_remove, &mount_point);
-                crate::network::NetworkManager::get_manager()
-                    .lookup_named_socket(&name)
-                    .ok()
-                    .map(|socket| (name, socket))
-            });
-
         // Check if the entry is involved in any mount, which would make it busy
         if self
             .mount_tree
@@ -1308,20 +1299,8 @@ impl VfsManager {
             super::notify::emit(&removed_node, super::notify::Kind::RemovedSelf, "", true, 0);
         }
 
-        // Socket cleanup can run subsystem callbacks; namespace mutation is
-        // complete, so do not retain this lock across those callbacks.
-        drop(_namespace_guard);
-
-        #[cfg(feature = "network")]
-        if let Some(socket_id) = socket_id {
-            crate::network::NetworkManager::get_manager().unregister_socket_file(socket_id);
-        }
-        #[cfg(feature = "network")]
-        if let Some((name, socket)) = named_socket {
-            crate::network::NetworkManager::get_manager()
-                .unregister_named_socket(&name, socket.as_ref());
-        }
-
+        // A bound Unix socket is identified by this inode, not its pathname.
+        // Unlinking the name leaves the socket bound; new lookups fail.
         Ok(())
     }
 

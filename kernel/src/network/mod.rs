@@ -21,7 +21,9 @@
 //! ABI modules implement SocketObject trait and register socket implementations
 //! with the NetworkManager.
 
-use crate::sync::{IrqRwSpinLock, Once};
+use crate::fs::vfs_v2::{core::VfsNode, manager::VfsManager};
+use crate::fs::{FileSystemError, FileSystemErrorKind, FileType};
+use crate::sync::{IrqRwSpinLock, Mutex, Once};
 use alloc::{
     collections::BTreeMap,
     string::{String, ToString},
@@ -244,6 +246,48 @@ pub trait NetworkInterface: Send + Sync {
     fn stats(&self) -> InterfaceStats;
 }
 
+/// `(filesystem identity, node identity)` of a socket inode.
+type SocketNodeKey = (u64, u64);
+
+/// One pathname binding published by [`NetworkManager::bind_socket_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketPathBinding(SocketNodeKey);
+
+/// A pathname socket owns its inode, like a Linux socket owns its path
+/// reference: the retained node keeps its identity from being reused while
+/// the binding exists, even after the name is unlinked.
+struct PathBinding {
+    socket: Weak<dyn SocketObject>,
+    _node: Arc<dyn VfsNode>,
+}
+
+fn socket_node_key(node: &Arc<dyn VfsNode>) -> Result<SocketNodeKey, SocketError> {
+    let filesystem = node
+        .filesystem()
+        .and_then(|filesystem| filesystem.upgrade())
+        .ok_or(SocketError::InvalidAddress)?;
+    Ok((filesystem.fs_id().get(), node.id()))
+}
+
+fn bind_error(error: FileSystemError) -> SocketError {
+    match error.kind {
+        FileSystemErrorKind::AlreadyExists => SocketError::AddressInUse,
+        FileSystemErrorKind::PermissionDenied => SocketError::PermissionDenied,
+        FileSystemErrorKind::NotSupported => SocketError::NotSupported,
+        FileSystemErrorKind::NotFound | FileSystemErrorKind::NotADirectory => {
+            SocketError::AddressNotAvailable
+        }
+        _ => SocketError::Other(error.message),
+    }
+}
+
+/// The filesystem view in which the current task names local sockets.
+fn current_vfs() -> Option<Arc<VfsManager>> {
+    crate::task::mytask()
+        .and_then(|task| task.get_vfs())
+        .or_else(crate::fs::vfs_v2::manager::get_global_vfs_manager_safe)
+}
+
 struct SocketReferences {
     count: usize,
     identity: u64,
@@ -261,8 +305,15 @@ pub struct NetworkManager {
     /// Protocol layers registry (shared instances like VFS filesystems)
     protocol_layers: IrqRwSpinLock<BTreeMap<String, Arc<dyn NetworkLayer>>>,
 
-    /// Named sockets namespace (path/name -> socket)
+    /// Abstract local socket names (leading NUL -> socket).
     named_sockets: IrqRwSpinLock<BTreeMap<String, Weak<dyn SocketObject>>>,
+
+    /// Pathname local sockets, keyed by the socket inode's filesystem identity.
+    path_bindings: IrqRwSpinLock<BTreeMap<SocketNodeKey, PathBinding>>,
+
+    /// Serializes pathname binds, so replacing a stale inode cannot unlink a
+    /// name another bind has just published.
+    path_bind_order: Mutex<()>,
 
     /// Active socket connections by ID
     connections: IrqRwSpinLock<BTreeMap<SocketId, Weak<dyn SocketObject>>>,
@@ -303,6 +354,8 @@ impl NetworkManager {
             protocol_stacks: protocol_stack::ProtocolStackManager::new(),
             protocol_layers: IrqRwSpinLock::new(BTreeMap::new()),
             named_sockets: IrqRwSpinLock::new(BTreeMap::new()),
+            path_bindings: IrqRwSpinLock::new(BTreeMap::new()),
+            path_bind_order: Mutex::new(()),
             connections: IrqRwSpinLock::new(BTreeMap::new()),
             socket_to_id: IrqRwSpinLock::new(BTreeMap::new()),
             socket_handle_references: IrqRwSpinLock::new(BTreeMap::new()),
@@ -816,11 +869,26 @@ impl NetworkManager {
         self.protocol_layers.read().contains_key(name)
     }
 
+    /// Register an abstract local socket name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Registry name: the abstract name after a leading NUL.
+    ///   Pathname sockets are bound to inodes with [`Self::bind_socket_path`].
+    /// * `socket` - Socket that owns the name.
+    ///
+    /// # Returns
+    ///
+    /// `AddressInUse` if a live socket owns the name, or `InvalidAddress`
+    /// for a pathname.
     pub fn register_named_socket(
         &self,
         name: &str,
         socket: Arc<dyn SocketObject>,
     ) -> Result<(), SocketError> {
+        if !name.starts_with('\0') {
+            return Err(SocketError::InvalidAddress);
+        }
         let mut sockets = self.named_sockets.write();
         if let Some(weak_socket) = sockets.get(name) {
             if weak_socket.upgrade().is_some() {
@@ -859,6 +927,196 @@ impl NetworkManager {
             .is_some_and(|registered| core::ptr::addr_eq(registered.as_ptr(), socket_ptr));
         if owns_registration {
             sockets.remove(name);
+        }
+    }
+
+    /// Bind `socket` to a new socket inode at `path`.
+    ///
+    /// The binding belongs to the inode, so each filesystem view reaches it
+    /// only through a name for that inode, and an identical pathname in
+    /// another view's filesystem names a different socket.
+    ///
+    /// # Arguments
+    ///
+    /// * `vfs` - Filesystem view that resolves `path`.
+    /// * `path` - Pathname of the socket inode to create.
+    /// * `socket` - Socket that owns the binding.
+    /// * `replace_stale` - Replace an existing socket inode that no live
+    ///   socket is bound to, instead of failing with `AddressInUse`.
+    ///
+    /// # Returns
+    ///
+    /// The published binding, `AddressInUse` if the name exists, or the
+    /// filesystem's error mapped to a socket error.
+    pub fn bind_socket_path(
+        &self,
+        vfs: &VfsManager,
+        path: &str,
+        socket: &Arc<dyn SocketObject>,
+        replace_stale: bool,
+    ) -> Result<SocketPathBinding, SocketError> {
+        let _order = match self.path_bind_order.try_lock() {
+            Some(guard) => guard,
+            None if crate::sync::preemptible() => self.path_bind_order.lock(),
+            None => return Err(SocketError::WouldBlock),
+        };
+        if replace_stale
+            && let Ok((entry, _)) = vfs.resolve_path_with_options(
+                path,
+                &crate::fs::vfs_v2::PathResolutionOptions::no_follow(),
+            )
+        {
+            let node = entry.node();
+            let stale = matches!(node.file_type(), Ok(FileType::Socket(_)))
+                && socket_node_key(&node).is_ok_and(|key| {
+                    !self
+                        .path_bindings
+                        .read()
+                        .get(&key)
+                        .is_some_and(|binding| binding.socket.strong_count() > 0)
+                });
+            if stale {
+                match vfs.remove(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind == FileSystemErrorKind::NotFound => {}
+                    Err(error) => return Err(bind_error(error)),
+                }
+            }
+        }
+
+        let socket_id = self
+            .get_socket_id(socket)
+            .unwrap_or(crate::fs::UNBOUND_SOCKET_ID);
+        let node = vfs
+            .create_node_with_mode(
+                path,
+                FileType::Socket(crate::fs::SocketFileInfo { socket_id }),
+                0o666,
+            )
+            .map_err(bind_error)?;
+        let key = match socket_node_key(&node) {
+            Ok(key) => key,
+            Err(error) => {
+                let _ = vfs.remove(path);
+                return Err(error);
+            }
+        };
+        // Every bound inode is retained, so a new inode's key is unused.
+        let previous = self.path_bindings.write().insert(
+            key,
+            PathBinding {
+                socket: Arc::downgrade(socket),
+                _node: node,
+            },
+        );
+        debug_assert!(previous.is_none(), "socket inode identity reused");
+        drop(previous);
+        Ok(SocketPathBinding(key))
+    }
+
+    /// Withdraw one binding published for `socket`, leaving any other
+    /// binding of the socket intact.
+    pub fn release_socket_path(&self, binding: SocketPathBinding, socket: &dyn SocketObject) {
+        let socket_ptr = socket as *const dyn SocketObject;
+        let removed = {
+            let mut bindings = self.path_bindings.write();
+            let owned = bindings
+                .get(&binding.0)
+                .is_some_and(|entry| core::ptr::addr_eq(entry.socket.as_ptr(), socket_ptr));
+            if owned {
+                bindings.remove(&binding.0)
+            } else {
+                None
+            }
+        };
+        // Dropping a retained inode can release filesystem storage.
+        drop(removed);
+    }
+
+    /// Find the socket bound to the inode that `path` names.
+    ///
+    /// # Arguments
+    ///
+    /// * `vfs` - Filesystem view that resolves `path`.
+    /// * `path` - Pathname of a socket inode. Symbolic links are followed.
+    ///
+    /// # Returns
+    ///
+    /// `ConnectionRefused` if the name is missing, is not a socket, or has no
+    /// live socket bound to it.
+    pub fn lookup_socket_path(
+        &self,
+        vfs: &VfsManager,
+        path: &str,
+    ) -> Result<Arc<dyn SocketObject>, SocketError> {
+        let (entry, _) = vfs
+            .resolve_path(path)
+            .map_err(|_| SocketError::ConnectionRefused)?;
+        let node = entry.node();
+        if !matches!(node.file_type(), Ok(FileType::Socket(_))) {
+            return Err(SocketError::ConnectionRefused);
+        }
+        let key = socket_node_key(&node)?;
+        self.path_bindings
+            .read()
+            .get(&key)
+            .and_then(|binding| binding.socket.upgrade())
+            .ok_or(SocketError::ConnectionRefused)
+    }
+
+    /// Release the pathname binding owned by `socket`, if any.
+    ///
+    /// The socket inode is not unlinked, as on Linux.
+    pub fn unbind_socket_path(&self, socket: &dyn SocketObject) {
+        let socket_ptr = socket as *const dyn SocketObject;
+        let removed: Vec<PathBinding> = {
+            let mut bindings = self.path_bindings.write();
+            let keys: Vec<SocketNodeKey> = bindings
+                .iter()
+                .filter(|(_, binding)| core::ptr::addr_eq(binding.socket.as_ptr(), socket_ptr))
+                .map(|(key, _)| *key)
+                .collect();
+            keys.iter().filter_map(|key| bindings.remove(key)).collect()
+        };
+        // Dropping a retained inode can release filesystem storage.
+        drop(removed);
+    }
+
+    /// Find the socket named by a local address in the current task's view.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - Abstract name, or pathname resolved in the current
+    ///   task's filesystem view.
+    ///
+    /// # Returns
+    ///
+    /// `ConnectionRefused` if no live socket owns the address.
+    pub fn lookup_local_socket(
+        &self,
+        address: &LocalSocketAddress,
+    ) -> Result<Arc<dyn SocketObject>, SocketError> {
+        if address.is_abstract() {
+            let mut name = String::from("\0");
+            name.push_str(address.path());
+            return self.lookup_named_socket(&name);
+        }
+        let vfs = current_vfs().ok_or(SocketError::ConnectionRefused)?;
+        self.lookup_socket_path(&vfs, address.path())
+    }
+
+    /// Release the local address `name` owned by `socket`.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Registry name the socket was bound with.
+    /// * `socket` - Socket releasing its address. Another owner's binding is
+    ///   left intact.
+    pub fn release_local_name(&self, name: &str, socket: &dyn SocketObject) {
+        if name.starts_with('\0') {
+            self.unregister_named_socket(name, socket);
+        } else {
+            self.unbind_socket_path(socket);
         }
     }
 
@@ -964,42 +1222,14 @@ impl NetworkManager {
             && let Ok(SocketAddress::Local(address)) = socket.getsockname()
             && !address.path().is_empty()
         {
-            let name = if address.is_abstract() {
-                let mut name = String::new();
-                name.push('\0');
+            if address.is_abstract() {
+                let mut name = String::from("\0");
                 name.push_str(address.path());
-                name
+                self.unregister_named_socket(&name, socket.as_ref());
             } else {
-                address.path().to_string()
-            };
-            self.unregister_named_socket(&name, socket.as_ref());
+                self.unbind_socket_path(socket.as_ref());
+            }
         }
-    }
-
-    /// Unregister the named socket represented by a removed VFS socket file.
-    ///
-    /// The socket ID and object identity are both checked, so an unlink racing
-    /// with a new owner cannot remove the replacement registration.
-    ///
-    /// # Arguments
-    ///
-    /// * socket_id - Socket ID stored in the removed VFS node.
-    pub(crate) fn unregister_socket_file(&self, socket_id: SocketId) {
-        let Some(socket) = self.get_socket(socket_id) else {
-            return;
-        };
-        let Ok(SocketAddress::Local(address)) = socket.getsockname() else {
-            return;
-        };
-        let name = if address.is_abstract() {
-            let mut name = String::new();
-            name.push('\0');
-            name.push_str(address.path());
-            name
-        } else {
-            address.path().to_string()
-        };
-        self.unregister_named_socket(&name, socket.as_ref());
     }
 
     pub fn get_socket(&self, socket_id: SocketId) -> Option<Arc<dyn SocketObject>> {
@@ -1131,7 +1361,7 @@ mod tests {
             SocketType::Stream,
             SocketProtocol::Default,
         ));
-        let name = "/tmp/named-socket-owner-test";
+        let name = "\0named-socket-owner-test";
 
         manager
             .register_named_socket(name, Arc::clone(&owner))
@@ -1148,6 +1378,158 @@ mod tests {
         manager.unregister_named_socket(name, owner.as_ref());
         assert!(matches!(
             manager.lookup_named_socket(name),
+            Err(SocketError::ConnectionRefused)
+        ));
+    }
+
+    fn stream_socket() -> Arc<dyn SocketObject> {
+        Arc::new(LocalSocket::new(
+            SocketType::Stream,
+            SocketProtocol::Default,
+        ))
+    }
+
+    #[test_case]
+    fn abstract_registry_rejects_a_pathname() {
+        let manager = NetworkManager::new();
+        assert_eq!(
+            manager.register_named_socket("/tmp/not-abstract", stream_socket()),
+            Err(SocketError::InvalidAddress)
+        );
+    }
+
+    #[test_case]
+    fn the_same_pathname_in_two_views_names_two_sockets() {
+        let manager = NetworkManager::new();
+        let (left_view, right_view) = (VfsManager::new(), VfsManager::new());
+        let (left, right) = (stream_socket(), stream_socket());
+        let path = "/run-socket";
+
+        manager
+            .bind_socket_path(&left_view, path, &left, false)
+            .unwrap();
+        manager
+            .bind_socket_path(&right_view, path, &right, false)
+            .unwrap();
+
+        assert!(Arc::ptr_eq(
+            &manager.lookup_socket_path(&left_view, path).unwrap(),
+            &left
+        ));
+        assert!(Arc::ptr_eq(
+            &manager.lookup_socket_path(&right_view, path).unwrap(),
+            &right
+        ));
+
+        manager.unbind_socket_path(left.as_ref());
+        assert!(manager.lookup_socket_path(&left_view, path).is_err());
+        assert!(Arc::ptr_eq(
+            &manager.lookup_socket_path(&right_view, path).unwrap(),
+            &right
+        ));
+    }
+
+    #[test_case]
+    fn a_shared_filesystem_reaches_one_socket_under_any_name() {
+        let manager = NetworkManager::new();
+        let shared = crate::fs::vfs_v2::drivers::tmpfs::TmpFS::new(0);
+        let (left_view, right_view) = (VfsManager::new(), VfsManager::new());
+        left_view.create_dir("/run").unwrap();
+        left_view.mount(shared.clone(), "/run", 0).unwrap();
+        right_view.create_dir("/srv").unwrap();
+        right_view.mount(shared, "/srv", 0).unwrap();
+        let socket = stream_socket();
+
+        manager
+            .bind_socket_path(&left_view, "/run/service", &socket, false)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &manager
+                .lookup_socket_path(&right_view, "/srv/service")
+                .unwrap(),
+            &socket
+        ));
+        // The other view's pathname names nothing in this view.
+        assert!(
+            manager
+                .lookup_socket_path(&right_view, "/run/service")
+                .is_err()
+        );
+        manager.unbind_socket_path(socket.as_ref());
+    }
+
+    #[test_case]
+    fn only_a_stale_socket_inode_is_replaced_on_request() {
+        let manager = NetworkManager::new();
+        let view = VfsManager::new();
+        let path = "/restarted-service";
+        let (first, second, third) = (stream_socket(), stream_socket(), stream_socket());
+
+        manager
+            .bind_socket_path(&view, path, &first, false)
+            .unwrap();
+        assert_eq!(
+            manager.bind_socket_path(&view, path, &second, true),
+            Err(SocketError::AddressInUse)
+        );
+
+        // The closed socket leaves its inode behind, as on Linux.
+        manager.unbind_socket_path(first.as_ref());
+        assert!(view.resolve_path(path).is_ok());
+        assert_eq!(
+            manager.bind_socket_path(&view, path, &second, false),
+            Err(SocketError::AddressInUse)
+        );
+        manager
+            .bind_socket_path(&view, path, &second, true)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &manager.lookup_socket_path(&view, path).unwrap(),
+            &second
+        ));
+
+        // A regular file is never replaced.
+        view.create_file("/regular", FileType::RegularFile).unwrap();
+        assert_eq!(
+            manager.bind_socket_path(&view, "/regular", &third, true),
+            Err(SocketError::AddressInUse)
+        );
+        manager.unbind_socket_path(second.as_ref());
+    }
+
+    #[test_case]
+    fn releasing_one_binding_keeps_the_socket_s_other_binding() {
+        let manager = NetworkManager::new();
+        let view = VfsManager::new();
+        let socket = stream_socket();
+        let first = manager
+            .bind_socket_path(&view, "/first", &socket, false)
+            .unwrap();
+        manager
+            .bind_socket_path(&view, "/second", &socket, false)
+            .unwrap();
+
+        manager.release_socket_path(first, socket.as_ref());
+        assert!(manager.lookup_socket_path(&view, "/first").is_err());
+        assert!(Arc::ptr_eq(
+            &manager.lookup_socket_path(&view, "/second").unwrap(),
+            &socket
+        ));
+        manager.unbind_socket_path(socket.as_ref());
+        assert!(manager.lookup_socket_path(&view, "/second").is_err());
+    }
+
+    #[test_case]
+    fn a_non_socket_name_refuses_connections() {
+        let manager = NetworkManager::new();
+        let view = VfsManager::new();
+        view.create_file("/plain", FileType::RegularFile).unwrap();
+        assert!(matches!(
+            manager.lookup_socket_path(&view, "/plain"),
+            Err(SocketError::ConnectionRefused)
+        ));
+        assert!(matches!(
+            manager.lookup_socket_path(&view, "/missing"),
             Err(SocketError::ConnectionRefused)
         ));
     }

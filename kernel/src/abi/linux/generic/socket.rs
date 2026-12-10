@@ -731,60 +731,24 @@ pub fn sys_bind(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                     crate::println!("[linux mozc-ipc] bind abstract '{}'", log_name);
                 }
 
-                if let Err(error) = NetworkManager::get_manager()
-                    .register_named_socket(&registry_name, Arc::clone(socket_arc.as_arc()))
-                {
-                    return errno::to_result(socket_error_to_errno(error));
-                }
-                if let Err(error) = socket_arc.bind(&socket_addr) {
-                    NetworkManager::get_manager()
-                        .unregister_named_socket(&registry_name, socket_arc.as_ref());
-                    return errno::to_result(socket_error_to_errno(error));
-                }
-
-                if is_abstract {
-                    return 0;
-                }
-
-                let path = match socket_addr {
-                    crate::network::SocketAddress::Local(ref addr) => addr.path(),
-                    _ => return usize::MAX,
+                let crate::network::SocketAddress::Local(local_address) = &socket_addr else {
+                    return errno::to_result(errno::EINVAL);
                 };
-
-                // Get the socket ID from NetworkManager
-                let socket_id =
-                    match NetworkManager::get_manager().get_socket_id(socket_arc.as_arc()) {
-                        Some(id) => id,
-                        None => {
-                            crate::println!("[linux socket] get_socket_id failed {}", path);
-                            return usize::MAX;
-                        }
-                    };
-
-                // Create socket file in VFS on a best-effort basis
-                // The socket has already been successfully bound, so VFS file creation
-                // is optional - the socket remains functional even if this fails
                 let vfs = match task.vfs.read().clone() {
-                    Some(vfs) => vfs.clone(),
-                    None => {
-                        // Use global VFS if task doesn't have its own
-                        crate::fs::vfs_v2::manager::get_global_vfs_manager()
-                    }
+                    Some(vfs) => vfs,
+                    None => crate::fs::vfs_v2::manager::get_global_vfs_manager(),
                 };
-
-                let socket_file_type =
-                    crate::fs::FileType::Socket(crate::fs::SocketFileInfo { socket_id });
-
-                // Attempt to create the socket file - log on failure but don't fail the bind
-                if let Err(e) = vfs.create_file(path, socket_file_type) {
-                    crate::println!(
-                        "[sys_bind] Warning: Failed to create VFS socket file at '{}': {:?}",
-                        path,
-                        e
-                    );
+                // Linux reports an existing pathname, even a stale socket
+                // inode, as EADDRINUSE; applications unlink it first.
+                match crate::network::local::bind_local_address(
+                    socket_arc.as_arc(),
+                    local_address,
+                    &vfs,
+                    false,
+                ) {
+                    Ok(()) => 0,
+                    Err(error) => errno::to_result(socket_error_to_errno(error)),
                 }
-
-                0 // Success
             }
             AF_INET_U16 => {
                 if addrlen < size_of::<SockaddrIn>() as u32 {

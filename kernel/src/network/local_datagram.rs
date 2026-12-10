@@ -94,7 +94,7 @@ impl LocalSocket {
     ) -> Result<Arc<dyn SocketObject>, SocketError> {
         match address {
             SocketAddress::Local(address) => NetworkManager::get_manager()
-                .lookup_named_socket(&local_socket_registry_name(address))
+                .lookup_local_socket(address)
                 .map_err(|_| SocketError::ConnectionRefused),
             SocketAddress::Unspecified => self
                 .upgrade_peer()

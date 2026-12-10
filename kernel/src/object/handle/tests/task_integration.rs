@@ -272,8 +272,9 @@ fn child_exit_preserves_parent_inherited_listener() {
     socket.listen(1).unwrap();
     let manager = NetworkManager::get_manager();
     manager.allocate_socket_id(Arc::clone(&socket)).unwrap();
+    let vfs = crate::fs::vfs_v2::manager::VfsManager::new();
     manager
-        .register_named_socket(path, Arc::clone(&socket))
+        .bind_socket_path(&vfs, path, &socket, false)
         .unwrap();
     parent
         .handle_table
@@ -285,13 +286,13 @@ fn child_exit_preserves_parent_inherited_listener() {
     child.handle_table.close_all();
 
     assert!(Arc::ptr_eq(
-        &manager.lookup_named_socket(path).unwrap(),
+        &manager.lookup_socket_path(&vfs, path).unwrap(),
         &socket
     ));
     assert_eq!(socket.state(), SocketState::Listening);
 
     parent.handle_table.close_all();
-    assert!(manager.lookup_named_socket(path).is_err());
+    assert!(manager.lookup_socket_path(&vfs, path).is_err());
     assert_eq!(socket.state(), SocketState::Closed);
     drop(child);
     drop(parent);

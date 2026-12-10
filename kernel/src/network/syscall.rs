@@ -735,66 +735,22 @@ pub fn sys_socket_bind(tf: &mut Trapframe) -> usize {
     if copy_from_user(&task, path_ptr, &mut path_bytes).is_err() {
         return usize::MAX;
     }
-    let (local_addr, registry_name, is_abstract) =
-        match local_socket_address_from_user_bytes(&path_bytes) {
-            Ok(addr) => addr,
-            Err(()) => return usize::MAX,
-        };
+    let (local_addr, _, _) = match local_socket_address_from_user_bytes(&path_bytes) {
+        Ok(addr) => addr,
+        Err(()) => return usize::MAX,
+    };
 
-    // Bind updates the socket's internal state
-    if let Err(error) = socket_arc.bind(&SocketAddress::Local(local_addr.clone())) {
-        return socket_error_result(error);
-    }
-
-    // Register the same Arc in NetworkManager's named socket namespace
-    // This ensures the registered socket and the one in handle_table are identical
-    if NetworkManager::get_manager()
-        .register_named_socket(&registry_name, Arc::clone(socket_arc.as_arc()))
-        .is_err()
-    {
+    // A pathname creates a socket inode in the caller's filesystem view.
+    let Some(vfs) = task
+        .get_vfs()
+        .or_else(crate::fs::vfs_v2::manager::get_global_vfs_manager_safe)
+    else {
         return usize::MAX;
-    }
-
-    if is_abstract {
-        return 0;
-    }
-
-    // Get the socket ID from NetworkManager for VFS integration
-    let socket_id = match NetworkManager::get_manager().get_socket_id(socket_arc.as_arc()) {
-        Some(id) => id,
-        None => return usize::MAX, // Socket not found in NetworkManager
     };
-
-    // Create socket file in VFS for filesystem visibility
-    // Note: This is optional - the socket is already functional via named_sockets
-    let vfs = match task.get_vfs() {
-        Some(vfs) => vfs,
-        None => {
-            // Use global VFS if task doesn't have its own
-            crate::fs::vfs_v2::manager::get_global_vfs_manager()
-        }
-    };
-
-    let socket_file_type = crate::fs::FileType::Socket(crate::fs::SocketFileInfo { socket_id });
-
-    // Attempt to create the socket file in VFS
-    // This may fail if:
-    // - Parent directory doesn't exist
-    // - File already exists
-    // - Path is invalid
-    // - Filesystem doesn't support socket files
-    // Since the socket is already bound and registered in named_sockets,
-    // we treat VFS file creation as optional and don't fail the bind operation
-    if let Err(e) = vfs.create_file(local_addr.path(), socket_file_type) {
-        // Log the error for debugging but continue - socket is still usable
-        crate::println!(
-            "[socket_bind] Warning: Failed to create VFS socket file at '{}': {:?}",
-            local_addr.path(),
-            e
-        );
+    match crate::network::local::bind_local_address(socket_arc.as_arc(), &local_addr, &vfs, true) {
+        Ok(()) => 0,
+        Err(error) => socket_error_result(error),
     }
-
-    0
 }
 
 /// Bind an IPv4 datagram socket to a registered network interface.
