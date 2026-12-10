@@ -80,10 +80,7 @@ mod tests {
 
     #[test]
     fn layout_is_kind_then_value() {
-        assert_eq!(
-            WaitStatus::Stopped(20).encode(),
-            [3, 0, 0, 0, 20, 0, 0, 0]
-        );
+        assert_eq!(WaitStatus::Stopped(20).encode(), [3, 0, 0, 0, 20, 0, 0, 0]);
         assert_eq!(
             WaitStatus::Exited(-1).encode(),
             [1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]
