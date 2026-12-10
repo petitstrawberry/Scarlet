@@ -140,6 +140,18 @@ impl ProcessControlType {
             Self::Stop | Self::TerminalStop | Self::TerminalInput | Self::TerminalOutput
         )
     }
+
+    /// The POSIX signal number of a stop-class control, as waiters report a
+    /// stop whichever ABI caused it: SIGSTOP, SIGTSTP, SIGTTIN or SIGTTOU.
+    pub const fn stop_signal(self) -> Option<u8> {
+        match self {
+            Self::Stop => Some(19),
+            Self::TerminalStop => Some(20),
+            Self::TerminalInput => Some(21),
+            Self::TerminalOutput => Some(22),
+            _ => None,
+        }
+    }
 }
 
 /// Message categories (for structured communication)

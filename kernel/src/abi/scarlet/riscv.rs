@@ -380,7 +380,7 @@ impl ScarletAbi {
                     drop(event_queue);
                     Ok(EventProcessOutcome::Continue)
                 } else {
-                    task.mark_process_control_stopped();
+                    task.mark_stopped(ptype.stop_signal().unwrap_or(19));
                     task.set_state(crate::task::TaskState::Blocked(
                         crate::task::BlockedType::Interruptible,
                     ));
@@ -395,7 +395,7 @@ impl ScarletAbi {
                 }
             }
             ProcessControlType::Continue => {
-                task.clear_process_control_stopped();
+                task.clear_stopped();
                 let current_state = task.get_state();
                 if matches!(current_state, crate::task::TaskState::Blocked(_)) {
                     task.set_state(crate::task::TaskState::Ready);

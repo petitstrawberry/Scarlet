@@ -834,7 +834,59 @@ pub fn sys_execve_abi(trapframe: &mut Trapframe) -> usize {
     }
 }
 
+/// The status formats native waits write.
+#[derive(Clone, Copy)]
+enum StatusFormat {
+    /// `Waitpid` (5): the bare exit status, or 0x7f for a stop. A stop cannot
+    /// be told from exit status 127, nor a signal from an exit with 128 plus
+    /// its number. The Scarlet Rust standard library reads this format.
+    Legacy,
+    /// `WaitChild` (9): `scarlet_abi::wait::WaitStatus`.
+    Record,
+}
+
+/// The status `Waitpid` reports for a stop.
+const LEGACY_STOP_STATUS: i32 = 0x7f;
+
+/// Write what a waiter learns to `address` in `format`. `legacy` is the
+/// status syscall 5 has always written for this outcome.
+fn write_wait_status(
+    task: &crate::task::Task,
+    address: usize,
+    format: StatusFormat,
+    outcome: crate::task::WaitOutcome,
+    legacy: i32,
+) -> bool {
+    use crate::task::WaitOutcome;
+    use scarlet_abi::wait::WaitStatus;
+    if address == 0 {
+        return true;
+    }
+    match format {
+        StatusFormat::Legacy => copy_to_user(task, address, &legacy.to_ne_bytes()).is_ok(),
+        StatusFormat::Record => {
+            let status = match outcome {
+                WaitOutcome::Exited(status) => WaitStatus::Exited(status),
+                WaitOutcome::Signaled(signal) => WaitStatus::Signaled(signal),
+                WaitOutcome::Stopped(signal) => WaitStatus::Stopped(signal),
+            };
+            copy_to_user(task, address, &status.encode()).is_ok()
+        }
+    }
+}
+
 pub fn sys_waitpid(trapframe: &mut Trapframe) -> usize {
+    wait_child(trapframe, StatusFormat::Legacy)
+}
+
+/// Wait for a child as `Waitpid` does, writing a `WaitStatus` record that
+/// tells exits, signals and stops apart.
+pub fn sys_wait_child(trapframe: &mut Trapframe) -> usize {
+    wait_child(trapframe, StatusFormat::Record)
+}
+
+fn wait_child(trapframe: &mut Trapframe, format: StatusFormat) -> usize {
+    use crate::task::WaitOutcome;
     let task = mytask().unwrap();
     // pid is namespace-local PID as seen by the calling task.
     let pid = trapframe.get_arg(0) as i32;
@@ -845,7 +897,6 @@ pub fn sys_waitpid(trapframe: &mut Trapframe) -> usize {
     let wnohang = (options & 0x1) != 0;
     // WUNTRACED-like native flag (0x2): report process-control stops.
     let report_stopped = (options & 0x2) != 0;
-    const PROCESS_CONTROL_STOP_STATUS: i32 = 0x7f;
 
     // Loop until a child exits or an error occurs
     loop {
@@ -862,16 +913,15 @@ pub fn sys_waitpid(trapframe: &mut Trapframe) -> usize {
                 if report_stopped
                     && let Some(child_task) = crate::sched::scheduler::get_task_by_id(child_pid)
                     && child_task.get_state() != TaskState::Zombie
-                    && child_task.take_process_control_stop_report()
+                    && let Some(signal) = child_task.take_stop_report()
                 {
-                    if status_addr != 0
-                        && copy_to_user(
-                            &task,
-                            status_addr,
-                            &PROCESS_CONTROL_STOP_STATUS.to_ne_bytes(),
-                        )
-                        .is_err()
-                    {
+                    if !write_wait_status(
+                        &task,
+                        status_addr,
+                        format,
+                        WaitOutcome::Stopped(signal),
+                        LEGACY_STOP_STATUS,
+                    ) {
                         trapframe.increment_pc_next(&task);
                         return usize::MAX;
                     }
@@ -882,12 +932,15 @@ pub fn sys_waitpid(trapframe: &mut Trapframe) -> usize {
                     continue;
                 }
 
+                // Reaping can remove the task, so hold it for its cause of exit.
+                let child = get_task_by_id(child_pid);
                 match wait_owner.wait(child_pid) {
                     Ok(status) => {
                         // Child has exited, return the status
-                        if status_addr != 0
-                            && copy_to_user(&task, status_addr, &status.to_ne_bytes()).is_err()
-                        {
+                        let outcome = child.as_ref().map_or(WaitOutcome::Exited(status), |child| {
+                            child.exit_outcome(status)
+                        });
+                        if !write_wait_status(&task, status_addr, format, outcome, status) {
                             trapframe.increment_pc_next(&task);
                             return usize::MAX;
                         }
@@ -957,16 +1010,15 @@ pub fn sys_waitpid(trapframe: &mut Trapframe) -> usize {
             && wait_owner.get_children().contains(&target_global)
             && let Some(child_task) = crate::sched::scheduler::get_task_by_id(target_global)
             && child_task.get_state() != TaskState::Zombie
-            && child_task.take_process_control_stop_report()
+            && let Some(signal) = child_task.take_stop_report()
         {
-            if status_addr != 0
-                && copy_to_user(
-                    &task,
-                    status_addr,
-                    &PROCESS_CONTROL_STOP_STATUS.to_ne_bytes(),
-                )
-                .is_err()
-            {
+            if !write_wait_status(
+                &task,
+                status_addr,
+                format,
+                WaitOutcome::Stopped(signal),
+                LEGACY_STOP_STATUS,
+            ) {
                 trapframe.increment_pc_next(&task);
                 return usize::MAX;
             }
@@ -980,12 +1032,15 @@ pub fn sys_waitpid(trapframe: &mut Trapframe) -> usize {
         let is_thread_join = get_task_by_id(target_global)
             .is_some_and(|target| target.get_thread_group_id() == task.get_thread_group_id());
 
+        // Reaping can remove the task, so hold it for its cause of exit.
+        let child = get_task_by_id(target_global);
         match wait_owner.wait(target_global) {
             Ok(status) => {
                 // Child has exited, return the status
-                if status_addr != 0
-                    && copy_to_user(&task, status_addr, &status.to_ne_bytes()).is_err()
-                {
+                let outcome = child.as_ref().map_or(WaitOutcome::Exited(status), |child| {
+                    child.exit_outcome(status)
+                });
+                if !write_wait_status(&task, status_addr, format, outcome, status) {
                     trapframe.increment_pc_next(&task);
                     return usize::MAX;
                 }
@@ -2573,6 +2628,113 @@ mod tests {
         reset();
     }
     use crate::ipc::event::ProcessControlType;
+
+    #[test_case]
+    fn wait_child_tells_exits_signals_and_stops_apart_and_waitpid_is_unchanged() {
+        use crate::arch::Trapframe;
+        use crate::environment::{PAGE_SIZE, USER_STACK_END};
+        use crate::library::std::usercopy::{copy_from_user, copy_to_user};
+        use crate::sched::scheduler::{
+            add_task, finalize_zombie, get_task_by_id, register_online_cpu, reset,
+        };
+        use crate::task::{INIT_TASK_ID, Task, TaskState, new_user_task};
+        use alloc::string::ToString;
+        use alloc::sync::Arc;
+        use scarlet_abi::wait::WaitStatus;
+
+        reset();
+        register_online_cpu(0);
+        let mut init = new_user_task("Init".to_string(), 0);
+        init.init();
+        assert_eq!(add_task(init, 0), INIT_TASK_ID);
+        let mut parent = new_user_task("WaitParent".to_string(), 0);
+        parent.init();
+        let parent_id = add_task(parent, 0);
+        let parent = get_task_by_id(parent_id).unwrap();
+        // RISC-V advances the syscall PC by fetching the calling instruction.
+        // The top page of the stack init() mapped holds it and the status.
+        let code = USER_STACK_END - PAGE_SIZE;
+        for index in 0..8 {
+            copy_to_user(&parent, code + index * 4, &0x73u32.to_ne_bytes()).unwrap();
+        }
+        let status_at = code + PAGE_SIZE / 2;
+        crate::task::set_mock_current_task(parent.clone());
+
+        // Every child handle drops with this block, before the pool resets.
+        {
+            let child = |name: &str| -> (usize, Arc<Task>) {
+                let mut child = new_user_task(name.to_string(), 0);
+                child.init();
+                let id = add_task(child, 0);
+                let child = get_task_by_id(id).unwrap();
+                assert!(parent.adopt_registered_child(&child));
+                (id, child)
+            };
+            let exited = |id: usize, child: &Task, status: i32, signal: Option<u8>| {
+                child.set_exit_status(status);
+                if let Some(signal) = signal {
+                    child.mark_signal_termination(signal);
+                }
+                child.set_state(TaskState::Zombie);
+                finalize_zombie(id, Some(parent_id));
+            };
+            // Wait with `handler` and return its result and the eight bytes at
+            // the status address, which start out as 0xaa.
+            let wait = |handler: fn(&mut Trapframe) -> usize, id: usize, options: usize| {
+                copy_to_user(&parent, status_at, &[0xaa; 8]).unwrap();
+                let mut frame = Trapframe::new();
+                frame.set_pc(code as u64);
+                frame.set_arg(0, parent.get_namespace().resolve_local_id(id).unwrap());
+                frame.set_arg(1, status_at);
+                frame.set_arg(2, options);
+                let result = handler(&mut frame);
+                assert_eq!(result, parent.get_namespace().resolve_local_id(id).unwrap());
+                let mut bytes = [0u8; 8];
+                copy_from_user(&parent, status_at, &mut bytes).unwrap();
+                bytes
+            };
+            let record = |bytes: [u8; 8]| WaitStatus::decode(&bytes);
+            let legacy = |bytes: [u8; 8]| {
+                // Syscall 5 writes four bytes and leaves the rest alone.
+                assert_eq!(bytes[4..], [0xaa; 4]);
+                i32::from_ne_bytes(bytes[..4].try_into().unwrap())
+            };
+            const NOHANG_AND_STOPS: usize = 0x3;
+
+            let (id, task) = child("Stopped");
+            task.mark_stopped(20);
+            assert_eq!(
+                record(wait(super::sys_wait_child, id, NOHANG_AND_STOPS)),
+                Some(WaitStatus::Stopped(20))
+            );
+            let (id, task) = child("StoppedLegacy");
+            task.mark_stopped(20);
+            assert_eq!(legacy(wait(super::sys_waitpid, id, NOHANG_AND_STOPS)), 0x7f);
+
+            let (id, task) = child("Exit127");
+            exited(id, &task, 127, None);
+            assert_eq!(
+                record(wait(super::sys_wait_child, id, 0)),
+                Some(WaitStatus::Exited(127))
+            );
+            let (id, task) = child("Exit127Legacy");
+            exited(id, &task, 127, None);
+            assert_eq!(legacy(wait(super::sys_waitpid, id, 0)), 127);
+
+            let (id, task) = child("Killed");
+            exited(id, &task, 137, Some(9));
+            assert_eq!(
+                record(wait(super::sys_wait_child, id, 0)),
+                Some(WaitStatus::Signaled(9))
+            );
+            let (id, task) = child("KilledLegacy");
+            exited(id, &task, 137, Some(9));
+            assert_eq!(legacy(wait(super::sys_waitpid, id, 0)), 137);
+        }
+        crate::task::clear_mock_current_task();
+        drop(parent);
+        reset();
+    }
 
     #[test_case]
     fn native_kill_signal_mapping_covers_force_and_job_control() {

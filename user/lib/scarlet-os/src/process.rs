@@ -45,6 +45,43 @@ pub fn waitpid(pid: i32, options: i32) -> (i32, i32) {
     (result as i32, status)
 }
 
+pub use scarlet_abi::wait::WaitStatus;
+
+/// Report children stopped by a signal or a process-control event.
+pub const WAIT_STOPPED: i32 = 0x2;
+
+/// Wait for a child process as [`waitpid`] does, and report how it changed
+/// state. Unlike [`waitpid`]'s bare status, the [`WaitStatus`] tells an exit
+/// with status 127 from a stop, and an exit with 128 plus a number from an
+/// end by that signal.
+///
+/// # Arguments
+///
+/// * `pid` - Namespace-local child PID, or `-1` to wait for any child.
+/// * `options` - A bitmask of `WAIT_*` options.
+///
+/// # Returns
+///
+/// The child's PID and its status. With [`WAIT_NOHANG`], PID `0` means no
+/// child is ready and the status is `None`; so it is when the call fails
+/// (PID `-1`).
+pub fn wait_child(pid: i32, options: i32) -> (i32, Option<WaitStatus>) {
+    let mut bytes = [0u8; WaitStatus::ENCODED_SIZE];
+    // SAFETY: bytes is an exclusive eight-byte output valid until return; pid and options are scalar values.
+    let result = unsafe {
+        syscall3(
+            Syscall::WaitChild,
+            pid as usize,
+            bytes.as_mut_ptr() as usize,
+            options as usize,
+        )
+    } as i32;
+    (
+        result,
+        (result > 0).then(|| WaitStatus::decode(&bytes)).flatten(),
+    )
+}
+
 /// Request the final platform shutdown from the init thread group (TGID 1).
 ///
 /// Applications must request shutdown through stemd. This syscall does not

@@ -973,26 +973,28 @@ pub fn sys_rt_sigsuspend(abi: &mut LinuxAbi, frame: &mut Trapframe) -> usize {
                 ) {
                     state.remove_pending(signal);
                 }
-                action
+                (signal, action)
             })
         };
         match action {
-            Some(
+            Some((
+                _,
                 SignalAction::Custom(_) | SignalAction::Terminate | SignalAction::ForceTerminate,
-            ) => {
+            )) => {
                 // Leave the signal pending for the ordinary delivery path.
                 // Its frame saves -EINTR and the mask from before sigsuspend.
                 return errno::to_result(errno::EINTR);
             }
-            Some(SignalAction::Ignore | SignalAction::Continue) => continue,
-            Some(SignalAction::Stop) => {
+            Some((_, SignalAction::Ignore | SignalAction::Continue)) => continue,
+            Some((signal, SignalAction::Stop)) => {
                 // Keep Continue's enqueue/wake atomic with entering Stop.
                 let events = task.event_queue.lock();
                 if events.has_pending_continue() {
                     continue;
                 }
-                stop_target_for_signal(&task);
+                stop_target_for_signal(&task, signal);
                 drop(events);
+                notify_stop(&task);
                 crate::sched::scheduler::schedule(frame);
                 continue;
             }
@@ -1453,7 +1455,7 @@ pub(crate) fn handle_event_for_task(
             EventProcessOutcome::Exited(exit_code)
         }
         SignalAction::Stop => {
-            if apply_signal_stop(&target_task, &shared, epoch) {
+            if apply_signal_stop(&target_task, signal, &shared, epoch) {
                 EventProcessOutcome::NeedReschedule
             } else {
                 EventProcessOutcome::Continue
@@ -1464,6 +1466,7 @@ pub(crate) fn handle_event_for_task(
             if shared.control_epoch != epoch {
                 return Ok(EventProcessOutcome::Continue);
             }
+            target_task.clear_stopped();
             let current_state = target_task.get_state();
             if matches!(current_state, crate::task::TaskState::Blocked(_)) {
                 target_task.set_state(crate::task::TaskState::Ready);
@@ -1632,7 +1635,9 @@ fn wake_target_for_signal(target: &Task) {
 /// # Arguments
 ///
 /// * `target` - Task to stop
-fn stop_target_for_signal(target: &Task) {
+fn stop_target_for_signal(target: &Task, signal: LinuxSignal) {
+    // Recorded for waiters of every ABI, as a native stop is.
+    target.mark_stopped(signal as u8);
     target.set_state(crate::task::TaskState::Blocked(
         crate::task::BlockedType::Interruptible,
     ));
@@ -1640,17 +1645,29 @@ fn stop_target_for_signal(target: &Task) {
     remove_from_ready_queues(target.get_id());
 }
 
+/// Wake whoever waits for `target`, after a stop and once no lock is held.
+fn notify_stop(target: &Task) {
+    crate::task::wake_task_waiters(target.get_id());
+    if let Some(parent_id) = target.get_parent_id() {
+        crate::task::wake_parent_waiters(parent_id);
+    }
+}
+
 fn apply_signal_stop(
     target: &Task,
+    signal: LinuxSignal,
     shared: &crate::sync::IrqSpinLock<PendingSignals>,
     epoch: u64,
 ) -> bool {
-    let events = target.event_queue.lock();
-    let shared = shared.lock();
-    if shared.control_epoch != epoch || events.has_pending_continue() {
-        return false;
+    {
+        let events = target.event_queue.lock();
+        let shared = shared.lock();
+        if shared.control_epoch != epoch || events.has_pending_continue() {
+            return false;
+        }
+        stop_target_for_signal(target, signal);
     }
-    stop_target_for_signal(target);
+    notify_stop(target);
     true
 }
 
@@ -1698,9 +1715,10 @@ fn deliver_signal_to_self(
         }
         SignalAction::Stop => {
             if let Some((shared, epoch)) = job {
-                apply_signal_stop(task, shared, *epoch);
+                apply_signal_stop(task, signal, shared, *epoch);
             } else {
-                stop_target_for_signal(task);
+                stop_target_for_signal(task, signal);
+                notify_stop(task);
             }
         }
         SignalAction::Ignore | SignalAction::Continue | SignalAction::Custom(_) => {}
@@ -1806,12 +1824,16 @@ fn deliver_signal_to_remote_with_job(
         }
         SignalAction::Stop => {
             if let Some((shared, epoch)) = job {
-                apply_signal_stop(target, shared, *epoch);
+                apply_signal_stop(target, signal, shared, *epoch);
             } else {
-                stop_target_for_signal(target);
+                stop_target_for_signal(target, signal);
+                notify_stop(target);
             }
         }
-        SignalAction::Continue => wake_target_for_signal(target),
+        SignalAction::Continue => {
+            target.clear_stopped();
+            wake_target_for_signal(target);
+        }
         SignalAction::Ignore => {}
     }
     0
@@ -1942,7 +1964,7 @@ pub fn deliver_pending_signals(abi: &mut LinuxAbi) {
                 return;
             }
             SignalAction::Stop => {
-                if apply_signal_stop(&task, &shared, epoch) {
+                if apply_signal_stop(&task, signal, &shared, epoch) {
                     return;
                 }
             }
@@ -2333,8 +2355,15 @@ mod signal_delivery_tests {
             .unwrap();
         let task = Task::new("stale-stop".into(), 0, TaskType::Kernel);
         let before = task.get_state();
-        assert!(!apply_signal_stop(&task, &state.shared_pending, epoch));
+        assert!(!apply_signal_stop(
+            &task,
+            stop,
+            &state.shared_pending,
+            epoch
+        ));
         assert_eq!(task.get_state(), before);
+        // A stop that never happened is never reported to a waiter.
+        assert_eq!(task.take_stop_report(), None);
         assert!(!state.is_pending(stop));
         assert!(state.is_pending(LinuxSignal::SIGCONT));
         state
