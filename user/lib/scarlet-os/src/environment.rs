@@ -155,6 +155,19 @@ impl VfsView {
         handle(unsafe { syscall2(Syscall::VfsViewRoot, self.raw(), path.as_ptr() as usize) })
             .map(Self)
     }
+    /// Make a new view rooted at a directory opened through any view, without
+    /// recursive bind mounts. Requires this view to be a writable builder.
+    pub fn rooted_at_directory(&self, directory: &Handle) -> HandleResult<Self> {
+        // SAFETY: both handles are borrowed for the synchronous call.
+        handle(unsafe {
+            syscall2(
+                Syscall::VfsViewRootDirectory,
+                self.raw(),
+                directory.as_raw() as usize,
+            )
+        })
+        .map(Self)
+    }
     /// Create a two-layer overlay root. Compose these to add more lower layers.
     pub fn overlay(
         lower: &Self,

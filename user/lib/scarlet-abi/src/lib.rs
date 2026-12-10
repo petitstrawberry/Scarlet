@@ -935,6 +935,8 @@ pub enum Syscall {
     VfsViewUnmount = 527,
     VfsViewCreateDirectory = 528,
     VfsViewRoot = 529,
+    /// Root a new view at an open directory handle.
+    VfsViewRootDirectory = 538,
     MountNamespaceCurrent = 533,
     MountNamespaceJoin = 534,
     MountNamespaceIdentity = 535,

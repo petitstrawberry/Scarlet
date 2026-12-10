@@ -288,6 +288,30 @@ handler!(sys_vfs_view_root, |task, tf| {
     add_dependency(&rooted.view(), &fs.view())?;
     insert_view(&task, rooted, true)
 });
+handler!(sys_vfs_view_root_directory, |task, tf| {
+    // Roots a view at a directory the caller opened, possibly through
+    // another task's view: holding the handle shows that directory may be
+    // reached. Building the view still needs a writable builder view.
+    let builder = view(&task, tf.get_arg(0), true)?;
+    let directory = object(&task, tf.get_arg(1))?;
+    let file = directory.as_file().ok_or("directory handle required")?;
+    let file = file
+        .as_any()
+        .downcast_ref::<crate::fs::vfs_v2::core::VfsFileObject>()
+        .ok_or("directory handle required")?;
+    if !file.readable() {
+        return Err("directory must be open for reading");
+    }
+    let _guard = VIEW_COMPOSITION.lock();
+    let rooted = VfsManager::view_rooted_at_entry(
+        &builder,
+        file.get_vfs_entry().clone(),
+        file.get_mount_point(),
+    )
+    .map_err(|_| "invalid root directory")?;
+    add_dependency(&rooted.view(), &builder.view())?;
+    insert_view(&task, rooted, true)
+});
 handler!(sys_vfs_view_open, |task, tf| {
     let fs = view(&task, tf.get_arg(0), false)?;
     let path = text_arg(&task, tf.get_arg(1))?;

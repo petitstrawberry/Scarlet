@@ -354,6 +354,7 @@ fn native_syscall_numbers() {
         VfsViewOpen = 523, VfsViewMount = 524, VfsViewBind = 525, VfsViewPublishFiles = 536,
         VfsViewOverlay = 526, VfsViewUnmount = 527,
         VfsViewCreateDirectory = 528, VfsViewRoot = 529,
+        VfsViewRootDirectory = 538,
         Pipe = 600, EventSendDirect = 615,
         EventSendGroup = 616, SharedMemoryCreate = 620, SharedMemoryResize = 621, InputChannelCreate = 625,
         SocketSendHandle = 630, SocketRecvHandle = 631,

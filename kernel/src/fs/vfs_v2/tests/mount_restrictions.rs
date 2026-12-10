@@ -121,3 +121,37 @@ fn unsupported_mount_flags_do_not_replace_existing_mounts() {
     }
     assert_eq!(R::from_bits(14).unwrap().bits(), 14);
 }
+
+#[test_case]
+fn a_view_rooted_at_an_open_directory_sees_that_directory_and_its_restrictions() {
+    use crate::fs::vfs_v2::core::VfsFileObject;
+    let source = fixture();
+    source.create_dir("/restricted/rootfs").unwrap();
+    source
+        .create_file("/restricted/rootfs/image", FileType::RegularFile)
+        .unwrap();
+    let builder = Arc::new(VfsManager::new());
+    let object = source.open("/restricted/rootfs", 0).unwrap();
+    let file = object.as_file().unwrap();
+    let file = file.as_any().downcast_ref::<VfsFileObject>().unwrap();
+    let rooted = VfsManager::view_rooted_at_entry(
+        &builder,
+        file.get_vfs_entry().clone(),
+        file.get_mount_point(),
+    )
+    .unwrap();
+    assert_restricted(&rooted, "/image");
+    assert!(rooted.open("/../image", 0).is_ok());
+    assert!(rooted.open("/restricted", 0).is_err());
+    let regular = source.open("/restricted/image", 0).unwrap();
+    let regular = regular.as_file().unwrap();
+    let regular = regular.as_any().downcast_ref::<VfsFileObject>().unwrap();
+    assert!(
+        VfsManager::view_rooted_at_entry(
+            &builder,
+            regular.get_vfs_entry().clone(),
+            regular.get_mount_point(),
+        )
+        .is_err()
+    );
+}

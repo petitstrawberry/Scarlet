@@ -477,6 +477,17 @@ impl VfsManager {
         path: &str,
     ) -> Result<Arc<VfsManager>, FileSystemError> {
         let (entry, mount) = source.resolve_path(path)?;
+        Self::view_rooted_at_entry(source, entry, &mount)
+    }
+
+    /// Make a view whose root is an already resolved directory, without
+    /// recursive bind mounts. `source` supplies the filesystems the view
+    /// keeps alive.
+    pub fn view_rooted_at_entry(
+        source: &Arc<VfsManager>,
+        entry: Arc<VfsEntry>,
+        mount: &Arc<MountPoint>,
+    ) -> Result<Arc<VfsManager>, FileSystemError> {
         if entry.node().metadata()?.file_type != FileType::Directory {
             return Err(vfs_error(
                 FileSystemErrorKind::NotADirectory,

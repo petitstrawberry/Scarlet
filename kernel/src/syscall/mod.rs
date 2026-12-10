@@ -238,6 +238,7 @@ syscall_table! {
     VfsViewUnmount = 527 => crate::executor::syscall::sys_vfs_view_unmount,
     VfsViewCreateDirectory = 528 => crate::executor::syscall::sys_vfs_view_mkdir,
     VfsViewRoot = 529 => crate::executor::syscall::sys_vfs_view_root,
+    VfsViewRootDirectory = 538 => crate::executor::syscall::sys_vfs_view_root_directory,
     ResourceGroupCreate = 1330 => crate::task::resource_group::syscall::sys_resource_group_create,
     ResourceGroupCurrent = 1331 => crate::task::resource_group::syscall::sys_resource_group_current,
     ResourceGroupEnter = 1332 => crate::task::resource_group::syscall::sys_resource_group_enter,
