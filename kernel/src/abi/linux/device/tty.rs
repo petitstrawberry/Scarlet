@@ -347,6 +347,10 @@ pub fn handle_ioctl(
             Ok(Some(0))
         }
         TIOCGPGRP => {
+            let task = mytask().ok_or(())?;
+            if !may_read_foreground_group(&task, kernel_object) {
+                return Err(());
+            }
             let Some(control_ops) = kernel_object.as_control() else {
                 return Err(());
             };
@@ -956,6 +960,16 @@ fn read_user_i32(vaddr: usize) -> Result<i32, ()> {
     Ok(i32::from_ne_bytes(bytes))
 }
 
+/// As on Linux, a terminal tells its foreground group only to the session it
+/// controls, and to the holder of a pseudo-terminal's master side. A process
+/// that merely received the terminal as stdio, such as a container started by
+/// a daemon, gets ENOTTY, so its shell runs without job control instead of
+/// stopping itself to wait for a foreground it can never have.
+fn may_read_foreground_group(task: &crate::task::Task, object: &KernelObject) -> bool {
+    devpts_file_object(object).is_some_and(|devpts| devpts.is_master_endpoint())
+        || with_tty_device(object, |tty| task_controls_tty(task, tty)).unwrap_or(false)
+}
+
 fn task_controls_tty(task: &crate::task::Task, tty: &TtyDevice) -> bool {
     let Some(current_tty) = task.get_controlling_tty() else {
         return false;
@@ -1137,6 +1151,17 @@ mod tests {
         drop(shell);
         drop(login);
         reset();
+    }
+
+    #[test_case]
+    fn foreground_group_is_reported_only_to_the_controlling_session() {
+        let task = crate::task::new_user_task("tcgetpgrp-test".into(), 1);
+        let (master, slave) = devpts_master_slave_objects();
+        let tty = devpts_file_object(&slave).unwrap().tty_device().unwrap();
+        assert!(may_read_foreground_group(&task, &master));
+        assert!(!may_read_foreground_group(&task, &slave));
+        task.set_controlling_tty(Some(Arc::downgrade(&tty)));
+        assert!(may_read_foreground_group(&task, &slave));
     }
 
     #[test_case]
