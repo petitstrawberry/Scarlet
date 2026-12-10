@@ -43,9 +43,9 @@ it.
 
 ## What a container gets
 
-- A View rooted at the bundle's root filesystem, as its Linux root. Mount
-  points the configuration names are created in the root filesystem, as runc
-  does.
+- A View rooted at the bundle's root filesystem, as its Linux root, read-only
+  if `root.readonly` asks. Mount points the configuration names are created in
+  the root filesystem, as runc does, before it becomes read-only.
 - `/dev` holding `null`, `zero`, `full`, `random` and `urandom`, and an empty
   directory for each mount the configuration makes directly beneath `/dev`
   (such as `pts` and `shm`). A `tmpfs` mount on `/dev` itself is satisfied by
@@ -72,31 +72,49 @@ Supported:
 
 - `process`: `args`, `env`, `cwd`, `user.uid`, `user.gid`,
   `user.additionalGids`.
-- `root.path`.
-- `mounts`: `tmpfs` (options `size=`, `mode=`, `uid=`, `gid=`, `nosuid`,
-  `nodev`, `noexec`, `rw`), `devpts` (`nosuid`, `nodev`, `noexec`,
-  `newinstance`), bind mounts of directories (`bind`, `rbind`, `rw`,
-  `private`, `rprivate`), and `proc` at `/proc` and `sysfs` at `/sys`, which
-  the Linux ABI provides.
+- `root.path`, `root.readonly`.
+- `mounts`: `tmpfs` (options `size=`, `mode=`, `uid=`, `gid=`, `ro`, `rw`,
+  `nosuid`, `nodev`, `noexec`), `devpts` (`ro`, `rw`, `nosuid`, `nodev`,
+  `noexec`, `newinstance`), bind mounts of directories (`bind`, `rbind`,
+  `ro`, `rw`, `nosuid`, `nodev`, `noexec`, `private`, `rprivate`; with
+  `rbind` the restrictions apply to every submount too), and `proc` at
+  `/proc` and `sysfs` at `/sys`, which the Linux ABI provides (options
+  `nosuid`, `nodev`, `noexec`, `rw` only: no mount can restrict them).
+- `linux.readonlyPaths` outside `/proc` and `/sys`: each existing directory
+  is bound read-only onto itself, recursively. Paths the container lacks
+  are skipped, as runc does.
 - `linux.namespaces`: `mount` (required: every container has a View of its
   own) and `network`, without `path`.
 - `annotations`, reported in the state.
 
 Refused for now: `process.terminal`, `capabilities`, `rlimits`,
-`noNewPrivileges`, `umask`; `root.readonly`; `hostname` and `domainname`;
+`noNewPrivileges`, `umask`; `hostname` and `domainname`;
 `hooks`; `pid`, `ipc`, `uts`, `user`, `cgroup` and `time` namespaces; every
 other `linux` field (`uidMappings`, `devices`, `resources`, `seccomp`,
-`maskedPaths`, `readonlyPaths`, `sysctl`, ...); other mount types such as
-`mqueue` and `cgroup`; mount options not listed above; and binding files.
+`maskedPaths`, `sysctl`, ...); `readonlyPaths` under `/proc` or `/sys`;
+other mount types such as `mqueue` and `cgroup`; mount options not listed
+above; and binding files or making them read-only.
 
 The configuration `runc spec` writes asks for several of these, so it is
 refused. `scrun spec` writes one this runtime runs.
+
+## Read-only mounts
+
+A mount with the `VFS_MOUNT_READ_ONLY` restriction refuses every change to
+what is stored beneath it: opening a regular file for writing or
+truncation, creating, removing, renaming or linking names, and changing
+modes, owners, timestamps, extended attributes and ACLs. Device, FIFO and
+socket nodes keep working, since they only name endpoints stored elsewhere.
+Mounts can still be made beneath one. Restrictions only accumulate:
+`VfsView::bind_restricted` (native syscall 539) and
+`VfsView::rooted_at_directory` add them to those the source mount has, and
+nothing removes one. A file already opened for writing through another
+mount stays writable, as on Linux.
 
 ## Not yet
 
 - PID, IPC, hostname and user isolation. `/proc` describes the whole system.
 - A terminal of the container's own.
-- Read-only roots and mounts.
 - `kill` signals only the container's first process.
 - Resource limits.
 - One-container mode, in which a Scarlet instance runs a single bundle and

@@ -160,6 +160,16 @@ struct Daemon {
     stopped: Condvar,
 }
 
+/// Where a mount step mounts, if it makes a mount of its own.
+fn destination(step: &MountStep) -> Option<&str> {
+    match step {
+        MountStep::Tmpfs { destination, .. }
+        | MountStep::Devpts { destination, .. }
+        | MountStep::Bind { destination, .. } => Some(destination),
+        MountStep::DeviceDirectory | MountStep::Synthesized => None,
+    }
+}
+
 /// Create `path` and its missing parents in `view`.
 fn create_directories(view: &VfsView, path: &str) {
     let mut prefix = String::new();
@@ -250,13 +260,7 @@ impl Daemon {
     /// mount the configuration makes directly beneath it.
     fn publish_devices(&self, view: &VfsView, plan: &Plan) -> Result<(), String> {
         let mut directories: Vec<&str> = Vec::new();
-        for step in &plan.mounts {
-            let destination = match step {
-                MountStep::Tmpfs { destination, .. }
-                | MountStep::Devpts { destination, .. }
-                | MountStep::Bind { destination, .. } => destination,
-                _ => continue,
-            };
+        for destination in plan.mounts.iter().filter_map(destination) {
             if let Some(rest) = destination.strip_prefix("/dev/") {
                 let name = rest.split('/').next().unwrap_or(rest);
                 if DEFAULT_DEVICES.iter().any(|(device, _)| *device == name) {
@@ -292,10 +296,38 @@ impl Daemon {
         rootfs: &Handle,
         binds: &[Handle],
     ) -> Result<VfsView, String> {
+        let unreadable = |_| String::from("the root filesystem is not a readable directory");
+        if plan.readonly_root {
+            // Mount points must exist before the root becomes read-only, as
+            // runc makes them. Those beneath another mount are made in it.
+            let writable = self
+                .builder
+                .rooted_at_directory(rootfs, 0)
+                .map_err(unreadable)?;
+            create_directories(&writable, "/dev");
+            for (index, step) in plan.mounts.iter().enumerate() {
+                let Some(target) = destination(step) else {
+                    continue;
+                };
+                let covered = plan.mounts[..index]
+                    .iter()
+                    .filter_map(destination)
+                    .chain(["/dev"])
+                    .any(|outer| target.starts_with(&format!("{outer}/")));
+                if !covered {
+                    create_directories(&writable, target);
+                }
+            }
+        }
+        let restrictions = if plan.readonly_root {
+            oci::READ_ONLY
+        } else {
+            0
+        };
         let view = self
             .builder
-            .rooted_at_directory(rootfs)
-            .map_err(|_| "the root filesystem is not a readable directory")?;
+            .rooted_at_directory(rootfs, restrictions)
+            .map_err(unreadable)?;
         self.publish_devices(&view, plan)?;
         for step in &plan.mounts {
             match step {
@@ -321,20 +353,25 @@ impl Daemon {
                     destination,
                     source,
                     recursive,
+                    restrictions,
                 } => {
                     let source = self
                         .builder
-                        .rooted_at_directory(&binds[*source])
+                        .rooted_at_directory(&binds[*source], 0)
                         .map_err(|_| format!("the source of {destination} is not a directory"))?;
                     create_directories(&view, destination);
-                    let bound = if *recursive {
-                        view.bind_recursive(destination, &source, "/")
-                    } else {
-                        view.bind(destination, &source, "/")
-                    };
-                    bound.map_err(|_| format!("cannot bind {destination}"))?;
+                    view.bind_restricted(destination, &source, "/", *restrictions, *recursive)
+                        .map_err(|_| format!("cannot bind {destination}"))?;
                 }
             }
+        }
+        for path in &plan.readonly_paths {
+            // As runc does, a path the container does not have is skipped.
+            if view.open(path, 0).is_err() {
+                continue;
+            }
+            view.bind_restricted(path, &view, path, oci::READ_ONLY, true)
+                .map_err(|_| format!("cannot make {path} read-only (only directories can be)"))?;
         }
         Ok(view)
     }

@@ -208,7 +208,7 @@ pub fn example() -> Spec {
         }),
         root: Some(Root {
             path: String::from("rootfs"),
-            readonly: false,
+            readonly: true,
         }),
         mounts: vec![
             mount("/proc", "proc", &[]),
@@ -254,6 +254,7 @@ fn mount(destination: &str, kind: &str, options: &[&str]) -> Mount {
 pub const NETWORK_ANNOTATION: &str = "org.scarlet.network";
 
 /// Mount restriction bits, as the kernel defines them.
+pub const READ_ONLY: u32 = 1;
 const NO_PRIVILEGE_GAIN: u32 = 2;
 const NO_DEVICES: u32 = 4;
 const NO_EXECUTE: u32 = 8;
@@ -278,6 +279,7 @@ pub enum MountStep {
         destination: String,
         source: usize,
         recursive: bool,
+        restrictions: u32,
     },
 }
 
@@ -292,7 +294,11 @@ pub struct Plan {
     pub groups: Vec<u32>,
     pub own_network: bool,
     pub nat: bool,
+    /// The root filesystem is mounted read-only.
+    pub readonly_root: bool,
     pub mounts: Vec<MountStep>,
+    /// Directories bound read-only onto themselves once mounts are made.
+    pub readonly_paths: Vec<String>,
     pub binds: usize,
     pub annotations: BTreeMap<String, String>,
 }
@@ -322,6 +328,7 @@ fn restrictions(option: &str) -> Option<u32> {
         "nosuid" => Some(NO_PRIVILEGE_GAIN),
         "nodev" => Some(NO_DEVICES),
         "noexec" => Some(NO_EXECUTE),
+        "ro" => Some(READ_ONLY),
         "rw" => Some(0),
         _ => None,
     }
@@ -349,11 +356,15 @@ fn plan_mount(mount: &Mount, binds: &mut usize) -> Result<MountStep, String> {
     };
     if mount.is_bind() {
         let mut recursive = false;
+        let mut bits = 0;
         for option in &mount.options {
             match option.as_str() {
-                "bind" | "rw" | "private" | "rprivate" => {}
+                "bind" | "private" | "rprivate" => {}
                 "rbind" => recursive = true,
-                other => return refuse_option(other),
+                other => match restrictions(other) {
+                    Some(bit) => bits |= bit,
+                    None => return refuse_option(other),
+                },
             }
         }
         let source = *binds;
@@ -362,6 +373,7 @@ fn plan_mount(mount: &Mount, binds: &mut usize) -> Result<MountStep, String> {
             destination: destination.to_owned(),
             source,
             recursive,
+            restrictions: bits,
         });
     }
     let kind = mount
@@ -370,8 +382,9 @@ fn plan_mount(mount: &Mount, binds: &mut usize) -> Result<MountStep, String> {
         .ok_or_else(|| format!("mount on {destination} has no type"))?;
     match (kind, destination) {
         ("proc", "/proc") | ("sysfs", "/sys") => {
+            // The Linux ABI provides these by path; no mount can restrict them.
             for option in &mount.options {
-                if restrictions(option).is_none() {
+                if !matches!(option.as_str(), "nosuid" | "nodev" | "noexec" | "rw") {
                     return refuse_option(option);
                 }
             }
@@ -379,6 +392,9 @@ fn plan_mount(mount: &Mount, binds: &mut usize) -> Result<MountStep, String> {
         }
         ("proc" | "sysfs", _) => Err(format!("{kind} can only be mounted at its usual place")),
         ("tmpfs", "/dev") => {
+            // The device directory holds only devices and mount points, and
+            // the container cannot change it: it is at least as strict as
+            // any of these options asks.
             for option in &mount.options {
                 if restrictions(option).is_none() && !is_tmpfs_option(option) {
                     return refuse_option(option);
@@ -456,9 +472,6 @@ pub fn plan(spec: &Spec) -> Result<Plan, String> {
         return Err(String::from("the working directory must be absolute"));
     }
     let root = spec.root.as_ref().ok_or("the configuration has no root")?;
-    if root.readonly {
-        return Err(unsupported("a read-only root"));
-    }
     if spec
         .hostname
         .as_deref()
@@ -507,7 +520,6 @@ pub fn plan(spec: &Spec) -> Result<Plan, String> {
         ("seccomp", &linux.seccomp),
         ("rootfsPropagation", &linux.rootfs_propagation),
         ("maskedPaths", &linux.masked_paths),
-        ("readonlyPaths", &linux.readonly_paths),
         ("mountLabel", &linux.mount_label),
         ("intelRdt", &linux.intel_rdt),
         ("personality", &linux.personality),
@@ -516,6 +528,31 @@ pub fn plan(spec: &Spec) -> Result<Plan, String> {
     ] {
         refuse_value(name, value)?;
     }
+
+    let readonly_paths = match &linux.readonly_paths {
+        None => Vec::new(),
+        Some(value) => {
+            let paths: Vec<String> = serde_json::from_value(value.clone())
+                .map_err(|_| String::from("readonlyPaths must be a list of paths"))?;
+            for path in &paths {
+                if !is_clean_path(path) {
+                    return Err(format!(
+                        "readonly path {path} must be a clean absolute path"
+                    ));
+                }
+                if path == "/proc"
+                    || path == "/sys"
+                    || path.starts_with("/proc/")
+                    || path.starts_with("/sys/")
+                {
+                    return Err(format!(
+                        "readonly path {path} is provided by the Linux ABI and cannot be restricted"
+                    ));
+                }
+            }
+            paths
+        }
+    };
 
     let nat = match spec.annotations.get(NETWORK_ANNOTATION).map(String::as_str) {
         None | Some("none") => false,
@@ -545,7 +582,9 @@ pub fn plan(spec: &Spec) -> Result<Plan, String> {
         groups: process.user.additional_gids.clone(),
         own_network,
         nat,
+        readonly_root: root.readonly,
         mounts,
+        readonly_paths,
         binds,
         annotations: spec.annotations.clone(),
     })
@@ -609,8 +648,14 @@ mod tests {
                 "pid namespaces",
             ),
             (
-                with(|value| value["root"]["readonly"] = true.into()),
-                "read-only root",
+                with(|value| value["linux"]["readonlyPaths"] = serde_json::json!(["/proc/sys"])),
+                "provided by the Linux ABI",
+            ),
+            (
+                with(|value| {
+                    value["mounts"][0]["options"] = serde_json::json!(["ro"]);
+                }),
+                "ro on /proc",
             ),
             (with(|value| value["hostname"] = "box".into()), "hostname"),
             (
@@ -696,7 +741,8 @@ mod tests {
                 "destination": "/data", "source": "data", "options": ["rbind", "rw"]
             }));
             mounts.push(serde_json::json!({
-                "destination": "/cache", "type": "bind", "source": "/cache"
+                "destination": "/cache", "type": "bind", "source": "/cache",
+                "options": ["ro", "nosuid"]
             }));
             value["annotations"] = serde_json::json!({ NETWORK_ANNOTATION: "nat" });
         }))
@@ -705,15 +751,13 @@ mod tests {
         assert!(plan.nat);
         assert!(matches!(
             &plan.mounts[5],
-            MountStep::Bind { destination, source: 0, recursive: true } if destination == "/data"
+            MountStep::Bind { destination, source: 0, recursive: true, restrictions: 0 }
+                if destination == "/data"
         ));
         assert!(matches!(
             &plan.mounts[6],
-            MountStep::Bind {
-                source: 1,
-                recursive: false,
-                ..
-            }
+            MountStep::Bind { source: 1, recursive: false, restrictions, .. }
+                if *restrictions == READ_ONLY | NO_PRIVILEGE_GAIN
         ));
         let error = parse(&with(|value| {
             value["linux"]["namespaces"] = serde_json::json!([{ "type": "mount" }]);
@@ -721,5 +765,27 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.contains("network namespace"), "{error}");
+    }
+
+    #[test]
+    fn read_only_roots_and_paths_are_planned() {
+        let plan = parse(&with(|value| {
+            value["root"]["readonly"] = true.into();
+            value["linux"]["readonlyPaths"] = serde_json::json!(["/etc", "/usr/share"]);
+            value["mounts"][3]["options"] = serde_json::json!(["ro", "nosuid", "size=1m"]);
+        }))
+        .unwrap();
+        assert!(plan.readonly_root);
+        assert_eq!(plan.readonly_paths, ["/etc", "/usr/share"]);
+        assert!(matches!(
+            &plan.mounts[3],
+            MountStep::Tmpfs { options, restrictions, .. }
+                if options == "size=1m" && *restrictions == READ_ONLY | NO_PRIVILEGE_GAIN
+        ));
+        let error = parse(&with(|value| {
+            value["linux"]["readonlyPaths"] = serde_json::json!(["etc"]);
+        }))
+        .unwrap_err();
+        assert!(error.contains("clean absolute path"), "{error}");
     }
 }
