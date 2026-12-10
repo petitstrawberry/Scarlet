@@ -1,33 +1,47 @@
-//! scontainerd: run Linux containers as Scarlet Environments.
+//! scontainerd: an OCI container runtime built on Scarlet Environments.
+//!
+//! Clients (`scrun`) hand the daemon an OCI bundle: its `config.json` and
+//! open handles to the bundle's root filesystem and bind-mount sources, so the
+//! bundle can live anywhere the client can read. For each container the daemon
+//! builds a View rooted at that root filesystem, places it in a new Environment
+//! as the Linux root, gives the Environment the bundle's user identity (with no
+//! authority) and, if asked, a network of its own, and starts the bundle's
+//! process when told to.
+//!
+//! A configuration the runtime cannot honour is refused rather than run with
+//! less isolation than it asks for.
 //!
 //! stemd starts the daemon through an administrator grant that hands it a
-//! View of the container store as handle 3. Each directory in the store is a
-//! Linux root filesystem. For every `scrun` request the daemon builds a View
-//! rooted at that directory, puts it in a new Environment as the Linux root,
-//! optionally gives the Environment a network of its own behind a masquerading
-//! veth link, and starts the requested program with the client's standard
-//! streams. The client's connection lasts as long as the container: closing it
-//! early kills the container's first process.
+//! writable View as handle 3: building Views needs one.
 
+#[path = "oci.rs"]
+#[allow(dead_code)]
+mod oci;
 #[path = "protocol.rs"]
 mod protocol;
 
-use protocol::{MAX_REQUEST_BYTES, RunReply, RunRequest, SOCKET_PATH};
+use oci::{MountStep, Plan, plan};
+use protocol::{ContainerState, Creation, MAX_REQUEST_BYTES, Reply, Request, SOCKET_PATH};
 use scarlet_os::{
     Handle,
-    environment::{Environment, HandleMapping, SpawnOptions, SpawnPlacement, VfsView},
+    environment::{
+        Environment, FilePublication, HandleMapping, SpawnOptions, SpawnPlacement, VfsView,
+    },
     network::{self, Ipv4Address, NetworkForwardingConfigureV1},
     process::waitpid,
     socket::Socket,
 };
 use scarlet_sys::{Syscall, syscall2};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 
-/// Handle slot of the store View in the daemon's grant.
-const STORE_HANDLE: i32 = 3;
+/// Handle slot of the builder View in the daemon's grant.
+const BUILDER_HANDLE: i32 = 3;
 
 #[cfg(target_arch = "aarch64")]
 const LINUX_ABI: &str = "linux-aarch64";
@@ -36,25 +50,30 @@ const LINUX_ABI: &str = "linux-riscv64";
 
 /// Container links use 10.88.<slot>.0/24: the host end is .1, the container .2.
 const SUBNET_SLOTS: usize = 254;
-const SIGKILL: usize = 9;
+const SIGKILL: i32 = 9;
 
-struct Daemon {
-    store: VfsView,
-    /// The daemon's own View, which supplies the containers' devices.
-    host: VfsView,
-    slots: Mutex<[bool; SUBNET_SLOTS]>,
-    next_link: AtomicU32,
-}
+/// Devices every container gets in `/dev`. The second field is the access
+/// to publish: 1 read, 3 read and write.
+const DEFAULT_DEVICES: [(&str, u32); 5] = [
+    ("null", 3),
+    ("zero", 3),
+    ("full", 3),
+    ("random", 1),
+    ("urandom", 1),
+];
+
+// ---------------------------------------------------------------------------
+// Networks
 
 /// A container's link to the host, torn down when dropped.
-struct NetworkLease<'a> {
-    daemon: &'a Daemon,
+struct NetworkLease {
+    slots: Arc<Mutex<[bool; SUBNET_SLOTS]>>,
     slot: usize,
     link: String,
     masquerade: Option<NetworkForwardingConfigureV1>,
 }
 
-impl Drop for NetworkLease<'_> {
+impl Drop for NetworkLease {
     fn drop(&mut self) {
         if let Some(rule) = self.masquerade.take() {
             let _ = network::configure_forwarding(&NetworkForwardingConfigureV1 {
@@ -65,7 +84,7 @@ impl Drop for NetworkLease<'_> {
         // The host end leaves with the container's network; until then it
         // must not keep routing the subnet the next container gets.
         let _ = network::clear_interface_ipv4(&self.link);
-        self.daemon.slots.lock().unwrap()[self.slot] = false;
+        self.slots.lock().unwrap()[self.slot] = false;
     }
 }
 
@@ -87,8 +106,82 @@ fn uplink(except: &str) -> Option<String> {
         .find(|name| name != except && name != "lo")
 }
 
+// ---------------------------------------------------------------------------
+// Containers
+
+/// Everything needed to start a created container's process.
+struct Prepared {
+    environment: Environment,
+    executable: Handle,
+    plan: Plan,
+    streams: [Handle; 3],
+}
+
+enum Status {
+    Created(Box<Prepared>),
+    Running(i32),
+    Stopped(i32),
+}
+
+struct Container {
+    bundle: String,
+    annotations: BTreeMap<String, String>,
+    status: Status,
+    /// Kept until the container stops.
+    lease: Option<NetworkLease>,
+}
+
+impl Container {
+    fn state(&self, id: &str) -> ContainerState {
+        let (status, pid) = match &self.status {
+            Status::Created(_) => ("created", None),
+            Status::Running(pid) => ("running", Some(*pid)),
+            Status::Stopped(_) => ("stopped", None),
+        };
+        ContainerState {
+            oci_version: String::from(oci::OCI_VERSION),
+            id: id.to_owned(),
+            status: status.to_owned(),
+            pid,
+            bundle: self.bundle.clone(),
+            annotations: self.annotations.clone(),
+        }
+    }
+}
+
+struct Daemon {
+    builder: VfsView,
+    /// Default devices, opened from the daemon's own View.
+    devices: Vec<(&'static str, u32, Handle)>,
+    slots: Arc<Mutex<[bool; SUBNET_SLOTS]>>,
+    next_link: AtomicU32,
+    containers: Mutex<HashMap<String, Container>>,
+    /// Signalled whenever a container stops.
+    stopped: Condvar,
+}
+
+/// Create `path` and its missing parents in `view`.
+fn create_directories(view: &VfsView, path: &str) {
+    let mut prefix = String::new();
+    for part in path.split('/').skip(1) {
+        prefix.push('/');
+        prefix.push_str(part);
+        let _ = view.create_directory(&prefix);
+    }
+}
+
 impl Daemon {
-    fn connect_network(&self, environment: &Environment) -> Result<NetworkLease<'_>, String> {
+    fn connect_network(
+        &self,
+        environment: &Environment,
+        nat: bool,
+    ) -> Result<Option<NetworkLease>, String> {
+        environment
+            .isolate_network()
+            .map_err(|_| "cannot give the container a network")?;
+        if !nat {
+            return Ok(None);
+        }
         let slot = {
             let mut slots = self.slots.lock().unwrap();
             let slot = slots
@@ -98,16 +191,12 @@ impl Daemon {
             slots[slot] = true;
             slot
         };
-        let link = format!("sc{}", self.next_link.fetch_add(1, Ordering::Relaxed));
         let mut lease = NetworkLease {
-            daemon: self,
+            slots: Arc::clone(&self.slots),
             slot,
-            link,
+            link: format!("sc{}", self.next_link.fetch_add(1, Ordering::Relaxed)),
             masquerade: None,
         };
-        environment
-            .isolate_network()
-            .map_err(|_| "cannot give the container a network")?;
         environment
             .create_veth(&lease.link, "eth0")
             .map_err(|_| "cannot link the container network")?;
@@ -154,86 +243,313 @@ impl Daemon {
                 lease.masquerade = Some(rule);
             }
         }
-        Ok(lease)
+        Ok(Some(lease))
     }
 
-    fn root_view(&self, image: &str) -> Result<VfsView, String> {
-        let view = self
-            .store
-            .rooted_at(&format!("/{image}"))
-            .map_err(|_| format!("no image named {image}"))?;
-        for directory in ["/dev", "/dev/pts", "/tmp"] {
-            let _ = view.create_directory(directory);
+    /// The container's `/dev`: the default devices, and a directory for each
+    /// mount the configuration makes directly beneath it.
+    fn publish_devices(&self, view: &VfsView, plan: &Plan) -> Result<(), String> {
+        let mut directories: Vec<&str> = Vec::new();
+        for step in &plan.mounts {
+            let destination = match step {
+                MountStep::Tmpfs { destination, .. }
+                | MountStep::Devpts { destination, .. }
+                | MountStep::Bind { destination, .. } => destination,
+                _ => continue,
+            };
+            if let Some(rest) = destination.strip_prefix("/dev/") {
+                let name = rest.split('/').next().unwrap_or(rest);
+                if DEFAULT_DEVICES.iter().any(|(device, _)| *device == name) {
+                    return Err(format!("{destination} would hide a default device"));
+                }
+                if !directories.contains(&name) {
+                    directories.push(name);
+                }
+            }
         }
-        view.bind("/dev", &self.host, "/dev")
-            .map_err(|_| "cannot provide /dev")?;
-        view.bind("/dev/pts", &self.host, "/dev/pts")
-            .map_err(|_| "cannot provide /dev/pts")?;
-        view.mount("/tmp", "tmpfs", "size=64M")
-            .map_err(|_| "cannot provide /tmp")?;
+        let mut entries: Vec<FilePublication<'_>> = self
+            .devices
+            .iter()
+            .map(|(name, access, handle)| FilePublication {
+                name,
+                file: Some(handle),
+                access: *access,
+            })
+            .collect();
+        entries.extend(directories.iter().map(|name| FilePublication {
+            name,
+            file: None,
+            access: 0,
+        }));
+        create_directories(view, "/dev");
+        view.publish_files("/dev", &entries)
+            .map_err(|_| String::from("cannot provide /dev"))
+    }
+
+    fn build_view(
+        &self,
+        plan: &Plan,
+        rootfs: &Handle,
+        binds: &[Handle],
+    ) -> Result<VfsView, String> {
+        let view = self
+            .builder
+            .rooted_at_directory(rootfs)
+            .map_err(|_| "the root filesystem is not a readable directory")?;
+        self.publish_devices(&view, plan)?;
+        for step in &plan.mounts {
+            match step {
+                MountStep::DeviceDirectory | MountStep::Synthesized => {}
+                MountStep::Tmpfs {
+                    destination,
+                    options,
+                    restrictions,
+                } => {
+                    create_directories(&view, destination);
+                    view.mount_restricted(destination, "tmpfs", options, *restrictions)
+                        .map_err(|_| format!("cannot mount tmpfs on {destination}"))?;
+                }
+                MountStep::Devpts {
+                    destination,
+                    restrictions,
+                } => {
+                    create_directories(&view, destination);
+                    view.mount_restricted(destination, "devpts", "", *restrictions)
+                        .map_err(|_| format!("cannot mount devpts on {destination}"))?;
+                }
+                MountStep::Bind {
+                    destination,
+                    source,
+                    recursive,
+                } => {
+                    let source = self
+                        .builder
+                        .rooted_at_directory(&binds[*source])
+                        .map_err(|_| format!("the source of {destination} is not a directory"))?;
+                    create_directories(&view, destination);
+                    let bound = if *recursive {
+                        view.bind_recursive(destination, &source, "/")
+                    } else {
+                        view.bind(destination, &source, "/")
+                    };
+                    bound.map_err(|_| format!("cannot bind {destination}"))?;
+                }
+            }
+        }
         Ok(view)
     }
 
-    /// Start the container and wait for its first process.
-    fn run(
+    fn create(
         &self,
-        request: &RunRequest,
-        streams: &[Handle; 3],
-        connection: &Arc<Socket>,
-    ) -> Result<i32, String> {
-        if !protocol::is_image_name(&request.image) {
-            return Err(String::from("invalid image name"));
+        creation: &Creation,
+        streams: [Handle; 3],
+        rootfs: Handle,
+        binds: Vec<Handle>,
+    ) -> Result<(), String> {
+        if !protocol::is_container_id(&creation.id) {
+            return Err(String::from("invalid container ID"));
         }
-        let Some(program) = request.argv.first() else {
-            return Err(String::from("no program to run"));
-        };
-        if !request.cwd.starts_with('/') {
-            return Err(String::from("working directory must be absolute"));
+        if self.containers.lock().unwrap().contains_key(&creation.id) {
+            return Err(format!("container {} already exists", creation.id));
         }
-        let view = self.root_view(&request.image)?;
+        let spec: oci::Spec = serde_json::from_str(&creation.config)
+            .map_err(|error| format!("config.json: {error}"))?;
+        let plan = plan(&spec)?;
+        if binds.len() != plan.binds {
+            return Err(String::from(
+                "bind mount sources do not match the configuration",
+            ));
+        }
+        let view = self.build_view(&plan, &rootfs, &binds)?;
         let environment = Environment::create().map_err(|_| "cannot create Environment")?;
         environment
             .set_root(LINUX_ABI, &view)
             .map_err(|_| "cannot set the Linux root")?;
-        let _lease = if request.network {
-            Some(self.connect_network(&environment)?)
+        environment
+            .set_identity(plan.uid, plan.gid, &plan.groups)
+            .map_err(|_| "cannot set the process identity")?;
+        let lease = if plan.own_network {
+            self.connect_network(&environment, plan.nat)?
         } else {
             None
         };
         environment
             .seal()
             .map_err(|_| "cannot seal the Environment")?;
+        let program = &plan.args[0];
         let executable = view
             .open(program, 0)
-            .map_err(|_| format!("{program}: not found in {}", request.image))?;
+            .map_err(|_| format!("{program}: not found in the root filesystem"))?;
+        let container = Container {
+            bundle: creation.bundle.clone(),
+            annotations: plan.annotations.clone(),
+            status: Status::Created(Box::new(Prepared {
+                environment,
+                executable,
+                plan,
+                streams,
+            })),
+            lease,
+        };
+        let mut containers = self.containers.lock().unwrap();
+        if containers.contains_key(&creation.id) {
+            return Err(format!("container {} already exists", creation.id));
+        }
+        containers.insert(creation.id.clone(), container);
+        Ok(())
+    }
 
+    fn start(self: &Arc<Self>, id: &str) -> Result<i32, String> {
+        let mut containers = self.containers.lock().unwrap();
+        let container = containers
+            .get_mut(id)
+            .ok_or_else(|| format!("no container named {id}"))?;
+        if !matches!(container.status, Status::Created(_)) {
+            return Err(format!("container {id} is not created"));
+        }
+        let Status::Created(prepared) =
+            std::mem::replace(&mut container.status, Status::Stopped(-1))
+        else {
+            unreachable!()
+        };
+        let Prepared {
+            environment,
+            executable,
+            plan,
+            streams,
+        } = *prepared;
         let handles: Vec<_> = streams
             .iter()
             .zip(0..)
             .map(|(source, target)| HandleMapping { source, target })
             .collect();
-        let argv: Vec<_> = request.argv.iter().map(String::as_str).collect();
-        let env: Vec<_> = request.env.iter().map(String::as_str).collect();
-        let pid = environment
-            .spawn_with_options(
-                &executable,
-                &argv,
-                &env,
-                &request.cwd,
-                &handles,
-                SpawnOptions {
-                    abi: Some(LINUX_ABI),
-                    placement: SpawnPlacement::NewSession,
-                },
-            )
-            .map_err(|_| format!("cannot start {program}"))?;
-        drop(environment);
+        let args: Vec<_> = plan.args.iter().map(String::as_str).collect();
+        let env: Vec<_> = plan.env.iter().map(String::as_str).collect();
+        let spawned = environment.spawn_with_options(
+            &executable,
+            &args,
+            &env,
+            &plan.cwd,
+            &handles,
+            SpawnOptions {
+                abi: Some(LINUX_ABI),
+                placement: SpawnPlacement::NewSession,
+            },
+        );
+        let pid = match spawned {
+            Ok(pid) => pid as i32,
+            Err(_) => {
+                // A container that could not start is stopped.
+                container.lease = None;
+                return Err(format!("cannot start {}", plan.args[0]));
+            }
+        };
+        container.status = Status::Running(pid);
+        drop(containers);
 
-        // A client that goes away takes its container with it.
+        let daemon = Arc::clone(self);
+        let id = id.to_owned();
+        std::thread::spawn(move || {
+            let (_, status) = waitpid(pid, 0);
+            let mut containers = daemon.containers.lock().unwrap();
+            if let Some(container) = containers.get_mut(&id) {
+                container.status = Status::Stopped(status);
+                container.lease = None;
+            }
+            daemon.stopped.notify_all();
+        });
+        Ok(pid)
+    }
+
+    fn kill(&self, id: &str, signal: i32) -> Result<(), String> {
+        let containers = self.containers.lock().unwrap();
+        let container = containers
+            .get(id)
+            .ok_or_else(|| format!("no container named {id}"))?;
+        let Status::Running(pid) = container.status else {
+            return Err(format!("container {id} is not running"));
+        };
+        if !(1..=64).contains(&signal) {
+            return Err(format!("invalid signal {signal}"));
+        }
+        // SAFETY: scalar PID and signal; no pointers.
+        let result = unsafe { syscall2(Syscall::Kill, pid as usize, signal as usize) };
+        if result == usize::MAX {
+            return Err(format!("cannot signal container {id}"));
+        }
+        Ok(())
+    }
+
+    /// Wait until container `id` is no longer running; return its status.
+    fn wait(&self, id: &str) -> Option<i32> {
+        let mut containers = self.containers.lock().unwrap();
+        loop {
+            match &containers.get(id)?.status {
+                Status::Stopped(status) => return Some(*status),
+                Status::Created(_) => return None,
+                Status::Running(_) => containers = self.stopped.wait(containers).unwrap(),
+            }
+        }
+    }
+
+    fn delete(&self, id: &str, force: bool) -> Result<(), String> {
+        let running = {
+            let containers = self.containers.lock().unwrap();
+            let container = containers
+                .get(id)
+                .ok_or_else(|| format!("no container named {id}"))?;
+            matches!(container.status, Status::Running(_))
+        };
+        if running {
+            if !force {
+                return Err(format!("container {id} is running"));
+            }
+            let _ = self.kill(id, SIGKILL);
+            self.wait(id);
+        }
+        self.containers.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    fn state(&self, id: &str) -> Result<ContainerState, String> {
+        let containers = self.containers.lock().unwrap();
+        let container = containers
+            .get(id)
+            .ok_or_else(|| format!("no container named {id}"))?;
+        Ok(container.state(id))
+    }
+
+    fn list(&self) -> Vec<ContainerState> {
+        let containers = self.containers.lock().unwrap();
+        let mut states: Vec<_> = containers
+            .iter()
+            .map(|(id, container)| container.state(id))
+            .collect();
+        states.sort_by(|a, b| a.id.cmp(&b.id));
+        states
+    }
+
+    /// Create, start and wait for a container, then delete it. A client
+    /// that goes away takes its container with it.
+    fn run(
+        self: &Arc<Self>,
+        creation: &Creation,
+        streams: [Handle; 3],
+        rootfs: Handle,
+        binds: Vec<Handle>,
+        connection: &Arc<Socket>,
+    ) -> Result<i32, String> {
+        self.create(creation, streams, rootfs, binds)?;
+        if let Err(error) = self.start(&creation.id) {
+            let _ = self.delete(&creation.id, true);
+            return Err(error);
+        }
         let finished = Arc::new(AtomicBool::new(false));
         {
             let connection = Arc::clone(connection);
             let finished = Arc::clone(&finished);
+            let daemon = Arc::clone(self);
+            let id = creation.id.clone();
             std::thread::spawn(move || {
                 let mut byte = [0u8; 1];
                 while let Ok(stream) = connection.as_stream() {
@@ -243,28 +559,19 @@ impl Daemon {
                     }
                 }
                 if !finished.load(Ordering::Acquire) {
-                    // SAFETY: scalar PID and signal; no pointers.
-                    unsafe { syscall2(Syscall::Kill, pid as usize, SIGKILL) };
+                    let _ = daemon.kill(&id, SIGKILL);
                 }
             });
         }
-        let (waited, status) = waitpid(pid as i32, 0);
+        let status = self.wait(&creation.id);
         finished.store(true, Ordering::Release);
-        if waited < 0 {
-            return Err(String::from("lost the container process"));
-        }
-        Ok(status)
+        let _ = self.delete(&creation.id, true);
+        status.ok_or_else(|| String::from("lost the container process"))
     }
 
-    fn serve(&self, connection: Socket) {
+    fn serve(self: &Arc<Self>, connection: Socket) {
         let connection = Arc::new(connection);
-        let reply = match self.accept_request(&connection) {
-            Ok((request, streams)) => match self.run(&request, &streams, &connection) {
-                Ok(status) => RunReply::Exited(status),
-                Err(error) => RunReply::Error(error),
-            },
-            Err(error) => RunReply::Error(error),
-        };
+        let reply = self.handle(&connection).unwrap_or_else(Reply::Error);
         if let Ok(mut line) = serde_json::to_vec(&reply) {
             line.push(b'\n');
             if let Ok(stream) = connection.as_stream() {
@@ -273,20 +580,55 @@ impl Daemon {
         }
     }
 
-    fn accept_request(&self, connection: &Socket) -> Result<(RunRequest, [Handle; 3]), String> {
+    fn handle(self: &Arc<Self>, connection: &Arc<Socket>) -> Result<Reply, String> {
         let mut buffer = vec![0u8; MAX_REQUEST_BYTES];
-        let (stdin, length) = connection
+        let (first, length) = connection
             .recv_handle_and_data(&mut buffer)
             .map_err(|_| "malformed request")?;
-        let stdout = connection
-            .recv_handle()
-            .map_err(|_| "missing stdout handle")?;
-        let stderr = connection
-            .recv_handle()
-            .map_err(|_| "missing stderr handle")?;
-        let request = serde_json::from_slice(&buffer[..length]).map_err(|_| "malformed request")?;
-        Ok((request, [stdin, stdout, stderr]))
+        let request: Request =
+            serde_json::from_slice(&buffer[..length]).map_err(|_| "malformed request")?;
+        match request {
+            Request::Create(creation) => {
+                let (streams, rootfs, binds) = receive_handles(connection, first, &creation)?;
+                self.create(&creation, streams, rootfs, binds)?;
+                Ok(Reply::Done)
+            }
+            Request::Run(creation) => {
+                let (streams, rootfs, binds) = receive_handles(connection, first, &creation)?;
+                self.run(&creation, streams, rootfs, binds, connection)
+                    .map(Reply::Exited)
+            }
+            Request::Start { id } => self.start(&id).map(|_| Reply::Done),
+            Request::State { id } => self.state(&id).map(Reply::State),
+            Request::Kill { id, signal } => self.kill(&id, signal).map(|_| Reply::Done),
+            Request::Delete { id, force } => self.delete(&id, force).map(|_| Reply::Done),
+            Request::List => Ok(Reply::List(self.list())),
+        }
     }
+}
+
+/// Receive the handles after a creation request: stdout, stderr, the root
+/// filesystem and one per bind mount. `stdin` came with the request.
+fn receive_handles(
+    connection: &Socket,
+    stdin: Handle,
+    creation: &Creation,
+) -> Result<([Handle; 3], Handle, Vec<Handle>), String> {
+    let spec: oci::Spec =
+        serde_json::from_str(&creation.config).map_err(|error| format!("config.json: {error}"))?;
+    let binds = spec.mounts.iter().filter(|mount| mount.is_bind()).count();
+    let next = |what: &str| {
+        connection
+            .recv_handle()
+            .map_err(|_| format!("missing {what} handle"))
+    };
+    let stdout = next("stdout")?;
+    let stderr = next("stderr")?;
+    let rootfs = next("root filesystem")?;
+    let binds = (0..binds)
+        .map(|_| next("bind mount source"))
+        .collect::<Result<_, _>>()?;
+    Ok(([stdin, stdout, stderr], rootfs, binds))
 }
 
 fn listen() -> Result<Socket, &'static str> {
@@ -306,18 +648,28 @@ fn listen() -> Result<Socket, &'static str> {
     Ok(server)
 }
 
-fn start() -> Result<(), &'static str> {
-    // SAFETY: the grant maps the store View to this slot and nothing else
+fn start() -> Result<(), String> {
+    // SAFETY: the grant maps the builder View to this slot and nothing else
     // owns it.
-    let store = unsafe { Handle::from_raw(STORE_HANDLE) }
+    let builder = unsafe { Handle::from_raw(BUILDER_HANDLE) }
         .and_then(VfsView::from_handle)
-        .map_err(|_| "no container store View at handle 3")?;
+        .map_err(|_| "no builder View at handle 3")?;
     let host = VfsView::current().map_err(|_| "no current View")?;
+    let mut devices = Vec::new();
+    for (name, access) in DEFAULT_DEVICES {
+        let flags = if access == 3 { 2 } else { 0 };
+        let handle = host
+            .open(&format!("/dev/{name}"), flags)
+            .map_err(|_| format!("cannot open /dev/{name}"))?;
+        devices.push((name, access, handle));
+    }
     let daemon = Arc::new(Daemon {
-        store,
-        host,
-        slots: Mutex::new([false; SUBNET_SLOTS]),
+        builder,
+        devices,
+        slots: Arc::new(Mutex::new([false; SUBNET_SLOTS])),
         next_link: AtomicU32::new(0),
+        containers: Mutex::new(HashMap::new()),
+        stopped: Condvar::new(),
     });
     let server = listen()?;
     println!("scontainerd: listening at {SOCKET_PATH}");

@@ -1,10 +1,11 @@
-# The container daemon builds each container's root from a directory of
-# /var/lib/containers. It receives that store, and nothing else of the
-# filesystem, as View handle 3.
+# The container daemon builds a View for each container, rooted at the bundle
+# directory that scrun opens and sends it. Building Views needs a writable
+# View; the daemon receives one of an empty directory as handle 3, and
+# nothing else of the filesystem.
 [[application]]
 id = "scontainerd"
 argv = ["/bin/scontainerd"]
 
 [[application.view]]
-root = "/var/lib/containers"
+root = "/var/lib/scontainerd"
 target = 3
