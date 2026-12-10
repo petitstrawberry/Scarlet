@@ -434,6 +434,39 @@ impl Environment {
         })
         .map(|_| ())
     }
+    /// Configure an interface in this Environment's own network, such as the
+    /// inner end of a veth pair. Requires network management authority.
+    pub fn configure_ipv4(
+        &self,
+        interface: &str,
+        address: crate::network::Ipv4Address,
+        netmask: crate::network::Ipv4Address,
+        gateway: Option<crate::network::Ipv4Address>,
+    ) -> HandleResult<()> {
+        if interface.is_empty() {
+            return Err(HandleError::InvalidParameter);
+        }
+        let request = scarlet_abi::RawNetworkConfigureIpv4Request {
+            iface_ptr: interface.as_ptr() as usize,
+            iface_len: interface.len(),
+            address: address.0,
+            netmask: netmask.0,
+            gateway: gateway.map_or([0; 4], |gateway| gateway.0),
+            // HAS_GATEWAY and MAKE_DEFAULT: the only link is the default.
+            flags: if gateway.is_some() { 0b11 } else { 0b10 },
+            metric: 0,
+        };
+        // SAFETY: the request and the interface name it points to stay
+        // borrowed through the synchronous call.
+        result(unsafe {
+            syscall2(
+                Syscall::EnvironmentConfigureIpv4,
+                self.raw(),
+                &request as *const scarlet_abi::RawNetworkConfigureIpv4Request as usize,
+            )
+        })
+        .map(|_| ())
+    }
     pub fn seal(&self) -> HandleResult<()> {
         // SAFETY: no pointer arguments.
         result(unsafe { syscall1(Syscall::EnvironmentSeal, self.raw()) }).map(|_| ())

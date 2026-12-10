@@ -213,6 +213,23 @@ handler!(sys_environment_create_veth, |task, tf| {
     crate::network::veth::create_pair(&local, &outer, &remote, &inner)?;
     Ok(0)
 });
+handler!(sys_environment_configure_ipv4, |task, tf| {
+    // Configures an interface inside the Environment's network, such as the
+    // inner end of a veth pair, without entering it.
+    let env = environment(&task, tf.get_arg(0), true)?;
+    if !crate::shield::authorization::permits_management(
+        &task,
+        crate::shield::authorization::Management::Network,
+    ) {
+        return Err("network management authority required");
+    }
+    let network = env
+        .network()
+        .ok_or("Environment has no network of its own")?;
+    crate::network::syscall::configure_ipv4_request(&task, tf.get_arg(1), &network)
+        .map_err(|_| "IPv4 configuration failed")?;
+    Ok(0)
+});
 handler!(sys_environment_current, |task, tf| {
     let env = task
         .execution_environment

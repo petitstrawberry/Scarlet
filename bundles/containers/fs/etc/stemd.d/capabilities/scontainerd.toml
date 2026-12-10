@@ -1,0 +1,10 @@
+# The container daemon builds each container's root from a directory of
+# /var/lib/containers. It receives that store, and nothing else of the
+# filesystem, as View handle 3.
+[[application]]
+id = "scontainerd"
+argv = ["/bin/scontainerd"]
+
+[[application.view]]
+root = "/var/lib/containers"
+target = 3

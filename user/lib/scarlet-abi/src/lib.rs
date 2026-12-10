@@ -1000,6 +1000,8 @@ pub enum Syscall {
     EnvironmentExec = 1307,
     EnvironmentIsolateNetwork = 1308,
     EnvironmentCreateVeth = 1309,
+    /// Configure an interface in an Environment's own network.
+    EnvironmentConfigureIpv4 = 1360,
     Invalid = 0,
     Exit = 1,
     Clone = 2,

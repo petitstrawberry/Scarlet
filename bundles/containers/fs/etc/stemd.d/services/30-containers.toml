@@ -1,0 +1,5 @@
+[service.scontainerd]
+exec = "/bin/scontainerd"
+capability = "scontainerd"
+depends = []
+restart = true

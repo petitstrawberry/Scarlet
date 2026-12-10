@@ -131,6 +131,30 @@ pub fn configure_interface_ipv4(
     HandleError::from_syscall_result(result).map(|_| ())
 }
 
+/// Remove an interface's IPv4 address and routes.
+///
+/// # Arguments
+///
+/// * `name` - Interface name to clear.
+///
+/// # Returns
+///
+/// `Ok(())` once the configuration is removed, or a [`HandleError`].
+pub fn clear_interface_ipv4(name: &str) -> Result<(), HandleError> {
+    if name.is_empty() {
+        return Err(HandleError::InvalidParameter);
+    }
+    // SAFETY: the name is borrowed for the synchronous call.
+    let result = unsafe {
+        syscall2(
+            Syscall::NetworkClearIpv4,
+            name.as_ptr() as usize,
+            name.len(),
+        )
+    };
+    HandleError::from_syscall_result(result).map(|_| ())
+}
+
 /// List per-interface IPv4 configuration records.
 ///
 /// # Returns

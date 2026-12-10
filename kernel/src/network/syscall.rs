@@ -384,54 +384,64 @@ pub fn sys_network_configure_ipv4(tf: &mut Trapframe) -> usize {
         return usize::MAX;
     }
 
-    let request_ptr = tf.get_arg(0);
-    let mut request_bytes = [0u8; core::mem::size_of::<NetworkConfigureIpv4Request>()];
-    if copy_from_user(&task, request_ptr, &mut request_bytes).is_err() {
+    let Some(network) = task.network() else {
         return usize::MAX;
-    }
+    };
+    configure_ipv4_request(&task, tf.get_arg(0), &network).map_or(usize::MAX, |_| 0)
+}
+
+/// Apply a user `NetworkConfigureIpv4Request` to an interface of `network`.
+///
+/// # Arguments
+///
+/// * `task` - Task whose memory holds the request and interface name.
+/// * `request_ptr` - User pointer to the request.
+/// * `network` - Domain owning the interface.
+///
+/// # Returns
+///
+/// `Ok(())` once the configuration is installed, `Err(())` if the request is
+/// unreadable or invalid or the interface rejects it.
+pub(crate) fn configure_ipv4_request(
+    task: &crate::task::Task,
+    request_ptr: usize,
+    network: &crate::network::NetworkManager,
+) -> Result<(), ()> {
+    let mut request_bytes = [0u8; core::mem::size_of::<NetworkConfigureIpv4Request>()];
+    copy_from_user(task, request_ptr, &mut request_bytes).map_err(|_| ())?;
     // SAFETY: `request_bytes` has exactly the size of the fixed-layout request,
     // and `read_unaligned` does not require the byte array to share its alignment.
     let request = unsafe {
         core::ptr::read_unaligned(request_bytes.as_ptr() as *const NetworkConfigureIpv4Request)
     };
     if request.flags & !(NETWORK_CONFIGURE_HAS_GATEWAY | NETWORK_CONFIGURE_MAKE_DEFAULT) != 0 {
-        return usize::MAX;
+        return Err(());
     }
-    let interface = match read_user_string(request.iface_ptr, request.iface_len) {
-        Some(interface) => interface,
-        None => return usize::MAX,
-    };
-
+    let interface = read_user_string(request.iface_ptr, request.iface_len).ok_or(())?;
     let address = Ipv4Address::from_bytes(request.address);
     if address.is_any() || address.is_broadcast() {
-        return usize::MAX;
+        return Err(());
     }
     let netmask = Ipv4Address::from_bytes(request.netmask);
     let gateway = if request.flags & NETWORK_CONFIGURE_HAS_GATEWAY != 0 {
         let gateway = Ipv4Address::from_bytes(request.gateway);
         if gateway.is_any() || gateway.is_broadcast() {
-            return usize::MAX;
+            return Err(());
         }
         Some(gateway)
     } else {
         None
     };
-    let Some(network) = task.network() else {
-        return usize::MAX;
-    };
-
-    match crate::network::config::configure_interface_ipv4(
-        &network,
+    crate::network::config::configure_interface_ipv4(
+        network,
         &interface,
         address,
         netmask,
         gateway,
         request.metric,
         request.flags & NETWORK_CONFIGURE_MAKE_DEFAULT != 0,
-    ) {
-        Ok(()) => 0,
-        Err(_) => usize::MAX,
-    }
+    )
+    .map_err(|_| ())
 }
 
 /// List interface-local IPv4 configuration records.
