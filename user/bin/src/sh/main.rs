@@ -10,7 +10,7 @@ use std::{
     ipc::{ProcessControl, send_process_control_to_group},
     print, println,
     string::String,
-    task::{WAIT_NOHANG, WAIT_STOPPED, WAIT_STOPPED_STATUS, execve, exit, fork, pipe, waitpid},
+    task::{WAIT_NOHANG, WAIT_STOPPED, WaitStatus, execve, exit, fork, pipe, wait_child, waitpid},
     tty::{KeyboardMode, ReadPolicy, Terminal},
     vec::Vec,
 };
@@ -20,7 +20,42 @@ mod history;
 mod line_editor;
 mod parser;
 
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use parser::{Command, Pipeline, RedirectType};
+
+/// The status of the last command, for `$?` and a bare `exit`.
+static LAST_STATUS: AtomicI32 = AtomicI32::new(0);
+/// Set by the interactive shell. Without it, as in POSIX sh, commands stay in
+/// the shell's process group and the terminal's modes are left alone.
+static JOB_CONTROL: AtomicBool = AtomicBool::new(false);
+
+fn job_control() -> bool {
+    JOB_CONTROL.load(Ordering::Relaxed)
+}
+
+/// The value of a parameter the parser expands.
+fn variable(name: &str) -> Option<String> {
+    match name {
+        "?" => Some(format!("{}", LAST_STATUS.load(Ordering::Relaxed))),
+        "$" => Some(format!("{}", std::task::getpid())),
+        "0" => Some(String::from("sh")),
+        _ => std::env::var(name),
+    }
+}
+
+/// Parse and run one command line, recording its status for `$?`.
+fn run_line(line: &str) -> i32 {
+    let status = match parser::parse_pipeline(line, &variable) {
+        Ok(pipeline) => execute_pipeline(&pipeline),
+        Err(parser::ParseError::EmptyInput) => return LAST_STATUS.load(Ordering::Relaxed),
+        Err(err) => {
+            println!("sh: parse error: {:?}", err);
+            2
+        }
+    };
+    LAST_STATUS.store(status, Ordering::Relaxed);
+    status
+}
 
 /// Background job information
 #[derive(Debug, Clone)]
@@ -116,54 +151,15 @@ fn get_jobs() -> Vec<Job> {
     }
 }
 
-/// Parse a command line into a program and arguments
-fn parse_command(input: &str) -> (String, Vec<String>) {
-    // First expand environment variables
-    let expanded_input = expand_variables(input);
-
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let chars = expanded_input.chars();
-
-    for c in chars {
-        match c {
-            '"' => {
-                in_quotes = !in_quotes;
-            }
-            ' ' | '\t' => {
-                if in_quotes {
-                    current.push(c);
-                } else if !current.is_empty() {
-                    parts.push(current.clone());
-                    current.clear();
-                }
-            }
-            _ => {
-                current.push(c);
-            }
-        }
-    }
-
-    if !current.is_empty() {
-        parts.push(current);
-    }
-
-    if parts.is_empty() {
-        return (String::new(), Vec::new());
-    }
-
-    let program = parts[0].clone();
-    let args = parts;
-
-    (program, args)
-}
-
 /// Find executable in PATH environment variable
 fn find_executable_in_path(program: &str) -> Option<String> {
-    // If program contains '/', treat it as an absolute or relative path
+    // A program containing '/' is a path. One that names nothing is not
+    // found (127), as in other shells; one that exists but cannot run is
+    // left for exec to report (126). A link may point into another
+    // Environment's view, where exec resolves it.
     if program.contains('/') {
-        return Some(String::from(program));
+        let exists = std::fs::File::open(program).is_ok() || std::fs::read_link(program).is_ok();
+        return exists.then(|| String::from(program));
     }
 
     // Get PATH environment variable
@@ -201,127 +197,6 @@ fn find_executable_in_path(program: &str) -> Option<String> {
     }
 }
 
-/// Execute a command with PATH resolution
-fn execute_command(program: &str, args: &[String]) -> i32 {
-    // First, scan args for redirection tokens and prepare file handles.
-    let mut cleaned_args: Vec<String> = Vec::new();
-    let mut redirs: Vec<(Handle, u32)> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == ">" || a == ">>" {
-            // output redirection
-            if i + 1 >= args.len() {
-                println!("sh: syntax error near unexpected token `newline'");
-                return 2;
-            }
-            let filename = &args[i + 1];
-            // Open the file with appropriate flags
-            let mut opts = OpenOptions::new();
-            opts.write(true).create(true);
-            if a == ">" {
-                opts.truncate(true);
-            } else {
-                opts.append(true);
-            }
-
-            match opts.open(filename.as_str()) {
-                Ok(f) => {
-                    let h = f.into_handle();
-                    // stdout role = 3
-                    redirs.push((h, 3));
-                }
-                Err(_) => {
-                    println!("sh: {}: Failed to open file", filename);
-                    return 1;
-                }
-            }
-            i += 2;
-        } else if a == "<" {
-            // input redirection
-            if i + 1 >= args.len() {
-                println!("sh: syntax error near unexpected token `newline'");
-                return 2;
-            }
-            let filename = &args[i + 1];
-            match std::fs::File::open(filename.as_str()) {
-                Ok(f) => {
-                    let h = f.into_handle();
-                    // stdin role = 2
-                    redirs.push((h, 2));
-                }
-                Err(_) => {
-                    println!("sh: {}: Failed to open file", filename);
-                    return 1;
-                }
-            }
-            i += 2;
-        } else {
-            cleaned_args.push(a.clone());
-            i += 1;
-        }
-    }
-
-    // If no program specified after cleaning, nothing to do
-    if cleaned_args.is_empty() {
-        return 0;
-    }
-
-    // DEBUG: show what we're about to run and any redirections
-    // crate::println!(
-    //     "sh: execute_command: program='{}' args={:?} redirs_count={}",
-    //     program,
-    //     cleaned_args,
-    //     redirs.len()
-    // );
-
-    // First check if it's a built-in command
-    if let Some(exit_code) = handle_builtin_command(program, args) {
-        return exit_code;
-    }
-
-    let executable_path = match find_executable_in_path(program) {
-        Some(path) => path,
-        None => {
-            println!("sh: {}: command not found", program);
-            return 127; // Standard exit code for "command not found"
-        }
-    };
-
-    match fork() {
-        0 => {
-            make_child_process_group_leader();
-
-            // Convert args to &[&str] for execve
-            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-
-            // Get all environment variables and convert them to the format needed for execve
-            let env_vars = std::env::vars();
-            let env_strings: Vec<String> = env_vars
-                .map(|(key, value)| format!("{key}={value}"))
-                .collect();
-            let env_refs: Vec<&str> = env_strings.iter().map(|s| s.as_str()).collect();
-
-            if execve(&executable_path, &arg_refs, &env_refs) != 0 {
-                println!("sh: {}: execution failed", executable_path);
-            }
-            exit(126); // Standard exit code for "command not executable"
-        }
-        -1 => {
-            println!("sh: fork failed");
-            1
-        }
-        pid => {
-            join_child_process_group(pid, pid);
-            set_foreground_group(pid as usize);
-            let (_, status) = waitpid(pid, WAIT_STOPPED);
-            set_foreground_group(current_process_group_or_pid());
-            status
-        }
-    }
-}
-
 /// Execute a script file
 /// Execute a shell script file
 fn execute_script(script_path: &str) -> i32 {
@@ -331,7 +206,9 @@ fn execute_script(script_path: &str) -> i32 {
         Err(_) => {
             // If we can't read as a script, try to execute as a binary
             println!("Cannot read as script, trying as binary...");
-            return execute_command(script_path, &[String::from(script_path)]);
+            let mut command = Command::new(String::from(script_path));
+            command.args.push(String::from(script_path));
+            return execute_single_command(&command, false);
         }
     };
 
@@ -368,33 +245,18 @@ fn read_file(file_path: &str) -> Result<String, i32> {
 
 /// Execute script content line by line
 fn execute_script_content(content: &str) -> i32 {
-    let mut last_exit_code = 0;
-
+    // A blank line or a comment leaves `$?` as it was.
     for line in content.lines() {
-        let trimmed_line = line.trim();
-
-        // Skip empty lines and comments
-        if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
-            continue;
-        }
-
-        let (program, args) = parse_command(trimmed_line);
-
-        if program.is_empty() {
-            continue;
-        }
-
-        last_exit_code = execute_command(&program, &args);
-
-        // If a command fails, we could choose to continue or stop
-        // For now, we continue executing the rest of the script
+        run_line(line);
     }
-
-    last_exit_code
+    LAST_STATUS.load(Ordering::Relaxed)
 }
 
 /// Restore TTY to canonical mode before executing external commands
 fn restore_canonical_mode() {
+    if !job_control() {
+        return;
+    }
     if let Ok(stdin_handle) = unsafe { Handle::from_raw(0) } {
         let terminal = Terminal::from_handle(&stdin_handle);
         let _ = terminal.set_nonblocking(false);
@@ -407,6 +269,9 @@ fn restore_canonical_mode() {
 
 /// Restore TTY to raw mode after external command finishes
 fn restore_raw_mode() {
+    if !job_control() {
+        return;
+    }
     if let Ok(stdin_handle) = unsafe { Handle::from_raw(0) } {
         let terminal = Terminal::from_handle(&stdin_handle);
         // Children can change the shared stream's O_NONBLOCK state. The
@@ -422,6 +287,9 @@ fn restore_raw_mode() {
 }
 
 fn set_foreground_group(task_group_id: usize) {
+    if !job_control() {
+        return;
+    }
     if let Ok(stdin_handle) = unsafe { Handle::from_raw(0) } {
         let _ = Terminal::from_handle(&stdin_handle).set_foreground_group(task_group_id);
         core::mem::forget(stdin_handle);
@@ -433,17 +301,31 @@ fn current_process_group_or_pid() -> usize {
 }
 
 fn make_child_process_group_leader() {
+    if !job_control() {
+        return;
+    }
     let _ = std::task::set_process_group(None, None);
 }
 
 fn join_child_process_group(pid: i32, process_group_id: i32) {
+    if !job_control() {
+        return;
+    }
     if pid > 0 && process_group_id > 0 {
         let _ = std::task::set_process_group(Some(pid as u32), Some(process_group_id as u32));
     }
 }
 
-fn wait_status_is_stopped(status: i32) -> bool {
-    status == WAIT_STOPPED_STATUS
+/// Wait for the foreground child `pid` to exit or stop. Returns its status
+/// as `$?` reports it, the low byte of an exit status or 128 plus the signal
+/// that ended or stopped it, and whether it stopped.
+fn wait_foreground(pid: i32) -> (i32, bool) {
+    match wait_child(pid, WAIT_STOPPED).1 {
+        Some(WaitStatus::Exited(status)) => (status & 0xff, false),
+        Some(WaitStatus::Signaled(signal)) => (128 + i32::from(signal), false),
+        Some(WaitStatus::Stopped(signal)) => (128 + i32::from(signal), true),
+        None => (1, false),
+    }
 }
 
 fn is_builtin_command(program: &str) -> bool {
@@ -540,7 +422,7 @@ fn execute_single_command(cmd: &Command, is_background: bool) -> i32 {
     let program = &cmd.program;
     let args = &cmd.args;
 
-    // Apply redirects using the existing logic from execute_command
+    // Open the redirect targets before forking.
     let mut stdin_handle: Option<Handle> = None;
     let mut stdout_handle: Option<Handle> = None;
 
@@ -690,12 +572,12 @@ fn execute_single_command(cmd: &Command, is_background: bool) -> i32 {
             } else {
                 // Set foreground group to child so Ctrl+C targets it
                 set_foreground_group(pid as usize);
-                let (_, status) = waitpid(pid, WAIT_STOPPED);
+                let (status, stopped) = wait_foreground(pid);
                 // Restore foreground group to shell
                 set_foreground_group(current_process_group_or_pid());
                 // Restore raw mode for shell after foreground command completes
                 restore_raw_mode();
-                if wait_status_is_stopped(status) {
+                if stopped {
                     let cmd_str = cmd.args.join(" ");
                     let job_id = add_job(pid, pid, cmd_str, false);
                     println!("[{}] Stopped {}", job_id, pid);
@@ -703,6 +585,27 @@ fn execute_single_command(cmd: &Command, is_background: bool) -> i32 {
                 status
             }
         }
+    }
+}
+
+/// Make `stream` the process's handle `slot` with `role`, replacing what was
+/// there. Closing the slot first makes it the lowest free handle, which
+/// duplication takes.
+fn install_standard_stream(stream: &Handle, slot: i32, role: u32) -> bool {
+    if let Ok(previous) = unsafe { Handle::from_raw(slot) } {
+        let _ = previous.close();
+    }
+    match stream.duplicate() {
+        Ok(installed) if installed.as_raw() == slot => {
+            let ok = installed.set_role(role).is_ok();
+            core::mem::forget(installed);
+            ok
+        }
+        Ok(misplaced) => {
+            let _ = misplaced.close();
+            false
+        }
+        Err(_) => false,
     }
 }
 
@@ -757,32 +660,25 @@ fn execute_pipeline(pipeline: &Pipeline) -> i32 {
             0 => {
                 // Child process
                 if let Some(process_group_id) = pids.first().copied() {
-                    let _ = std::task::set_process_group(None, Some(process_group_id as u32));
+                    if job_control() {
+                        let _ = std::task::set_process_group(None, Some(process_group_id as u32));
+                    }
                 } else {
                     make_child_process_group_leader();
                 }
 
-                // Set up stdin from previous pipe
-                if i > 0 {
-                    // Not the first command - read from previous pipe
-                    if pipes[i - 1].0.set_role(2).is_err() {
-                        // stdin role
-                        exit(1);
-                    }
+                // The pipe ends become handles 0 and 1 themselves, not only by
+                // role: a builtin writes to handle 1 without an exec.
+                if i > 0 && !install_standard_stream(&pipes[i - 1].0, 0, 2) {
+                    exit(1);
                 }
-
-                // Set up stdout to next pipe
-                if i < num_commands - 1 {
-                    // Not the last command - write to next pipe
-                    if pipes[i].1.set_role(3).is_err() {
-                        // stdout role
-                        exit(1);
-                    }
+                if i < num_commands - 1 && !install_standard_stream(&pipes[i].1, 1, 3) {
+                    exit(1);
                 }
-
-                // Note: We don't close pipes here because Handle::close() consumes self
-                // The handles will be automatically closed when the child process exits
-                // or they go out of scope
+                for (read_end, write_end) in core::mem::take(&mut pipes) {
+                    let _ = read_end.close();
+                    let _ = write_end.close();
+                }
 
                 exec_command_in_current_process(cmd);
             }
@@ -830,11 +726,9 @@ fn execute_pipeline(pipeline: &Pipeline) -> i32 {
     // Set foreground group to first child in pipeline
     set_foreground_group(pids[0] as usize);
     for pid in pids.iter().copied() {
-        let (_, status) = waitpid(pid, WAIT_STOPPED);
-        if wait_status_is_stopped(status) {
-            stopped = true;
-        }
+        let (status, child_stopped) = wait_foreground(pid);
         last_status = status;
+        stopped |= child_stopped;
     }
     // Restore foreground group to shell
     set_foreground_group(current_process_group_or_pid());
@@ -858,6 +752,7 @@ fn execute_pipeline(pipeline: &Pipeline) -> i32 {
 
 /// Interactive shell mode with line editing and history.
 fn interactive_shell() -> i32 {
+    JOB_CONTROL.store(true, Ordering::Relaxed);
     print_motd();
     println!("Scarlet Shell");
 
@@ -922,20 +817,7 @@ fn interactive_shell() -> i32 {
         // Add to history
         history.add(input.clone());
 
-        // Parse the command using the new parser
-        match parser::parse_pipeline(trimmed) {
-            Ok(pipeline) => {
-                // Execute the pipeline
-                let status = execute_pipeline(&pipeline);
-                if status != 0 {
-                    // Command failed, but continue shell
-                }
-                // println!("DEBUG: About to loop back to read next command...");
-            }
-            Err(err) => {
-                println!("sh: parse error: {:?}", err);
-            }
-        }
+        run_line(trimmed);
 
         // Save history after each command
         let _ = history.save_to_file(&history_file);
@@ -977,116 +859,6 @@ fn terminal_supports_motd() -> bool {
         return false;
     };
     term.contains("xterm") || term.contains("screen") || term.contains("tmux")
-}
-
-/// Expand environment variables in a string
-/// Supports $VAR, ${VAR}, and special variables like $?, $$, $0
-fn expand_variables(input: &str) -> String {
-    let mut result = String::new();
-    let mut chars = input.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '$' {
-            // Check if this is a variable expansion
-            if let Some(&next_char) = chars.peek() {
-                if next_char == '{' {
-                    // Handle ${VAR} syntax
-                    chars.next(); // consume '{'
-                    let mut var_name = String::new();
-                    let mut found_close = false;
-
-                    for var_char in chars.by_ref() {
-                        if var_char == '}' {
-                            found_close = true;
-                            break;
-                        }
-                        var_name.push(var_char);
-                    }
-
-                    if found_close && !var_name.is_empty() {
-                        // Expand the variable
-                        if let Some(value) = get_variable_value(&var_name) {
-                            result.push_str(&value);
-                        }
-                        // If variable doesn't exist, just ignore it (common shell behavior)
-                    } else {
-                        // Malformed ${...}, treat as literal
-                        result.push('$');
-                        result.push('{');
-                        result.push_str(&var_name);
-                        if !found_close {
-                            // Put back the chars we consumed if no closing brace
-                            // This is a simplified approach
-                        }
-                    }
-                } else if next_char.is_alphabetic()
-                    || next_char == '_'
-                    || next_char == '?'
-                    || next_char == '$'
-                    || next_char == '0'
-                {
-                    // Handle $VAR syntax and special variables
-                    let mut var_name = String::new();
-
-                    if next_char == '?' || next_char == '$' || next_char == '0' {
-                        // Special single-character variables
-                        var_name.push(chars.next().unwrap());
-                    } else {
-                        // Regular variable name
-                        while let Some(&var_char) = chars.peek() {
-                            if var_char.is_alphanumeric() || var_char == '_' {
-                                var_name.push(chars.next().unwrap());
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-
-                    if !var_name.is_empty() {
-                        // Expand the variable
-                        if let Some(value) = get_variable_value(&var_name) {
-                            result.push_str(&value);
-                        }
-                        // If variable doesn't exist, just ignore it
-                    } else {
-                        result.push('$');
-                    }
-                } else {
-                    // Not a variable, just a literal $
-                    result.push('$');
-                }
-            } else {
-                // $ at end of string
-                result.push('$');
-            }
-        } else {
-            result.push(c);
-        }
-    }
-
-    result
-}
-
-/// Get the value of a variable (environment variable or special variable)
-fn get_variable_value(var_name: &str) -> Option<String> {
-    match var_name {
-        "?" => {
-            // Exit status of last command (simplified, always return 0 for now)
-            Some(String::from("0"))
-        }
-        "$" => {
-            // Process ID (simplified, return a placeholder)
-            Some(String::from("1000"))
-        }
-        "0" => {
-            // Name of the shell or script
-            Some(String::from("sh"))
-        }
-        _ => {
-            // Regular environment variable
-            std::env::var(var_name)
-        }
-    }
 }
 
 /// Handle built-in shell commands
@@ -1143,10 +915,10 @@ fn handle_builtin_command(program: &str, args: &[String]) -> Option<i32> {
                             Some(job_copy.process_group_id as u32),
                             ProcessControl::Continue,
                         );
-                        let (_, status) = waitpid(job_copy.pid, WAIT_STOPPED);
+                        let (status, stopped) = wait_foreground(job_copy.pid);
                         set_foreground_group(current_process_group_or_pid());
                         restore_raw_mode();
-                        if wait_status_is_stopped(status) {
+                        if stopped {
                             let job_id = add_job(
                                 job_copy.pid,
                                 job_copy.process_group_id,
@@ -1201,10 +973,9 @@ fn handle_builtin_command(program: &str, args: &[String]) -> Option<i32> {
             }
         }
         "exit" => {
-            let exit_code = if args.len() > 1 {
-                args[1].parse::<i32>().unwrap_or(0)
-            } else {
-                0
+            let exit_code = match args.get(1) {
+                Some(code) => code.parse::<i32>().unwrap_or(0),
+                None => LAST_STATUS.load(Ordering::Relaxed),
             };
             exit(exit_code);
         }
@@ -1423,15 +1194,7 @@ fn main() -> i32 {
 
         // Check for -c flag (execute command string)
         if args.len() > 2 && args[1] == "-c" {
-            let command = &args[2];
-            let (program, cmd_args) = parse_command(command);
-
-            if program.is_empty() {
-                println!("No command specified");
-                return 1;
-            }
-
-            execute_command(&program, &cmd_args)
+            execute_script_content(&args[2])
         } else {
             // Execute script file
             execute_script(script_or_command)
