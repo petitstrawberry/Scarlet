@@ -166,7 +166,8 @@ pub fn list_interface_configs() -> Result<Vec<NetworkInterfaceConfig>, HandleErr
 }
 
 pub use scarlet_abi::network::{
-    NetworkLinkInfoV1, NetworkReadLinkStatisticsV1, NetworkTrafficConfigureV1, NetworkUpdateIpv4V1,
+    NetworkForwardingConfigureV1, NetworkLinkInfoV1, NetworkReadLinkStatisticsV1,
+    NetworkTrafficConfigureV1, NetworkUpdateIpv4V1,
 };
 
 fn network_syscall_status(result: usize) -> Result<(), HandleError> {
@@ -207,6 +208,20 @@ pub fn configure_traffic(request: &NetworkTrafficConfigureV1) -> Result<(), Hand
         syscall1(
             Syscall::NetworkTrafficConfigureV1,
             request as *const NetworkTrafficConfigureV1 as usize,
+        )
+    };
+    HandleError::from_syscall_result(result).map(|_| ())
+}
+
+/// Apply an IPv4 forwarding or masquerade operation to the caller's network.
+pub fn configure_forwarding(
+    request: &scarlet_abi::network::NetworkForwardingConfigureV1,
+) -> Result<(), HandleError> {
+    // SAFETY: request is fully initialized and remains borrowed through the call.
+    let result = unsafe {
+        syscall1(
+            Syscall::NetworkForwardingConfigureV1,
+            request as *const scarlet_abi::network::NetworkForwardingConfigureV1 as usize,
         )
     };
     HandleError::from_syscall_result(result).map(|_| ())

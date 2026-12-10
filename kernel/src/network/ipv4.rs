@@ -724,6 +724,17 @@ impl Ipv4Layer {
             .any(|ips| ips.iter().any(|a| a.address == ip))
     }
 
+    /// Whether `ip` is assigned to an interface or is the broadcast address
+    /// of one of the interfaces' subnets.
+    pub fn is_local_or_broadcast(&self, ip: Ipv4Address) -> bool {
+        self.addresses.read().values().flatten().any(|info| {
+            let broadcast = info.broadcast.unwrap_or(Ipv4Address::from_bytes(
+                (info.address.to_u32_be() | !info.netmask.to_u32_be()).to_be_bytes(),
+            ));
+            info.address == ip || broadcast == ip
+        })
+    }
+
     /// Get protocol handler for a protocol number
     pub fn get_protocol_handler(
         &self,
@@ -1001,7 +1012,8 @@ impl NetworkLayer for Ipv4Layer {
     }
 }
 
-fn checksum_from_bytes(header_bytes: &[u8]) -> u16 {
+/// The IPv4 header checksum of `header_bytes`, ignoring its checksum field.
+pub(crate) fn checksum_from_bytes(header_bytes: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut i = 0;
 

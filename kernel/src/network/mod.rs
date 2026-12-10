@@ -35,6 +35,7 @@ pub mod arp;
 pub mod config;
 pub mod ethernet;
 pub mod ethernet_interface;
+pub mod forward;
 pub mod icmp;
 pub mod ip;
 pub mod ipv4;
@@ -355,6 +356,9 @@ pub struct NetworkManager {
 
     /// Named metering objects shared by management adapters and packet rules.
     traffic_meters: IrqRwSpinLock<BTreeMap<String, Arc<traffic_policy::Meter>>>,
+
+    /// IPv4 forwarding and masquerade state.
+    ipv4_forwarding: forward::Ipv4Forwarding,
 }
 
 impl NetworkManager {
@@ -377,7 +381,13 @@ impl NetworkManager {
             arp_cache: IrqRwSpinLock::new(BTreeMap::new()),
             network_config: IrqRwSpinLock::new(NetworkConfig::default()),
             traffic_meters: IrqRwSpinLock::new(BTreeMap::new()),
+            ipv4_forwarding: forward::Ipv4Forwarding::new(),
         }
+    }
+
+    /// IPv4 forwarding and masquerade state of this domain.
+    pub fn ipv4_forwarding(&self) -> &forward::Ipv4Forwarding {
+        &self.ipv4_forwarding
     }
 
     /// Get the global NetworkManager instance
@@ -825,6 +835,9 @@ impl NetworkManager {
                 .downcast_ref::<crate::network::ipv4::Ipv4Layer>()
             {
                 if !ip.admit_traffic(interface_name, traffic::Direction::Receive, total_length) {
+                    return;
+                }
+                if forward::route_ingress(self, ip, &ip_bytes[..total_length]) {
                     return;
                 }
                 if let Some(handler) = ip.get_protocol_handler(protocol) {

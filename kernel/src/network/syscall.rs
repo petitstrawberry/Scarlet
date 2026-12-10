@@ -1566,6 +1566,74 @@ pub fn sys_network_traffic_configure_v1(tf: &mut Trapframe) -> usize {
     result.map_or(usize::MAX, |_| 0)
 }
 
+/// Configure IPv4 forwarding and masquerade in the caller's network.
+///
+/// # Arguments
+///
+/// * `arg0` - Pointer to a `NetworkForwardingConfigureV1` request.
+///
+/// # Returns
+///
+/// 0 on success, `usize::MAX` on failure.
+pub fn sys_network_forwarding_configure_v1(tf: &mut Trapframe) -> usize {
+    use scarlet_abi::network as abi;
+
+    let Some(task) = mytask() else {
+        return usize::MAX;
+    };
+    tf.increment_pc_next(&task);
+    if !crate::shield::authorization::permits_management(
+        &task,
+        crate::shield::authorization::Management::Network,
+    ) {
+        return usize::MAX;
+    }
+    let mut request = abi::NetworkForwardingConfigureV1::default();
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut request as *mut abi::NetworkForwardingConfigureV1).cast::<u8>(),
+            core::mem::size_of::<abi::NetworkForwardingConfigureV1>(),
+        )
+    };
+    if copy_from_user(&task, tf.get_arg(0), bytes).is_err()
+        || request.version != abi::FORWARDING_CONFIGURE_VERSION_V1
+    {
+        return usize::MAX;
+    }
+    let Some(network) = task.network() else {
+        return usize::MAX;
+    };
+    let forwarding = network.ipv4_forwarding();
+    let rule = || {
+        if request.reserved != [0; 3] {
+            return None;
+        }
+        Some(crate::network::forward::MasqueradeRule {
+            source: crate::network::ipv4::Ipv4Address::from_bytes(request.source),
+            prefix_len: request.prefix_len,
+            interface: String::from(request.interface_name()?),
+        })
+    };
+    let result = match request.operation {
+        abi::FORWARDING_CONFIGURE_ENABLE if request.has_empty_payload() => {
+            forwarding.set_enabled(true);
+            Ok(())
+        }
+        abi::FORWARDING_CONFIGURE_DISABLE if request.has_empty_payload() => {
+            forwarding.set_enabled(false);
+            Ok(())
+        }
+        abi::FORWARDING_CONFIGURE_MASQUERADE_ADD => rule()
+            .ok_or("Invalid masquerade rule")
+            .and_then(|rule| forwarding.add_masquerade(rule)),
+        abi::FORWARDING_CONFIGURE_MASQUERADE_REMOVE => rule()
+            .ok_or("Invalid masquerade rule")
+            .and_then(|rule| forwarding.remove_masquerade(&rule)),
+        _ => Err("Unknown forwarding operation"),
+    };
+    result.map_or(usize::MAX, |_| 0)
+}
+
 fn traffic_query(request: &scarlet_abi::network::NetworkTrafficConfigureV1) -> Option<usize> {
     (request.remaining == 0 && request.subject == [0; 32] && request.meter == [0; 32])
         .then_some(scarlet_abi::network::TRAFFIC_CONFIGURE_SUPPORTED_V1 as usize)

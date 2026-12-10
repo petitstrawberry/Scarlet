@@ -1239,6 +1239,8 @@ pub enum Syscall {
     NetworkTrafficConfigureV1 = 922,
     /// Read one link's counters using its `(id, generation)` from native 920.
     NetworkReadLinkStatisticsV1 = 923,
+    /// Configure IPv4 forwarding and masquerade in the caller's network.
+    NetworkForwardingConfigureV1 = 924,
     /// Write the socket's local IPv4 address to an eight-byte native address buffer.
     SocketGetLocalAddress = 918,
     /// Write the socket's peer IPv4 address to an eight-byte native address buffer.
