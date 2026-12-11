@@ -274,6 +274,10 @@ fn spawn_placement_extends_both_word_models_without_changing_exec() {
                 SpawnPlacement::JoinProcessGroup(42),
             ),
             ([3, 0, 0, 0, 0, 0, 0, 0], SpawnPlacement::NewSession),
+            (
+                [4, 0, 0, 0, 0, 0, 0, 0],
+                SpawnPlacement::NewSessionWithTerminal(0),
+            ),
         ] {
             extended.truncate(fixture.len());
             extended.extend_from_slice(&tail);

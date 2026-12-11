@@ -72,6 +72,11 @@ pub enum SpawnPlacement {
     NewProcessGroup,
     JoinProcessGroup(u32),
     NewSession,
+    /// A new session whose controlling terminal is the terminal the child
+    /// gets at this handle, with the child's group in the foreground. The
+    /// terminal must be one no session controls, and not a pseudo-terminal
+    /// master.
+    NewSessionWithTerminal(u32),
 }
 
 impl SpawnPlacement {
@@ -82,6 +87,7 @@ impl SpawnPlacement {
             Self::NewProcessGroup => (1, 0),
             Self::JoinProcessGroup(group) => (2, group),
             Self::NewSession => (3, 0),
+            Self::NewSessionWithTerminal(handle) => (4, handle),
         }
     }
 }
@@ -113,6 +119,7 @@ impl EnvironmentSpawn {
                 (1, 0) => SpawnPlacement::NewProcessGroup,
                 (2, group) if group != 0 => SpawnPlacement::JoinProcessGroup(group),
                 (3, 0) => SpawnPlacement::NewSession,
+                (4, handle) => SpawnPlacement::NewSessionWithTerminal(handle),
                 _ => return Err(EnvironmentExecError::InvalidPlacement),
             }
         } else {

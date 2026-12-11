@@ -1569,7 +1569,7 @@ fn clone_failure_errno(error: &str) -> usize {
 ///   * >0: wait for specific child process
 ///   * 0 or <-1: wait for process group (not implemented)
 /// - wstatus: pointer to store status information (can be null)
-/// - options: wait options (currently ignored - TODO: implement WNOHANG, WUNTRACED)
+/// - options: WNOHANG and WUNTRACED (WCONTINUED is not reported)
 /// - rusage: pointer to resource usage structure (can be null, currently ignored)
 ///
 /// # Returns
@@ -1623,7 +1623,7 @@ fn linux_waitid_status(status: i32, signal: Option<u8>) -> (i32, i32) {
 // These checks do not reap. They run after wait-queue registration to cover
 // an exit notification consumed by another waiter, or a child already reaped
 // (and its old waker removed) between the first check and registration.
-fn child_wait_can_complete(task: &Task, child_id: usize) -> bool {
+fn child_wait_can_complete(task: &Task, child_id: usize, stops: bool) -> bool {
     let Some(child) = get_task_by_id(child_id) else {
         return true;
     };
@@ -1632,14 +1632,41 @@ fn child_wait_can_complete(task: &Task, child_id: usize) -> bool {
             child.get_state(),
             crate::task::TaskState::Zombie | crate::task::TaskState::Terminated
         )
+        || (stops && child.has_unreported_stop())
 }
 
-fn any_child_wait_can_complete(task: &Task) -> bool {
+fn any_child_wait_can_complete(task: &Task, stops: bool) -> bool {
     let children = waitable_children_for_thread_group(task);
     children.is_empty()
         || children
             .into_iter()
-            .any(|id| child_wait_can_complete(task, id))
+            .any(|id| child_wait_can_complete(task, id, stops))
+}
+
+const WUNTRACED: usize = 2;
+
+/// With WUNTRACED, a stop of `child_id` no waiter has reported, reported
+/// now: the stopped status written, the child's Linux PID returned.
+fn report_stop(
+    task: &Task,
+    child_id: usize,
+    linux_pid: usize,
+    wstatus: *mut i32,
+    options: usize,
+) -> Option<usize> {
+    if options & WUNTRACED == 0 {
+        return None;
+    }
+    let child = get_task_by_id(child_id)?;
+    if child.get_state() == crate::task::TaskState::Zombie {
+        return None;
+    }
+    let signal = child.take_stop_report()?;
+    let status = i32::from(signal) << 8 | 0x7f;
+    if !wstatus.is_null() && copy_to_user(task, wstatus as usize, &status.to_ne_bytes()).is_err() {
+        return Some(errno::to_result(errno::EFAULT));
+    }
+    Some(linux_pid)
 }
 
 fn wait4_for_task(
@@ -1667,6 +1694,11 @@ fn wait4_for_task(
                 let Some(owner) = wait_owner_for_child(task, child_pid) else {
                     continue;
                 };
+                if let Some(result) =
+                    report_stop(task, child_pid, child_linux_pid, wstatus, options)
+                {
+                    return result;
+                }
                 let child = get_task_by_id(child_pid);
                 match owner.wait(child_pid) {
                     Ok(status) => {
@@ -1714,7 +1746,7 @@ fn wait4_for_task(
             // Use parent waker for waitpid(-1) semantics
             let parent_waker = get_parent_waitpid_waker(task.get_id());
             if parent_waker.wait_result_until_owned(task.get_id(), trapframe, || {
-                any_child_wait_can_complete(task)
+                any_child_wait_can_complete(task, options & WUNTRACED != 0)
             }) == WaitResult::Interrupted
             {
                 return errno::to_result(errno::EINTR);
@@ -1733,6 +1765,9 @@ fn wait4_for_task(
             let Some(owner) = wait_owner_for_child(task, child_pid) else {
                 return errno::to_result(errno::ECHILD); // -ECHILD (not our child)
             };
+            if let Some(result) = report_stop(task, child_pid, child_linux_pid, wstatus, options) {
+                return result;
+            }
 
             let child = get_task_by_id(child_pid);
             match owner.wait(child_pid) {
@@ -1766,7 +1801,7 @@ fn wait4_for_task(
                             use crate::task::get_waitpid_waker;
                             let child_waker = get_waitpid_waker(child_pid);
                             if child_waker.wait_result_until_owned(task.get_id(), trapframe, || {
-                                child_wait_can_complete(task, child_pid)
+                                child_wait_can_complete(task, child_pid, options & WUNTRACED != 0)
                             }) == WaitResult::Interrupted
                             {
                                 return errno::to_result(errno::EINTR);
@@ -1902,7 +1937,7 @@ pub fn sys_waitid(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 if get_parent_waitpid_waker(task.get_id()).wait_result_until_owned(
                     task.get_id(),
                     trapframe,
-                    || any_child_wait_can_complete(&task),
+                    || any_child_wait_can_complete(&task, false),
                 ) == crate::sync::waker::WaitResult::Interrupted
                 {
                     trapframe.increment_pc_next(&task);
@@ -1959,7 +1994,7 @@ pub fn sys_waitid(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 if get_waitpid_waker(child_pid).wait_result_until_owned(
                     task.get_id(),
                     trapframe,
-                    || child_wait_can_complete(&task, child_pid),
+                    || child_wait_can_complete(&task, child_pid, false),
                 ) == crate::sync::waker::WaitResult::Interrupted
                 {
                     trapframe.increment_pc_next(&task);
@@ -2471,7 +2506,7 @@ mod tests {
             child_waker
                 .clone()
                 .wait_result_until_owned(parent_id, parent.get_trapframe(), || {
-                    child_wait_can_complete(&parent, child_id)
+                    child_wait_can_complete(&parent, child_id, false)
                 }),
             crate::sync::waker::WaitResult::Woken
         );
@@ -2488,7 +2523,7 @@ mod tests {
             fresh
                 .clone()
                 .wait_result_until_owned(parent_id, parent.get_trapframe(), || {
-                    child_wait_can_complete(&parent, child_id)
+                    child_wait_can_complete(&parent, child_id, false)
                 }),
             crate::sync::waker::WaitResult::Woken
         );
@@ -2497,7 +2532,7 @@ mod tests {
         assert_eq!(
             any.clone()
                 .wait_result_until_owned(parent_id, parent.get_trapframe(), || {
-                    any_child_wait_can_complete(&parent)
+                    any_child_wait_can_complete(&parent, false)
                 }),
             crate::sync::waker::WaitResult::Woken
         );
@@ -2505,6 +2540,85 @@ mod tests {
         assert_eq!(
             wait4_for_task(&parent, parent.get_trapframe(), -1, status, 1),
             errno::to_result(errno::ECHILD)
+        );
+
+        set_current_task_for_test(cpu, None);
+        parent.running_cpu.store(usize::MAX, Ordering::SeqCst);
+        drop(child);
+        drop(parent);
+        reset();
+    }
+
+    #[test_case]
+    fn wait4_reports_a_stop_once_with_wuntraced() {
+        use crate::sched::scheduler::{
+            add_task, register_online_cpu, remove_from_ready_queues, reset,
+            set_current_task_for_test,
+        };
+        use crate::task::TaskState;
+        use core::sync::atomic::Ordering;
+
+        reset();
+        let cpu = crate::arch::get_cpu().get_cpuid();
+        register_online_cpu(cpu);
+        let parent = Task::new(String::from("wuntraced-parent"), 1, TaskType::Kernel);
+        parent.init();
+        let parent_id = add_task(parent, cpu);
+        let parent = get_task_by_id(parent_id).unwrap();
+        parent.set_state(TaskState::Running);
+        parent.running_cpu.store(cpu, Ordering::SeqCst);
+        set_current_task_for_test(cpu, Some(parent_id));
+        remove_from_ready_queues(parent_id);
+        let child = Task::new(String::from("wuntraced-child"), 1, TaskType::Kernel);
+        child.init();
+        let child_id = add_task(child, cpu);
+        let child = get_task_by_id(child_id).unwrap();
+        remove_from_ready_queues(child_id);
+        assert!(parent.adopt_registered_child(&child));
+        let child_pid = parent.get_namespace().resolve_local_id(child_id).unwrap();
+        let status = core::ptr::null_mut();
+        const WNOHANG: usize = 1;
+
+        // SIGTSTP stops the child. Without WUNTRACED nothing is reported.
+        child.mark_stopped(20);
+        assert!(child_wait_can_complete(&parent, child_id, true));
+        assert!(!child_wait_can_complete(&parent, child_id, false));
+        assert_eq!(
+            wait4_for_task(&parent, parent.get_trapframe(), -1, status, WNOHANG),
+            0
+        );
+        // With it, the stop is reported once, to either form of wait.
+        assert_eq!(
+            wait4_for_task(
+                &parent,
+                parent.get_trapframe(),
+                -1,
+                status,
+                WNOHANG | WUNTRACED
+            ),
+            child_pid
+        );
+        assert_eq!(
+            wait4_for_task(
+                &parent,
+                parent.get_trapframe(),
+                child_pid as isize,
+                status,
+                WNOHANG | WUNTRACED
+            ),
+            0
+        );
+        assert!(!any_child_wait_can_complete(&parent, true));
+        child.mark_stopped(19);
+        assert_eq!(
+            wait4_for_task(
+                &parent,
+                parent.get_trapframe(),
+                child_pid as isize,
+                status,
+                WNOHANG | WUNTRACED
+            ),
+            child_pid
         );
 
         set_current_task_for_test(cpu, None);

@@ -67,12 +67,18 @@ pub fn request(request: &Request) -> Result<Reply, String> {
 /// Signals received while a container runs in the foreground, one bit per
 /// signal number, waiting to be passed on.
 static PENDING: AtomicU32 = AtomicU32::new(0);
+/// The terminal's window changed while a container ran with a terminal.
+static RESIZED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn record_signal(event: &EventInfo) {
     if event.content_type != event_types::PROCESS_CONTROL {
         return;
     }
     let signal = match event.content_data[0] as u32 {
+        process_control::WINDOW_CHANGE => {
+            RESIZED.store(true, Ordering::Relaxed);
+            return;
+        }
         process_control::HANGUP => 1,
         process_control::INTERRUPT => 2,
         process_control::QUIT => 3,
@@ -91,8 +97,12 @@ struct Forwarding {
 }
 
 impl Forwarding {
-    fn start(id: String) -> Option<Self> {
+    /// With `window` (this process's terminal and the container's), window
+    /// changes follow; interrupt and quit then arrive as bytes through the
+    /// container's terminal instead.
+    fn start(id: String, window: Option<(Handle, Handle)>) -> Option<Self> {
         PENDING.store(0, Ordering::Relaxed);
+        RESIZED.store(false, Ordering::Relaxed);
         // SAFETY: the handler reads only the borrowed event and sets an atomic;
         // it does not retain the event, allocate, lock or unwind.
         unsafe { register_event_handler(event_types::PROCESS_CONTROL, record_signal, false) }
@@ -101,6 +111,11 @@ impl Forwarding {
         let finished = Arc::clone(&done);
         let thread = std::thread::spawn(move || {
             while !finished.load(Ordering::Acquire) {
+                if RESIZED.swap(false, Ordering::Relaxed)
+                    && let Some((own, container)) = &window
+                {
+                    crate::terminal::copy_window_size(own, container);
+                }
                 let pending = PENDING.swap(0, Ordering::Relaxed);
                 for signal in [1, 2, 3, 15] {
                     if pending & (1 << signal) != 0 {
@@ -144,10 +159,64 @@ pub fn create(
     if root.len() != creation.layers.max(1) {
         return Err(String::from("the root does not match the request"));
     }
-    let streams = [duplicate(0)?, duplicate(1)?, duplicate(2)?];
+    // With `process.terminal`, the container gets a pseudo-terminal of its
+    // own, bridged to this process's terminal, as runc gives one.
+    let terminal = serde_json::from_str::<crate::oci::Spec>(&creation.config)
+        .ok()
+        .and_then(|spec| spec.process)
+        .is_some_and(|process| process.terminal);
+    if terminal && !run {
+        return Err(String::from(
+            "a container with a terminal runs in the foreground only",
+        ));
+    }
+    let (pty, raw) = if terminal {
+        let raw = crate::terminal::RawMode::enter(duplicate(0)?)?;
+        let pty = crate::terminal::Pty::open()?;
+        crate::terminal::copy_window_size(&duplicate(0)?, &pty.master);
+        (Some(pty), Some(raw))
+    } else {
+        (None, None)
+    };
+    let streams = match &pty {
+        Some(pty) => {
+            // As standard streams the slave must survive the container's
+            // execs: a handle mapped into it keeps close-on-exec, which an
+            // opened handle has.
+            let slave = || {
+                let handle = pty
+                    .slave
+                    .duplicate()
+                    .map_err(|_| String::from("cannot share the terminal"))?;
+                // SAFETY: scalar handle and flag; no pointers.
+                let cleared = unsafe {
+                    scarlet_sys::syscall2(
+                        Syscall::HandleSetDescriptorFlags,
+                        handle.as_raw() as usize,
+                        0,
+                    )
+                };
+                if cleared != 0 {
+                    return Err(String::from("cannot share the terminal"));
+                }
+                Ok(handle)
+            };
+            [slave()?, slave()?, slave()?]
+        }
+        None => [duplicate(0)?, duplicate(1)?, duplicate(2)?],
+    };
     let connection = connect()?;
     let forwarding = if run {
-        Forwarding::start(creation.id.clone())
+        let window = match &pty {
+            Some(pty) => Some((
+                duplicate(0)?,
+                pty.master
+                    .duplicate()
+                    .map_err(|_| "cannot share the terminal")?,
+            )),
+            None => None,
+        };
+        Forwarding::start(creation.id.clone(), window)
     } else {
         None
     };
@@ -165,8 +234,23 @@ pub fn create(
             .send_handle(handle)
             .map_err(|_| "cannot send the root filesystem")?;
     }
+    // The container holds the slave now.
+    drop(streams);
+    let bridge = match pty {
+        Some(pty) => {
+            drop(pty.slave);
+            Some(crate::terminal::Bridge::start(
+                &pty.master,
+                duplicate(0)?,
+                duplicate(1)?,
+            )?)
+        }
+        None => None,
+    };
     let reply = read_reply(&connection);
+    drop(bridge);
     drop(forwarding);
+    drop(raw);
     reply
 }
 

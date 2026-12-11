@@ -1048,6 +1048,43 @@ pub fn check_open_allowed(kernel_object: &KernelObject) -> Result<(), ()> {
     .unwrap_or(Ok(()))
 }
 
+/// The terminal a handle is, for a new session to take as its controlling
+/// terminal: one no session controls, and not a pseudo-terminal's master.
+pub(crate) fn unclaimed_terminal(
+    kernel_object: &KernelObject,
+) -> Result<alloc::sync::Weak<TtyDevice>, &'static str> {
+    if devpts_file_object(kernel_object).is_some_and(|file| file.is_master_endpoint()) {
+        return Err("a pseudo-terminal master cannot be a controlling terminal");
+    }
+    with_tty_device(kernel_object, |tty| {
+        if tty.get_controlling_session_id().is_some() {
+            return Err("the terminal is another session's");
+        }
+        tty.weak_self().ok_or("terminal unavailable")
+    })
+    .ok_or("not a terminal")?
+}
+
+/// Make `terminal` the controlling terminal of `task`, a session leader with
+/// none, and its group the terminal's foreground, as a session leader's own
+/// TIOCSCTTY would.
+pub(crate) fn attach_controlling_terminal(
+    task: &crate::task::Task,
+    terminal: &alloc::sync::Weak<TtyDevice>,
+) -> Result<(), &'static str> {
+    let tty = terminal.upgrade().ok_or("terminal closed")?;
+    if !task.is_session_leader() || task.get_controlling_tty().is_some() {
+        return Err("the task cannot take a controlling terminal");
+    }
+    if tty.get_controlling_session_id().is_some() {
+        return Err("the terminal is another session's");
+    }
+    task.set_controlling_tty(Some(terminal.clone()));
+    tty.set_controlling_session_id(task.get_session_id());
+    tty.set_foreground_task_group_id(task.get_process_group_id());
+    Ok(())
+}
+
 fn acquire_controlling_tty(kernel_object: &KernelObject, force: bool) -> Result<(), ()> {
     let task = mytask().ok_or(())?;
     with_tty_device(kernel_object, |tty| {
@@ -1150,6 +1187,49 @@ mod tests {
         drop(job);
         drop(shell);
         drop(login);
+        reset();
+    }
+
+    #[test_case]
+    fn a_new_session_takes_only_an_unclaimed_terminal() {
+        use crate::sched::scheduler::{add_task, get_task_by_id, register_online_cpu, reset};
+        use crate::task::{Task, TaskType};
+
+        reset();
+        let cpu = crate::arch::get_cpu().get_cpuid();
+        register_online_cpu(cpu);
+        let register = |name: &str| {
+            let task = Task::new(name.into(), 1, TaskType::Kernel);
+            task.init();
+            let id = add_task(task, cpu);
+            get_task_by_id(id).unwrap()
+        };
+        let container = register("container-session");
+        let other = register("other-session");
+        assert!(container.is_session_leader() && other.is_session_leader());
+        let (master, slave) = devpts_master_slave_objects();
+        assert!(unclaimed_terminal(&master).is_err());
+        let terminal = unclaimed_terminal(&slave).unwrap();
+
+        attach_controlling_terminal(&container, &terminal).unwrap();
+        let tty = devpts_file_object(&slave).unwrap().tty_device().unwrap();
+        assert!(task_controls_tty(&container, &tty));
+        assert_eq!(
+            tty.get_controlling_session_id(),
+            Some(container.get_session_id())
+        );
+        assert_eq!(
+            tty.get_foreground_task_group_id(),
+            Some(container.get_process_group_id())
+        );
+        assert!(may_read_foreground_group(&container, &slave));
+
+        // Once claimed, it is no other session's to take.
+        assert!(unclaimed_terminal(&slave).is_err());
+        assert!(attach_controlling_terminal(&other, &terminal).is_err());
+        assert!(!task_controls_tty(&other, &tty));
+        drop(other);
+        drop(container);
         reset();
     }
 

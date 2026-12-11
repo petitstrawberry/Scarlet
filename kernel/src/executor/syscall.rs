@@ -811,8 +811,9 @@ fn place_spawn_child(parent: &Task, child: &Task, placement: SpawnPlacement) -> 
             group
         }
         // The unregistered child has neither a SID, PGID nor terminal.
-        // TaskPool assigns its new task ID as both SID and PGID.
-        SpawnPlacement::NewSession => return Ok(()),
+        // TaskPool assigns its new task ID as both SID and PGID; a terminal
+        // is attached once it has them.
+        SpawnPlacement::NewSession | SpawnPlacement::NewSessionWithTerminal(_) => return Ok(()),
     };
     child.set_session_id(session);
     child.set_process_group_id(group);
@@ -831,6 +832,22 @@ handler!(sys_environment_spawn, |task, tf| {
     };
     let argv: Vec<_> = options.argv.iter().map(String::as_str).collect();
     let envp: Vec<_> = options.envp.iter().map(String::as_str).collect();
+    // The terminal is checked before anything is made: the handle the child
+    // gets at that slot must be a terminal no session controls.
+    let terminal = match options.placement {
+        SpawnPlacement::NewSessionWithTerminal(target) => {
+            let source = options
+                .handles
+                .iter()
+                .find(|mapping| mapping.target == target)
+                .ok_or("the terminal handle is not passed to the child")?
+                .source;
+            Some(crate::abi::linux::device::tty::unclaimed_terminal(
+                &object(&task, source as usize)?,
+            )?)
+        }
+        _ => None,
+    };
     let mut child = Task::new_with_namespace(
         "spawn".to_string(),
         0,
@@ -882,6 +899,12 @@ handler!(sys_environment_spawn, |task, tf| {
     let id = crate::sched::scheduler::try_register_task(child)?;
     let child = crate::sched::scheduler::get_task_by_id(id).ok_or("child registration failed")?;
     let _ = task.adopt_registered_process_child(&child);
+    // Before it first runs, so a shell finds its terminal at once. Another
+    // session can claim the terminal only in this short window; the child
+    // then starts without one, as a daemon-run process would.
+    if let Some(terminal) = &terminal {
+        let _ = crate::abi::linux::device::tty::attach_controlling_terminal(&child, terminal);
+    }
     let pid = child.get_namespace_id();
     crate::sched::scheduler::enqueue_task(id, cpu);
     Ok(pid)

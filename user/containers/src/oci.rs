@@ -301,6 +301,8 @@ pub struct Plan {
     pub readonly_paths: Vec<String>,
     pub binds: usize,
     pub annotations: BTreeMap<String, String>,
+    /// The process's standard streams are a terminal, its controlling one.
+    pub terminal: bool,
 }
 
 fn unsupported(what: &str) -> String {
@@ -447,10 +449,8 @@ pub fn plan(spec: &Spec) -> Result<Plan, String> {
         .process
         .as_ref()
         .ok_or("the configuration has no process")?;
-    if process.terminal {
-        return Err(unsupported("a terminal"));
-    }
-    refuse_value("consoleSize", &process.console_size)?;
+    // The size is the terminal's, which the client that made it sets.
+    let _ = &process.console_size;
     if process.user.umask.is_some() {
         return Err(unsupported("umask"));
     }
@@ -587,6 +587,7 @@ pub fn plan(spec: &Spec) -> Result<Plan, String> {
         readonly_paths,
         binds,
         annotations: spec.annotations.clone(),
+        terminal: process.terminal,
     })
 }
 
@@ -673,6 +674,13 @@ mod tests {
     fn the_example_configuration_is_accepted() {
         let plan = parse(&with(|_| {})).unwrap();
         assert_eq!(plan.args, ["sh"]);
+        assert!(!plan.terminal);
+        let with_terminal = parse(&with(|value| {
+            value["process"]["terminal"] = true.into();
+            value["process"]["consoleSize"] = serde_json::json!({"height": 24, "width": 80});
+        }))
+        .unwrap();
+        assert!(with_terminal.terminal);
         assert!(plan.own_network);
         assert!(!plan.nat);
         assert_eq!(plan.binds, 0);
@@ -722,10 +730,6 @@ mod tests {
                 "ro on /proc",
             ),
             (with(|value| value["hostname"] = "box".into()), "hostname"),
-            (
-                with(|value| value["process"]["terminal"] = true.into()),
-                "terminal",
-            ),
             (
                 with(|value| value["process"]["noNewPrivileges"] = true.into()),
                 "noNewPrivileges",
