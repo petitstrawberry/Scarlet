@@ -882,3 +882,18 @@ fn noexec_checks_main_elf_and_dynamic_interpreter_before_executable_mapping() {
         "interpreter execution disabled on mount"
     );
 }
+
+#[test_case]
+fn segments_widen_only_into_host_pages_no_other_segment_reaches() {
+    const HOST: usize = 0x4000;
+    // Text ends mid-page; RELRO and data share a host page with nothing else;
+    // data ends three guest pages into its last host page.
+    let mut extents = [0x0..0xa3000, 0xbf000..0xc3000];
+    widen_to_host_pages(&mut extents, HOST);
+    assert_eq!(extents, [0x0..0xa4000, 0xbc000..0xc4000]);
+
+    // Two segments inside one host page keep their guest-page extents there.
+    let mut extents = [0x0..0x1000, 0x2000..0x5000];
+    widen_to_host_pages(&mut extents, HOST);
+    assert_eq!(extents, [0x0..0x1000, 0x2000..0x8000]);
+}

@@ -10,7 +10,9 @@ use crate::vm::execution_page_size as image_page_size;
 use crate::vm::vmem::{MemoryArea, VirtualMemoryMap, VirtualMemoryPermission};
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use alloc::{format, vec};
+use core::ops::Range;
 use core::sync::atomic::Ordering;
 
 use super::TaskType;
@@ -929,8 +931,7 @@ fn load_elf_segments_with_base(
     role: ImageRole,
     page_size: usize,
 ) -> Result<(), ElfLoaderError> {
-    // Adjacent guest VMAs can occupy different quarters of the same backing.
-    let mut edge_pages = BTreeMap::new();
+    let mut extents = Vec::new();
     for_each_program_header(header, file_obj, |_i, ph| {
         if ph.p_type == PT_LOAD && ph.p_memsz != 0 {
             if ph.p_align > 1 && base_address % ph.p_align != 0 {
@@ -939,13 +940,46 @@ fn load_elf_segments_with_base(
             let segment_addr = base_address
                 .checked_add(ph.p_vaddr)
                 .ok_or_else(|| elf_error("ELF relocation overflows"))?;
+            extents.push(segment_extent(ph, segment_addr, page_size)?);
+        }
+        Ok(true)
+    })?;
+    // A host page that is only partly mapped cannot be given to the guest
+    // natively: every access to it would stop and be emulated. Where no other
+    // segment or mapping shares the host page, the segment covers all of it,
+    // as a kernel with that page size would map it.
+    let granule = image_page_size();
+    if granule > page_size {
+        let mut widened = extents.clone();
+        widen_to_host_pages(&mut widened, granule);
+        for (extent, wide) in extents.iter_mut().zip(widened) {
+            let free = |range: Range<usize>| {
+                range
+                    .step_by(PAGE_SIZE)
+                    .all(|page| task.vm_manager.search_memory_map(page).is_none())
+            };
+            if free(wide.start..extent.start) && free(extent.end..wide.end) {
+                *extent = wide;
+            }
+        }
+    }
+
+    // Adjacent guest VMAs can occupy different quarters of the same backing.
+    let mut edge_pages = BTreeMap::new();
+    let mut extents = extents.into_iter();
+    for_each_program_header(header, file_obj, |_i, ph| {
+        if ph.p_type == PT_LOAD && ph.p_memsz != 0 {
+            let segment_addr = base_address + ph.p_vaddr;
+            let extent = extents
+                .next()
+                .expect("PT_LOAD headers changed while loading");
             load_elf_segment_at_address(
                 ph,
                 file_obj,
                 task,
                 segment_addr,
+                extent,
                 role,
-                page_size,
                 &mut edge_pages,
             )?;
         }
@@ -1471,14 +1505,60 @@ pub(crate) fn setup_native_stack(
 #[cfg(test)]
 mod tests;
 
-/// Load a single ELF segment into task memory at the specified address
+/// The page-aligned addresses one PT_LOAD occupies at `segment_addr`.
+fn segment_extent(
+    ph: &ProgramHeader,
+    segment_addr: u64,
+    page_size: usize,
+) -> Result<Range<usize>, ElfLoaderError> {
+    let segment = usize::try_from(segment_addr)
+        .map_err(|_| elf_error("ELF segment exceeds pointer width"))?;
+    let size = usize::try_from(ph.p_memsz)
+        .map_err(|_| elf_error("ELF segment size exceeds pointer width"))?;
+    let page_offset = segment % page_size;
+    let mapping_start = segment - page_offset;
+    let mapping_end = size
+        .checked_add(page_offset)
+        .and_then(|size| size.checked_next_multiple_of(page_size))
+        .and_then(|size| mapping_start.checked_add(size))
+        .ok_or_else(|| elf_error("ELF page extent overflows"))?;
+    if mapping_end > crate::environment::USER_LOWER_CANONICAL_END {
+        return Err(elf_error("ELF mapping exceeds user address space"));
+    }
+    Ok(mapping_start..mapping_end)
+}
+
+/// Extend each extent to the `granule`-aligned pages around it, on each side
+/// where no other extent reaches into that page.
+fn widen_to_host_pages(extents: &mut [Range<usize>], granule: usize) {
+    let original = extents.to_vec();
+    let touches = |index: usize, range: Range<usize>| {
+        original.iter().enumerate().any(|(other, extent)| {
+            other != index && extent.start < range.end && range.start < extent.end
+        })
+    };
+    for (index, extent) in extents.iter_mut().enumerate() {
+        let start = extent.start & !(granule - 1);
+        let Some(end) = extent.end.checked_next_multiple_of(granule) else {
+            continue;
+        };
+        if !touches(index, start..extent.start) {
+            extent.start = start;
+        }
+        if end <= crate::environment::USER_LOWER_CANONICAL_END && !touches(index, extent.end..end) {
+            extent.end = end;
+        }
+    }
+}
+
+/// Load a single ELF segment into task memory over `extent`, which covers it.
 fn load_elf_segment_at_address(
     ph: &ProgramHeader,
     file_obj: &dyn FileObject,
     task: &Task,
     segment_addr: u64,
+    extent: Range<usize>,
     role: ImageRole,
-    page_size: usize,
     edge_pages: &mut BTreeMap<usize, u64>,
 ) -> Result<(), ElfLoaderError> {
     if ph.p_memsz == 0 {
@@ -1493,21 +1573,12 @@ fn load_elf_segment_at_address(
     if file_size > size {
         return Err(elf_error("ELF file data exceeds segment memory"));
     }
+    let mapping_start = extent.start;
+    let mapping_end = extent.end;
+    let aligned_size = mapping_end - mapping_start;
     let align = usize::try_from(ph.p_align)
         .map_err(|_| elf_error("ELF alignment exceeds pointer width"))?
-        .max(page_size);
-    let page_offset = segment % page_size;
-    let mapping_start = segment - page_offset;
-    let aligned_size = size
-        .checked_add(page_offset)
-        .and_then(|size| size.checked_next_multiple_of(page_size))
-        .ok_or_else(|| elf_error("ELF page extent overflows"))?;
-    let mapping_end = mapping_start
-        .checked_add(aligned_size)
-        .ok_or_else(|| elf_error("ELF mapping end overflows"))?;
-    if mapping_end > crate::environment::USER_LOWER_CANONICAL_END {
-        return Err(elf_error("ELF mapping exceeds user address space"));
-    }
+        .max(PAGE_SIZE);
 
     // Map segment with proper page alignment
     let flags = match role {
