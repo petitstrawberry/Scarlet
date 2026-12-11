@@ -167,6 +167,10 @@ impl NetworkInterface for VethInterface {
         self.mac
     }
 
+    fn link_kind(&self) -> u8 {
+        scarlet_abi::network::LINK_KIND_VETH
+    }
+
     fn link_state(&self) -> u8 {
         if self.peer.strong_count() > 0 {
             scarlet_abi::network::LINK_UP

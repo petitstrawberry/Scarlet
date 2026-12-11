@@ -134,6 +134,11 @@ contents. Readers can observe a partial file in that fallback. Publication
 failures are logged and retried; route and resolver updates are not one atomic
 transaction. A future overlay rename implementation can remove this limitation.
 
+One end of a virtual pair (link kind `LINK_KIND_VETH`), such as the host end
+of a container's network, belongs to whoever made the pair. netcfgd leaves it
+alone unless an entry names it exactly; the `*` wildcard does not take it
+over, so the address the container runtime gives it is kept.
+
 Required entries delay initial service readiness until their selected interfaces
 are present, UP and configured, and resolver publication succeeds. A required
 wildcard includes matched down links. Readiness is an initial stemd notification,

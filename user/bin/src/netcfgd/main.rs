@@ -473,7 +473,12 @@ fn maintain_interfaces(mut configuration: NetworkConfig, directory: &str) -> ! {
             }
         }
         let interfaces = match available_interfaces() {
-            Ok(interfaces) => interfaces,
+            Ok(interfaces) => interfaces
+                .into_iter()
+                .filter(|interface| {
+                    config::manages_link(&configuration, &interface.name, interface.link.kind)
+                })
+                .collect::<Vec<_>>(),
             Err(error) => {
                 // A failed query is not an empty snapshot: preserve state and retry.
                 println!("netcfgd: {}", error);
