@@ -1,13 +1,20 @@
-//! scimage: pull OCI images from registries and run containers of them.
+//! scbox: pull OCI images from registries and run containers of them, as
+//! docker does over a lower-level runtime.
 //!
 //! ```text
-//! scimage pull IMAGE
-//! scimage images
-//! scimage rm IMAGE
-//! scimage run [--detach] [--name ID] IMAGE [COMMAND [ARG...]]
+//! scbox pull IMAGE
+//! scbox images
+//! scbox rmi IMAGE
+//! scbox run [--detach] [--name ID] IMAGE [COMMAND [ARG...]]
+//! scbox ps
+//! scbox stop ID
+//! scbox rm [--force] ID
 //! ```
 //!
-//! An image is pulled into the store under /var/lib/scimage, its layers
+//! scbox talks to scontainerd as scrun does; scrun stays the runc-like
+//! command for OCI bundles.
+//!
+//! An image is pulled into the store under /var/lib/scbox, its layers
 //! unpacked there once each. `run` hands scontainerd the layers' directories,
 //! topmost first; the daemon stacks them as an overlay with a writable layer
 //! of the container's own, and runs the image's command in it, as scrun runs
@@ -16,6 +23,7 @@
 mod registry;
 mod store;
 
+use clap::{Parser, Subcommand};
 use registry::Registry;
 use scarlet_containers::client;
 use scarlet_containers::image::{
@@ -28,11 +36,6 @@ use std::io::Write;
 use std::num::NonZeroU32;
 use std::process::ExitCode;
 use store::Store;
-
-const USAGE: &str = "usage: scimage pull IMAGE
-       scimage images
-       scimage rm IMAGE
-       scimage run [--detach] [--name ID] IMAGE [COMMAND [ARG...]]";
 
 /// Exit status when the container could not be started (as `docker run`).
 const START_FAILED: u8 = 125;
@@ -214,7 +217,7 @@ fn remove(store: &Store, reference: &Reference) -> Result<(), String> {
 fn container_id() -> String {
     let mut random = [0u8; 6];
     let _ = getrandom::getrandom(&mut random);
-    format!("scimage-{}", image::hex(&random))
+    format!("scbox-{}", image::hex(&random))
 }
 
 fn run(
@@ -278,53 +281,111 @@ fn run(
     }
 }
 
-fn command(args: &[String]) -> Result<ExitCode, String> {
-    let usage = || Err(USAGE.to_owned());
-    let Some((command, rest)) = args.split_first() else {
-        return usage();
+fn containers() -> Result<(), String> {
+    let states = match client::request(&Request::List)? {
+        Reply::List(states) => states,
+        Reply::Error(error) => return Err(error),
+        _ => return Err(String::from("unexpected reply from scontainerd")),
     };
-    let reference = |text: &String| Reference::parse(text);
-    match (command.as_str(), rest) {
-        ("pull", [image]) => {
-            let store = Store::open()?;
-            pull(&store, &reference(image)?).map(|_| ExitCode::SUCCESS)
+    println!("{:<24} {:<8} {:>8}  IMAGE", "ID", "STATUS", "PID");
+    for state in states {
+        let pid = state.pid.map_or(String::from("-"), |pid| pid.to_string());
+        println!(
+            "{:<24} {:<8} {:>8}  {}",
+            state.id, state.status, pid, state.bundle
+        );
+    }
+    Ok(())
+}
+
+#[derive(Parser)]
+#[command(
+    name = "scbox",
+    about = "Pull OCI images and run containers of them, as docker does"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Pull an image into the store.
+    Pull { image: String },
+    /// List the images in the store.
+    Images,
+    /// Remove an image, and the blobs and layers no other image uses.
+    Rmi { image: String },
+    /// Run a container of an image, pulling it first if needed.
+    Run {
+        /// Start the container and print its ID instead of waiting for it.
+        #[arg(short, long)]
+        detach: bool,
+        /// The container's ID.
+        #[arg(long)]
+        name: Option<String>,
+        image: String,
+        /// The command to run in place of the image's.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// List the containers.
+    Ps,
+    /// Stop a container (TERM).
+    Stop { id: String },
+    /// Delete a container.
+    Rm {
+        /// Kill it first if it is running.
+        #[arg(short, long)]
+        force: bool,
+        id: String,
+    },
+}
+
+fn command(command: Command) -> Result<ExitCode, String> {
+    match command {
+        Command::Pull { image } => {
+            pull(&Store::open()?, &Reference::parse(&image)?).map(|_| ExitCode::SUCCESS)
         }
-        ("images", []) => list(&Store::open()?).map(|()| ExitCode::SUCCESS),
-        ("rm", [image]) => remove(&Store::open()?, &reference(image)?).map(|()| ExitCode::SUCCESS),
-        ("run", rest) => {
-            let mut detach = false;
-            let mut name = None;
-            let mut rest = rest.iter();
-            let image = loop {
-                match rest.next().map(String::as_str) {
-                    Some("--detach" | "-d") => detach = true,
-                    Some("--name") => match rest.next() {
-                        Some(id) => name = Some(id.clone()),
-                        None => return usage(),
-                    },
-                    Some(option) if option.starts_with('-') => return usage(),
-                    Some(image) => break image.to_owned(),
-                    None => return usage(),
-                }
-            };
-            let command: Vec<String> = rest.cloned().collect();
-            run(&Store::open()?, &reference(&image)?, name, detach, &command)
+        Command::Images => list(&Store::open()?).map(|()| ExitCode::SUCCESS),
+        Command::Rmi { image } => {
+            remove(&Store::open()?, &Reference::parse(&image)?).map(|()| ExitCode::SUCCESS)
         }
-        _ => usage(),
+        Command::Run {
+            detach,
+            name,
+            image,
+            command,
+        } => run(
+            &Store::open()?,
+            &Reference::parse(&image)?,
+            name,
+            detach,
+            &command,
+        ),
+        Command::Ps => containers().map(|()| ExitCode::SUCCESS),
+        Command::Stop { id } => client::done(client::request(&Request::Kill { id, signal: 15 }))
+            .map(|()| ExitCode::SUCCESS),
+        Command::Rm { force, id } => {
+            client::done(client::request(&Request::Delete { id, force }))?;
+            if let (Ok(store), Ok(Reply::List(states))) =
+                (Store::open(), client::request(&Request::List))
+            {
+                let live: Vec<String> = states.into_iter().map(|state| state.id).collect();
+                store.sweep_containers(&live);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let starting = matches!(args.first().map(String::as_str), Some("run"));
-    match command(&args) {
+    let cli = Cli::parse();
+    let starting = matches!(cli.command, Command::Run { .. });
+    match command(cli.command) {
         Ok(code) => code,
-        Err(error) if error == USAGE => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
-        }
         Err(error) => {
-            eprintln!("scimage: {error}");
+            eprintln!("scbox: {error}");
             ExitCode::from(if starting { START_FAILED } else { 1 })
         }
     }

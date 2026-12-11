@@ -17,7 +17,7 @@ pub struct Registry {
 impl Registry {
     pub fn new(reference: &Reference) -> Result<Self, String> {
         let client = Client::builder()
-            .user_agent("scimage")
+            .user_agent("scbox")
             .build()
             .map_err(|error| format!("cannot make an HTTP client: {error}"))?;
         Ok(Self {

@@ -2,11 +2,11 @@
 //! images the store holds by reference.
 //!
 //! ```text
-//! /var/lib/scimage/blobs/sha256/<hex>   manifests, configurations, layer archives
-//! /var/lib/scimage/layers/v1/<hex>      unpacked layers, by uncompressed digest
-//! /var/lib/scimage/containers/<id>/     each container's own files, its top layer
-//! /var/lib/scimage/tmp/                 work in progress
-//! /var/lib/scimage/images.json          reference -> manifest and configuration
+//! /var/lib/scbox/blobs/sha256/<hex>   manifests, configurations, layer archives
+//! /var/lib/scbox/layers/v1/<hex>      unpacked layers, by uncompressed digest
+//! /var/lib/scbox/containers/<id>/     each container's own files, its top layer
+//! /var/lib/scbox/tmp/                 work in progress
+//! /var/lib/scbox/images.json          reference -> manifest and configuration
 //! ```
 //!
 //! A blob or layer exists under its digest only once complete and checked:
@@ -24,7 +24,7 @@ use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-pub const ROOT: &str = "/var/lib/scimage";
+pub const ROOT: &str = "/var/lib/scbox";
 /// Bumped when unpacking changes, so layers are unpacked again.
 const LAYER_FORMAT: &str = "v1";
 

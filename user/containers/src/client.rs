@@ -1,4 +1,4 @@
-//! Talking to scontainerd, for scrun and scimage.
+//! Talking to scontainerd, for scrun and scbox.
 
 use crate::protocol::{Creation, Reply, Request, SOCKET_PATH};
 use scarlet_os::{Handle, socket::Socket};
