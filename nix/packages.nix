@@ -173,7 +173,6 @@ let
       "aarch64-limine-full"
       "aarch64-user-linux-minimum"
       "aarch64-user-macos-full"
-      "aarch64-user-macos-containers"
       "aarch64-limine-microvm"
       "aarch64-limine-crosvm"
     ];
@@ -220,6 +219,16 @@ let
           sourceWith = paths: source ([ "/.cargo" "/user" ] ++ paths);
         };
     };
+
+  # The macOS container host runs its guests as hosted iOS does: x18 is the
+  # platform's and pages are 16 KiB. Built with the iOS ABI, its programs
+  # never use x18, which the macOS runtime would otherwise trap into and
+  # rewrite at every entry to such code (memcpy, sha256, inflate, TLS).
+  containersLayout = layoutWith {
+    arch = "aarch64";
+    abi = abis.ios;
+    projects = [ "aarch64-user-macos-containers" ];
+  };
 
   # The iOS projects: their images use the iOS ABI and install the boot
   # fixtures. Desktop's images take files from Minimum, and the guest SGFX
@@ -545,6 +554,7 @@ rec {
     project = "aarch64-user-macos-containers";
     arch = "aarch64";
     target = "aarch64-unknown-none-elf";
+    layout = containersLayout;
   };
 
   scarlet-kernel-aarch64-limine-microvm = kernel {
@@ -605,6 +615,7 @@ rec {
         project = "aarch64-user-macos-containers";
         arch = "aarch64";
         target = "aarch64-unknown-none-elf";
+        layout = containersLayout;
       };
     in
     pkgs.runCommand "scbox" { meta.mainProgram = "scbox"; } ''

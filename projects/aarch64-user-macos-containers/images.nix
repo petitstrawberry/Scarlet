@@ -1,7 +1,10 @@
 # The images of the macOS container host: no desktop, only what running
-# containers takes. The initramfs's /init is linked for the hosted
-# address-space layout; the root filesystem is Base with the container
-# runtime. Pulled images live on it, so it gets room for them.
+# containers takes. They are built with the iOS userspace ABI (nix/abi.nix):
+# like hosted iOS, the macOS runtime leaves x18 to the platform and has
+# 16 KiB pages. /init keeps the macOS hosted layout: the kernel does not
+# relocate a position-independent first program.
+# The root filesystem is Base with the container runtime; pulled images live
+# on it, so it gets room for them.
 s:
 {
   initramfs = {
