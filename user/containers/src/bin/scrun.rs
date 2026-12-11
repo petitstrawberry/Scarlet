@@ -17,16 +17,10 @@
 //! process gets this command's standard streams; `run` waits for it and exits
 //! with its status.
 
-#[path = "oci.rs"]
-#[allow(dead_code)]
-mod oci;
-#[path = "protocol.rs"]
-#[allow(dead_code)]
-mod protocol;
-
-use protocol::{ContainerState, Creation, Reply, Request, SOCKET_PATH};
-use scarlet_os::{Handle, environment::VfsView, socket::Socket};
-use scarlet_sys::{Syscall, syscall1};
+use scarlet_containers::client::{self, request};
+use scarlet_containers::oci;
+use scarlet_containers::protocol::{ContainerState, Creation, Reply, Request};
+use scarlet_os::{Handle, environment::VfsView};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: scrun spec [--bundle DIR]
@@ -40,17 +34,6 @@ const USAGE: &str = "usage: scrun spec [--bundle DIR]
 
 /// Exit status when the container could not be started (as `docker run`).
 const START_FAILED: u8 = 125;
-
-fn duplicate(raw: usize) -> Result<Handle, String> {
-    // SAFETY: duplication only borrows the descriptor for this call.
-    let duplicate = unsafe { syscall1(Syscall::HandleDuplicate, raw) };
-    if duplicate == usize::MAX {
-        return Err(String::from("cannot share the standard streams"));
-    }
-    // SAFETY: the syscall returned a new, exclusively owned handle.
-    unsafe { Handle::from_raw(duplicate as i32) }
-        .map_err(|_| String::from("cannot share the standard streams"))
-}
 
 fn absolute(path: &str, base: &str) -> String {
     if path.starts_with('/') {
@@ -127,74 +110,11 @@ fn open_bundle(id: &str, directory: &str) -> Result<Bundle, String> {
             id: id.to_owned(),
             bundle,
             config,
+            layers: 0,
         },
         rootfs,
         binds,
     })
-}
-
-fn connect() -> Result<Socket, String> {
-    let connection = Socket::new().map_err(|_| "cannot create a socket")?;
-    connection
-        .connect(SOCKET_PATH)
-        .map_err(|_| "cannot reach scontainerd")?;
-    Ok(connection)
-}
-
-fn read_reply(connection: &Socket) -> Result<Reply, String> {
-    let stream = connection.as_stream().map_err(|_| "broken connection")?;
-    let mut reply = Vec::new();
-    let mut buffer = [0u8; 4096];
-    loop {
-        match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => {
-                reply.extend_from_slice(&buffer[..count]);
-                if reply.ends_with(b"\n") {
-                    break;
-                }
-            }
-            Err(_) => return Err(String::from("connection to scontainerd failed")),
-        }
-    }
-    serde_json::from_slice(reply.trim_ascii_end())
-        .map_err(|_| String::from("scontainerd sent no reply"))
-}
-
-/// Send a request that carries no handles.
-fn request(request: &Request) -> Result<Reply, String> {
-    let connection = connect()?;
-    let body = serde_json::to_vec(request).map_err(|_| "cannot encode the request")?;
-    let stdin = duplicate(0)?;
-    connection
-        .send_handle_and_data(&stdin, &body)
-        .map_err(|_| "cannot send the request")?;
-    read_reply(&connection)
-}
-
-/// Send a creation request with the standard streams and the bundle.
-fn create(bundle: Bundle, run: bool) -> Result<Reply, String> {
-    let streams = [duplicate(0)?, duplicate(1)?, duplicate(2)?];
-    let connection = connect()?;
-    let request = if run {
-        Request::Run(bundle.creation)
-    } else {
-        Request::Create(bundle.creation)
-    };
-    let body = serde_json::to_vec(&request).map_err(|_| "cannot encode the request")?;
-    connection
-        .send_handle_and_data(&streams[0], &body)
-        .map_err(|_| "cannot send the request")?;
-    for handle in streams[1..]
-        .iter()
-        .chain([&bundle.rootfs])
-        .chain(&bundle.binds)
-    {
-        connection
-            .send_handle(handle)
-            .map_err(|_| "cannot send the bundle")?;
-    }
-    read_reply(&connection)
 }
 
 fn print_state(state: &ContainerState) {
@@ -206,11 +126,12 @@ fn print_state(state: &ContainerState) {
 
 /// Turn a reply that should be `Done` into a status.
 fn done(reply: Result<Reply, String>) -> Result<ExitCode, String> {
-    match reply? {
-        Reply::Done => Ok(ExitCode::SUCCESS),
-        Reply::Error(error) => Err(error),
-        _ => Err(String::from("unexpected reply from scontainerd")),
-    }
+    client::done(reply).map(|()| ExitCode::SUCCESS)
+}
+
+/// Create the bundle's container, or with `run` also run it.
+fn create(bundle: Bundle, run: bool) -> Result<Reply, String> {
+    client::create(bundle.creation, &[bundle.rootfs], &bundle.binds, run)
 }
 
 fn spec(bundle: &str) -> Result<ExitCode, String> {

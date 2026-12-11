@@ -1,0 +1,331 @@
+//! scimage: pull OCI images from registries and run containers of them.
+//!
+//! ```text
+//! scimage pull IMAGE
+//! scimage images
+//! scimage rm IMAGE
+//! scimage run [--detach] [--name ID] IMAGE [COMMAND [ARG...]]
+//! ```
+//!
+//! An image is pulled into the store under /var/lib/scimage, its layers
+//! unpacked there once each. `run` hands scontainerd the layers' directories,
+//! topmost first; the daemon stacks them as an overlay with a writable layer
+//! of the container's own, and runs the image's command in it, as scrun runs
+//! a bundle. The container has a network of its own that reaches the host's.
+
+mod registry;
+mod store;
+
+use registry::Registry;
+use scarlet_containers::client;
+use scarlet_containers::image::{
+    self, Digest, ImageConfig, Reference, Served, host_architecture, layer_compression,
+    parse_served, select_platform,
+};
+use scarlet_containers::protocol::{Creation, Reply, Request};
+use scarlet_os::environment::VfsView;
+use std::io::Write;
+use std::num::NonZeroU32;
+use std::process::ExitCode;
+use store::Store;
+
+const USAGE: &str = "usage: scimage pull IMAGE
+       scimage images
+       scimage rm IMAGE
+       scimage run [--detach] [--name ID] IMAGE [COMMAND [ARG...]]";
+
+/// Exit status when the container could not be started (as `docker run`).
+const START_FAILED: u8 = 125;
+
+const CUSTOM_RANDOM_ERROR: u32 = getrandom::Error::CUSTOM_START + 1;
+
+getrandom::register_custom_getrandom!(scarlet_getrandom);
+
+fn scarlet_getrandom(destination: &mut [u8]) -> Result<(), getrandom::Error> {
+    let mut offset = 0usize;
+    while offset < destination.len() {
+        // SAFETY: the rest of the destination is exclusively borrowed and
+        // writable for exactly the length given until the call returns.
+        let result = unsafe {
+            scarlet_sys::syscall3(
+                scarlet_sys::Syscall::GetRandom,
+                destination[offset..].as_mut_ptr() as usize,
+                destination.len() - offset,
+                scarlet_sys::GET_RANDOM_FLAG_REQUIRE_ENTROPY,
+            )
+        };
+        if result == usize::MAX || result == 0 || result > destination.len() - offset {
+            let code = NonZeroU32::new(CUSTOM_RANDOM_ERROR).expect("non-zero error code");
+            return Err(getrandom::Error::from(code));
+        }
+        offset += result;
+    }
+    Ok(())
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+}
+
+/// Pull `reference` into the store and record it.
+fn pull(store: &Store, reference: &Reference) -> Result<store::Image, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start the async runtime: {error}"))?;
+    let record = runtime.block_on(fetch(store, reference))?;
+    let mut images = store.images()?;
+    images.insert(reference.to_string(), record.clone());
+    store.set_images(&images)?;
+    Ok(record)
+}
+
+async fn fetch(store: &Store, reference: &Reference) -> Result<store::Image, String> {
+    let architecture = host_architecture();
+    let mut registry = Registry::new(reference)?;
+    let (kind, body) = registry.manifest(reference.manifest_reference()).await?;
+    if let Some(digest) = &reference.digest
+        && Digest::of(&body) != *digest
+    {
+        return Err(format!("{digest}: the manifest does not match the digest"));
+    }
+    let (manifest_digest, manifest_body, manifest) = match parse_served(kind.as_deref(), &body)? {
+        Served::Manifest(manifest) => (Digest::of(&body), body, manifest),
+        Served::Index(entries) => {
+            let entry = select_platform(&entries, architecture)
+                .ok_or_else(|| format!("{reference} has no linux/{architecture} image"))?;
+            let (kind, body) = registry.manifest(entry.digest.as_str()).await?;
+            if Digest::of(&body) != entry.digest {
+                return Err(format!(
+                    "{}: the manifest does not match the digest",
+                    entry.digest
+                ));
+            }
+            match parse_served(kind.as_deref(), &body)? {
+                Served::Manifest(manifest) => (entry.digest.clone(), body, manifest),
+                Served::Index(_) => return Err(String::from("an index inside an index")),
+            }
+        }
+    };
+    let config_body = registry.blob(&manifest.config.digest).await?;
+    let config = ImageConfig::parse(&config_body)?;
+    if config.os != "linux" || config.architecture != architecture {
+        return Err(format!(
+            "{reference} is for {}/{}, not linux/{architecture}",
+            config.os, config.architecture
+        ));
+    }
+    let layers = image::layers(&manifest, &config)?;
+    let count = layers.len();
+    for (index, (layer, diff_id)) in layers.into_iter().enumerate() {
+        let label = format!("[{}/{count}] {}", index + 1, &layer.digest.hex()[..12]);
+        if store.layer_path(diff_id).exists() {
+            println!("{label}: already unpacked");
+            continue;
+        }
+        let compression = layer_compression(&layer.media_type)?;
+        let blob = store.blob_path(&layer.digest);
+        if !blob.exists() {
+            let scratch = store.scratch("download");
+            let mut shown = 0;
+            let result = registry
+                .download(&layer.digest, layer.size, &scratch, |received, size| {
+                    if received >= shown + 1_000_000 || received == size {
+                        shown = received;
+                        eprint!(
+                            "\r{label}: downloading {} of {}",
+                            megabytes(received),
+                            megabytes(size)
+                        );
+                        let _ = std::io::stderr().flush();
+                    }
+                })
+                .await;
+            eprintln!();
+            if let Err(error) = result {
+                let _ = std::fs::remove_file(&scratch);
+                return Err(error);
+            }
+            std::fs::rename(&scratch, &blob)
+                .map_err(|error| format!("{}: {error}", blob.display()))?;
+        }
+        println!("{label}: unpacking");
+        let unpacked = store.unpack(&blob, compression, diff_id)?;
+        if unpacked.skipped > 0 {
+            println!(
+                "{label}: left out {} device or FIFO entries",
+                unpacked.skipped
+            );
+        }
+    }
+    store.write_blob(&manifest_digest, &manifest_body)?;
+    store.write_blob(&manifest.config.digest, &config_body)?;
+    println!("{reference}: pulled {manifest_digest}");
+    Ok(store::Image {
+        manifest: manifest_digest,
+        config: manifest.config.digest,
+    })
+}
+
+fn list(store: &Store) -> Result<(), String> {
+    println!("{:<48} {:<12} {:>6}", "IMAGE", "ID", "LAYERS");
+    for (reference, record) in store.images()? {
+        let layers = store
+            .read_blob(&record.config)
+            .and_then(|body| ImageConfig::parse(&body))
+            .map(|config| config.rootfs.diff_ids.len().to_string())
+            .unwrap_or_else(|_| String::from("?"));
+        println!(
+            "{reference:<48} {:<12} {layers:>6}",
+            &record.config.hex()[..12]
+        );
+    }
+    Ok(())
+}
+
+fn remove(store: &Store, reference: &Reference) -> Result<(), String> {
+    let mut images = store.images()?;
+    if images.remove(&reference.to_string()).is_none() {
+        return Err(format!("{reference} is not in the store"));
+    }
+    store.set_images(&images)?;
+    let mut blobs = Vec::new();
+    let mut layers = Vec::new();
+    for record in images.values() {
+        blobs.push(record.manifest.clone());
+        blobs.push(record.config.clone());
+        if let Ok(body) = store.read_blob(&record.manifest)
+            && let Ok(Served::Manifest(manifest)) = parse_served(None, &body)
+        {
+            blobs.extend(manifest.layers.into_iter().map(|layer| layer.digest));
+        }
+        if let Ok(config) = store
+            .read_blob(&record.config)
+            .and_then(|body| ImageConfig::parse(&body))
+        {
+            layers.extend(config.rootfs.diff_ids);
+        }
+    }
+    let removed = store.prune(&blobs, &layers)?;
+    println!("{reference}: removed, with {removed} unused blobs and layers");
+    Ok(())
+}
+
+fn container_id() -> String {
+    let mut random = [0u8; 6];
+    let _ = getrandom::getrandom(&mut random);
+    format!("scimage-{}", image::hex(&random))
+}
+
+fn run(
+    store: &Store,
+    reference: &Reference,
+    name: Option<String>,
+    detach: bool,
+    command: &[String],
+) -> Result<ExitCode, String> {
+    let record = match store.images()?.get(&reference.to_string()) {
+        Some(record) => record.clone(),
+        None => pull(store, reference)?,
+    };
+    let config = ImageConfig::parse(&store.read_blob(&record.config)?)?;
+    let spec = image::runtime_config(&config, command)?;
+    let id = name.unwrap_or_else(container_id);
+    // Containers run detached leave their layer behind until they are gone.
+    if let Ok(Reply::List(states)) = client::request(&Request::List) {
+        let live: Vec<String> = states.into_iter().map(|state| state.id).collect();
+        if live.contains(&id) {
+            return Err(format!("container {id} already exists"));
+        }
+        store.sweep_containers(&live);
+    }
+    let own = store.container_layer(&id)?;
+    let view = VfsView::current().map_err(|_| "no current View")?;
+    let open = |path: &std::path::Path| {
+        view.open(path.to_str().ok_or("bad store path")?, 0)
+            .map_err(|_| format!("cannot open {}", path.display()))
+    };
+    // The overlay wants the topmost layer first; images list the base first.
+    let mut layers = vec![open(&own)?];
+    for diff_id in config.rootfs.diff_ids.iter().rev() {
+        layers.push(
+            open(&store.layer_path(diff_id))
+                .map_err(|_| format!("layer {diff_id} is missing; pull {reference} again"))?,
+        );
+    }
+    let creation = Creation {
+        id: id.clone(),
+        bundle: reference.to_string(),
+        config: serde_json::to_string(&spec).map_err(|e| e.to_string())?,
+        layers: layers.len(),
+    };
+    if detach {
+        if let Err(error) = client::done(client::create(creation, &layers, &[], false)) {
+            let _ = std::fs::remove_dir_all(&own);
+            return Err(error);
+        }
+        client::done(client::request(&Request::Start { id: id.clone() }))?;
+        println!("{id}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let reply = client::create(creation, &layers, &[], true);
+    drop(layers);
+    let _ = std::fs::remove_dir_all(&own);
+    match reply? {
+        Reply::Exited(status) => Ok(ExitCode::from(u8::try_from(status).unwrap_or(255))),
+        Reply::Error(error) => Err(error),
+        _ => Err(String::from("unexpected reply from scontainerd")),
+    }
+}
+
+fn command(args: &[String]) -> Result<ExitCode, String> {
+    let usage = || Err(USAGE.to_owned());
+    let Some((command, rest)) = args.split_first() else {
+        return usage();
+    };
+    let reference = |text: &String| Reference::parse(text);
+    match (command.as_str(), rest) {
+        ("pull", [image]) => {
+            let store = Store::open()?;
+            pull(&store, &reference(image)?).map(|_| ExitCode::SUCCESS)
+        }
+        ("images", []) => list(&Store::open()?).map(|()| ExitCode::SUCCESS),
+        ("rm", [image]) => remove(&Store::open()?, &reference(image)?).map(|()| ExitCode::SUCCESS),
+        ("run", rest) => {
+            let mut detach = false;
+            let mut name = None;
+            let mut rest = rest.iter();
+            let image = loop {
+                match rest.next().map(String::as_str) {
+                    Some("--detach" | "-d") => detach = true,
+                    Some("--name") => match rest.next() {
+                        Some(id) => name = Some(id.clone()),
+                        None => return usage(),
+                    },
+                    Some(option) if option.starts_with('-') => return usage(),
+                    Some(image) => break image.to_owned(),
+                    None => return usage(),
+                }
+            };
+            let command: Vec<String> = rest.cloned().collect();
+            run(&Store::open()?, &reference(&image)?, name, detach, &command)
+        }
+        _ => usage(),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let starting = matches!(args.first().map(String::as_str), Some("run"));
+    match command(&args) {
+        Ok(code) => code,
+        Err(error) if error == USAGE => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+        Err(error) => {
+            eprintln!("scimage: {error}");
+            ExitCode::from(if starting { START_FAILED } else { 1 })
+        }
+    }
+}

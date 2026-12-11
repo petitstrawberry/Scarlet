@@ -590,6 +590,43 @@ pub fn plan(spec: &Spec) -> Result<Plan, String> {
     })
 }
 
+/// The command line that runs a script starting `#!` with its interpreter,
+/// as the kernel builds it when a script is executed by path: the
+/// interpreter, its one optional argument, the script's path, then the
+/// arguments after the script's name. `None` when `header` (the start of
+/// the file) is no script.
+pub fn script_command(
+    header: &[u8],
+    path: &str,
+    args: &[String],
+) -> Option<Result<Vec<String>, String>> {
+    let line = header.strip_prefix(b"#!")?;
+    let end = line
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(line.len());
+    let Ok(line) = std::str::from_utf8(&line[..end]) else {
+        return Some(Err(format!("{path}: invalid script interpreter")));
+    };
+    let line = line.trim();
+    let (interpreter, argument) = match line.split_once(char::is_whitespace) {
+        Some((interpreter, argument)) => (interpreter, Some(argument.trim())),
+        None => (line, None),
+    };
+    if !interpreter.starts_with('/') {
+        return Some(Err(format!("{path}: invalid script interpreter")));
+    }
+    let mut command = vec![interpreter.to_owned()];
+    command.extend(
+        argument
+            .filter(|argument| !argument.is_empty())
+            .map(str::to_owned),
+    );
+    command.push(path.to_owned());
+    command.extend(args.iter().skip(1).cloned());
+    Some(Ok(command))
+}
+
 /// The paths to try, in order, for the program a container runs. As runc
 /// does, a name without a slash is looked up in the process's PATH, and a
 /// relative path is taken from the working directory.
@@ -814,6 +851,32 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.contains("clean absolute path"), "{error}");
+    }
+
+    #[test]
+    fn scripts_run_through_their_interpreter() {
+        let args = [String::from("entry"), String::from("nginx")];
+        assert_eq!(
+            script_command(b"#!/bin/sh\necho\n", "/entry", &args),
+            Some(Ok(vec![
+                String::from("/bin/sh"),
+                String::from("/entry"),
+                String::from("nginx")
+            ]))
+        );
+        assert_eq!(
+            script_command(b"#! /usr/bin/env  python3 -u\n", "/s", &args[..1]),
+            Some(Ok(vec![
+                String::from("/usr/bin/env"),
+                String::from("python3 -u"),
+                String::from("/s")
+            ]))
+        );
+        assert!(script_command(b"\x7fELF", "/bin/sh", &args).is_none());
+        assert!(matches!(
+            script_command(b"#!sh\n", "/s", &args),
+            Some(Err(_))
+        ));
     }
 
     #[test]

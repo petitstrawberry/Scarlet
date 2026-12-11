@@ -395,10 +395,3 @@ path = "src/log_viewer/main.rs"
 name = "applications"
 path = "src/app_manager/main.rs"
 
-[[bin]]
-name = "scontainerd"
-path = "src/containers/daemon.rs"
-
-[[bin]]
-name = "scrun"
-path = "src/containers/scrun.rs"

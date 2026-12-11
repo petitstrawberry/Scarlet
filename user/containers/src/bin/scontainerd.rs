@@ -14,14 +14,10 @@
 //! stemd starts the daemon through an administrator grant that hands it a
 //! writable View as handle 3: building Views needs one.
 
-#[path = "oci.rs"]
-#[allow(dead_code)]
-mod oci;
-#[path = "protocol.rs"]
-mod protocol;
-
-use oci::{MountStep, Plan, plan};
-use protocol::{ContainerState, Creation, MAX_REQUEST_BYTES, Reply, Request, SOCKET_PATH};
+use scarlet_containers::oci::{self, MountStep, Plan, plan};
+use scarlet_containers::protocol::{
+    self, ContainerState, Creation, MAX_LAYERS, MAX_REQUEST_BYTES, Reply, Request, SOCKET_PATH,
+};
 use scarlet_os::{
     Handle,
     environment::{
@@ -376,11 +372,25 @@ impl Daemon {
         Ok(view)
     }
 
+    /// A directory handle of a root stacked from `layers`, topmost first, over
+    /// an empty writable layer in memory of the container's own.
+    fn layered_root(&self, layers: &[Handle]) -> Result<Handle, String> {
+        let upper = VfsView::create("tmpfs", "")
+            .map_err(|_| "cannot make the container's writable layer")?;
+        let lowers: Vec<&Handle> = layers.iter().collect();
+        let root = self
+            .builder
+            .overlay_directories(Some((&upper, "/")), &lowers)
+            .map_err(|_| "cannot stack the image layers")?;
+        root.open("/", 0)
+            .map_err(|_| String::from("cannot open the stacked root"))
+    }
+
     fn create(
         &self,
         creation: &Creation,
         streams: [Handle; 3],
-        rootfs: Handle,
+        rootfs: Vec<Handle>,
         binds: Vec<Handle>,
     ) -> Result<(), String> {
         if !protocol::is_container_id(&creation.id) {
@@ -397,6 +407,11 @@ impl Daemon {
                 "bind mount sources do not match the configuration",
             ));
         }
+        let rootfs = if creation.layers == 0 {
+            rootfs.into_iter().next().ok_or("no root filesystem")?
+        } else {
+            self.layered_root(&rootfs)?
+        };
         let view = self.build_view(&plan, &rootfs, &binds)?;
         let environment = Environment::create().map_err(|_| "cannot create Environment")?;
         environment
@@ -413,10 +428,26 @@ impl Daemon {
         environment
             .seal()
             .map_err(|_| "cannot seal the Environment")?;
-        let executable = oci::executable_candidates(&plan)
-            .iter()
-            .find_map(|path| view.open(path, 0).ok())
+        let mut plan = plan;
+        let (path, mut executable) = oci::executable_candidates(&plan)
+            .into_iter()
+            .find_map(|path| view.open(&path, 0).ok().map(|handle| (path, handle)))
             .ok_or_else(|| format!("{}: not found in the root filesystem", plan.args[0]))?;
+        // Starting from a handle, the kernel does not look for `#!` as it
+        // does when a script is executed by path: run the interpreter.
+        let mut header = [0u8; 256];
+        let read = executable
+            .as_stream()
+            .ok()
+            .and_then(|stream| stream.read(&mut header).ok())
+            .unwrap_or(0);
+        if let Some(command) = oci::script_command(&header[..read], &path, &plan.args) {
+            let command = command?;
+            executable = view
+                .open(&command[0], 0)
+                .map_err(|_| format!("{}: interpreter {} not found", path, command[0]))?;
+            plan.args = command;
+        }
         let container = Container {
             bundle: creation.bundle.clone(),
             annotations: plan.annotations.clone(),
@@ -572,7 +603,7 @@ impl Daemon {
         self: &Arc<Self>,
         creation: &Creation,
         streams: [Handle; 3],
-        rootfs: Handle,
+        rootfs: Vec<Handle>,
         binds: Vec<Handle>,
         connection: &Arc<Socket>,
     ) -> Result<i32, String> {
@@ -645,12 +676,16 @@ impl Daemon {
 }
 
 /// Receive the handles after a creation request: stdout, stderr, the root
-/// filesystem and one per bind mount. `stdin` came with the request.
+/// filesystem (or its layers) and one per bind mount. `stdin` came with the
+/// request.
 fn receive_handles(
     connection: &Socket,
     stdin: Handle,
     creation: &Creation,
-) -> Result<([Handle; 3], Handle, Vec<Handle>), String> {
+) -> Result<([Handle; 3], Vec<Handle>, Vec<Handle>), String> {
+    if creation.layers > MAX_LAYERS {
+        return Err(format!("a root of more than {MAX_LAYERS} layers"));
+    }
     let spec: oci::Spec =
         serde_json::from_str(&creation.config).map_err(|error| format!("config.json: {error}"))?;
     let binds = spec.mounts.iter().filter(|mount| mount.is_bind()).count();
@@ -661,7 +696,9 @@ fn receive_handles(
     };
     let stdout = next("stdout")?;
     let stderr = next("stderr")?;
-    let rootfs = next("root filesystem")?;
+    let rootfs = (0..creation.layers.max(1))
+        .map(|_| next("root filesystem"))
+        .collect::<Result<_, _>>()?;
     let binds = (0..binds)
         .map(|_| next("bind mount source"))
         .collect::<Result<_, _>>()?;

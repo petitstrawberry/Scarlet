@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "../user/app-demo",
     "../user/bin",
+    "../user/containers",
     "../user/std-bin",
     "../user/tonic-demo",
     "../user/websocket-demo",

@@ -3652,6 +3652,22 @@ name = "scarlet-codecs"
 version = "1.0.0"
 
 [[package]]
+name = "scarlet-containers"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "getrandom 0.2.17",
+ "reqwest",
+ "scarlet-abi",
+ "scarlet-os",
+ "scarlet-sys",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "scarlet-desktop-config"
 version = "1.0.0"
 dependencies = [
