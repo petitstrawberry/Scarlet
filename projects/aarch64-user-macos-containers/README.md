@@ -15,6 +15,11 @@ scbox run -it alpine sh
 
 Only `linux/arm64` images run.
 
+The guest programs are built with the iOS userspace ABI (`nix/abi.nix`): they
+leave x18 to the platform and keep segments on 16 KiB pages, as macOS needs.
+Programs from images are ordinary Linux binaries, which may use x18; the
+hosted runtime rewrites such code, which costs time where it is hot.
+
 ## How a command runs
 
 Each command boots an instance of its own and exits with the command's
@@ -30,7 +35,8 @@ status:
 4. When it exits, stemd powers off with its status, and the macOS process
    exits with that status.
 
-The instance boots in well under a second. The kernel's and services'
+The instance boots in well under a second: `scbox run alpine true` takes
+about 0.3 s, and `scbox pull alpine` about 2.5 s. The kernel's and services'
 messages go to `scarlet.log`, not the terminal.
 
 `scbox -- COMMAND [ARG...]` runs any guest command the same way, for example
@@ -58,5 +64,3 @@ filesystem.
   terminal: without one, lines end in `\r\n`, and standard input from a pipe
   does not reach the container. Standard error is not separate.
 - **Host directories** (`-v`) and **published ports** (`-p`).
-- Pulling is slow (about two minutes for Alpine), through the hosted
-  libslirp network.
