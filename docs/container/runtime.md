@@ -22,7 +22,10 @@ process gets `scrun`'s standard streams. When one is a terminal, it is not
 the container's controlling terminal: a shell there runs without job
 control, as it would under runc with `terminal` false.
 `run` waits for it, deletes the container and exits with its status, or 125
-if the container could not be started.
+if the container could not be started. Meanwhile it passes the hangup,
+interrupt, quit and terminate signals it receives to the container's process
+group, as runc does in the foreground: Ctrl-C at the terminal stops what the
+container runs in front, not `scrun`. `scbox run` does the same.
 
 ## How a bundle reaches the daemon
 
@@ -126,7 +129,8 @@ mount stays writable, as on Linux.
 
 - PID, IPC, hostname and user isolation. `/proc` describes the whole system.
 - A terminal of the container's own.
-- `kill` signals only the container's first process.
+- `scrun kill` signals only the container's first process (forwarded
+  signals reach its process group); there is no `--all`.
 - Resource limits.
 - One-container mode, in which a Scarlet instance runs a single bundle and
   exits with its status, for a host-side command line to start one instance

@@ -1,8 +1,15 @@
 //! Talking to scontainerd, for scrun and scbox.
 
 use crate::protocol::{Creation, Reply, Request, SOCKET_PATH};
+use scarlet_os::handle::capability::StreamError;
+use scarlet_os::ipc::{
+    EventInfo, event_types, process_control, register_event_handler, unregister_event_handler,
+};
 use scarlet_os::{Handle, socket::Socket};
 use scarlet_sys::{Syscall, syscall1};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 /// A new handle to one of this process's descriptors.
 pub fn duplicate(raw: usize) -> Result<Handle, String> {
@@ -37,6 +44,8 @@ fn read_reply(connection: &Socket) -> Result<Reply, String> {
                     break;
                 }
             }
+            // A signal being forwarded to the container interrupts the wait.
+            Err(StreamError::Interrupted) => continue,
             Err(_) => return Err(String::from("connection to scontainerd failed")),
         }
     }
@@ -55,6 +64,73 @@ pub fn request(request: &Request) -> Result<Reply, String> {
     read_reply(&connection)
 }
 
+/// Signals received while a container runs in the foreground, one bit per
+/// signal number, waiting to be passed on.
+static PENDING: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn record_signal(event: &EventInfo) {
+    if event.content_type != event_types::PROCESS_CONTROL {
+        return;
+    }
+    let signal = match event.content_data[0] as u32 {
+        process_control::HANGUP => 1,
+        process_control::INTERRUPT => 2,
+        process_control::QUIT => 3,
+        process_control::TERMINATE => 15,
+        _ => return,
+    };
+    PENDING.fetch_or(1 << signal, Ordering::Relaxed);
+}
+
+/// Passes the signals this process receives on to a container, as runc does
+/// for a container in the foreground: Ctrl-C at the terminal reaches this
+/// process's group, not the container's session.
+struct Forwarding {
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Forwarding {
+    fn start(id: String) -> Option<Self> {
+        PENDING.store(0, Ordering::Relaxed);
+        // SAFETY: the handler reads only the borrowed event and sets an atomic;
+        // it does not retain the event, allocate, lock or unwind.
+        unsafe { register_event_handler(event_types::PROCESS_CONTROL, record_signal, false) }
+            .ok()?;
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&done);
+        let thread = std::thread::spawn(move || {
+            while !finished.load(Ordering::Acquire) {
+                let pending = PENDING.swap(0, Ordering::Relaxed);
+                for signal in [1, 2, 3, 15] {
+                    if pending & (1 << signal) != 0 {
+                        let _ = request(&Request::Kill {
+                            id: id.clone(),
+                            signal,
+                            group: true,
+                        });
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Some(Self {
+            done,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Forwarding {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = unregister_event_handler(event_types::PROCESS_CONTROL);
+    }
+}
+
 /// Create a container, or with `run` also start it and wait for it to exit,
 /// with this process's standard streams. `root` is the root filesystem's
 /// directory, or its `creation.layers` layers topmost first; `binds` are the
@@ -70,6 +146,11 @@ pub fn create(
     }
     let streams = [duplicate(0)?, duplicate(1)?, duplicate(2)?];
     let connection = connect()?;
+    let forwarding = if run {
+        Forwarding::start(creation.id.clone())
+    } else {
+        None
+    };
     let request = if run {
         Request::Run(creation)
     } else {
@@ -84,7 +165,9 @@ pub fn create(
             .send_handle(handle)
             .map_err(|_| "cannot send the root filesystem")?;
     }
-    read_reply(&connection)
+    let reply = read_reply(&connection);
+    drop(forwarding);
+    reply
 }
 
 /// Turn a reply that should be `Done` into a result.

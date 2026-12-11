@@ -364,8 +364,12 @@ fn command(command: Command) -> Result<ExitCode, String> {
             &command,
         ),
         Command::Ps => containers().map(|()| ExitCode::SUCCESS),
-        Command::Stop { id } => client::done(client::request(&Request::Kill { id, signal: 15 }))
-            .map(|()| ExitCode::SUCCESS),
+        Command::Stop { id } => client::done(client::request(&Request::Kill {
+            id,
+            signal: 15,
+            group: false,
+        }))
+        .map(|()| ExitCode::SUCCESS),
         Command::Rm { force, id } => {
             client::done(client::request(&Request::Delete { id, force }))?;
             if let (Ok(store), Ok(Reply::List(states))) =
