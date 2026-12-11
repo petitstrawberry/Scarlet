@@ -39,6 +39,10 @@ pub enum Request {
     Kill {
         id: String,
         signal: i32,
+        /// Signal the container process's whole group, as a terminal does
+        /// for its foreground, not the process alone (as runc kill does).
+        #[serde(default)]
+        group: bool,
     },
     Delete {
         id: String,

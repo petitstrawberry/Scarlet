@@ -529,7 +529,7 @@ impl Daemon {
         Ok(pid)
     }
 
-    fn kill(&self, id: &str, signal: i32) -> Result<(), String> {
+    fn kill(&self, id: &str, signal: i32, group: bool) -> Result<(), String> {
         let containers = self.containers.lock().unwrap();
         let container = containers
             .get(id)
@@ -539,6 +539,22 @@ impl Daemon {
         };
         if !(1..=64).contains(&signal) {
             return Err(format!("invalid signal {signal}"));
+        }
+        // The container's process leads its own session and process group.
+        if group {
+            use scarlet_os::ipc::{ProcessControl, send_process_control_to_group};
+            let control = match signal {
+                1 => ProcessControl::Hangup,
+                2 => ProcessControl::Interrupt,
+                3 => ProcessControl::Quit,
+                9 => ProcessControl::Kill,
+                15 => ProcessControl::Terminate,
+                18 => ProcessControl::Continue,
+                19 => ProcessControl::Stop,
+                _ => return Err(format!("signal {signal} cannot be sent to a group")),
+            };
+            return send_process_control_to_group(Some(pid as u32), control)
+                .map_err(|_| format!("cannot signal container {id}"));
         }
         // SAFETY: scalar PID and signal; no pointers.
         let result = unsafe { syscall2(Syscall::Kill, pid as usize, signal as usize) };
@@ -572,7 +588,7 @@ impl Daemon {
             if !force {
                 return Err(format!("container {id} is running"));
             }
-            let _ = self.kill(id, SIGKILL);
+            let _ = self.kill(id, SIGKILL, true);
             self.wait(id);
         }
         self.containers.lock().unwrap().remove(id);
@@ -627,7 +643,7 @@ impl Daemon {
                     }
                 }
                 if !finished.load(Ordering::Acquire) {
-                    let _ = daemon.kill(&id, SIGKILL);
+                    let _ = daemon.kill(&id, SIGKILL, true);
                 }
             });
         }
@@ -668,7 +684,9 @@ impl Daemon {
             }
             Request::Start { id } => self.start(&id).map(|_| Reply::Done),
             Request::State { id } => self.state(&id).map(Reply::State),
-            Request::Kill { id, signal } => self.kill(&id, signal).map(|_| Reply::Done),
+            Request::Kill { id, signal, group } => {
+                self.kill(&id, signal, group).map(|_| Reply::Done)
+            }
             Request::Delete { id, force } => self.delete(&id, force).map(|_| Reply::Done),
             Request::List => Ok(Reply::List(self.list())),
         }

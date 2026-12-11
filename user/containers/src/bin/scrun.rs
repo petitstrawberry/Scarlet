@@ -215,7 +215,11 @@ fn command(command: Command) -> Result<ExitCode, String> {
         },
         Command::Kill { id, signal: name } => {
             let signal = signal(&name).ok_or_else(|| format!("unknown signal {name}"))?;
-            done(request(&Request::Kill { id, signal }))
+            done(request(&Request::Kill {
+                id,
+                signal,
+                group: false,
+            }))
         }
         Command::Delete { force, id } => done(request(&Request::Delete { id, force })),
         Command::List => match request(&Request::List)? {
