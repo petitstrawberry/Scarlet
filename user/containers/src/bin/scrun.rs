@@ -17,20 +17,12 @@
 //! process gets this command's standard streams; `run` waits for it and exits
 //! with its status.
 
+use clap::{Parser, Subcommand};
 use scarlet_containers::client::{self, request};
 use scarlet_containers::oci;
 use scarlet_containers::protocol::{ContainerState, Creation, Reply, Request};
 use scarlet_os::{Handle, environment::VfsView};
 use std::process::ExitCode;
-
-const USAGE: &str = "usage: scrun spec [--bundle DIR]
-       scrun run [--bundle DIR] [--detach] ID
-       scrun create [--bundle DIR] ID
-       scrun start ID
-       scrun state ID
-       scrun kill ID [SIGNAL]
-       scrun delete [--force] ID
-       scrun list";
 
 /// Exit status when the container could not be started (as `docker run`).
 const START_FAILED: u8 = 125;
@@ -145,37 +137,65 @@ fn spec(bundle: &str) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn command(args: &[String]) -> Result<ExitCode, String> {
-    let usage = || Err(USAGE.to_owned());
-    let Some((command, rest)) = args.split_first() else {
-        return usage();
-    };
-    let mut bundle = String::from(".");
-    let mut detach = false;
-    let mut force = false;
-    let mut positional = Vec::new();
-    let mut rest = rest.iter();
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            "--bundle" | "-b" => match rest.next() {
-                Some(directory) => bundle = directory.clone(),
-                None => return usage(),
-            },
-            "--detach" | "-d" => detach = true,
-            "--force" | "-f" => force = true,
-            option if option.starts_with('-') => return usage(),
-            value => positional.push(value),
-        }
-    }
-    match (command.as_str(), positional.as_slice()) {
-        ("spec", []) => spec(&bundle),
-        ("run", [id]) => {
-            let bundle = open_bundle(id, &bundle)?;
+#[derive(Parser)]
+#[command(
+    name = "scrun",
+    about = "An OCI container runtime command line, after runc"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Write a config.json this runtime accepts.
+    Spec {
+        #[arg(short, long, default_value = ".")]
+        bundle: String,
+    },
+    /// Create and start a container, and wait for it unless detached.
+    Run {
+        #[arg(short, long, default_value = ".")]
+        bundle: String,
+        #[arg(short, long)]
+        detach: bool,
+        id: String,
+    },
+    /// Create a container without starting it.
+    Create {
+        #[arg(short, long, default_value = ".")]
+        bundle: String,
+        id: String,
+    },
+    /// Start a created container.
+    Start { id: String },
+    /// Print a container's OCI state.
+    State { id: String },
+    /// Send a container a signal.
+    Kill {
+        id: String,
+        #[arg(default_value = "TERM")]
+        signal: String,
+    },
+    /// Delete a container.
+    Delete {
+        #[arg(short, long)]
+        force: bool,
+        id: String,
+    },
+    /// List the containers.
+    List,
+}
+
+fn command(command: Command) -> Result<ExitCode, String> {
+    match command {
+        Command::Spec { bundle } => spec(&bundle),
+        Command::Run { bundle, detach, id } => {
+            let bundle = open_bundle(&id, &bundle)?;
             if detach {
                 done(create(bundle, false))?;
-                return done(request(&Request::Start {
-                    id: (*id).to_owned(),
-                }));
+                return done(request(&Request::Start { id }));
             }
             match create(bundle, true)? {
                 Reply::Exited(status) => Ok(ExitCode::from(u8::try_from(status).unwrap_or(255))),
@@ -183,13 +203,9 @@ fn command(args: &[String]) -> Result<ExitCode, String> {
                 _ => Err(String::from("unexpected reply from scontainerd")),
             }
         }
-        ("create", [id]) => done(create(open_bundle(id, &bundle)?, false)),
-        ("start", [id]) => done(request(&Request::Start {
-            id: (*id).to_owned(),
-        })),
-        ("state", [id]) => match request(&Request::State {
-            id: (*id).to_owned(),
-        })? {
+        Command::Create { bundle, id } => done(create(open_bundle(&id, &bundle)?, false)),
+        Command::Start { id } => done(request(&Request::Start { id })),
+        Command::State { id } => match request(&Request::State { id })? {
             Reply::State(state) => {
                 print_state(&state);
                 Ok(ExitCode::SUCCESS)
@@ -197,19 +213,12 @@ fn command(args: &[String]) -> Result<ExitCode, String> {
             Reply::Error(error) => Err(error),
             _ => Err(String::from("unexpected reply from scontainerd")),
         },
-        ("kill", [id, rest @ ..]) if rest.len() <= 1 => {
-            let name = rest.first().copied().unwrap_or("TERM");
-            let signal = signal(name).ok_or_else(|| format!("unknown signal {name}"))?;
-            done(request(&Request::Kill {
-                id: (*id).to_owned(),
-                signal,
-            }))
+        Command::Kill { id, signal: name } => {
+            let signal = signal(&name).ok_or_else(|| format!("unknown signal {name}"))?;
+            done(request(&Request::Kill { id, signal }))
         }
-        ("delete", [id]) => done(request(&Request::Delete {
-            id: (*id).to_owned(),
-            force,
-        })),
-        ("list", []) => match request(&Request::List)? {
+        Command::Delete { force, id } => done(request(&Request::Delete { id, force })),
+        Command::List => match request(&Request::List)? {
             Reply::List(states) => {
                 println!("{:<24} {:<8} {:>8}  BUNDLE", "ID", "STATUS", "PID");
                 for state in states {
@@ -224,19 +233,14 @@ fn command(args: &[String]) -> Result<ExitCode, String> {
             Reply::Error(error) => Err(error),
             _ => Err(String::from("unexpected reply from scontainerd")),
         },
-        _ => usage(),
     }
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let starting = matches!(args.first().map(String::as_str), Some("run"));
-    match command(&args) {
+    let cli = Cli::parse();
+    let starting = matches!(cli.command, Command::Run { .. });
+    match command(cli.command) {
         Ok(code) => code,
-        Err(error) if error == USAGE => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
-        }
         Err(error) => {
             eprintln!("scrun: {error}");
             ExitCode::from(if starting { START_FAILED } else { 1 })

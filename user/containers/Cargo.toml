@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 workspace = "../../.cargo"
 
-# The container runtime (scrun, scontainerd) and image tool (scimage). The
+# The container runtime (scrun, scontainerd) and docker-like front end (scbox). The
 # library holds what they share and what is tested on the host: the OCI
 # runtime configuration, the wire format, image references and manifests,
 # and tar archives.
@@ -18,10 +18,11 @@ name = "scontainerd"
 path = "src/bin/scontainerd.rs"
 
 [[bin]]
-name = "scimage"
-path = "src/bin/scimage/main.rs"
+name = "scbox"
+path = "src/bin/scbox/main.rs"
 
 [dependencies]
+clap = { version = "4.5.32", features = ["derive"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
