@@ -572,7 +572,15 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                         .as_any()
                         .downcast_ref::<crate::network::icmp::IcmpLayer>()
                         .expect("icmp layer type mismatch");
-                    icmp.create_socket() as Arc<dyn crate::network::SocketObject>
+                    let socket = icmp.create_socket();
+                    // Linux callers write whole echo requests; a raw socket
+                    // also reads replies behind their IPv4 header.
+                    socket.set_message_format(if socket_base_type == SOCK_RAW {
+                        crate::network::icmp::IcmpMessageFormat::IpPacket
+                    } else {
+                        crate::network::icmp::IcmpMessageFormat::Message
+                    });
+                    socket as Arc<dyn crate::network::SocketObject>
                 }),
                 _ => None,
             };
@@ -1983,6 +1991,15 @@ pub fn sys_recvmsg(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     {
         return datagram::receive(abi, &task, local, sockfd, msg_ptr, flags);
     }
+    // An internet datagram comes with its sender's address, which recvmsg
+    // reports in msg_name as recvfrom does: musl's resolver drops answers
+    // that do not name the server it asked.
+    if let Some(socket) = kernel_obj.clone().into_socket_arc()
+        && LocalSocket::from_socket_object(socket.as_ref()).is_none()
+        && socket.socket_type() == SocketType::Datagram
+    {
+        return receive_inet_datagram(abi, &task, socket, sockfd, msg_ptr, flags);
+    }
     let stream = match kernel_obj.as_stream() {
         Some(stream) => stream,
         None => {
@@ -2672,6 +2689,126 @@ pub fn sys_recvfrom(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             n
         }
         Err(error) => errno::to_result(socket_io_error_to_errno(error)),
+    }
+}
+
+/// recvmsg on an internet datagram socket: one datagram scattered over the
+/// iovecs, its sender in msg_name.
+fn receive_inet_datagram(
+    abi: &mut LinuxAbi,
+    task: &crate::task::Task,
+    socket: Arc<dyn crate::network::SocketObject>,
+    sockfd: usize,
+    msg_ptr: usize,
+    flags: i32,
+) -> usize {
+    let mut msg = match read_linux_msghdr(task, msg_ptr) {
+        Ok(msg) => msg,
+        Err(error) => return errno::to_result(error),
+    };
+    const IOV_MAX: usize = 1024;
+    let iovcnt = msg.msg_iovlen as usize;
+    if iovcnt > IOV_MAX {
+        return errno::to_result(errno::EINVAL);
+    }
+    let iovecs = match read_linux_iovecs(task, msg.msg_iov as usize, iovcnt) {
+        Ok(iovecs) => iovecs,
+        Err(error) => return errno::to_result(error),
+    };
+    let capacity = match iovecs
+        .iter()
+        .try_fold(0usize, |total, iovec| total.checked_add(iovec.iov_len))
+    {
+        Some(total) if total <= isize::MAX as usize => total,
+        _ => return errno::to_result(errno::EINVAL),
+    };
+    // No datagram is larger than an IPv4 packet.
+    let mut buffer = Vec::new();
+    let length = capacity.min(65_536);
+    if buffer.try_reserve_exact(length).is_err() {
+        return errno::to_result(errno::ENOMEM);
+    }
+    buffer.resize(length, 0);
+
+    // MSG_DONTWAIT affects this receive only.
+    let nonblocking = (flags & MSG_DONTWAIT) != 0
+        || abi
+            .get_file_status_flags(sockfd)
+            .map(|f| ((f as i32) & O_NONBLOCK) != 0)
+            .unwrap_or(false);
+    let previous = socket.as_selectable().map(|selectable| {
+        let previous = selectable.is_nonblocking();
+        if nonblocking && !previous {
+            selectable.set_nonblocking(true);
+        }
+        previous
+    });
+    let result = socket.recvfrom(&mut buffer, flags as u32);
+    if nonblocking && previous == Some(false) {
+        if let Some(selectable) = socket.as_selectable() {
+            selectable.set_nonblocking(false);
+        }
+    }
+    let (received, source) = match result {
+        Ok(result) => result,
+        Err(error) => return errno::to_result(socket_io_error_to_errno(error)),
+    };
+
+    let available = received.min(buffer.len());
+    let mut copied = 0;
+    for iovec in &iovecs {
+        let part = iovec.iov_len.min(available - copied);
+        if part != 0
+            && copy_to_user(
+                task,
+                iovec.iov_base as usize,
+                &buffer[copied..copied + part],
+            )
+            .is_err()
+        {
+            return errno::to_result(errno::EFAULT);
+        }
+        copied += part;
+        if copied == available {
+            break;
+        }
+    }
+
+    msg.msg_flags = if received > copied { MSG_TRUNC } else { 0 };
+    msg.msg_controllen = 0;
+    if msg.msg_name != 0 {
+        match source {
+            crate::network::SocketAddress::Inet(inet)
+                if msg.msg_namelen as usize >= size_of::<SockaddrIn>() =>
+            {
+                let sockaddr = SockaddrIn::from_inet(&inet);
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&sockaddr as *const SockaddrIn).cast::<u8>(),
+                        size_of::<SockaddrIn>(),
+                    )
+                };
+                if copy_to_user(task, msg.msg_name as usize, bytes).is_err() {
+                    return errno::to_result(errno::EFAULT);
+                }
+                msg.msg_namelen = size_of::<SockaddrIn>() as u32;
+            }
+            _ => msg.msg_namelen = 0,
+        }
+    }
+    let message_bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&msg as *const LinuxMsghdr).cast::<u8>(),
+            size_of::<LinuxMsghdr>(),
+        )
+    };
+    if copy_to_user(task, msg_ptr, message_bytes).is_err() {
+        return errno::to_result(errno::EFAULT);
+    }
+    if flags as u32 & MSG_TRUNC != 0 {
+        received
+    } else {
+        copied
     }
 }
 

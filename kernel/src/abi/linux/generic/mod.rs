@@ -52,6 +52,9 @@ pub const MAX_POSIX_TIMERS: usize = 1024;
 struct PosixTimerTable {
     timers: BTreeMap<u64, Arc<PosixTimer>>,
     next_timer_id: u64,
+    /// The process's `ITIMER_REAL` (setitimer, and libc's alarm), made on
+    /// first use. It sends SIGALRM.
+    itimer_real: Option<Arc<PosixTimer>>,
 }
 
 impl PosixTimerTable {
@@ -59,6 +62,7 @@ impl PosixTimerTable {
         Self {
             timers: BTreeMap::new(),
             next_timer_id: 1,
+            itimer_real: None,
         }
     }
 
@@ -81,7 +85,7 @@ impl PosixTimerTable {
 
 impl Drop for PosixTimerTable {
     fn drop(&mut self) {
-        for timer in self.timers.values() {
+        for timer in self.timers.values().chain(self.itimer_real.iter()) {
             timer.cancel();
         }
     }
@@ -561,6 +565,25 @@ impl LinuxAbi {
         self.posix_timers.lock().timers.get(&id).cloned()
     }
 
+    /// The process's `ITIMER_REAL`, which sends SIGALRM.
+    pub fn itimer_real(&self, owner_task_id: usize) -> Arc<PosixTimer> {
+        let mut table = self.posix_timers.lock();
+        table
+            .itimer_real
+            .get_or_insert_with(|| {
+                Arc::new(PosixTimer::new(
+                    0,
+                    time::CLOCK_MONOTONIC,
+                    time::SIGEV_SIGNAL,
+                    signal::LinuxSignal::SIGALRM as i32,
+                    0,
+                    owner_task_id,
+                    self.signal_state.clone(),
+                ))
+            })
+            .clone()
+    }
+
     pub fn remove_posix_timer(&self, id: u64) -> Option<Arc<PosixTimer>> {
         self.posix_timers.lock().timers.remove(&id)
     }
@@ -584,7 +607,7 @@ impl LinuxAbi {
     /// the shared table through their zombie lifetime.
     pub fn cancel_posix_timers_on_process_exit(&self) {
         let table = self.posix_timers.lock();
-        for timer in table.timers.values() {
+        for timer in table.timers.values().chain(table.itimer_real.iter()) {
             timer.cancel();
         }
     }
@@ -695,6 +718,8 @@ syscall_table! {
     Futex = 98 => futex::sys_futex,
     SetRobustList = 99 => proc::sys_set_robust_list,
     Nanosleep = 101 => time::sys_nanosleep,
+    Getitimer = 102 => time::sys_getitimer,
+    Setitimer = 103 => time::sys_setitimer,
     TimerCreate = 107 => time::sys_timer_create,
     TimerGettime = 108 => time::sys_timer_gettime,
     TimerGetoverrun = 109 => time::sys_timer_getoverrun,

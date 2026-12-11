@@ -5,6 +5,8 @@ pub const LINK_DOWN: u8 = 1;
 pub const LINK_UP: u8 = 2;
 pub const LINK_KIND_ETHERNET: u8 = 1;
 pub const LINK_KIND_WIFI: u8 = 2;
+/// One end of a virtual pair; whoever created the pair configures it.
+pub const LINK_KIND_VETH: u8 = 3;
 pub const IPV4_HAS_GATEWAY: u32 = 1;
 pub const IPV4_MAKE_DEFAULT: u32 = 2;
 pub const IPV4_CLEAR: u32 = 4;

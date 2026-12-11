@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 
 use crate::println;
 
@@ -507,6 +507,20 @@ impl IcmpLayer {
     }
 }
 
+/// What an [`IcmpSocket`] sends and receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IcmpMessageFormat {
+    /// Echo payloads: the socket writes the ICMP header (native ping).
+    Payload = 0,
+    /// Whole ICMP echo messages, as a Linux `SOCK_DGRAM` ping socket takes
+    /// and returns them.
+    Message = 1,
+    /// Whole ICMP echo messages, returned behind an IPv4 header, as a Linux
+    /// `SOCK_RAW` ICMP socket returns them.
+    IpPacket = 2,
+}
+
 pub struct IcmpSocket {
     /// Keeps the socket's network domain alive while the socket exists.
     _network: Option<Arc<crate::network::NetworkManager>>,
@@ -516,9 +530,15 @@ pub struct IcmpSocket {
     expected_sequence: AtomicU16,
     local_addr: IrqSpinLock<Option<SocketAddress>>,
     remote_addr: IrqRwSpinLock<Option<SocketAddress>>,
-    recv_queue: IrqSpinLock<VecDeque<(Vec<u8>, SocketAddress)>>,
+    /// Replies: payload, sender and sequence.
+    recv_queue: IrqSpinLock<VecDeque<(Vec<u8>, Ipv4Address, u16)>>,
     recv_waker: crate::sync::waker::Waker,
     nonblocking: IrqRwSpinLock<bool>,
+    format: AtomicU8,
+    /// The identifier the caller's last message carried. Echoes leave with
+    /// the socket's own, which routes replies back here, and replies return
+    /// with this one.
+    caller_identifier: AtomicU16,
 }
 
 impl IcmpSocket {
@@ -535,17 +555,68 @@ impl IcmpSocket {
             recv_queue: IrqSpinLock::new(VecDeque::new()),
             recv_waker: crate::sync::waker::Waker::new_interruptible("icmp_recv"),
             nonblocking: IrqRwSpinLock::new(false),
+            format: AtomicU8::new(IcmpMessageFormat::Payload as u8),
+            caller_identifier: AtomicU16::new(identifier),
         })
     }
 
+    pub fn set_message_format(&self, format: IcmpMessageFormat) {
+        self.format.store(format as u8, Ordering::SeqCst);
+    }
+
+    fn message_format(&self) -> IcmpMessageFormat {
+        match self.format.load(Ordering::SeqCst) {
+            1 => IcmpMessageFormat::Message,
+            2 => IcmpMessageFormat::IpPacket,
+            _ => IcmpMessageFormat::Payload,
+        }
+    }
+
     fn deliver_reply(&self, payload: Vec<u8>, src_ip: Ipv4Address, sequence: u16) {
-        let expected = self.expected_sequence.load(Ordering::SeqCst);
-        if sequence != expected {
+        // A caller writing its own messages picks its own sequence numbers.
+        if self.message_format() == IcmpMessageFormat::Payload
+            && sequence != self.expected_sequence.load(Ordering::SeqCst)
+        {
             return;
         }
-        let addr = SocketAddress::Inet(Inet4SocketAddress::new(src_ip.0, 0));
-        self.recv_queue.lock().push_back((payload, addr));
+        self.recv_queue
+            .lock()
+            .push_back((payload, src_ip, sequence));
         self.recv_waker.wake_one();
+    }
+
+    /// A reply as the caller reads it: the payload alone, or the echo reply
+    /// message, behind an IPv4 header for a raw socket.
+    fn reply_bytes(&self, payload: &[u8], source: Ipv4Address, sequence: u16) -> Vec<u8> {
+        let format = self.message_format();
+        if format == IcmpMessageFormat::Payload {
+            return payload.to_vec();
+        }
+        let mut message = Vec::with_capacity(8 + payload.len());
+        message.extend_from_slice(&[message_type::ECHO_REPLY, code::NO_CODE, 0, 0]);
+        message.extend_from_slice(&self.caller_identifier.load(Ordering::SeqCst).to_be_bytes());
+        message.extend_from_slice(&sequence.to_be_bytes());
+        message.extend_from_slice(payload);
+        let checksum = IcmpLayer::compute_checksum(&message);
+        message[2..4].copy_from_slice(&checksum.to_be_bytes());
+        if format == IcmpMessageFormat::Message {
+            return message;
+        }
+        let destination = match self.local_addr.lock().clone() {
+            Some(SocketAddress::Inet(inet)) => inet.addr,
+            _ => [0; 4],
+        };
+        let total = (20 + message.len()) as u16;
+        let mut packet = Vec::with_capacity(total as usize);
+        packet.extend_from_slice(&[0x45, 0]);
+        packet.extend_from_slice(&total.to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 0, 64, 1, 0, 0]);
+        packet.extend_from_slice(&source.0);
+        packet.extend_from_slice(&destination);
+        let checksum = crate::network::ipv4::checksum_from_bytes(&packet);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+        packet.extend_from_slice(&message);
+        packet
     }
 }
 
@@ -587,6 +658,10 @@ impl SocketObject for IcmpSocket {
         Some(self)
     }
 
+    fn as_selectable(&self) -> Option<&dyn crate::object::capability::Selectable> {
+        Some(self)
+    }
+
     fn sendto(
         &self,
         data: &[u8],
@@ -605,8 +680,25 @@ impl SocketObject for IcmpSocket {
             _ => return Err(SocketError::InvalidAddress),
         };
 
-        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
-        self.expected_sequence.store(sequence, Ordering::SeqCst);
+        // A caller writing whole messages sends echo requests only; the
+        // socket keeps their sequence and payload.
+        let (sequence, data) = if self.message_format() == IcmpMessageFormat::Payload {
+            let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
+            self.expected_sequence.store(sequence, Ordering::SeqCst);
+            (sequence, data)
+        } else {
+            if data.len() < 8 || data[0] != message_type::ECHO_REQUEST || data[1] != code::NO_CODE {
+                return Err(SocketError::InvalidOperation);
+            }
+            self.caller_identifier
+                .store(u16::from_be_bytes([data[4], data[5]]), Ordering::SeqCst);
+            (u16::from_be_bytes([data[6], data[7]]), &data[8..])
+        };
+        let sent = if self.message_format() == IcmpMessageFormat::Payload {
+            data.len()
+        } else {
+            data.len() + 8
+        };
         let dest_ip = Ipv4Address::from_bytes(target.addr);
 
         if let Some(ip_layer) = self
@@ -634,10 +726,10 @@ impl SocketObject for IcmpSocket {
                     data,
                     &[ip_layer],
                 ) {
-                    Ok(()) => return Ok(data.len()),
+                    Ok(()) => return Ok(sent),
                     Err(SocketError::WouldBlock) => {
                         // Packet queued for ARP resolution - treat as success
-                        return Ok(data.len());
+                        return Ok(sent);
                     }
                     Err(e) => return Err(e),
                 }
@@ -659,22 +751,96 @@ impl SocketObject for IcmpSocket {
         use crate::task::mytask;
 
         loop {
-            if let Some((data, addr)) = self.recv_queue.lock().pop_front() {
+            if let Some((payload, source, sequence)) = self.recv_queue.lock().pop_front() {
+                let data = self.reply_bytes(&payload, source, sequence);
                 let len = buffer.len().min(data.len());
                 buffer[..len].copy_from_slice(&data[..len]);
-                return Ok((len, addr));
+                return Ok((
+                    len,
+                    SocketAddress::Inet(Inet4SocketAddress::new(source.0, 0)),
+                ));
             }
 
             if *self.nonblocking.read() {
                 return Err(SocketError::WouldBlock);
             }
 
-            if let Some(task) = mytask() {
-                self.recv_waker.wait(task.get_id(), task.get_trapframe());
-            } else {
+            let Some(task) = mytask() else {
                 return Err(SocketError::WouldBlock);
+            };
+            // A signal ends the wait, as ping's alarm must.
+            if self
+                .recv_waker
+                .wait_result(task.get_id(), task.get_trapframe())
+                == crate::sync::waker::WaitResult::Interrupted
+                && self.recv_queue.lock().is_empty()
+            {
+                return Err(SocketError::Interrupted);
             }
         }
+    }
+}
+
+impl crate::object::capability::Selectable for IcmpSocket {
+    fn current_ready(
+        &self,
+        interest: crate::object::capability::selectable::ReadyInterest,
+    ) -> crate::object::capability::selectable::ReadySet {
+        let mut ready = crate::object::capability::selectable::ReadySet::none();
+        ready.read = interest.read && !self.recv_queue.lock().is_empty();
+        // Echo requests are sent at once or queued for address resolution.
+        ready.write = interest.write;
+        ready
+    }
+
+    fn subscribe_readiness(
+        &self,
+        interest: crate::object::capability::selectable::ReadyInterest,
+        waiter: &Arc<crate::sync::Waker>,
+    ) -> Option<Vec<crate::sync::readiness::ReadinessRegistration>> {
+        Some(if interest.read {
+            alloc::vec![self.recv_waker.subscribe_readiness(waiter)]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn wait_until_ready(
+        &self,
+        interest: crate::object::capability::selectable::ReadyInterest,
+        trapframe: &mut crate::arch::Trapframe,
+        timeout_ns: Option<u64>,
+        _min_wait_ns: u64,
+    ) -> crate::object::capability::selectable::SelectWaitOutcome {
+        use crate::object::capability::selectable::SelectWaitOutcome;
+        use crate::sync::waker::WaitResult;
+        let current = self.current_ready(interest);
+        if current.read || current.write {
+            return SelectWaitOutcome::Ready;
+        }
+        if !interest.read {
+            return SelectWaitOutcome::Ready;
+        }
+        let Some(task) = crate::task::mytask() else {
+            return SelectWaitOutcome::Ready;
+        };
+        let result = self
+            .recv_waker
+            .wait_with_timeout_result(task.get_id(), trapframe, timeout_ns);
+        match result {
+            WaitResult::Woken => SelectWaitOutcome::Ready,
+            _ if self.current_ready(interest).read => SelectWaitOutcome::Ready,
+            WaitResult::TimedOut => SelectWaitOutcome::TimedOut,
+            WaitResult::Interrupted => SelectWaitOutcome::Interrupted,
+        }
+    }
+
+    fn set_nonblocking(&self, enabled: bool) {
+        *self.nonblocking.write() = enabled;
+    }
+
+    fn is_nonblocking(&self) -> bool {
+        *self.nonblocking.read()
     }
 }
 
@@ -843,6 +1009,43 @@ impl NetworkLayer for IcmpLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn linux_icmp_sockets_read_whole_echo_replies() {
+        let layer = IcmpLayer::new();
+        let socket = layer.create_socket();
+        *socket.nonblocking.write() = true;
+        let source = Ipv4Address::new(1, 1, 1, 1);
+        // The caller's identifier comes back, whatever the socket used.
+        socket.caller_identifier.store(0x4242, Ordering::SeqCst);
+
+        socket.set_message_format(IcmpMessageFormat::Message);
+        socket.deliver_reply(alloc::vec![7, 8, 9], source, 5);
+        let mut buffer = [0u8; 64];
+        let (length, from) = socket.recvfrom(&mut buffer, 0).unwrap();
+        let message = &buffer[..length];
+        assert_eq!(message[0], message_type::ECHO_REPLY);
+        assert_eq!(&message[4..8], &[0x42, 0x42, 0, 5]);
+        assert_eq!(&message[8..], &[7, 8, 9]);
+        assert_eq!(IcmpLayer::compute_checksum(message), 0);
+        assert!(matches!(from, SocketAddress::Inet(inet) if inet.addr == source.0));
+
+        socket.set_message_format(IcmpMessageFormat::IpPacket);
+        socket.deliver_reply(alloc::vec![7], source, 6);
+        let (length, _) = socket.recvfrom(&mut buffer, 0).unwrap();
+        let packet = &buffer[..length];
+        assert_eq!(packet[0], 0x45);
+        assert_eq!(u16::from_be_bytes([packet[2], packet[3]]) as usize, length);
+        assert_eq!(packet[9], 1);
+        assert_eq!(&packet[12..16], &source.0);
+        assert_eq!(packet[20], message_type::ECHO_REPLY);
+        assert_eq!(&packet[24..28], &[0x42, 0x42, 0, 6]);
+
+        // Native callers still read payloads, of their own sequence only.
+        socket.set_message_format(IcmpMessageFormat::Payload);
+        socket.deliver_reply(alloc::vec![1], source, 99);
+        assert!(socket.recvfrom(&mut buffer, 0).is_err());
+    }
 
     #[test_case]
     fn test_icmp_header_creation() {
