@@ -406,11 +406,30 @@ mod tests {
     }
 
     #[test_case]
-    fn icmp_nonblocking_control_falls_back_when_not_selectable() {
+    fn nonblocking_control_falls_back_when_not_selectable() {
+        let icmp = IcmpLayer::new().create_socket();
+        // The ICMP socket's own control operations, offered without the
+        // selectable capability.
+        let control: &dyn crate::object::capability::ControlOps = icmp.as_ref();
+        for (command, argument, expected) in [
+            (socket_ctl::SCTL_SOCKET_SET_NONBLOCK, 1, 0),
+            (socket_ctl::SCTL_SOCKET_GET_NONBLOCK, 0, 1),
+            (socket_ctl::SCTL_SOCKET_SET_NONBLOCK, 0, 0),
+            (socket_ctl::SCTL_SOCKET_GET_NONBLOCK, 0, 0),
+        ] {
+            assert_eq!(
+                sys_handle_control_for_capabilities(None, Some(control), command, argument),
+                expected
+            );
+        }
+    }
+
+    #[test_case]
+    fn icmp_nonblocking_control_goes_through_selectable() {
         let icmp = IcmpLayer::new().create_socket();
         let object = KernelObject::from_socket_object(icmp);
 
-        assert!(object.as_selectable().is_none());
+        assert!(object.as_selectable().is_some());
         assert_eq!(
             sys_handle_control_for_object(&object, socket_ctl::SCTL_SOCKET_SET_NONBLOCK, 1),
             0
@@ -419,13 +438,6 @@ mod tests {
             sys_handle_control_for_object(&object, socket_ctl::SCTL_SOCKET_GET_NONBLOCK, 0),
             1
         );
-        assert_eq!(
-            sys_handle_control_for_object(&object, socket_ctl::SCTL_SOCKET_SET_NONBLOCK, 0),
-            0
-        );
-        assert_eq!(
-            sys_handle_control_for_object(&object, socket_ctl::SCTL_SOCKET_GET_NONBLOCK, 0),
-            0
-        );
+        assert!(object.as_selectable().unwrap().is_nonblocking());
     }
 }

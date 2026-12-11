@@ -572,7 +572,15 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                         .as_any()
                         .downcast_ref::<crate::network::icmp::IcmpLayer>()
                         .expect("icmp layer type mismatch");
-                    icmp.create_socket() as Arc<dyn crate::network::SocketObject>
+                    let socket = icmp.create_socket();
+                    // Linux callers write whole echo requests; a raw socket
+                    // also reads replies behind their IPv4 header.
+                    socket.set_message_format(if socket_base_type == SOCK_RAW {
+                        crate::network::icmp::IcmpMessageFormat::IpPacket
+                    } else {
+                        crate::network::icmp::IcmpMessageFormat::Message
+                    });
+                    socket as Arc<dyn crate::network::SocketObject>
                 }),
                 _ => None,
             };

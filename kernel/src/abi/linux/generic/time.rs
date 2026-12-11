@@ -871,6 +871,98 @@ pub fn sys_timer_settime(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize
     0
 }
 
+const ITIMER_REAL: usize = 0;
+
+/// A `struct itimerval` as (interval, value) in nanoseconds.
+fn read_itimerval(task: &crate::task::Task, address: usize) -> Result<(u64, u64), usize> {
+    let mut bytes = [0; 32];
+    crate::library::std::usercopy::copy_from_user(task, address, &mut bytes)
+        .map_err(|_| errno::EFAULT)?;
+    let number = |offset| i64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let duration = |seconds: i64, micros: i64| {
+        if seconds < 0 || !(0..1_000_000).contains(&micros) {
+            return Err(errno::EINVAL);
+        }
+        Ok((seconds as u64)
+            .saturating_mul(NSEC_PER_SEC_U64)
+            .saturating_add(micros as u64 * 1_000))
+    };
+    Ok((
+        duration(number(0), number(8))?,
+        duration(number(16), number(24))?,
+    ))
+}
+
+fn write_itimerval(
+    task: &crate::task::Task,
+    address: usize,
+    interval_ns: u64,
+    value_ns: u64,
+) -> Result<(), usize> {
+    let mut bytes = [0u8; 32];
+    // A pending expiry never reads as zero, which would mean disarmed.
+    let micros = |ns: u64| ns.div_ceil(1_000);
+    for (offset, ns) in [(0, interval_ns), (16, value_ns)] {
+        let total = micros(ns);
+        bytes[offset..offset + 8].copy_from_slice(&((total / 1_000_000) as i64).to_ne_bytes());
+        bytes[offset + 8..offset + 16].copy_from_slice(&((total % 1_000_000) as i64).to_ne_bytes());
+    }
+    crate::library::std::usercopy::copy_to_user(task, address, &bytes).map_err(|_| errno::EFAULT)
+}
+
+/// Linux `setitimer`: `ITIMER_REAL` only, which also backs libc's `alarm`.
+pub fn sys_setitimer(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+    let task = match mytask() {
+        Some(task) => task,
+        None => return errno::to_result(errno::EFAULT),
+    };
+    let which = trapframe.get_arg(0);
+    let new_value_ptr = trapframe.get_arg(1);
+    let old_value_ptr = trapframe.get_arg(2);
+    trapframe.increment_pc_next(&task);
+    if which != ITIMER_REAL {
+        return errno::to_result(errno::EINVAL);
+    }
+    let new_value = if new_value_ptr == 0 {
+        None
+    } else {
+        match read_itimerval(&task, new_value_ptr) {
+            Ok(value) => Some(value),
+            Err(error) => return errno::to_result(error),
+        }
+    };
+    let timer = abi.itimer_real(task.get_id());
+    if old_value_ptr != 0 {
+        let (remaining_ns, interval_ns) = timer.snapshot();
+        if let Err(error) = write_itimerval(&task, old_value_ptr, interval_ns, remaining_ns) {
+            return errno::to_result(error);
+        }
+    }
+    if let Some((interval_ns, value_ns)) = new_value {
+        timer.schedule(value_ns, interval_ns);
+    }
+    0
+}
+
+/// Linux `getitimer`: `ITIMER_REAL` only.
+pub fn sys_getitimer(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+    let task = match mytask() {
+        Some(task) => task,
+        None => return errno::to_result(errno::EFAULT),
+    };
+    let which = trapframe.get_arg(0);
+    let value_ptr = trapframe.get_arg(1);
+    trapframe.increment_pc_next(&task);
+    if which != ITIMER_REAL {
+        return errno::to_result(errno::EINVAL);
+    }
+    let (remaining_ns, interval_ns) = abi.itimer_real(task.get_id()).snapshot();
+    match write_itimerval(&task, value_ptr, interval_ns, remaining_ns) {
+        Ok(()) => 0,
+        Err(error) => errno::to_result(error),
+    }
+}
+
 /// Linux `timer_gettime` implementation.
 pub fn sys_timer_gettime(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
