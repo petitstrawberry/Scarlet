@@ -366,6 +366,9 @@ fn text_content(path: &str) -> Option<String> {
     if path == "/proc/version" {
         return Some(super::proc::linux_version_text());
     }
+    if let Some(text) = super::socket::netlink::proc_net_text(path) {
+        return Some(text);
+    }
     if path == "/proc/meminfo" {
         let (total, free) = crate::mem::pmm::stats();
         let kib_per_page = crate::environment::PAGE_SIZE / 1024;

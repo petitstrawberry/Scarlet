@@ -464,6 +464,11 @@ impl Ipv4Layer {
             .retain(|route| route.interface != interface);
     }
 
+    /// A copy of the routing table, most specific routes first.
+    pub fn routes(&self) -> Vec<RouteEntry> {
+        self.routing_table.read().clone()
+    }
+
     /// Add a route to the routing table
     pub fn add_route(&self, entry: RouteEntry) {
         let mut table = self.routing_table.write();

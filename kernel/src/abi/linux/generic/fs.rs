@@ -3373,6 +3373,14 @@ fn ioctl_for_task(
         }
     }
 
+    // Interface queries are answered on any socket, as on Linux.
+    if (kernel_object.as_socket().is_some()
+        || super::socket::netlink::from_object(&kernel_object).is_some())
+        && let Some(result) = super::socket::netlink::interface_ioctl(task, request as usize, arg)
+    {
+        return result;
+    }
+
     if request == FIONBIO {
         if let Some(socket) = kernel_object.as_socket() {
             let mut bytes = [0u8; 4];

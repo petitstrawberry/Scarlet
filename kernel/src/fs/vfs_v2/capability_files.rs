@@ -265,7 +265,12 @@ impl FileSystemOperations for CapabilityFiles {
         flags: u32,
     ) -> Result<Arc<dyn FileObject>, FileSystemError> {
         let id = self.node(node)?.id;
-        if flags & !(3 | 0x80000 | 0x800 | 0x10000 | 0x20000) != 0 {
+        // The VFS has already handled O_CREAT and O_EXCL against the existing
+        // entry, truncates regular files after open and checks append support,
+        // so a shell's `> /dev/null` or `>> /dev/null` opens as it would on
+        // Linux.
+        const HANDLED_BY_VFS: u32 = 0x40 | 0x80 | 0x200 | 0x400;
+        if flags & !(3 | 0x80000 | 0x800 | 0x10000 | 0x20000 | HANDLED_BY_VFS) != 0 {
             return Err(error(FileSystemErrorKind::NotSupported));
         }
         if self.is_directory(id) {
@@ -388,6 +393,21 @@ impl Selectable for Published {
 impl FileObject for Published {
     fn allows_execution(&self) -> bool {
         false
+    }
+    /// A device has no end to append at; a published regular file appends as
+    /// its backing file does.
+    fn supports_append(&self) -> bool {
+        self.metadata.file_type != FileType::RegularFile || self.inner.supports_append()
+    }
+    fn append(&self, buffer: &[u8]) -> Result<usize, StreamError> {
+        if self.access & 2 == 0 {
+            return Err(StreamError::PermissionDenied);
+        }
+        if self.metadata.file_type == FileType::RegularFile {
+            self.inner.append(buffer)
+        } else {
+            self.inner.write(buffer)
+        }
     }
     fn metadata(&self) -> Result<FileMetadata, StreamError> {
         let mut meta = self.inner.metadata()?;
@@ -600,6 +620,35 @@ mod tests {
         drop(vfs);
         assert!(weak_root.upgrade().is_none());
         assert!(weak_fs.upgrade().is_none());
+    }
+    #[test_case]
+    fn published_files_open_as_shell_redirections_do() {
+        let vfs = VfsManager::new();
+        vfs.create_dir("/exports").unwrap();
+        let source = vfs.open_at(None, "/source", 0x42, 0o600).unwrap();
+        source.as_file().unwrap().write(b"old").unwrap();
+        let KernelObject::File(source) = source else {
+            panic!("file expected")
+        };
+        let export = Export::new("file".into(), source, 3).unwrap();
+        vfs.mount(CapabilityFiles::new(vec![export]).unwrap(), "/exports", 10)
+            .unwrap();
+        // `>`: O_WRONLY | O_CREAT | O_TRUNC on the existing entry.
+        let truncated = vfs.open_at(None, "/exports/file", 0x241, 0o644).unwrap();
+        assert_eq!(truncated.as_file().unwrap().metadata().unwrap().size, 0);
+        // `>>`: O_WRONLY | O_CREAT | O_APPEND, writing at the end.
+        let appending = vfs.open_at(None, "/exports/file", 0x441, 0o644).unwrap();
+        appending.as_stream().unwrap().write(b"ab").unwrap();
+        appending.as_stream().unwrap().write(b"c").unwrap();
+        assert_eq!(appending.as_file().unwrap().metadata().unwrap().size, 3);
+        // O_EXCL still finds the entry taken.
+        assert_eq!(
+            vfs.open_at(None, "/exports/file", 0xc1, 0o644)
+                .err()
+                .unwrap()
+                .kind,
+            FileSystemErrorKind::AlreadyExists
+        );
     }
     #[test_case]
     fn publication_rejects_duplicate_names_and_foreign_nodes() {

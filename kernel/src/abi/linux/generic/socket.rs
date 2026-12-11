@@ -1122,6 +1122,11 @@ pub fn sys_getsockname(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             return usize::MAX;
         }
     };
+    if let Some(object) = task.handle_table.get(handle_id)
+        && let Some(socket) = netlink::from_object(&object)
+    {
+        return write_netlink_address(&task, addr_ptr, addrlen_ptr, socket.local_address(&task));
+    }
 
     let socket_arc = match task
         .handle_table
@@ -1152,6 +1157,25 @@ pub fn sys_getsockname(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         Ok(()) => 0,
         Err(errno) => errno::to_result(errno),
     }
+}
+
+fn write_netlink_address(
+    task: &crate::task::Task,
+    address: usize,
+    length_ptr: usize,
+    bytes: [u8; 12],
+) -> usize {
+    let mut length = [0u8; 4];
+    if address == 0 || length_ptr == 0 || copy_from_user(task, length_ptr, &mut length).is_err() {
+        return errno::to_result(errno::EFAULT);
+    }
+    let count = (u32::from_ne_bytes(length) as usize).min(bytes.len());
+    if copy_to_user(task, address, &bytes[..count]).is_err()
+        || copy_to_user(task, length_ptr, &(bytes.len() as u32).to_ne_bytes()).is_err()
+    {
+        return errno::to_result(errno::EFAULT);
+    }
+    0
 }
 
 /// Linux sys_getpeername implementation
@@ -1631,6 +1655,9 @@ fn sendmsg_for_task(
             return errno::to_result(errno::EBADF);
         }
     };
+    if let Some(socket) = netlink::from_object(&kernel_obj) {
+        return socket.send_msghdr(task, msg_ptr);
+    }
 
     let stream = match kernel_obj.as_stream() {
         Some(stream) => stream,
@@ -2524,6 +2551,11 @@ pub fn sys_recvfrom(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         Some(h) => h,
         None => return errno::to_result(errno::EBADF),
     };
+    if let Some(object) = task.handle_table.get(handle)
+        && let Some(socket) = netlink::from_object(&object)
+    {
+        return socket.receive_buffer(&task, buf_ptr, len, flags as i32, src_addr_ptr, addrlen_ptr);
+    }
 
     // Get socket object
     let socket = match task
