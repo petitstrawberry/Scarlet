@@ -71,18 +71,23 @@ nix build .#run-aarch64-limine-full          # ./result, ignored by git
 ./result/bin/run-aarch64-limine-full
 ```
 
-## Explicit CPU acceleration
+## CPU acceleration
 
-Every runner defaults to `SCARLET_QEMU_ACCEL=tcg`. No host accelerator is
-automatically selected, and a failed explicit selection is not retried with
-TCG. Display GL is independent of this choice.
+The AArch64 full runner defaults to `SCARLET_QEMU_ACCEL=hvf` on an Apple
+Silicon Mac whose Hypervisor.framework can run guests (`sysctl
+kern.hv_support` is 1), and to `tcg` everywhere else; every other runner
+defaults to `tcg`. A selection that fails, the default included, is not
+retried with another accelerator: set `SCARLET_QEMU_ACCEL=tcg` to run without
+one. Display GL is independent of this choice.
 
 ### HVF on Apple Silicon macOS
 
-Use the AArch64 full project and the QEMU supplied by the Nix shell:
+The AArch64 full project uses HVF by default, with the QEMU supplied by the
+flake:
 
 ```sh
-SCARLET_QEMU_ACCEL=hvf cargo make run-aarch64
+nix run .#run-aarch64-limine-full
+SCARLET_QEMU_ACCEL=hvf cargo make run-aarch64   # the same, from the dev shell
 ```
 
 This requires host Hypervisor.framework support and a QEMU build with HVF.
@@ -121,7 +126,7 @@ for the distinction between hardware virtualization and TCG emulation.
 
 | Variable | Scope | Default | Effect |
 | --- | --- | --- | --- |
-| `SCARLET_QEMU_ACCEL` | All | `tcg` | Passed to `-accel`; explicitly select `tcg`, `kvm`, or `hvf` as appropriate. |
+| `SCARLET_QEMU_ACCEL` | All | `hvf` for AArch64 full on an Apple Silicon Mac that supports it; otherwise `tcg` | Passed to `-accel`; select `tcg`, `kvm`, or `hvf` as appropriate. |
 | `SCARLET_QEMU_SMP` | All | Full: `4`; microvm: `1` | Passed to `-smp` to configure virtual CPUs. Defaults are fixed, not derived from the host CPU count. |
 | `SCARLET_QEMU_MEMORY` | All | `8G` | Guest RAM size, passed to `-m`. Also sizes shared memory when vhost-user video is enabled. |
 | `SCARLET_QEMU_MACHINE_AARCH64` | AArch64 full, microvm | `virt,gic-version=3,acpi=off` | Replaces the `-machine` string, including machine options. |
@@ -161,8 +166,8 @@ to `none` for both display and GPU. Serial output remains in the terminal.
 | `SCARLET_QEMU_GPU` | All | Full: display-based selection above; microvm: `none` | GPU `-device` value, or `none` to omit the GPU. Explicit values override display-based selection. |
 | `SCARLET_QEMU_INPUT` | Full | `1` | Adds virtio keyboard and mouse devices. |
 | `SCARLET_QEMU_TOUCH` | AArch64 full | `0` | Adds a direct `virtio-multitouch-device` for touchscreen testing; use QMP `input-send-event` with `mtt` events for repeatable contacts. |
-| `SCARLET_QEMU_AUDIO` | All | `0` | Adds a virtio sound device and a host audio backend. |
-| `SCARLET_QEMU_AUDIO_DRIVER` | All | `coreaudio` | QEMU audio backend used when audio is enabled. This default is not selected by host OS; Linux users must choose an available backend. |
+| `SCARLET_QEMU_AUDIO` | All | `1` for AArch64 full on macOS; otherwise `0` | Adds a virtio sound device and a host audio backend. |
+| `SCARLET_QEMU_AUDIO_DRIVER` | All | `coreaudio,out.fixed-settings=off,out.mixing-engine=on` for AArch64 full on macOS; otherwise `coreaudio` | QEMU audio backend used when audio is enabled. Linux users must choose an available backend. |
 | `SCARLET_QEMU_SERIAL` | Full | `mon:stdio` | Replaces the QEMU serial backend. Microvm keeps `mon:stdio`. |
 
 `virtio-tablet` supplies one absolute pointer; it is useful for pointer
@@ -360,7 +365,7 @@ the separate video decode device, not the display GPU or GL renderer.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `SCARLET_VHOST_USER_VIDEO` | `0` | Enables the vhost-user video PCI device and shared guest memory. |
+| `SCARLET_VHOST_USER_VIDEO` | `1` for AArch64 full on macOS; otherwise `0` | Enables the vhost-user video PCI device and shared guest memory. When it is on only by default and no daemon is found, the runner continues without the device; set explicitly, a missing daemon is an error. |
 | `SCARLET_VHOST_USER_VIDEO_SOCKET` | `/private/tmp/scarlet-video.sock` | Unix socket connecting QEMU to the video daemon. |
 | `SCARLET_VHOST_USER_VIDEO_DAEMON` | The Nix-built daemon (`.#vhost-video-videotoolbox`) in the dev shell and `nix run .#run-<project>` on macOS; otherwise `<repo>/dist/host/vhost_video_videotoolbox` | Host daemon executable. |
 | `SCARLET_VHOST_USER_VIDEO_LOG` | `/private/tmp/scarlet-video.log` | Daemon log path; `stderr` leaves daemon output attached to the terminal. |

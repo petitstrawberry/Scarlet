@@ -71,7 +71,20 @@ fi
 ROOTFS_IMAGE="${SCARLET_QEMU_ROOTFS_IMAGE:-$PROJECT_DIR/.scarlet/images/rootfs-aarch64-full.ext2}"
 
 QEMU_DEBUG_ARGS=""
-QEMU_ACCEL="${SCARLET_QEMU_ACCEL:-tcg}"
+# Defaults that follow the host; each variable overrides its own. A Mac that
+# can run Hypervisor.framework guests gets HVF, audio and the hardware video
+# decoder; elsewhere TCG and neither device. A failed accelerator, explicit
+# or not, is not retried with another.
+HOST_IS_MAC=0
+if [ "$(uname -s)" = "Darwin" ]; then
+    HOST_IS_MAC=1
+fi
+QEMU_ACCEL_DEFAULT=tcg
+if [ "$HOST_IS_MAC" = "1" ] && [ "$(uname -m)" = "arm64" ] \
+    && [ "$(sysctl -n kern.hv_support 2>/dev/null)" = "1" ]; then
+    QEMU_ACCEL_DEFAULT=hvf
+fi
+QEMU_ACCEL="${SCARLET_QEMU_ACCEL:-$QEMU_ACCEL_DEFAULT}"
 QEMU_ACCEL_TYPE="${QEMU_ACCEL%%,*}"
 QEMU_SMP="${SCARLET_QEMU_SMP:-4}"
 QEMU_MEMORY="${SCARLET_QEMU_MEMORY:-8G}"
@@ -363,8 +376,13 @@ if [ "${SCARLET_QEMU_TOUCH:-0}" = "1" ] || [ "${SCARLET_QEMU_TOUCH:-}" = "true" 
 fi
 
 QEMU_MEMORY_ARGS=(-m "$QEMU_MEMORY")
-QEMU_AUDIO="${SCARLET_QEMU_AUDIO:-0}"
-QEMU_AUDIO_DRIVER="${SCARLET_QEMU_AUDIO_DRIVER:-coreaudio}"
+if [ "$HOST_IS_MAC" = "1" ]; then
+    QEMU_AUDIO="${SCARLET_QEMU_AUDIO:-1}"
+    QEMU_AUDIO_DRIVER="${SCARLET_QEMU_AUDIO_DRIVER:-coreaudio,out.fixed-settings=off,out.mixing-engine=on}"
+else
+    QEMU_AUDIO="${SCARLET_QEMU_AUDIO:-0}"
+    QEMU_AUDIO_DRIVER="${SCARLET_QEMU_AUDIO_DRIVER:-coreaudio}"
+fi
 QEMU_AUDIO_ARGS=()
 if [ "$QEMU_AUDIO" = "1" ] || [ "$QEMU_AUDIO" = "true" ]; then
     QEMU_AUDIO_ARGS=(-audiodev "$QEMU_AUDIO_DRIVER,id=audio0" -device virtio-sound-pci,audiodev=audio0,bus=pcie.0)
@@ -455,9 +473,16 @@ if [ "$QEMU_USB_NCM" = "1" ] || [ "$QEMU_USB_NCM" = "true" ]; then
 fi
 
 QEMU_VHOST_USER_VIDEO_ARGS=()
-if [ "${SCARLET_VHOST_USER_VIDEO:-0}" = "1" ] || [ "${SCARLET_VHOST_USER_VIDEO:-}" = "true" ]; then
+VHOST_USER_VIDEO="${SCARLET_VHOST_USER_VIDEO:-$HOST_IS_MAC}"
+VHOST_USER_VIDEO_DAEMON="${SCARLET_VHOST_USER_VIDEO_DAEMON:-$HOST_ROOT/dist/host/vhost_video_videotoolbox}"
+# On by default only: without a daemon, run without the device.
+if [ -z "${SCARLET_VHOST_USER_VIDEO:-}" ] && [ "$VHOST_USER_VIDEO" = "1" ] \
+    && [ ! -x "$VHOST_USER_VIDEO_DAEMON" ]; then
+    echo "Note: no vhost-user video daemon at $VHOST_USER_VIDEO_DAEMON; running without hardware video decoding."
+    VHOST_USER_VIDEO=0
+fi
+if [ "$VHOST_USER_VIDEO" = "1" ] || [ "$VHOST_USER_VIDEO" = "true" ]; then
     VHOST_USER_VIDEO_SOCKET="${SCARLET_VHOST_USER_VIDEO_SOCKET:-/private/tmp/scarlet-video.sock}"
-    VHOST_USER_VIDEO_DAEMON="${SCARLET_VHOST_USER_VIDEO_DAEMON:-$HOST_ROOT/dist/host/vhost_video_videotoolbox}"
     VHOST_USER_VIDEO_LOG="${SCARLET_VHOST_USER_VIDEO_LOG:-/private/tmp/scarlet-video.log}"
     VHOST_USER_VIDEO_ID="${SCARLET_VHOST_USER_VIDEO_ID:-31}"
     VHOST_USER_VIDEO_QUEUES="${SCARLET_VHOST_USER_VIDEO_QUEUES:-2}"
