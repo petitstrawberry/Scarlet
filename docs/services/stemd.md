@@ -182,13 +182,27 @@ When run from an interactive shell, stemd forks once and the parent exits immedi
 
 stemd also discovers `/applications/*.app` at startup. `ReloadApplications` reconciles this catalog and `/etc/stemd.d/apps` atomically; removed entries disappear without terminating running applications. See [the native app format](../build-system/applications.md) for validation, duplicate handling and reload APIs.
 
+## Job mode
+
+With `STEMD_JOB` set (init sets it from the kernel command line's
+`init.job=`: the command's arguments separated by NUL and hex-encoded), stemd
+runs that command on `/dev/tty0` in place of any service configured for that
+terminal, such as `login`. It starts the command once every service is
+launched and an interface has a default route, waiting at most 15 seconds
+for the route. `/bin/console-job` gives the command the console as its
+controlling terminal and a foreground process group of its own. When the
+command exits, stemd powers off as for `shutdown`, with the command's status
+as the power-off status. Hosted Scarlet exits with that status.
+
 ## System power requests
 
 `shutdown` requests poweroff; `reboot` and `shutdown -r` request a firmware
 restart. Both accept an optional `now`. Scarlet Shell's confirmed power actions
 use the same stemd socket instead of invoking the PID-1-only syscall directly.
 The existing binary command `0x04` remains poweroff; `0x09` is reboot. Text
-`shutdown` and `reboot` are also accepted. An `OK` reply acknowledges acceptance,
+`shutdown` and `reboot` are also accepted. `shutdown --status N` adds the
+status as a second byte of the power-off command; a platform that carries one
+reports it, and hosted Scarlet exits with it. An `OK` reply acknowledges acceptance,
 not completed hardware power removal.
 
 stemd serializes power transitions with process creation. It signals all live

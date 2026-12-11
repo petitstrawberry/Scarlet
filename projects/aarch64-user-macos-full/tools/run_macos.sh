@@ -23,4 +23,9 @@ if [ ! -e "$root" ]; then
     chmod u+w "$root"
 fi
 
+# After `--`, a command to run in place of a login: the instance exits with
+# its status (stemd's job mode).
+if [ "${1:-}" = "--" ]; then
+    exec "$kernel" "$images/initramfs-aarch64-full.cpio" "$root" "$@"
+fi
 exec "$kernel" "$@" "$images/initramfs-aarch64-full.cpio" "$root"

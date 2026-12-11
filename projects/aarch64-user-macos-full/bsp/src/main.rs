@@ -131,10 +131,38 @@ fn register_power(restore_terminal: Box<dyn FnOnce() + Send>) {
     }
 }
 
+/// The kernel command line. A job (the command after `--`) is passed to init
+/// hex-encoded, its arguments separated by NUL, so spaces and quotes survive.
+fn command_line(job: &[std::ffi::OsString]) -> Result<String, String> {
+    let mut line = String::from("root=/dev/hostroot rootfstype=ext2 rootwait");
+    if !job.is_empty() {
+        let mut bytes = Vec::new();
+        for (index, argument) in job.iter().enumerate() {
+            let argument = argument
+                .to_str()
+                .ok_or("job arguments must be UTF-8")?
+                .as_bytes();
+            if argument.contains(&0) {
+                return Err("job arguments cannot contain NUL".into());
+            }
+            if index != 0 {
+                bytes.push(0);
+            }
+            bytes.extend_from_slice(argument);
+        }
+        line.push_str(" init.job=");
+        for byte in bytes {
+            line.push_str(&format!("{byte:02x}"));
+        }
+    }
+    Ok(line)
+}
+
 fn boot_images(
     initramfs: &Path,
     root: &Path,
     display: Option<window::BootDisplay>,
+    cmdline: &str,
 ) -> Result<(), String> {
     scarlet_module_prototype::force_link();
     let image = std::fs::read(initramfs).map_err(|e| format!("{}: {e}", initramfs.display()))?;
@@ -147,11 +175,7 @@ fn boot_images(
     ));
     let platform =
         scarlet::hosted::prepare(scarlet::hosted::DEFAULT_VCPUS, 8 * 1024 * 1024 * 1024)?;
-    platform.boot(
-        &image,
-        "root=/dev/hostroot rootfstype=ext2 rootwait",
-        scarlet::DeviceSource::Hosted(populate),
-    )
+    platform.boot(&image, cmdline, scarlet::DeviceSource::Hosted(populate))
 }
 
 fn main() -> ExitCode {
@@ -176,16 +200,23 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        [initramfs, rootfs] => {
+        [initramfs, rootfs, rest @ ..] if rest.is_empty() || rest[0] == "--" => {
             let initramfs = std::path::PathBuf::from(initramfs);
             let rootfs = std::path::PathBuf::from(rootfs);
+            let cmdline = match command_line(rest.get(1..).unwrap_or_default()) {
+                Ok(cmdline) => cmdline,
+                Err(error) => {
+                    eprintln!("scarlet: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
             match window::run(move |display| {
                 if display.is_some() {
-                    return boot_images(&initramfs, &rootfs, display);
+                    return boot_images(&initramfs, &rootfs, display, &cmdline);
                 }
                 gpu::run_offscreen(move |endpoint| {
                     GPU.set(endpoint);
-                    boot_images(&initramfs, &rootfs, None)
+                    boot_images(&initramfs, &rootfs, None, &cmdline)
                 })
             }) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -196,7 +227,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: scarlet [--inspect-root] INITRAMFS ROOTFS");
+            eprintln!("usage: scarlet [--inspect-root] INITRAMFS ROOTFS [-- COMMAND [ARG...]]");
             ExitCode::FAILURE
         }
     }

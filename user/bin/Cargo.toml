@@ -32,6 +32,10 @@ name = "login"
 path = "src/login.rs"
 
 [[bin]]
+name = "console-job"
+path = "src/console_job.rs"
+
+[[bin]]
 name = "sh"
 path = "src/sh/main.rs"
 

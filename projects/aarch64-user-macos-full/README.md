@@ -32,6 +32,21 @@ input. The serial console remains available in the launching terminal.
 Set `SCARLET_HOSTED_GUI=0` to run with the serial console alone. The BSP
 reserves an 8 GiB guest RAM arena and boots four vCPUs by default.
 
+To run one command instead of a login, put it after `--`:
+
+```sh
+projects/aarch64-user-macos-full/tools/run_macos.sh -- scbox run -it alpine sh
+```
+
+The kernel passes the command to init (`init.job=`, hex-encoded so spaces
+and quotes survive), and stemd runs it on the console in place of `login`,
+once the services are up and a default route exists (or 15 seconds have
+passed). The command gets the console as its controlling terminal, in a
+process group of its own, so Ctrl-C reaches it. When it exits, stemd powers
+off and the process exits with the command's status: 128 plus the signal
+for a command a signal ended. `shutdown --status N` powers off with status
+`N` in the same way.
+
 Run the native tests with:
 
 ```sh

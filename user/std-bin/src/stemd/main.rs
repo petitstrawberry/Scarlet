@@ -681,6 +681,9 @@ fn reap_children_nonblocking(context: &str) {
         if pid <= 0 {
             break;
         }
+        if job_reaped(pid, status) {
+            continue;
+        }
         if let Some(service) = remove_running_service_by_pid(pid) {
             println!(
                 "stemd: [{}] Reaped service PID={} status={} name={} exec={}",
@@ -1256,8 +1259,95 @@ fn resolve_dependencies(services: &[Service]) -> Vec<Service> {
     sorted
 }
 
+/// The console command of job mode, and the PID running it.
+static JOB: Mutex<Option<i32>> = Mutex::new(None);
+
+/// The command stemd runs on the console in job mode: `STEMD_JOB`, from
+/// init's `init.job=`, holds its arguments hex-encoded and NUL-separated.
+fn job_command() -> Option<Vec<String>> {
+    let hex = std::env::var("STEMD_JOB").ok()?;
+    let bytes = hex.as_bytes();
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let text = core::str::from_utf8(pair).ok()?;
+        decoded.push(u8::from_str_radix(text, 16).ok()?);
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    Some(text.split('\0').map(String::from).collect())
+}
+
+/// A job usually reaches the network (a pull, a container's own traffic),
+/// and netcfgd reports ready before an optional interface has its lease.
+/// Wait a bounded time for a default route; start without one after that.
+fn wait_for_default_route() {
+    const LIMIT: core::time::Duration = core::time::Duration::from_secs(15);
+    let start = std::time::Instant::now();
+    loop {
+        let routed = scarlet_os::network::list_interface_configs()
+            .is_ok_and(|configs| configs.iter().any(|config| config.gateway_set != 0));
+        if routed {
+            return;
+        }
+        if start.elapsed() >= LIMIT {
+            println!("stemd: No default route after {LIMIT:?}; starting the job without one");
+            return;
+        }
+        thread::sleep(core::time::Duration::from_millis(50));
+    }
+}
+
+/// Start the job on the console through console-job, which makes it the
+/// console's session.
+fn start_job(argv: &[String]) {
+    wait_for_default_route();
+    let mut command = vec![String::from("/bin/console-job")];
+    command.extend_from_slice(argv);
+    match spawn_command(&command, None, Some(JOB_CONSOLE), None, false) {
+        Ok(pid) => {
+            println!("stemd: Job started with PID={pid}: {}", argv.join(" "));
+            *JOB.lock().expect("stemd mutex poisoned") = Some(pid);
+        }
+        Err(error) => {
+            println!("stemd: Cannot start the job: {error}");
+            finish_job(127);
+        }
+    }
+}
+
+/// When the job's process is reaped, power off with its status.
+fn job_reaped(pid: i32, status: i32) -> bool {
+    let mut job = JOB.lock().expect("stemd mutex poisoned");
+    if *job != Some(pid) {
+        return false;
+    }
+    *job = None;
+    drop(job);
+    println!("stemd: Job PID={pid} exited with status {status}");
+    finish_job(u8::try_from(status).unwrap_or(255));
+    true
+}
+
+fn finish_job(status: u8) {
+    {
+        let mut transition = POWER_TRANSITION.lock().expect("stemd mutex poisoned");
+        if *transition {
+            return;
+        }
+        *transition = true;
+    }
+    power_transition(protocol::power::Request {
+        action: PowerAction::PowerOff,
+        status,
+    });
+}
+
+/// The console the job runs on, where a login would run otherwise.
+const JOB_CONSOLE: &str = "/dev/tty0";
+
 fn handle_shutdown(stream: &StreamOps<'_>, request: protocol::power::Request) {
-    let action = request.action;
     {
         let mut transition = POWER_TRANSITION.lock().expect("stemd mutex poisoned");
         if *transition {
@@ -1266,7 +1356,14 @@ fn handle_shutdown(stream: &StreamOps<'_>, request: protocol::power::Request) {
         }
         *transition = true;
     }
-    let _ = stream.write(action.response().as_bytes());
+    let _ = stream.write(request.action.response().as_bytes());
+    power_transition(request);
+}
+
+/// Stop every user process, then make the hardware request. The caller has
+/// claimed the transition. Returns only if processes would not stop.
+fn power_transition(request: protocol::power::Request) {
+    let action = request.action;
     println!(
         "stemd: Initiating {:?}; waiting for user processes to exit",
         action
@@ -2254,6 +2351,7 @@ tty = "/dev/tty0"
         }
     }
 
+    let job = job_command();
     println!("stemd: Launching services...");
     let mut failed_services: Vec<String> = Vec::new();
 
@@ -2275,6 +2373,15 @@ tty = "/dev/tty0"
             continue;
         }
 
+        // In job mode the job has the console, not a login.
+        if job.is_some() && service.tty.as_deref() == Some(JOB_CONSOLE) {
+            println!(
+                "stemd: Skipping {} (the job has {JOB_CONSOLE})",
+                service.name
+            );
+            continue;
+        }
+
         if let Some(dep_name) = has_failed_dependency(service, &failed_services) {
             println!(
                 "stemd: Skipping service '{}' because dependency '{}' failed or was not ready",
@@ -2291,6 +2398,9 @@ tty = "/dev/tty0"
     }
 
     println!("stemd: All services launched");
+    if let Some(argv) = &job {
+        start_job(argv);
+    }
 
     loop {
         let (pid, status) = waitpid(-1, 0);
@@ -2298,6 +2408,9 @@ tty = "/dev/tty0"
             // Do not turn a transient wait error (or a temporarily empty child
             // set) into a PID 1 full-core retry loop.
             thread::sleep(core::time::Duration::from_millis(10));
+            continue;
+        }
+        if job_reaped(pid, status) {
             continue;
         }
         if let Some(service) = remove_running_service_by_pid(pid) {
