@@ -7,6 +7,7 @@
 #[cfg(feature = "audio")]
 pub mod audio;
 pub mod block;
+pub mod job;
 #[cfg(feature = "network")]
 pub mod network;
 pub mod root_image;

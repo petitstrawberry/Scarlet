@@ -72,6 +72,12 @@ fn boot() -> Result<core::convert::Infallible, &'static str> {
 fn main() -> i32 {
     if let Err(error) = boot() {
         println!("init: {}", error);
+        // A job's caller waits for its status; do not leave it hanging.
+        let args = std::env::args_vec();
+        let cmdline = args.get(1).map(|s| s.as_str()).unwrap_or("");
+        if bootstrap::cmdline_value(cmdline, "init.job=").is_some() {
+            scarlet_os::process::power_off_with_status(1);
+        }
     }
     // A failed transition leaves the bootstrap alive; never start a partial env.
     loop {

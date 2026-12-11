@@ -2311,6 +2311,10 @@ tty = "/dev/tty0"
     println!("stemd: Starting IPC service");
     let Some(ipc_server) = prepare_ipc_server(STEMD_IPC_SOCKET_PATH) else {
         println!("stemd: Cannot launch services without the IPC listener");
+        // A job's caller waits for its status; do not leave it hanging.
+        if job_command().is_some() {
+            power_off_with_status(1);
+        }
         return;
     };
     IPC_ACCEPT_LOOP_STARTED.store(false, Ordering::Release);

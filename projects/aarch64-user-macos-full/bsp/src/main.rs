@@ -71,7 +71,7 @@ fn populate(
             std::process::exit(i32::from(result.is_err()))
         }) {
             Ok(terminal) => {
-                register_power(terminal.shutdown_handle());
+                scarlet_hosted_devices::job::register_power(terminal.shutdown_handle());
                 let stop = terminal.shutdown_handle();
                 TERMINAL.set(Some(terminal));
                 Some(stop)
@@ -94,68 +94,6 @@ fn populate(
             endpoint.register().expect("Cannot register headless SGFX device");
         }
     }
-}
-
-/// Powering off ends this process, with the status the guest gave, once the
-/// host terminal has its own settings back. A guest cannot restart it.
-struct HostedPower {
-    restore_terminal: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-impl scarlet::system_power::Controller for HostedPower {
-    fn name(&self) -> &'static str {
-        "hosted process exit"
-    }
-
-    fn transition(
-        &self,
-        action: scarlet::system_power::Action,
-    ) -> scarlet::system_power::PowerResult {
-        if action != scarlet::system_power::Action::PowerOff {
-            return Err("hosted Scarlet cannot restart; power off and start it again");
-        }
-        // Root image writes are synchronized before the guest sees them done.
-        if let Some(restore) = self.restore_terminal.lock().ok().and_then(|mut r| r.take()) {
-            restore();
-        }
-        std::process::exit(i32::from(scarlet::system_power::exit_status()))
-    }
-}
-
-fn register_power(restore_terminal: Box<dyn FnOnce() + Send>) {
-    let power = Arc::new(HostedPower {
-        restore_terminal: std::sync::Mutex::new(Some(restore_terminal)),
-    });
-    if let Err(error) = scarlet::system_power::register(power) {
-        eprintln!("scarlet: power control: {error}");
-    }
-}
-
-/// The kernel command line. A job (the command after `--`) is passed to init
-/// hex-encoded, its arguments separated by NUL, so spaces and quotes survive.
-fn command_line(job: &[std::ffi::OsString]) -> Result<String, String> {
-    let mut line = String::from("root=/dev/hostroot rootfstype=ext2 rootwait");
-    if !job.is_empty() {
-        let mut bytes = Vec::new();
-        for (index, argument) in job.iter().enumerate() {
-            let argument = argument
-                .to_str()
-                .ok_or("job arguments must be UTF-8")?
-                .as_bytes();
-            if argument.contains(&0) {
-                return Err("job arguments cannot contain NUL".into());
-            }
-            if index != 0 {
-                bytes.push(0);
-            }
-            bytes.extend_from_slice(argument);
-        }
-        line.push_str(" init.job=");
-        for byte in bytes {
-            line.push_str(&format!("{byte:02x}"));
-        }
-    }
-    Ok(line)
 }
 
 fn boot_images(
@@ -203,7 +141,7 @@ fn main() -> ExitCode {
         [initramfs, rootfs, rest @ ..] if rest.is_empty() || rest[0] == "--" => {
             let initramfs = std::path::PathBuf::from(initramfs);
             let rootfs = std::path::PathBuf::from(rootfs);
-            let cmdline = match command_line(rest.get(1..).unwrap_or_default()) {
+            let cmdline = match scarlet_hosted_devices::job::command_line(rest.get(1..).unwrap_or_default(), &[]) {
                 Ok(cmdline) => cmdline,
                 Err(error) => {
                     eprintln!("scarlet: {error}");

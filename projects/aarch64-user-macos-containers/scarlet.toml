@@ -1,0 +1,12 @@
+schema_version = 2
+
+[project]
+name = "scarlet-aarch64-user-macos-containers"
+
+[bsp]
+path = "bsp"
+package = "scarlet"
+
+[bsp.kernel]
+source = { path = "../../kernel" }
+features = { hosted = true, network = true, user-fpu = true, user-vector = true, hypervisor = false, limine = false, sync-debug = false }
