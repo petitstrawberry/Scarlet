@@ -2128,3 +2128,31 @@ fn test_overlay_rename_commits_upper_symbolic_links() {
     let file = overlay.lookup(&root, &"libz.so.1".to_string()).unwrap();
     assert_eq!(rename_contents(overlay.as_ref(), &file), b"file");
 }
+
+#[test_case]
+fn test_overlay_set_times_reaches_upper_and_copies_up_lower_files() {
+    let (upper, lower, overlay) = rename_fixture();
+    let root = overlay.root_node();
+    let stamp = |node: &Arc<dyn crate::fs::VfsNode>| {
+        node.set_times(crate::fs::FileTimeUpdate {
+            accessed: None,
+            modified: Some(1_700_000_000),
+        })
+        .unwrap();
+        node.metadata().unwrap().modified_time
+    };
+    let staged = rename_file(overlay.as_ref(), &root, "staged", b"upper");
+    assert_eq!(stamp(&staged), 1_700_000_000);
+
+    rename_file(lower.as_ref(), &lower.root_node(), "below", b"lower");
+    let below = overlay.lookup(&root, &"below".to_string()).unwrap();
+    assert_eq!(stamp(&below), 1_700_000_000);
+    let copied = upper
+        .lookup(&upper.root_node(), &"below".to_string())
+        .unwrap();
+    assert_eq!(copied.metadata().unwrap().modified_time, 1_700_000_000);
+    let original = lower
+        .lookup(&lower.root_node(), &"below".to_string())
+        .unwrap();
+    assert_ne!(original.metadata().unwrap().modified_time, 1_700_000_000);
+}

@@ -297,6 +297,30 @@ impl VfsNode for OverlayNode {
         fs.copy_up(&self.path)?;
         fs.visible_node(&self.path)?.0.set_mode(mode)
     }
+    /// Timestamps change on the upper copy; a lower file is copied up first.
+    fn set_times(&self, times: crate::fs::FileTimeUpdate) -> Result<(), FileSystemError> {
+        crate::shield::access::check_domain(self, scarlet_abi::shield::VFS_CHANGE_ATTRIBUTES)?;
+        let fs = self.overlay_fs.read().clone().ok_or_else(|| {
+            FileSystemError::new(FileSystemErrorKind::IoError, "Overlay unavailable")
+        })?;
+        let _guard = fs.lock_namespace()?;
+        let backing = self.inode.backing.read().clone();
+        if let Some(backing) = backing {
+            if backing.writable {
+                return backing.node.set_times(times);
+            }
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::NotSupported,
+                "Detached lower inode",
+            ));
+        }
+        let (node, writable) = fs.visible_node(&self.path)?;
+        if writable {
+            return node.set_times(times);
+        }
+        fs.copy_up(&self.path)?;
+        fs.visible_node(&self.path)?.0.set_times(times)
+    }
     fn set_owner_identity(
         &self,
         principal: Option<crate::shield::identity::Principal>,
