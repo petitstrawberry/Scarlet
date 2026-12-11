@@ -169,8 +169,14 @@ impl Window {
                 Operation::Access(_) => return None,
                 Operation::Branch { displacement, .. }
                 | Operation::RegisterBranch { displacement, .. } => {
-                    first_exit =
-                        first_exit.min(address.checked_add_signed(displacement.try_into().ok()?)?);
+                    // A taken branch leaves the window, so only a forward
+                    // target inside it ends straight-line evaluation. A
+                    // backward one is the retry of a compare-and-swap loop:
+                    // `ldaxr; cmp; b.ne retry; stlxr; cbnz` as musl emits.
+                    let target = address.checked_add_signed(displacement.try_into().ok()?)?;
+                    if target > address {
+                        first_exit = first_exit.min(target);
+                    }
                 }
                 _ => {}
             }
@@ -344,5 +350,56 @@ pub unsafe fn commit(
         4 => ordered!("ldxr", "ldaxr", "stxr", "stlxr", ":w"),
         8 => ordered!("ldxr", "ldaxr", "stxr", "stlxr", ":x"),
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registers(pc: u64) -> Registers {
+        Registers {
+            pc,
+            ..Registers::default()
+        }
+    }
+
+    fn window(pc: u64, words: &[u32]) -> Option<Window> {
+        Window::capture(registers(pc), |address| {
+            let index = (address - pc as usize) / 4;
+            words.get(index).copied()
+        })
+    }
+
+    #[test]
+    fn a_compare_and_swap_loop_that_branches_back_is_one_window() {
+        // musl's a_cas: ldaxr w2, [x4]; cmp w5, w2; b.ne -0x10; stlxr w2, w3, [x4]
+        let words = [0x885f_fc82, 0x6b02_00bf, 0x54ff_ff61, 0x8802_fc83];
+        let captured = window(0x296ec, &words).expect("the loop is a window");
+        assert_eq!(captured.words, words);
+
+        // The values differ: the backward branch leaves the window.
+        let mut regs = registers(0x296ec);
+        set(&mut regs, 5, 7);
+        assert!(matches!(
+            captured.evaluate(8, &mut regs),
+            Some(Outcome::Branch)
+        ));
+        assert_eq!(regs.pc, 0x296e0);
+        // They match: straight on to the store.
+        let mut regs = registers(0x296ec);
+        set(&mut regs, 5, 7);
+        assert!(matches!(
+            captured.evaluate(7, &mut regs),
+            Some(Outcome::Store(_))
+        ));
+        assert_eq!(regs.pc, 0x296f8);
+    }
+
+    #[test]
+    fn a_forward_branch_into_the_window_still_ends_it() {
+        // ldaxr w2, [x4]; cbz w2, +8 (onto the store); nop-like cmp; stlxr
+        let words = [0x885f_fc82, 0x3400_0042, 0x6b02_00bf, 0x8802_fc83];
+        assert!(window(0x1000, &words).is_none());
     }
 }
