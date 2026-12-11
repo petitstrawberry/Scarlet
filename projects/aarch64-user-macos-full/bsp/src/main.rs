@@ -71,6 +71,7 @@ fn populate(
             std::process::exit(i32::from(result.is_err()))
         }) {
             Ok(terminal) => {
+                register_power(terminal.shutdown_handle());
                 let stop = terminal.shutdown_handle();
                 TERMINAL.set(Some(terminal));
                 Some(stop)
@@ -92,6 +93,41 @@ fn populate(
         if let Some(endpoint) = GPU.take() {
             endpoint.register().expect("Cannot register headless SGFX device");
         }
+    }
+}
+
+/// Powering off ends this process, with the status the guest gave, once the
+/// host terminal has its own settings back. A guest cannot restart it.
+struct HostedPower {
+    restore_terminal: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl scarlet::system_power::Controller for HostedPower {
+    fn name(&self) -> &'static str {
+        "hosted process exit"
+    }
+
+    fn transition(
+        &self,
+        action: scarlet::system_power::Action,
+    ) -> scarlet::system_power::PowerResult {
+        if action != scarlet::system_power::Action::PowerOff {
+            return Err("hosted Scarlet cannot restart; power off and start it again");
+        }
+        // Root image writes are synchronized before the guest sees them done.
+        if let Some(restore) = self.restore_terminal.lock().ok().and_then(|mut r| r.take()) {
+            restore();
+        }
+        std::process::exit(i32::from(scarlet::system_power::exit_status()))
+    }
+}
+
+fn register_power(restore_terminal: Box<dyn FnOnce() + Send>) {
+    let power = Arc::new(HostedPower {
+        restore_terminal: std::sync::Mutex::new(Some(restore_terminal)),
+    });
+    if let Err(error) = scarlet::system_power::register(power) {
+        eprintln!("scarlet: power control: {error}");
     }
 }
 

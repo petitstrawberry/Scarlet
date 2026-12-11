@@ -5,7 +5,7 @@
 //! feature is available. This module contains the Native operations that do
 //! not have a portable Rust standard-library equivalent.
 
-use scarlet_sys::{Syscall, syscall0, syscall1, syscall3};
+use scarlet_sys::{Syscall, syscall0, syscall1, syscall2, syscall3};
 
 /// Return immediately when no requested child has changed state.
 pub const WAIT_NOHANG: i32 = 0x1;
@@ -97,6 +97,14 @@ pub fn wait_child(pid: i32, options: i32) -> (i32, Option<WaitStatus>) {
 pub fn shutdown(shutdown_type: ShutdownType) -> ! {
     // SAFETY: This typed shutdown request has no pointer arguments and never resumes normal execution.
     unsafe { syscall1(Syscall::Shutdown, shutdown_type as usize) };
+    panic!("shutdown syscall unexpectedly returned")
+}
+
+/// Power the machine off, reporting `status` where the platform carries one:
+/// hosted Scarlet exits with it. Only the init thread group may call this.
+pub fn power_off_with_status(status: u8) -> ! {
+    // SAFETY: scalar arguments only; the request never resumes normal execution.
+    unsafe { syscall2(Syscall::Shutdown, 2, usize::from(status)) };
     panic!("shutdown syscall unexpectedly returned")
 }
 

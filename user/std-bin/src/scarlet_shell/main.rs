@@ -1711,7 +1711,8 @@ fn request_system_power(action: power_request::PowerAction) {
     let _ = std::thread::Builder::new()
         .name("shell-power".into())
         .spawn(move || {
-            if let Err(error) = power_request::request(action) {
+            if let Err(error) = power_request::request(power_request::Request { action, status: 0 })
+            {
                 eprintln!("[ScarletShell] Power request failed: {error}");
             }
         });
