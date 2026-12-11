@@ -360,9 +360,7 @@ fn test_overlay_rename_rejects_unsupported_cases_without_namespace_changes() {
         ("lower", "new"),
         ("override", "new"),
         ("dir", "new"),
-        ("link", "new"),
         ("stage", "dir"),
-        ("stage", "link"),
         ("stage", "hidden"),
         ("masked", "new"),
         ("stage", ".wh.marker"),
@@ -2061,4 +2059,72 @@ fn test_overlay_refuses_whiteout_names() {
             .kind,
         FileSystemErrorKind::InvalidPath
     );
+}
+
+#[test_case]
+fn test_overlay_rename_commits_upper_symbolic_links() {
+    let (upper, _lower, overlay) = rename_fixture();
+    let root = overlay.root_node();
+    let upper_root = upper.root_node();
+    let link = |name: &str, target: &str| {
+        overlay
+            .create(
+                &root,
+                &name.to_string(),
+                FileType::SymbolicLink(target.to_string()),
+                0o777,
+            )
+            .unwrap()
+    };
+    let staged = link(".apk.staged", "libz.so.1.3");
+    overlay
+        .rename(
+            &root,
+            &".apk.staged".to_string(),
+            &root,
+            &"libz.so.1".to_string(),
+        )
+        .unwrap();
+    let committed = overlay.lookup(&root, &"libz.so.1".to_string()).unwrap();
+    assert_eq!(committed.id(), staged.id());
+    assert_eq!(
+        committed.metadata().unwrap().file_type,
+        FileType::SymbolicLink("libz.so.1.3".to_string())
+    );
+    assert!(
+        upper
+            .lookup(&upper_root, &".apk.staged".to_string())
+            .is_err()
+    );
+
+    // A link replaces an existing link, and a file replaces a link.
+    link(".apk.next", "libz.so.1.4");
+    overlay
+        .rename(
+            &root,
+            &".apk.next".to_string(),
+            &root,
+            &"libz.so.1".to_string(),
+        )
+        .unwrap();
+    assert_eq!(
+        overlay
+            .lookup(&root, &"libz.so.1".to_string())
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .file_type,
+        FileType::SymbolicLink("libz.so.1.4".to_string())
+    );
+    rename_file(overlay.as_ref(), &root, ".apk.file", b"file");
+    overlay
+        .rename(
+            &root,
+            &".apk.file".to_string(),
+            &root,
+            &"libz.so.1".to_string(),
+        )
+        .unwrap();
+    let file = overlay.lookup(&root, &"libz.so.1".to_string()).unwrap();
+    assert_eq!(rename_contents(overlay.as_ref(), &file), b"file");
 }

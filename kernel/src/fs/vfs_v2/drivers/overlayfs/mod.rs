@@ -510,8 +510,10 @@ impl OverlayFS {
         Ok(())
     }
 
-    /// Publish an adjacent upper regular-file replacement. The callback is the
-    /// one backing rename; keeping it injectable also tests its error boundary.
+    /// Publish an adjacent upper replacement of a regular file or symbolic
+    /// link, as package managers commit files they extracted beside their
+    /// final names. The callback is the one backing rename; keeping it
+    /// injectable also tests its error boundary.
     fn rename_upper_regular(
         &self,
         old_parent: &Arc<dyn VfsNode>,
@@ -529,7 +531,7 @@ impl OverlayFS {
         let unsupported = || {
             FileSystemError::new(
                 FileSystemErrorKind::NotSupported,
-                "Overlay rename supports adjacent pure-upper regular files on tmpfs only",
+                "Overlay rename supports adjacent pure-upper files and symbolic links on tmpfs only",
             )
         };
         let old = old_parent
@@ -586,7 +588,10 @@ impl OverlayFS {
             return Err(unsupported());
         }
         let source_metadata = source.metadata()?;
-        if source_metadata.file_type != FileType::RegularFile || source_metadata.link_count != 1 {
+        let renameable = |file_type: &FileType| {
+            matches!(file_type, FileType::RegularFile | FileType::SymbolicLink(_))
+        };
+        if !renameable(&source_metadata.file_type) || source_metadata.link_count != 1 {
             return Err(unsupported());
         }
         // Moving an upper override would expose its lower source. Whiteout
@@ -635,7 +640,7 @@ impl OverlayFS {
                 return Err(unsupported());
             }
             let metadata = backing.node.metadata()?;
-            if metadata.file_type != FileType::RegularFile || metadata.link_count != 1 {
+            if !renameable(&metadata.file_type) || metadata.link_count != 1 {
                 return Err(unsupported());
             }
         }
