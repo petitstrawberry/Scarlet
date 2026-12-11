@@ -647,6 +647,19 @@
           # the user names and keeps. See docs/development/qemu.md.
           runners =
             let
+              # Writes a directory's files into an ext2 image
+              # (tools/ext2-overlay.sh).
+              ext2Overlay = pkgs.writeShellApplication {
+                name = "ext2-overlay";
+                runtimeInputs = [
+                  pkgs.e2fsprogs
+                  pkgs.coreutils
+                  pkgs.findutils
+                  pkgs.gawk
+                  pkgs.gnugrep
+                ];
+                text = builtins.readFile ./tools/ext2-overlay.sh;
+              };
               # run-<project> and new-disk-<project> for a project whose
               # runner boots a read-only boot partition with a root disk.
               diskRunners =
@@ -772,31 +785,79 @@
                   };
 
                   # Writes a new disk holding a copy of the Nix-built root
-                  # filesystem. The disk does not refer back to the store.
+                  # filesystem and, over it, the files of the directories
+                  # given. The disk does not refer back to the store, and the
+                  # files never enter it.
                   "new-disk-${project}" = pkgs.writeShellApplication {
                     name = "new-disk-${project}";
                     runtimeInputs = [
                       qemu
                       pkgs.coreutils
+                      ext2Overlay
                     ];
                     text = ''
+                      overlays=()
+                      while [ $# -gt 0 ]; do
+                        case "$1" in
+                          -h | --help)
+                            echo "Usage: new-disk-${project} [--overlay DIR]... [DISK]"
+                            echo
+                            echo "Writes a qcow2 disk (default: ./${disk}) holding the"
+                            echo "Nix-built root filesystem. An existing disk is not replaced."
+                            echo
+                            echo "--overlay DIR also writes the files under DIR at the same"
+                            echo "paths, owned by root; later directories write over earlier."
+                            exit 0
+                            ;;
+                          --overlay)
+                            if [ $# -lt 2 ]; then
+                              echo "error: --overlay needs a directory" >&2
+                              exit 2
+                            fi
+                            overlays+=("$2")
+                            shift 2
+                            ;;
+                          --overlay=*)
+                            overlays+=("''${1#--overlay=}")
+                            shift
+                            ;;
+                          -*)
+                            echo "error: unknown option $1" >&2
+                            exit 2
+                            ;;
+                          *) break ;;
+                        esac
+                      done
+                      if [ $# -gt 1 ]; then
+                        echo "error: one disk at a time" >&2
+                        exit 2
+                      fi
                       disk="''${1:-${disk}}"
-                      case "$disk" in
-                        -h | --help)
-                          echo "Usage: new-disk-${project} [DISK]"
-                          echo
-                          echo "Writes a qcow2 disk (default: ./${disk}) holding the"
-                          echo "Nix-built root filesystem. An existing disk is not replaced."
-                          exit 0
-                          ;;
-                      esac
                       if [ -e "$disk" ]; then
                         echo "error: $disk exists; move or delete it to make a new one" >&2
                         exit 1
                       fi
+                      for overlay in "''${overlays[@]}"; do
+                        if [ ! -d "$overlay" ]; then
+                          echo "error: $overlay is not a directory" >&2
+                          exit 1
+                        fi
+                      done
                       tmp="$disk.partial"
                       rm -f "$tmp"
-                      qemu-img convert -p -f raw -O qcow2 ${rootfs} "$tmp"
+                      if [ ''${#overlays[@]} -eq 0 ]; then
+                        qemu-img convert -p -f raw -O qcow2 ${rootfs} "$tmp"
+                      else
+                        raw="$disk.partial.raw"
+                        trap 'rm -f "$raw"' EXIT
+                        cp --sparse=always ${rootfs} "$raw"
+                        chmod u+w "$raw"
+                        for overlay in "''${overlays[@]}"; do
+                          echo "Writing $overlay"
+                          ext2-overlay "$raw" "$overlay"
+                        done
+                        qemu-img convert -p -f raw -O qcow2 "$raw" "$tmp"
+                      fi
                       mv "$tmp" "$disk"
                       echo "Created $disk"
                     '';
