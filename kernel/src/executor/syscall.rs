@@ -589,6 +589,77 @@ handler!(sys_vfs_view_overlay, |task, tf| {
     }
     insert_view(&task, fs, true)
 });
+/// Most lower layers an overlay of directories takes; OCI images have at most
+/// 127 layers.
+const OVERLAY_MAX_LOWER: usize = 128;
+
+handler!(sys_vfs_view_overlay_directories, |task, tf| {
+    // (builder View, upper View or -1, upper path, lower directory handles as
+    // a u32 array, count). Roots a new view at an overlay of the directories,
+    // topmost first, the way sys_vfs_view_root_directory roots one at a
+    // single directory: holding a handle shows its directory may be reached.
+    let builder = view(&task, tf.get_arg(0), true)?;
+    let upper = if tf.get_arg(1) == usize::MAX {
+        None
+    } else {
+        Some(view(&task, tf.get_arg(1), false)?)
+    };
+    let upper_path = if upper.is_some() {
+        text_arg(&task, tf.get_arg(2))?
+    } else {
+        String::new()
+    };
+    let count = tf.get_arg(4);
+    if count == 0 || count > OVERLAY_MAX_LOWER {
+        return Err("invalid lower layer count");
+    }
+    let mut lowers = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut bytes = [0u8; 4];
+        let slot = tf
+            .get_arg(3)
+            .checked_add(index * bytes.len())
+            .ok_or("invalid lower layer array")?;
+        copy_from_user(&task, slot, &mut bytes).map_err(|_| "invalid lower layer array")?;
+        let directory = object(&task, u32::from_ne_bytes(bytes) as usize)?;
+        let file = directory.as_file().ok_or("directory handle required")?;
+        let file = file
+            .as_any()
+            .downcast_ref::<crate::fs::vfs_v2::core::VfsFileObject>()
+            .ok_or("directory handle required")?;
+        if !file.readable() {
+            return Err("directory must be open for reading");
+        }
+        let entry = file.get_vfs_entry().clone();
+        if !matches!(entry.node().file_type(), Ok(crate::fs::FileType::Directory)) {
+            return Err("directory handle required");
+        }
+        lowers.push((file.get_mount_point().clone(), entry));
+    }
+    let _guard = VIEW_COMPOSITION.lock();
+    let upper = match upper {
+        Some(upper) => {
+            let (entry, mount) = upper
+                .mount_tree
+                .resolve_path(&upper_path)
+                .map_err(|_| "invalid upper layer")?;
+            Some((upper, (mount, entry)))
+        }
+        None => None,
+    };
+    let overlay = OverlayFS::new(
+        upper.as_ref().map(|(_, layer)| layer.clone()),
+        lowers,
+        "overlay".to_string(),
+    )
+    .map_err(|_| "overlay creation failed")?;
+    let fs = Arc::new(VfsManager::new_with_root(overlay));
+    add_dependency(&fs.view(), &builder.view())?;
+    if let Some((upper, _)) = upper {
+        add_dependency(&fs.view(), &upper.view())?;
+    }
+    insert_view(&task, fs, true)
+});
 handler!(sys_vfs_view_unmount, |task, tf| {
     let fs = view(&task, tf.get_arg(0), true)?;
     let path = text_arg(&task, tf.get_arg(1))?;

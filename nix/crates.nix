@@ -23,6 +23,7 @@
     ];
   };
   scarlet-app-demo = { dir = "user/app-demo"; lock = ".cargo/Cargo.lock"; };
+  scarlet-containers = { dir = "user/containers"; lock = ".cargo/Cargo.lock"; };
   scarlet-bluetooth = { dir = "user/bluetooth"; lock = "user/bluetooth/Cargo.lock"; };
   scarlet-ld = { dir = "user/scarlet-ld"; lock = "user/scarlet-ld/Cargo.lock"; };
   scarlet-std-bin = { dir = "user/std-bin"; lock = ".cargo/Cargo.lock"; };

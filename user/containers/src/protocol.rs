@@ -3,8 +3,9 @@
 //! The client sends one JSON [`Request`] record per connection. Requests that
 //! create a container carry handles: the request record carries the client's
 //! stdin, and the records after it carry stdout, stderr, the root filesystem
-//! directory and the source directory of each bind mount, in the order the
-//! bundle's configuration lists them. The daemon answers with one JSON
+//! directory (or, for a root of [`Creation::layers`] layers, each layer's
+//! directory, topmost first) and the source directory of each bind mount, in
+//! the order the bundle's configuration lists them. The daemon answers with one JSON
 //! [`Reply`] line. A `run` request is answered once the container's process
 //! has exited, and closing its connection early kills the container.
 
@@ -16,6 +17,10 @@ pub const SOCKET_PATH: &str = "/tmp/scontainerd.sock";
 
 /// Largest request record the daemon accepts.
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
+
+/// Most layers a root filesystem may be stacked from, as many as an overlay
+/// takes; OCI images have at most 127.
+pub const MAX_LAYERS: usize = 128;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -49,6 +54,16 @@ pub struct Creation {
     pub bundle: String,
     /// The bundle's `config.json`, unparsed.
     pub config: String,
+    /// When not zero, the root filesystem is this many read-only layer
+    /// directories stacked as an overlay, the daemon adding an empty
+    /// writable layer of the container's own; the configuration's
+    /// `root.path` is not read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub layers: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Serialize, Deserialize)]

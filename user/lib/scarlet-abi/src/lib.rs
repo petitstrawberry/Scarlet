@@ -943,6 +943,10 @@ pub enum Syscall {
     /// (target View, target path, source View, source path, restrictions,
     /// recursive 0 or 1).
     VfsViewBindRestricted = 539,
+    /// Root a new view at an overlay of open directories (builder View, upper
+    /// View or -1, upper path, `u32` array of lower directory handles topmost
+    /// first, count of at most 128).
+    VfsViewOverlayDirectories = 540,
     MountNamespaceCurrent = 533,
     MountNamespaceJoin = 534,
     MountNamespaceIdentity = 535,

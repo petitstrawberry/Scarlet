@@ -41,6 +41,13 @@ of an empty directory as handle 3, and nothing else of the filesystem. A
 service runs with a grant when its unit names it with
 `capability = "<id>"`; its exec line must match the grant's `argv`.
 
+A root filesystem can also be a stack of layer directories, as
+[`scimage`](images.md) sends for an image: the request says how many
+(`layers`) and their handles come topmost first in place of the root
+directory's. The daemon stacks them as an overlay over an empty writable
+layer in memory of the container's own (`VfsView::overlay_directories`,
+native syscall 540).
+
 The daemon keeps each container's state by ID until it is deleted. A `run`
 client that goes away before its container exits takes the container with
 it.

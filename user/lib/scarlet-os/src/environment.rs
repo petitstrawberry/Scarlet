@@ -192,6 +192,30 @@ impl VfsView {
         })
         .map(Self)
     }
+    /// Make a new view rooted at an overlay of directories opened through any
+    /// view, `lowers` topmost first, with an optional writable `upper` layer.
+    /// Requires this view to be a writable builder. At most 128 lowers.
+    pub fn overlay_directories(
+        &self,
+        upper: Option<(&Self, &str)>,
+        lowers: &[&Handle],
+    ) -> HandleResult<Self> {
+        let upper_path = cstring(upper.map_or("", |(_, path)| path))?;
+        let lowers: Vec<u32> = lowers.iter().map(|handle| handle.as_raw() as u32).collect();
+        // SAFETY: the handles, path and array stay live for the synchronous
+        // call; an absent upper is -1.
+        handle(unsafe {
+            syscall5(
+                Syscall::VfsViewOverlayDirectories,
+                self.raw(),
+                upper.map_or(usize::MAX, |(view, _)| view.raw()),
+                upper_path.as_ptr() as usize,
+                lowers.as_ptr() as usize,
+                lowers.len(),
+            )
+        })
+        .map(Self)
+    }
     /// Open with native VFS flags, marking the returned handle close-on-exec.
     /// Like VfsOpen, creation requires O_CREAT | O_EXCL; O_CREAT alone only opens.
     pub fn open(&self, path: &str, flags: u32) -> HandleResult<Handle> {
