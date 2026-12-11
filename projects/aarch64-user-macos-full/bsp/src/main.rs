@@ -65,13 +65,14 @@ fn populate(
         return;
     }
     if let Some(root) = ROOT.take() {
+        let root_file = root.file().ok();
         let block = Arc::new(RootBlock::attach(root, 0, 16).expect("Cannot attach root device"));
         manager.register_device_with_name(block.name().into(), block);
         let stop = match HostTerminal::attach_console(0, 17, |result| {
             std::process::exit(i32::from(result.is_err()))
         }) {
             Ok(terminal) => {
-                scarlet_hosted_devices::job::register_power(terminal.shutdown_handle());
+                scarlet_hosted_devices::job::register_power(terminal.shutdown_handle(), root_file);
                 let stop = terminal.shutdown_handle();
                 TERMINAL.set(Some(terminal));
                 Some(stop)
@@ -141,7 +142,10 @@ fn main() -> ExitCode {
         [initramfs, rootfs, rest @ ..] if rest.is_empty() || rest[0] == "--" => {
             let initramfs = std::path::PathBuf::from(initramfs);
             let rootfs = std::path::PathBuf::from(rootfs);
-            let cmdline = match scarlet_hosted_devices::job::command_line(rest.get(1..).unwrap_or_default(), &[]) {
+            let cmdline = match scarlet_hosted_devices::job::command_line(
+                rest.get(1..).unwrap_or_default(),
+                &[],
+            ) {
                 Ok(cmdline) => cmdline,
                 Err(error) => {
                     eprintln!("scarlet: {error}");

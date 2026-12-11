@@ -65,6 +65,7 @@ fn populate(manager: &DeviceManager, priority: DriverPriority) {
         return;
     }
     if let Some(root) = ROOT.take() {
+        let root_file = root.file().ok();
         let result = RootBlock::attach(root, BOOT_CPU, ROOT_IRQ).and_then(|block| {
             manager.register_device_with_name(block.name().into(), Arc::new(block));
             HostTerminal::attach_console(BOOT_CPU, CONSOLE_IRQ, |result| {
@@ -73,7 +74,7 @@ fn populate(manager: &DeviceManager, priority: DriverPriority) {
         });
         match result {
             Ok(terminal) => {
-                job::register_power(terminal.shutdown_handle());
+                job::register_power(terminal.shutdown_handle(), root_file);
                 TERMINAL.set(Some(terminal));
             }
             Err(error) => {
@@ -163,16 +164,54 @@ fn prepare_root(paths: &Paths) -> Result<(), String> {
     fs::rename(&partial, &root).map_err(|error| error.to_string())
 }
 
-/// A copy-on-write clone where APFS offers one, otherwise a copy.
+/// A copy-on-write clone where APFS offers one (the same volume), otherwise
+/// a copy of the source's data that keeps its holes: the image is a sparse
+/// 16 GiB file with about 2 GiB of data.
 fn clone_file(source: &Path, target: &Path) -> Result<(), String> {
     let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: both paths are NUL-terminated and live for the call.
     if unsafe { libc::clonefile(c(source).as_ptr(), c(target).as_ptr(), 0) } == 0 {
         return Ok(());
     }
-    fs::copy(source, target)
-        .map(|_| ())
+    sparse_copy(source, target)
         .map_err(|error| format!("cannot copy {}: {error}", source.display()))
+}
+
+fn sparse_copy(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let input = File::open(source)?;
+    let output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    let size = input.metadata()?.len();
+    output.set_len(size)?;
+    let fd = input.as_raw_fd();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut offset: libc::off_t = 0;
+    while (offset as u64) < size {
+        // SAFETY: lseek on an open descriptor.
+        let data = unsafe { libc::lseek(fd, offset, libc::SEEK_DATA) };
+        if data < 0 {
+            // ENXIO: no data after `offset`.
+            break;
+        }
+        // SAFETY: as above.
+        let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
+        let end = if hole < 0 { size as libc::off_t } else { hole };
+        let mut position = data as u64;
+        while position < end as u64 {
+            let length = buffer.len().min((end as u64 - position) as usize);
+            input.read_exact_at(&mut buffer[..length], position)?;
+            // A block of zeros inside the data stays a hole too.
+            if buffer[..length].iter().any(|&byte| byte != 0) {
+                output.write_all_at(&buffer[..length], position)?;
+            }
+            position += length as u64;
+        }
+        offset = end;
+    }
+    output.sync_all()
 }
 
 /// One command at a time owns the root disk.

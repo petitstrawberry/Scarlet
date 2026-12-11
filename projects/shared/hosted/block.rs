@@ -275,9 +275,12 @@ impl BlockDevice for RootBlock {
     }
 }
 
+/// Writes go to the host's page cache, which outlives this process; they are
+/// not synchronized one batch at a time (F_FULLFSYNC on macOS costs
+/// milliseconds each, and unpacking an image writes thousands of batches).
+/// The instance makes them durable once, when it powers off.
 fn execute_batch(image: &RootImage, requests: Vec<Box<BlockIORequest>>) -> Vec<BlockIOResult> {
-    let mut wrote_data = false;
-    let mut results: Vec<_> = requests
+    requests
         .into_iter()
         .map(|mut request| {
             let result =
@@ -289,7 +292,6 @@ fn execute_batch(image: &RootImage, requests: Vec<Box<BlockIORequest>>) -> Vec<B
                             image.read_sectors(request.sector, &mut request.buffer)
                         }
                         BlockIORequestType::Write => {
-                            wrote_data = true;
                             image.write_sectors_unsynced(request.sector, &request.buffer)
                         }
                     }
@@ -297,13 +299,5 @@ fn execute_batch(image: &RootImage, requests: Vec<Box<BlockIORequest>>) -> Vec<B
                 };
             BlockIOResult { request, result }
         })
-        .collect();
-    if wrote_data && image.sync().is_err() {
-        for result in &mut results {
-            if result.request.request_type == BlockIORequestType::Write && result.result.is_ok() {
-                result.result = Err("Cannot synchronize root image writes");
-            }
-        }
-    }
-    results
+        .collect()
 }
