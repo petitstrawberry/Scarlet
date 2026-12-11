@@ -19,6 +19,9 @@ __pycache__/
 # Disks of `nix run .#run-*` (docs/development/qemu.md).
 /*.qcow2
 /*.qcow2.partial
+/*.qcow2.partial.raw
+# Local files for `new-disk --overlay` (docs/development/qemu.md).
+/local/
 /drivers/*/target
 /drivers/*/*/target
 /modules/*/target

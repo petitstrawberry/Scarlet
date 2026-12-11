@@ -47,11 +47,29 @@ image) and boots it with DISK, default `./aarch64-limine-full.qcow2`, as the roo
 takes effect on the next run and the disk keeps its contents. The disk is
 attached through the virtio rootfs transport and may be qcow2 or raw.
 
-`new-disk-aarch64-limine-full [DISK]` builds the root filesystem and writes a
-qcow2 copy of it to DISK. The disk is the guest's writable state and does not
-refer back to the Nix store. An existing disk is never replaced; to start
-over, move or delete it and make a new one. Disks at the repository root are
-ignored by git.
+`new-disk-aarch64-limine-full [--overlay DIR]... [DISK]` builds the root
+filesystem and writes a qcow2 copy of it to DISK. The disk is the guest's
+writable state and does not refer back to the Nix store. An existing disk is
+never replaced; to start over, move or delete it and make a new one. Disks at
+the repository root are ignored by git.
+
+`--overlay DIR` also writes the files under DIR onto the disk at the same
+paths, owned by root with their permission bits; a later DIR writes over an
+earlier one. This is the way to put local files on a disk: they never enter
+the Nix store, which holds only what git tracks and may be pushed to a binary
+cache. `local/` at the repository root is ignored by git for them, one
+directory per kind:
+
+| Directory | Holds |
+|-----------|-------|
+| `local/nonfree` | Programs and assets that may not be redistributed |
+| `local/media` | Sample media and documents |
+| `local/unpackaged` | Redistributable programs not yet built by Nix |
+
+```sh
+nix run .#new-disk-aarch64-limine-full -- \
+  --overlay local/unpackaged --overlay local/nonfree --overlay local/media
+```
 
 `--boot PATH`, before DISK, boots another boot partition instead of the one
 the run builds: an image file, or a build of
