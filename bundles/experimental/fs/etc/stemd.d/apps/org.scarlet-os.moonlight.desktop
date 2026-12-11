@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Moonlight
+Comment=Stream applications from a Sunshine host
+Exec=/bin/moonlight
+Icon=apps
+Type=Application
+Terminal=false
