@@ -40,9 +40,9 @@ nix run .#run-aarch64-limine-full -- work.qcow2
 SCARLET_QEMU_ACCEL=hvf nix run .#run-aarch64-limine-full
 ```
 
-`run-aarch64-limine-full [DISK] [runner args...]` builds the kernel and the
-initramfs into a read-only boot partition (the `split-boot` image) and boots
-it with DISK, default `./aarch64-limine-full.qcow2`, as the root filesystem on
+`run-aarch64-limine-full [--boot PATH] [DISK] [runner args...]` builds the
+kernel and the initramfs into a read-only boot partition (the `split-boot`
+image) and boots it with DISK, default `./aarch64-limine-full.qcow2`, as the root filesystem on
 `/dev/vblk0`. It builds nothing that goes on the disk, so a kernel change
 takes effect on the next run and the disk keeps its contents. The disk is
 attached through the virtio rootfs transport and may be qcow2 or raw.
@@ -53,8 +53,23 @@ refer back to the Nix store. An existing disk is never replaced; to start
 over, move or delete it and make a new one. Disks at the repository root are
 ignored by git.
 
+`--boot PATH`, before DISK, boots another boot partition instead of the one
+the run builds: an image file, or a build of
+`.#scarlet-boot-aarch64-limine-full` such as a kept older kernel. The runner
+still refers to its own boot partition, so `nix run` builds that one too; a
+kept runner (below) does not.
+
 Arguments after DISK go to the runner, and the variables below apply as
 usual.
+
+`nix run` leaves no garbage collector root, so a collection removes the
+kernel and boot partition it built. Building the runner keeps it and what it
+boots:
+
+```sh
+nix build .#run-aarch64-limine-full          # ./result, ignored by git
+./result/bin/run-aarch64-limine-full
+```
 
 ## Explicit CPU acceleration
 
