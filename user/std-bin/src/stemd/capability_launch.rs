@@ -18,11 +18,18 @@ pub struct Grant {
     policy_factory: Option<PolicyFactory>,
 }
 
+/// A configured application and its grant, or why this stemd could not build
+/// the grant. Only that application fails to launch then.
+struct Configured {
+    rule: ApplicationGrant,
+    grant: Result<Grant, &'static str>,
+}
+
 // Configuration and capabilities are immutable after startup. IPC callers can
 // choose a registered application but cannot provide or replace these grants.
-static GRANTS: OnceLock<Result<Vec<Grant>, &'static str>> = OnceLock::new();
+static GRANTS: OnceLock<Result<Vec<Configured>, &'static str>> = OnceLock::new();
 
-fn load() -> Result<Vec<Grant>, &'static str> {
+fn load() -> Result<Vec<Configured>, &'static str> {
     let entries = match fs::read_dir(CONFIG_DIR) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -70,74 +77,94 @@ fn load() -> Result<Vec<Grant>, &'static str> {
     if rules.is_empty() {
         return Ok(Vec::new());
     }
-    let native = VfsView::current_admin().map_err(|_| "stemd has no native View authority")?;
-    let mut grants = Vec::new();
-    for rule in rules {
-        let mut executable = native
-            .open(&rule.argv[0], 0)
-            .map_err(|_| "cannot open configured capability application")?;
-        // EnvironmentSpawn accepts an already-open image, so resolve the same
-        // system-shell script format accepted by the native app catalog here.
-        let mut header = [0u8; 256];
-        let mut length = 0;
-        let stream = executable
-            .as_stream()
-            .map_err(|_| "application image read")?;
-        while length < header.len() {
-            let count = stream
-                .read(&mut header[length..])
-                .map_err(|_| "application image read")?;
-            if count == 0 {
-                break;
-            }
-            length += count;
-        }
-        executable
-            .as_file()
-            .map_err(|_| "application image seek")?
-            .seek(scarlet_os::handle::capability::file::SeekFrom::Start(0))
-            .map_err(|_| "application image seek")?;
-        let line_end = header[..length].iter().position(|&byte| byte == b'\n');
-        let shell_script = (line_end.is_some() || length < header.len())
-            && std::str::from_utf8(&header[..line_end.unwrap_or(length)])
-                .ok()
-                .and_then(|line| line.strip_prefix("#!"))
-                .is_some_and(|interpreter| interpreter.trim() == "/bin/sh");
-        let mut execution_argv = rule.argv.clone();
-        if shell_script {
-            executable = native
-                .open("/bin/sh", 0)
-                .map_err(|_| "application system shell")?;
-            execution_argv.insert(0, "/bin/sh".to_owned());
-        }
-        let mut views = Vec::new();
-        for view in &rule.view {
-            // A grant for the whole native View includes its existing mounts.
-            // rooted_at deliberately drops nested mounts and would leave only
-            // the backing root filesystem's empty /dev and /tmp directories.
-            views.push(
-                if view.root == "/" {
-                    native.clone_mounts()
-                } else {
-                    native.rooted_at(&view.root)
-                }
-                .map_err(|_| "cannot construct delegated View")?,
+    // Only a stemd that holds the native View can build grants. A session's
+    // stemd does not, and still launches every application that has none.
+    let native = VfsView::current_admin().map_err(|_| "stemd has no native View authority");
+    let configured: Vec<_> = rules
+        .into_iter()
+        .map(|rule| Configured {
+            grant: native
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(|native| build(native, rule.clone())),
+            rule,
+        })
+        .collect();
+    for entry in &configured {
+        if let Err(error) = &entry.grant {
+            eprintln!(
+                "stemd: capability grant {} unavailable: {error}",
+                entry.rule.id
             );
         }
-        let policy_factory = if rule.shield_policy_factory.is_some() {
-            Some(PolicyFactory::acquire().map_err(|_| "cannot acquire policy-factory grant")?)
-        } else {
-            None
-        };
-        grants.push(Grant {
-            rule,
-            executable,
-            execution_argv,
-            views,
-            policy_factory,
-        });
     }
-    Ok(grants)
+    Ok(configured)
+}
+
+fn build(native: &VfsView, rule: ApplicationGrant) -> Result<Grant, &'static str> {
+    let mut executable = native
+        .open(&rule.argv[0], 0)
+        .map_err(|_| "cannot open configured capability application")?;
+    // EnvironmentSpawn accepts an already-open image, so resolve the same
+    // system-shell script format accepted by the native app catalog here.
+    let mut header = [0u8; 256];
+    let mut length = 0;
+    let stream = executable
+        .as_stream()
+        .map_err(|_| "application image read")?;
+    while length < header.len() {
+        let count = stream
+            .read(&mut header[length..])
+            .map_err(|_| "application image read")?;
+        if count == 0 {
+            break;
+        }
+        length += count;
+    }
+    executable
+        .as_file()
+        .map_err(|_| "application image seek")?
+        .seek(scarlet_os::handle::capability::file::SeekFrom::Start(0))
+        .map_err(|_| "application image seek")?;
+    let line_end = header[..length].iter().position(|&byte| byte == b'\n');
+    let shell_script = (line_end.is_some() || length < header.len())
+        && std::str::from_utf8(&header[..line_end.unwrap_or(length)])
+            .ok()
+            .and_then(|line| line.strip_prefix("#!"))
+            .is_some_and(|interpreter| interpreter.trim() == "/bin/sh");
+    let mut execution_argv = rule.argv.clone();
+    if shell_script {
+        executable = native
+            .open("/bin/sh", 0)
+            .map_err(|_| "application system shell")?;
+        execution_argv.insert(0, "/bin/sh".to_owned());
+    }
+    let mut views = Vec::new();
+    for view in &rule.view {
+        // A grant for the whole native View includes its existing mounts.
+        // rooted_at deliberately drops nested mounts and would leave only
+        // the backing root filesystem's empty /dev and /tmp directories.
+        views.push(
+            if view.root == "/" {
+                native.clone_mounts()
+            } else {
+                native.rooted_at(&view.root)
+            }
+            .map_err(|_| "cannot construct delegated View")?,
+        );
+    }
+    let policy_factory = if rule.shield_policy_factory.is_some() {
+        Some(PolicyFactory::acquire().map_err(|_| "cannot acquire policy-factory grant")?)
+    } else {
+        None
+    };
+    Ok(Grant {
+        rule,
+        executable,
+        execution_argv,
+        views,
+        policy_factory,
+    })
 }
 
 pub fn initialize() -> Result<(), &'static str> {
@@ -149,15 +176,15 @@ pub fn initialize() -> Result<(), &'static str> {
 }
 
 pub fn find(app_id: &str, argv: &[String]) -> Result<Option<&'static Grant>, &'static str> {
-    let grants = GRANTS
+    let configured = GRANTS
         .get()
         .ok_or("application grants have not been initialized")?
         .as_ref()
         .map_err(|error| *error)?;
-    match grants.iter().find(|grant| grant.rule.id == app_id) {
-        Some(grant) => {
-            capability_config::find_grant(std::slice::from_ref(&grant.rule), app_id, argv)?;
-            Ok(Some(grant))
+    match configured.iter().find(|entry| entry.rule.id == app_id) {
+        Some(entry) => {
+            capability_config::find_grant(std::slice::from_ref(&entry.rule), app_id, argv)?;
+            entry.grant.as_ref().map(Some).map_err(|error| *error)
         }
         None => Ok(None),
     }
