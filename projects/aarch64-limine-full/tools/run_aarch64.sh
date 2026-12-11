@@ -57,6 +57,9 @@ else
 fi
 
 PROJECT_ROOT="$(cd "$SCRIPT_DIR" && cd .. && cd .. && cd .. && pwd)"
+# Where the runner's logs and host tools built by hand live. Nix runs a copy
+# of the runner from the store, which is read-only, and sets this.
+HOST_ROOT="${SCARLET_QEMU_HOST_ROOT:-$PROJECT_ROOT}"
 PROJECT_DIR="${SCARLET_QEMU_PROJECT_DIR:-$(cd "$SCRIPT_DIR" && cd .. && pwd)}"
 BOOT_IMAGE="${SCARLET_QEMU_BOOT_IMAGE:-$PROJECT_DIR/.scarlet/images/limine-aarch64-full.img}"
 BOOT_IMAGE_FORMAT="${SCARLET_QEMU_BOOT_IMAGE_FORMAT:-raw}"
@@ -163,9 +166,9 @@ fi
 
 if [ -n "$QEMU_DEBUG_FLAGS" ]; then
     if [ "$QEMU_DEBUG_FLAGS" = "guest_errors" ]; then
-        QEMU_DEBUG_LOG="${SCARLET_QEMU_GUEST_ERRORS_LOG:-$PROJECT_ROOT/qemu-guest-errors-aarch64.log}"
+        QEMU_DEBUG_LOG="${SCARLET_QEMU_GUEST_ERRORS_LOG:-$HOST_ROOT/qemu-guest-errors-aarch64.log}"
     else
-        QEMU_DEBUG_LOG="${SCARLET_QEMU_DEBUG_LOG:-$PROJECT_ROOT/qemu-debug-aarch64.log}"
+        QEMU_DEBUG_LOG="${SCARLET_QEMU_DEBUG_LOG:-$HOST_ROOT/qemu-debug-aarch64.log}"
     fi
     echo "QEMU debug logging enabled (-d $QEMU_DEBUG_FLAGS): $QEMU_DEBUG_LOG"
     QEMU_DEBUG_ARGS="-d $QEMU_DEBUG_FLAGS -D $QEMU_DEBUG_LOG"
@@ -454,7 +457,7 @@ fi
 QEMU_VHOST_USER_VIDEO_ARGS=()
 if [ "${SCARLET_VHOST_USER_VIDEO:-0}" = "1" ] || [ "${SCARLET_VHOST_USER_VIDEO:-}" = "true" ]; then
     VHOST_USER_VIDEO_SOCKET="${SCARLET_VHOST_USER_VIDEO_SOCKET:-/private/tmp/scarlet-video.sock}"
-    VHOST_USER_VIDEO_DAEMON="${SCARLET_VHOST_USER_VIDEO_DAEMON:-$PROJECT_ROOT/dist/host/vhost_video_videotoolbox}"
+    VHOST_USER_VIDEO_DAEMON="${SCARLET_VHOST_USER_VIDEO_DAEMON:-$HOST_ROOT/dist/host/vhost_video_videotoolbox}"
     VHOST_USER_VIDEO_LOG="${SCARLET_VHOST_USER_VIDEO_LOG:-/private/tmp/scarlet-video.log}"
     VHOST_USER_VIDEO_ID="${SCARLET_VHOST_USER_VIDEO_ID:-31}"
     VHOST_USER_VIDEO_QUEUES="${SCARLET_VHOST_USER_VIDEO_QUEUES:-2}"

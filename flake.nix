@@ -329,6 +329,8 @@
             ];
           };
 
+          vhostVideo = pkgs.callPackage ./nix/vhost-video-videotoolbox.nix { };
+
           qemu = pkgs.qemu.overrideAttrs (_finalAttrs: _prevAttrs: {
             version = "11.1.0-scarlet";
             src = qemu-scarlet;
@@ -511,6 +513,8 @@
             SCARLET_RUST_TOOLCHAIN = "${rustToolchain}";
           } // pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin {
             SCARLET_HOSTED_SLIRP = "${pkgs.libslirp}/lib/libslirp.0.dylib";
+            # The runners' host video daemon (SCARLET_VHOST_USER_VIDEO=1).
+            SCARLET_VHOST_USER_VIDEO_DAEMON = pkgs.lib.getExe vhostVideo;
           };
 
           dockerEntrypoint = pkgs.writeShellScriptBin "scarlet-dev-entrypoint" ''
@@ -630,6 +634,9 @@
             scarlet-dev-image = dockerImage;
             default = dockerImage;
           }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin {
+            vhost-video-videotoolbox = vhostVideo;
+          }
           # Also packages, so `nix build .#run-<project> -o <link>` keeps a
           # runner and what it boots from garbage collection.
           // runners;
@@ -667,17 +674,21 @@
                       export ${name}=${pkgs.lib.escapeShellArg value}
                     '') env
                   );
-                  # The flake's firmware unless the caller chose other files.
-                  firmware = pkgs.lib.concatMapStrings (name: ''
+                  # The flake's firmware and host tools unless the caller
+                  # chose other files.
+                  hostFiles = pkgs.lib.concatMapStrings (name: ''
                     export ${name}="''${${name}:-${devEnv.${name}}}"
-                  '') [
-                    "SCARLET_EFI_CODE_ARM64_HVF"
-                    "SCARLET_EFI_VARS_ARM64_HVF"
-                    "SCARLET_EFI_CODE_ARM64_EL2"
-                    "SCARLET_EFI_VARS_ARM64_EL2"
-                    "SCARLET_EFI_CODE_ARM64"
-                    "SCARLET_EFI_VARS_ARM64"
-                  ];
+                  '') (
+                    [
+                      "SCARLET_EFI_CODE_ARM64_HVF"
+                      "SCARLET_EFI_VARS_ARM64_HVF"
+                      "SCARLET_EFI_CODE_ARM64_EL2"
+                      "SCARLET_EFI_VARS_ARM64_EL2"
+                      "SCARLET_EFI_CODE_ARM64"
+                      "SCARLET_EFI_VARS_ARM64"
+                    ]
+                    ++ pkgs.lib.optional pkgs.stdenv.isDarwin "SCARLET_VHOST_USER_VIDEO_DAEMON"
+                  );
                 in
                 {
                   # Boots the Nix-built kernel and initramfs, or another boot
@@ -748,11 +759,14 @@
                       # Runner scratch (EFI variables of this run) beside the disk.
                       mkdir -p "$disk_dir/.scarlet"
                       export SCARLET_QEMU_PROJECT_DIR="$disk_dir"
+                      # The runner is a copy in the store; its logs go beside
+                      # the disk, with the EFI variables.
+                      export SCARLET_QEMU_HOST_ROOT="''${SCARLET_QEMU_HOST_ROOT:-$disk_dir}"
                       export SCARLET_QEMU_BOOT_IMAGE="$boot"
                       export SCARLET_QEMU_BOOT_IMAGE_READONLY=1
                       export SCARLET_QEMU_ROOTFS_IMAGE="$disk"
                       export SCARLET_QEMU_ROOTFS_IMAGE_FORMAT="$format"
-                      ${exports}${firmware}
+                      ${exports}${hostFiles}
                       exec bash ${runner}/projects/${project}/tools/run_aarch64.sh "$@"
                     '';
                   };

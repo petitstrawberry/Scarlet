@@ -287,6 +287,7 @@ the ext2 root partition at `/dev/vblk0p2`. Their default rootfs transport is
 | Variable | Scope | Default | Effect |
 | --- | --- | --- | --- |
 | `SCARLET_QEMU_PROJECT_DIR` | Full | Runner's project directory | Changes where the runner looks for its manifest and project artifacts. Does not select a different project for the preceding build. |
+| `SCARLET_QEMU_HOST_ROOT` | AArch64 full, microvm | The runner's repository | Where `<repo>` paths below point: debug logs and host tools built by hand (`dist/host`). `nix run .#run-<project>` sets it to the disk's directory, since its runner is a copy in the store. |
 | `SCARLET_QEMU_BOOT_IMAGE` | AArch64 full | Project disk image | Overrides the GPT boot-disk path. |
 | `SCARLET_QEMU_BOOT_IMAGE_FORMAT` | AArch64 full | `raw` | QEMU format of the boot disk, e.g. `qcow2`. |
 | `SCARLET_QEMU_BOOT_IMAGE_READONLY` | AArch64 full | `0` | `1` attaches the boot disk read-only, e.g. one in the Nix store. |
@@ -361,7 +362,7 @@ the separate video decode device, not the display GPU or GL renderer.
 | --- | --- | --- |
 | `SCARLET_VHOST_USER_VIDEO` | `0` | Enables the vhost-user video PCI device and shared guest memory. |
 | `SCARLET_VHOST_USER_VIDEO_SOCKET` | `/private/tmp/scarlet-video.sock` | Unix socket connecting QEMU to the video daemon. |
-| `SCARLET_VHOST_USER_VIDEO_DAEMON` | `<repo>/dist/host/vhost_video_videotoolbox` | Host daemon executable. |
+| `SCARLET_VHOST_USER_VIDEO_DAEMON` | The Nix-built daemon (`.#vhost-video-videotoolbox`) in the dev shell and `nix run .#run-<project>` on macOS; otherwise `<repo>/dist/host/vhost_video_videotoolbox` | Host daemon executable. |
 | `SCARLET_VHOST_USER_VIDEO_LOG` | `/private/tmp/scarlet-video.log` | Daemon log path; `stderr` leaves daemon output attached to the terminal. |
 | `SCARLET_VHOST_USER_VIDEO_ID` | `31` | Virtio device ID; keep it consistent with the guest driver. |
 | `SCARLET_VHOST_USER_VIDEO_QUEUES` | `2` | Number of virtqueues. |

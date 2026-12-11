@@ -57,6 +57,9 @@ else
 fi
 
 PROJECT_ROOT="$(cd "$SCRIPT_DIR" && cd .. && cd .. && cd .. && pwd)"
+# Where the runner's logs and host tools built by hand live. Nix runs a copy
+# of the runner from the store, which is read-only, and sets this.
+HOST_ROOT="${SCARLET_QEMU_HOST_ROOT:-$PROJECT_ROOT}"
 PROJECT_DIR="${SCARLET_QEMU_PROJECT_DIR:-$KERNEL_DIR}"
 BOOT_IMAGE="${SCARLET_QEMU_BOOT_IMAGE:-$PROJECT_DIR/.scarlet/images/limine-aarch64-microvm.img}"
 ROOTFS_IMAGE="${SCARLET_QEMU_ROOTFS_IMAGE:-$PROJECT_DIR/.scarlet/images/rootfs-aarch64-microvm.ext2}"
@@ -98,9 +101,9 @@ fi
 
 if [ -n "$QEMU_DEBUG_FLAGS" ]; then
     if [ "$QEMU_DEBUG_FLAGS" = "guest_errors" ]; then
-        QEMU_DEBUG_LOG="${SCARLET_QEMU_GUEST_ERRORS_LOG:-$PROJECT_ROOT/qemu-guest-errors-aarch64.log}"
+        QEMU_DEBUG_LOG="${SCARLET_QEMU_GUEST_ERRORS_LOG:-$HOST_ROOT/qemu-guest-errors-aarch64.log}"
     else
-        QEMU_DEBUG_LOG="${SCARLET_QEMU_DEBUG_LOG:-$PROJECT_ROOT/qemu-debug-aarch64.log}"
+        QEMU_DEBUG_LOG="${SCARLET_QEMU_DEBUG_LOG:-$HOST_ROOT/qemu-debug-aarch64.log}"
     fi
     echo "QEMU debug logging enabled (-d $QEMU_DEBUG_FLAGS): $QEMU_DEBUG_LOG"
     QEMU_DEBUG_ARGS="-d $QEMU_DEBUG_FLAGS -D $QEMU_DEBUG_LOG"
