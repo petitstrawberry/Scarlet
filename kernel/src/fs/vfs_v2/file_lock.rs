@@ -1,5 +1,8 @@
 //! Nonblocking advisory whole-file locks shared across VFS views.
 //!
+//! A file opened through a stacked filesystem (the overlay) is locked by the
+//! identity of the backing file it opens.
+//!
 //! Lock ownership follows a VFS open description, including dup and fork.
 //! The registry contains scalar identities, never a reference that could keep
 //! an open description alive. Its only lock protects those scalar records;
@@ -138,17 +141,34 @@ fn lock_object(object: &KernelObject, value: usize) -> Result<(), i32> {
         .as_file()
         .and_then(|file| file.as_any().downcast_ref())
         .ok_or(ERRNO_EOPNOTSUPP)?;
-    let node = file.get_vfs_entry().node();
-    if node.file_type().map_err(|_| ERRNO_EIO)? != FileType::RegularFile {
+    if file
+        .get_vfs_entry()
+        .node()
+        .file_type()
+        .map_err(|_| ERRNO_EIO)?
+        != FileType::RegularFile
+    {
         return Err(ERRNO_EOPNOTSUPP);
     }
-    let filesystem = node
-        .filesystem()
-        .and_then(|fs| fs.upgrade())
-        .ok_or(ERRNO_EIO)?;
-    if !filesystem.supports_advisory_locks() {
-        return Err(ERRNO_EOPNOTSUPP);
-    }
+    // The lock belongs to this open description, but its identity is the
+    // file's: a stacked filesystem such as the overlay, whose node IDs follow
+    // paths, opens a backing file, so every alias locks that file.
+    let mut target = file;
+    let (node, filesystem) = loop {
+        let node = target.get_vfs_entry().node();
+        let filesystem = node
+            .filesystem()
+            .and_then(|fs| fs.upgrade())
+            .ok_or(ERRNO_EIO)?;
+        if filesystem.supports_advisory_locks() {
+            break (node, filesystem);
+        }
+        target = target
+            .inner()
+            .as_any()
+            .downcast_ref::<VfsFileObject>()
+            .ok_or(ERRNO_EOPNOTSUPP)?;
+    };
     let Some(mode) = mode else {
         file.lock_owner().unlock();
         return Ok(());
@@ -295,7 +315,7 @@ mod tests {
     }
 
     #[test_case]
-    fn flock_overlay_path_identities_cannot_bypass_alias_locks() {
+    fn flock_through_overlay_locks_the_backing_file() {
         use crate::fs::vfs_v2::drivers::overlayfs::OverlayFS;
         use alloc::{string::ToString, vec};
 
@@ -306,16 +326,24 @@ mod tests {
         let overlay = OverlayFS::new(None, vec![(mount, entry)], "locks".to_string()).unwrap();
         let vfs = VfsManager::new_with_root(overlay);
         lock_object(&a, LOCK_EX | LOCK_NB).unwrap();
-        // Overlay currently assigns IDs by path. Report unsupported rather
-        // than claiming that distinct aliases hold independent exclusive locks.
-        for path in ["/a", "/b"] {
-            let object = vfs.open_at(None, path, 0, 0).unwrap();
-            assert_eq!(
-                lock_object(&object, LOCK_EX | LOCK_NB),
-                Err(ERRNO_EOPNOTSUPP)
-            );
-            assert_eq!(lock_object(&object, LOCK_UN), Err(ERRNO_EOPNOTSUPP));
+        // Overlay node IDs follow paths; a lock through it takes the backing
+        // file's identity, so neither alias gets past the source's lock.
+        let objects: Vec<_> = ["/a", "/b"]
+            .into_iter()
+            .map(|path| vfs.open_at(None, path, 0, 0).unwrap())
+            .collect();
+        for object in &objects {
+            assert_eq!(lock_object(object, LOCK_EX | LOCK_NB), Err(ERRNO_EAGAIN));
         }
+        lock_object(&a, LOCK_UN).unwrap();
+        lock_object(&objects[0], LOCK_EX | LOCK_NB).unwrap();
+        assert_eq!(
+            lock_object(&objects[1], LOCK_EX | LOCK_NB),
+            Err(ERRNO_EAGAIN)
+        );
+        assert_eq!(lock_object(&a, LOCK_SH | LOCK_NB), Err(ERRNO_EAGAIN));
+        lock_object(&objects[0], LOCK_UN).unwrap();
+        lock_object(&objects[1], LOCK_SH | LOCK_NB).unwrap();
     }
 
     #[test_case]
