@@ -92,7 +92,10 @@ fn load() -> Result<Vec<Configured>, &'static str> {
         .collect();
     for entry in &configured {
         if let Err(error) = &entry.grant {
-            eprintln!("stemd: capability grant {} unavailable: {error}", entry.rule.id);
+            eprintln!(
+                "stemd: capability grant {} unavailable: {error}",
+                entry.rule.id
+            );
         }
     }
     Ok(configured)
