@@ -53,6 +53,18 @@ refer back to the Nix store. An existing disk is never replaced; to start
 over, move or delete it and make a new one. Disks at the repository root are
 ignored by git.
 
+The flake's source holds only files git tracks, so the root filesystem leaves
+out `bundles/experimental/fs`, whose files are local (media, programs that are
+not redistributed) and ignored by git. They come in through the flake input
+`local` (`nix/local/README.md`), empty unless overridden:
+
+```sh
+nix run --override-input local path:$PWD/bundles/experimental \
+  .#new-disk-aarch64-limine-full
+```
+
+Only the disk changes; running it needs no override.
+
 `--boot PATH`, before DISK, boots another boot partition instead of the one
 the run builds: an image file, or a build of
 `.#scarlet-boot-aarch64-limine-full` such as a kept older kernel. The runner

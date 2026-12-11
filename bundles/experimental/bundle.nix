@@ -5,7 +5,10 @@
 # SGFX has no 32-bit Scarlet API, so this is for 64-bit architectures only.
 s:
 s.only [ "aarch64" "riscv64" ] [
-  { kind = "copy"; source = s.here + "/fs"; to = "/"; }
+  # fs holds local files git does not track (media, programs that are not
+  # redistributed), so Nix takes it from the flake input `local`
+  # (docs/development/qemu.md).
+  (s.local "fs" "/")
   (s.only [ "aarch64" ] (s.published "moonlight-scarlet/moonlight" "/bin/moonlight"))
   (s.bin "video-player-stateless" "video-player" "/bin/video-player")
   (s.only [ "aarch64" ] (s.published "yt-for-scarlet/yt" "/bin/yt"))

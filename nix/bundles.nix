@@ -21,6 +21,9 @@
   projects,
   # Files those images install beyond the userspace's, as `s.files.<name>`.
   files ? { },
+  # Files of the checkout that git does not track, which `src` leaves out
+  # (flake input `local`).
+  local,
 }:
 let
   inherit (pkgs) lib;
@@ -87,6 +90,15 @@ let
             layer.sha256.${arch} or (throw "${layer.url} has no ${arch} hash")
           else
             layer.sha256;
+      };
+    # The directory of the untracked files at `path`, copied to `to`; nothing
+    # when those files hold none.
+    local =
+      path: to:
+      lib.optional (builtins.pathExists "${local}/${path}") {
+        kind = "copy";
+        source = "${local}/${path}";
+        inherit to;
       };
     bundles = lib.mapAttrs (_: directory: load "${directory}/bundle.nix" directory) directories;
   };

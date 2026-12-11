@@ -208,6 +208,18 @@
         "type": "github"
       }
     },
+    "local": {
+      "flake": false,
+      "locked": {
+        "path": "./nix/local",
+        "type": "path"
+      },
+      "original": {
+        "path": "./nix/local",
+        "type": "path"
+      },
+      "parent": []
+    },
     "macvdmtool-src": {
       "flake": false,
       "locked": {
@@ -475,6 +487,7 @@
           "scarlet-sdk",
           "llvm-src"
         ],
+        "local": "local",
         "macvdmtool-src": "macvdmtool-src",
         "moonlight-scarlet": "moonlight-scarlet",
         "nixpkgs": "nixpkgs_6",

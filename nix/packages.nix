@@ -11,6 +11,8 @@
   buildEnv,
   # Flakes of the other projects whose Scarlet artifacts the images use.
   projects,
+  # Files of the checkout that git does not track (flake input `local`).
+  local,
 }:
 let
   inherit (pkgs) lib;
@@ -196,7 +198,7 @@ let
       files ? { },
     }:
     import ./bundles.nix {
-      inherit pkgs root arch projects files;
+      inherit pkgs root arch projects files local;
       published = published arch abi // external;
       src = lib.fileset.toSource {
         inherit root;

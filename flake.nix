@@ -75,6 +75,14 @@
       url = "github:AsahiLinux/macvdmtool";
       flake = false;
     };
+    # Files of this checkout that git does not track, such as
+    # bundles/experimental/fs. This default holds none; to install them,
+    # override it with the directory that does:
+    # `--override-input local path:$PWD/bundles/experimental`.
+    local = {
+      url = "path:./nix/local";
+      flake = false;
+    };
     qemu-scarlet = {
       url = "git+https://gitlab.com/petitstrawberry/qemu.git?ref=scarlet&rev=79b876c3620b32655e47c193be21b15517a7e392&submodules=1";
       flake = false;
@@ -104,6 +112,7 @@
       llvm-libc-src,
       macvdmtool-src,
       qemu-scarlet,
+      local,
     }:
     let
       supportedSystems = [
@@ -536,7 +545,7 @@
           # Scarlet's kernels, userspace and images, and its bundles for other
           # projects' images.
           scarletNix = import ./nix/packages.nix {
-            inherit pkgs scarlet-sdk;
+            inherit pkgs scarlet-sdk local;
             rustNix = scarlet-rust-toolchain;
             projects = {
               inherit
