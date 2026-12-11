@@ -1820,3 +1820,245 @@ fn test_overlayfs_directory_read_whiteout() {
     // Should have exactly 4 entries: ., .., visible_file, upper_file
     assert_eq!(found_entries.len(), 4);
 }
+
+// Layers stacked as unpacked OCI image layers are: whiteouts and opaque
+// directories in lower layers apply to the layers below them.
+
+/// An overlay of an upper layer over three lower layers, topmost first.
+fn stacked() -> (Arc<TmpFS>, [Arc<TmpFS>; 3], Arc<OverlayFS>) {
+    let upper = TmpFS::new(0);
+    let lowers = [TmpFS::new(0), TmpFS::new(0), TmpFS::new(0)];
+    let overlay = OverlayFS::new(
+        Some(make_mount_and_entry(upper.clone())),
+        lowers
+            .iter()
+            .map(|lower| make_mount_and_entry(lower.clone()))
+            .collect(),
+        "stacked".to_string(),
+    )
+    .unwrap();
+    (upper, lowers, overlay)
+}
+
+/// Makes `path` in `fs`, with the directories above it: a file holding
+/// `bytes`, or a directory when `bytes` is None.
+fn put(fs: &dyn FileSystemOperations, path: &str, bytes: Option<&[u8]>) {
+    let mut parent = fs.root_node();
+    let (dirs, name) = path
+        .trim_start_matches('/')
+        .rsplit_once('/')
+        .unwrap_or(("", path.trim_start_matches('/')));
+    for part in dirs.split('/').filter(|part| !part.is_empty()) {
+        parent = match fs.lookup(&parent, &part.to_string()) {
+            Ok(node) => node,
+            Err(_) => fs
+                .create(&parent, &part.to_string(), FileType::Directory, 0o755)
+                .unwrap(),
+        };
+    }
+    match bytes {
+        Some(bytes) => {
+            rename_file(fs, &parent, name, bytes);
+        }
+        None => {
+            fs.create(&parent, &name.to_string(), FileType::Directory, 0o755)
+                .unwrap();
+        }
+    }
+}
+
+/// The node at `path` in `fs`, walking it one name at a time.
+fn walk(
+    fs: &dyn FileSystemOperations,
+    path: &str,
+) -> Result<Arc<dyn crate::fs::VfsNode>, crate::fs::FileSystemError> {
+    let mut node = fs.root_node();
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        node = fs.lookup(&node, &part.to_string())?;
+    }
+    Ok(node)
+}
+
+/// The names the overlay lists at `path`, through readdir and through reading
+/// the directory, which must agree.
+fn listing(overlay: &OverlayFS, path: &str) -> Vec<alloc::string::String> {
+    use crate::fs::DirectoryEntry;
+    let node = walk(overlay, path).unwrap();
+    let mut listed: Vec<_> = overlay
+        .readdir(&node)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .filter(|name| name != "." && name != "..")
+        .collect();
+    listed.sort();
+    let directory = overlay.open(&node, 0).unwrap();
+    let mut read = Vec::new();
+    loop {
+        let mut buffer = vec![0u8; 512];
+        let count = directory.read(&mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        let entry = unsafe { core::ptr::read_unaligned(buffer.as_ptr().cast::<DirectoryEntry>()) };
+        let name = core::str::from_utf8(&entry.name[..entry.name_len as usize])
+            .unwrap()
+            .to_string();
+        if name != "." && name != ".." {
+            read.push(name);
+        }
+    }
+    read.sort();
+    assert_eq!(
+        listed, read,
+        "readdir and directory reads disagree at {path}"
+    );
+    listed
+}
+
+fn names(names: &[&str]) -> Vec<alloc::string::String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+#[test_case]
+fn test_overlay_lower_whiteout_hides_only_deeper_layers() {
+    let (_, [first, second, third], overlay) = stacked();
+    put(first.as_ref(), "/.wh.gone", Some(b""));
+    put(second.as_ref(), "/gone", Some(b"second"));
+    put(third.as_ref(), "/gone", Some(b"third"));
+    put(first.as_ref(), "/shown", Some(b"first"));
+    put(second.as_ref(), "/.wh.shown", Some(b""));
+    put(third.as_ref(), "/.wh.shown", Some(b""));
+    put(third.as_ref(), "/kept", Some(b"third"));
+
+    assert_eq!(
+        walk(overlay.as_ref(), "/gone").unwrap_err().kind,
+        FileSystemErrorKind::NotFound
+    );
+    let shown = walk(overlay.as_ref(), "/shown").unwrap();
+    assert_eq!(rename_contents(overlay.as_ref(), &shown), b"first");
+    assert!(walk(overlay.as_ref(), "/.wh.gone").is_err());
+    assert_eq!(listing(&overlay, "/"), names(&["kept", "shown"]));
+}
+
+#[test_case]
+fn test_overlay_directory_whiteout_hides_deeper_children_of_recreated_directory() {
+    let (_, [first, second, third], overlay) = stacked();
+    put(third.as_ref(), "/dir/old", Some(b"third"));
+    put(third.as_ref(), "/dir/sub/deep", Some(b"third"));
+    put(second.as_ref(), "/.wh.dir", Some(b""));
+    put(first.as_ref(), "/dir/new", Some(b"first"));
+
+    assert!(walk(overlay.as_ref(), "/dir/new").is_ok());
+    assert!(walk(overlay.as_ref(), "/dir/old").is_err());
+    assert!(walk(overlay.as_ref(), "/dir/sub/deep").is_err());
+    assert_eq!(listing(&overlay, "/dir"), names(&["new"]));
+}
+
+#[test_case]
+fn test_overlay_opaque_directory_hides_deeper_layers() {
+    let (upper, [_, second, third], overlay) = stacked();
+    put(third.as_ref(), "/d/deep", Some(b"third"));
+    put(third.as_ref(), "/d/sub/file", Some(b"third"));
+    put(second.as_ref(), "/d/.wh..wh..opq", Some(b""));
+    put(second.as_ref(), "/d/mine", Some(b"second"));
+    put(upper.as_ref(), "/d/up", Some(b"upper"));
+
+    assert_eq!(listing(&overlay, "/d"), names(&["mine", "up"]));
+    assert!(walk(overlay.as_ref(), "/d/deep").is_err());
+    assert!(walk(overlay.as_ref(), "/d/sub/file").is_err());
+    assert!(walk(overlay.as_ref(), "/d/.wh..wh..opq").is_err());
+}
+
+#[test_case]
+fn test_overlay_file_hides_lower_directory() {
+    let (_, [first, second, _], overlay) = stacked();
+    put(first.as_ref(), "/x", Some(b"file"));
+    put(second.as_ref(), "/x/child", Some(b"hidden"));
+
+    let x = walk(overlay.as_ref(), "/x").unwrap();
+    assert_eq!(x.metadata().unwrap().file_type, FileType::RegularFile);
+    assert_eq!(rename_contents(overlay.as_ref(), &x), b"file");
+    assert!(walk(overlay.as_ref(), "/x/child").is_err());
+    assert_eq!(listing(&overlay, "/"), names(&["x"]));
+}
+
+#[test_case]
+fn test_overlay_create_and_remove_under_lower_whiteout() {
+    let (upper, [first, second, _], overlay) = stacked();
+    put(first.as_ref(), "/.wh.name", Some(b""));
+    put(second.as_ref(), "/name", Some(b"old"));
+    let root = overlay.root_node();
+
+    assert_eq!(
+        overlay.remove(&root, &"name".to_string()).unwrap_err().kind,
+        FileSystemErrorKind::NotFound
+    );
+    let created = rename_file(overlay.as_ref(), &root, "name", b"new");
+    assert_eq!(rename_contents(overlay.as_ref(), &created), b"new");
+    overlay.remove(&root, &"name".to_string()).unwrap();
+    assert!(walk(overlay.as_ref(), "/name").is_err());
+    // The lower whiteout still hides the old file; upper needs none.
+    assert!(walk(upper.as_ref(), "/.wh.name").is_err());
+    assert_eq!(listing(&overlay, "/"), names(&[]));
+}
+
+#[test_case]
+fn test_overlay_recreated_directory_does_not_merge_removed_contents() {
+    let (upper, [first, _, _], overlay) = stacked();
+    put(first.as_ref(), "/dir/old", Some(b"first"));
+    put(first.as_ref(), "/a/b", Some(b"first"));
+    let root = overlay.root_node();
+
+    let dir = walk(overlay.as_ref(), "/dir").unwrap();
+    overlay.remove(&dir, &"old".to_string()).unwrap();
+    overlay.remove(&root, &"dir".to_string()).unwrap();
+    assert!(walk(overlay.as_ref(), "/dir").is_err());
+    overlay
+        .create(&root, &"dir".to_string(), FileType::Directory, 0o755)
+        .unwrap();
+    assert_eq!(listing(&overlay, "/dir"), names(&[]));
+    assert!(walk(upper.as_ref(), "/.wh.dir").is_err());
+    assert!(walk(upper.as_ref(), "/dir/.wh..wh..opq").is_ok());
+
+    // A whiteout below the root is replaced in its own directory.
+    let a = walk(overlay.as_ref(), "/a").unwrap();
+    overlay.remove(&a, &"b".to_string()).unwrap();
+    assert!(walk(upper.as_ref(), "/a/.wh.b").is_ok());
+    let b = rename_file(overlay.as_ref(), &a, "b", b"again");
+    assert_eq!(rename_contents(overlay.as_ref(), &b), b"again");
+    assert!(walk(upper.as_ref(), "/a/.wh.b").is_err());
+}
+
+#[test_case]
+fn test_overlay_remove_directory_checks_merged_contents() {
+    let (upper, [first, _, _], overlay) = stacked();
+    put(first.as_ref(), "/full/file", Some(b"first"));
+    put(first.as_ref(), "/both/gone", Some(b"first"));
+    put(upper.as_ref(), "/both/.wh.gone", Some(b""));
+    let root = overlay.root_node();
+
+    assert_eq!(
+        overlay.remove(&root, &"full".to_string()).unwrap_err().kind,
+        FileSystemErrorKind::DirectoryNotEmpty
+    );
+    assert!(walk(overlay.as_ref(), "/full/file").is_ok());
+    // Empty as merged, though upper holds a whiteout in it.
+    overlay.remove(&root, &"both".to_string()).unwrap();
+    assert!(walk(overlay.as_ref(), "/both").is_err());
+    assert!(walk(upper.as_ref(), "/both").is_err());
+    assert!(walk(upper.as_ref(), "/.wh.both").is_ok());
+}
+
+#[test_case]
+fn test_overlay_refuses_whiteout_names() {
+    let (_, _, overlay) = stacked();
+    let root = overlay.root_node();
+    assert_eq!(
+        overlay
+            .create(&root, &".wh.x".to_string(), FileType::RegularFile, 0o644)
+            .unwrap_err()
+            .kind,
+        FileSystemErrorKind::InvalidPath
+    );
+}

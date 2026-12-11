@@ -10,8 +10,10 @@
 //!   multiple lower layers (read-only) in priority order
 //! - **Copy-up semantics**: Modifications to lower layer files are copied to the
 //!   upper layer before modification
-//! - **Whiteout support**: Files can be hidden or deleted from view using special
-//!   whiteout entries
+//! - **Whiteout support**: A whiteout `.wh.<name>` in any layer hides `<name>`
+//!   in the layers below it, and a directory holding `.wh..wh..opq` does not
+//!   merge with the layers below, so unpacked OCI image layers stack as they
+//!   are
 //! - **Mount point aware**: Handles crossing mount boundaries correctly when
 //!   resolving paths across layers
 //!
@@ -36,7 +38,8 @@
 //! ## Limitations
 //!
 //! - Upper layer is required for write operations
-//! - Whiteout files follow the `.wh.filename` convention
+//! - Whiteouts and opaque markers are files named `.wh.*`; such names cannot
+//!   be created through the overlay and are never visible in it
 //! - Rename supports adjacent, single-link, pure-upper regular files on TmpFS.
 //!   Lower-backed sources, whiteouts, directory moves and backing mounts are
 //!   rejected; replacing a lower regular destination does not require copy-up.
@@ -77,9 +80,10 @@ use crate::vm::vmem::MemoryArea;
 /// ## Layer Resolution
 ///
 /// When resolving files or directories:
-/// 1. Check upper layer first (if present and not whiteout)
-/// 2. Check lower layers in priority order
-/// 3. Return first match found
+/// 1. Check upper layer first (if present), then lower layers in priority order
+/// 2. A whiteout, an opaque directory or a non-directory in one layer ends the
+///    search below it
+/// 3. Return first match found; a directory merges every layer down to there
 ///
 /// ## Write Operations
 ///
@@ -128,6 +132,22 @@ struct OverlayBacking {
     node: Arc<dyn VfsNode>,
     fs: Arc<dyn FileSystemOperations>,
     writable: bool,
+    mount: Arc<MountPoint>,
+}
+
+/// A whiteout `.wh.<name>` in a layer's directory hides `<name>` in the layers
+/// below; OCI image layers mark deletions the same way.
+const WHITEOUT_PREFIX: &str = ".wh.";
+/// A directory holding this does not merge with the layers below it.
+const OPAQUE: &str = ".wh..wh..opq";
+
+/// One layer's entry at an overlay path.
+#[derive(Clone)]
+struct LayerEntry {
+    /// The layer: 0 is the upper layer when there is one, then the lower
+    /// layers in priority order.
+    layer: usize,
+    node: Arc<dyn VfsNode>,
     mount: Arc<MountPoint>,
 }
 
@@ -592,24 +612,22 @@ impl OverlayFS {
             Err(error) => return Err(error),
         };
         if destination.is_none() {
-            for (mount, root) in &self.lower_layers {
-                match self.resolve_in_layer_with_mount(mount, root, &new_path) {
-                    Ok((node, resolved_mount)) => {
-                        let fs = node
-                            .filesystem()
-                            .and_then(|fs| fs.upgrade())
-                            .ok_or_else(unsupported)?;
-                        destination = Some(OverlayBacking {
-                            node,
-                            fs,
-                            writable: false,
-                            mount: resolved_mount,
-                        });
-                        break;
-                    }
-                    Err(error) if error.kind == FileSystemErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
+            match self.visible(&new_path) {
+                Ok(entry) => {
+                    let fs = entry
+                        .node
+                        .filesystem()
+                        .and_then(|fs| fs.upgrade())
+                        .ok_or_else(unsupported)?;
+                    destination = Some(OverlayBacking {
+                        node: entry.node,
+                        fs,
+                        writable: false,
+                        mount: entry.mount,
+                    });
                 }
+                Err(error) if error.kind == FileSystemErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
         }
         if let Some(backing) = &destination {
@@ -770,49 +788,193 @@ impl OverlayFS {
         Ok(fs_ops)
     }
 
-    /// Get metadata for a path by checking layers in priority order
+    /// The layers' roots, upper first, down to the first one marked opaque.
+    fn root_stack(&self) -> Result<Vec<LayerEntry>, FileSystemError> {
+        let mut stack = Vec::new();
+        for (layer, (mount, root)) in self
+            .upper
+            .iter()
+            .chain(self.lower_layers.iter())
+            .enumerate()
+        {
+            let entry = LayerEntry {
+                layer,
+                node: root.node(),
+                mount: mount.clone(),
+            };
+            let opaque = Self::layer_has(&entry, OPAQUE)?;
+            stack.push(entry);
+            if opaque {
+                break;
+            }
+        }
+        Ok(stack)
+    }
+
+    /// What `path` shows: the layers' entries for it, topmost first.
     ///
-    /// This method implements the core overlay resolution logic:
-    /// 1. Check if the path is hidden by a whiteout file
-    /// 2. Check the upper layer first (if present)
-    /// 3. Fall back to lower layers in priority order
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - The path to resolve within the overlay
-    ///
-    /// # Returns
-    ///
-    /// Returns FileMetadata for the first matching file found, or NotFound error
-    /// if the file doesn't exist in any layer or is hidden by whiteout.
-    fn visible_node(&self, path: &str) -> Result<(Arc<dyn VfsNode>, bool), FileSystemError> {
-        if !self.is_whiteout(path) {
-            for (mount, root) in self.upper.iter().chain(self.lower_layers.iter()) {
-                match self.resolve_in_layer(mount, root, path) {
-                    Ok(node) => {
-                        return Ok((
-                            node,
-                            self.upper.as_ref().is_some_and(|upper| {
-                                Arc::ptr_eq(mount, &upper.0) && Arc::ptr_eq(root, &upper.1)
-                            }),
-                        ));
+    /// The first entry is what the overlay shows at `path`; when it is a
+    /// directory, the rest are the directories it merges with. Each component
+    /// is resolved in the directories its parent merges, top to bottom. In
+    /// each, the layers below the one that holds
+    /// - a non-directory of that name,
+    /// - a directory of that name marked opaque (`.wh..wh..opq`), or
+    /// - a whiteout of that name (`.wh.<name>`) and no entry
+    /// do not contribute, as OCI image layers are stacked. A name starting
+    /// with `.wh.` is never visible.
+    fn stack(&self, path: &str) -> Result<Vec<LayerEntry>, FileSystemError> {
+        let mut stack = self.root_stack()?;
+        for name in path.split('/').filter(|part| !part.is_empty()) {
+            if stack[0].node.file_type()? != FileType::Directory {
+                return Err(FileSystemError::new(
+                    FileSystemErrorKind::NotADirectory,
+                    "Overlay path component is not a directory",
+                ));
+            }
+            stack = self.child_stack(&stack, name)?;
+        }
+        Ok(stack)
+    }
+
+    /// The entries for `name` in the directories of `parents`, a stack.
+    fn child_stack(
+        &self,
+        parents: &[LayerEntry],
+        name: &str,
+    ) -> Result<Vec<LayerEntry>, FileSystemError> {
+        let mut children = Vec::new();
+        if !name.starts_with(WHITEOUT_PREFIX) {
+            for parent in parents {
+                match Self::layer_lookup(parent, name) {
+                    Ok(child) => {
+                        if child.node.file_type()? != FileType::Directory {
+                            // A non-directory shows only from the top and
+                            // hides everything of the name below it.
+                            if children.is_empty() {
+                                children.push(child);
+                            }
+                            break;
+                        }
+                        let opaque = Self::layer_has(&child, OPAQUE)?;
+                        children.push(child);
+                        if opaque {
+                            break;
+                        }
                     }
-                    Err(e)
+                    Err(error)
                         if matches!(
-                            e.kind,
+                            error.kind,
                             FileSystemErrorKind::NotFound | FileSystemErrorKind::NotADirectory
                         ) =>
                     {
-                        ()
+                        if Self::layer_has(parent, &format!("{WHITEOUT_PREFIX}{name}"))? {
+                            break;
+                        }
                     }
-                    Err(e) => return Err(e),
+                    Err(error) => return Err(error),
                 }
             }
         }
-        Err(FileSystemError::new(
-            FileSystemErrorKind::NotFound,
-            "No visible overlay entry",
-        ))
+        if children.is_empty() {
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::NotFound,
+                "No visible overlay entry",
+            ));
+        }
+        Ok(children)
+    }
+
+    /// `name` in the directory `parent` of one layer, across a mount on it.
+    fn layer_lookup(parent: &LayerEntry, name: &str) -> Result<LayerEntry, FileSystemError> {
+        let fs = Self::node_fs(&parent.node)?;
+        let node = fs.lookup(&parent.node, &name.to_string())?;
+        let child_mount = parent.mount.children.read().get(&node.id()).cloned();
+        Ok(match child_mount {
+            Some(mount) => LayerEntry {
+                layer: parent.layer,
+                node: mount.root.node(),
+                mount,
+            },
+            None => LayerEntry {
+                layer: parent.layer,
+                node,
+                mount: parent.mount.clone(),
+            },
+        })
+    }
+
+    /// Whether the directory `parent` of one layer holds `name`.
+    fn layer_has(parent: &LayerEntry, name: &str) -> Result<bool, FileSystemError> {
+        match Self::node_fs(&parent.node)?.lookup(&parent.node, &name.to_string()) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind,
+                    FileSystemErrorKind::NotFound | FileSystemErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn node_fs(node: &Arc<dyn VfsNode>) -> Result<Arc<dyn FileSystemOperations>, FileSystemError> {
+        node.filesystem()
+            .and_then(|fs| fs.upgrade())
+            .ok_or_else(|| {
+                FileSystemError::new(FileSystemErrorKind::NotSupported, "Node has no filesystem")
+            })
+    }
+
+    fn is_upper(&self, entry: &LayerEntry) -> bool {
+        self.upper.is_some() && entry.layer == 0
+    }
+
+    /// The entry the overlay shows at `path`.
+    fn visible(&self, path: &str) -> Result<LayerEntry, FileSystemError> {
+        Ok(self.stack(path)?.swap_remove(0))
+    }
+
+    /// The node the overlay shows at `path`, and whether it is in the upper
+    /// layer.
+    fn visible_node(&self, path: &str) -> Result<(Arc<dyn VfsNode>, bool), FileSystemError> {
+        let entry = self.visible(path)?;
+        let upper = self.is_upper(&entry);
+        Ok((entry.node, upper))
+    }
+
+    /// The names and types the directory at `path` lists: every layer the
+    /// directory merges, top to bottom, less the names a higher layer's
+    /// whiteouts hide and the whiteouts themselves.
+    fn merged_entries(&self, path: &str) -> Result<Vec<(String, FileType)>, FileSystemError> {
+        let stack = self.stack(path)?;
+        if stack[0].node.file_type()? != FileType::Directory {
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::NotADirectory,
+                "Overlay path is not a directory",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut entries = Vec::new();
+        for directory in &stack {
+            let mut hidden = Vec::new();
+            for entry in Self::node_fs(&directory.node)?.readdir(&directory.node)? {
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                // A whiteout hides its name in the layers below this one.
+                if let Some(name) = entry.name.strip_prefix(WHITEOUT_PREFIX) {
+                    hidden.push(name.to_string());
+                    continue;
+                }
+                if seen.insert(entry.name.clone()) {
+                    entries.push((entry.name, entry.file_type));
+                }
+            }
+            seen.extend(hidden);
+        }
+        Ok(entries)
     }
 
     fn legacy_access(kind: &FileType) -> InodeAccess {
@@ -851,32 +1013,7 @@ impl OverlayFS {
     /// Returns the target path of the symbolic link, or an error if the path
     /// is not found or is not a symbolic link.
     fn read_link_for_path(&self, path: &str) -> Result<String, FileSystemError> {
-        // Check for whiteout first
-        if self.is_whiteout(path) {
-            return Err(FileSystemError::new(
-                FileSystemErrorKind::NotFound,
-                "File is hidden by whiteout",
-            ));
-        }
-
-        // Check upper layer first
-        if let Some((ref upper_fs, ref upper_node)) = self.upper {
-            if let Ok(node) = self.resolve_in_layer(upper_fs, upper_node, path) {
-                return node.read_link();
-            }
-        }
-
-        // Check lower layers
-        for (lower_fs, lower_node) in &self.lower_layers {
-            if let Ok(node) = self.resolve_in_layer(lower_fs, lower_node, path) {
-                return node.read_link();
-            }
-        }
-
-        Err(FileSystemError::new(
-            FileSystemErrorKind::NotFound,
-            "Symbolic link not found in any layer",
-        ))
+        self.visible(path)?.node.read_link()
     }
 
     /// Resolve a path in a specific layer, starting from the given node
@@ -973,41 +1110,6 @@ impl OverlayFS {
         )))
     }
 
-    /// Check if a file is hidden by a whiteout file
-    ///
-    /// Whiteout files are special files in the upper layer that indicate
-    /// a file from a lower layer should be hidden. They follow the naming
-    /// convention `.wh.filename` where `filename` is the name of the file
-    /// to be hidden.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - The path to check for whiteout
-    ///
-    /// # Returns
-    ///
-    /// Returns true if the file is hidden by a whiteout, false otherwise.
-    fn is_whiteout(&self, path: &str) -> bool {
-        if let Some((ref upper_fs, ref upper_node)) = self.upper {
-            let whiteout_name = format!(".wh.{}", path.split('/').last().unwrap_or(path));
-            let parent_path = if let Some(pos) = path.rfind('/') {
-                &path[..pos]
-            } else {
-                "/"
-            };
-            let whiteout_path = if parent_path == "/" {
-                format!("/{}", whiteout_name)
-            } else {
-                format!("{}/{}", parent_path, whiteout_name)
-            };
-
-            self.resolve_in_layer(upper_fs, upper_node, &whiteout_path)
-                .is_ok()
-        } else {
-            false
-        }
-    }
-
     /// Get upper layer, error if not available
     ///
     /// Returns the upper layer mount point and entry, or an error if the
@@ -1045,8 +1147,11 @@ impl OverlayFS {
         self.ensure_parent_dirs(&whiteout_path)?;
         let parent_node = self.resolve_in_layer(&upper.0, &upper.1, parent_path)?;
         let fs = Self::fs_from_mount(&upper.0)?;
-        fs.create(&parent_node, &whiteout_name, FileType::RegularFile, 0o644)
-            .map(|_| ())
+        match fs.create(&parent_node, &whiteout_name, FileType::RegularFile, 0o644) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind == FileSystemErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Perform copy-up operation: copy a file from lower layer to upper layer
@@ -1153,25 +1258,6 @@ impl OverlayFS {
         Ok(())
     }
 
-    /// Check if file exists only in lower layers (not in upper)
-    fn file_exists_in_lower_only(&self, path: &str) -> bool {
-        // Check if exists in upper
-        if let Some((ref upper_fs, ref upper_node)) = self.upper {
-            if self.resolve_in_layer(upper_fs, upper_node, path).is_ok() {
-                return false;
-            }
-        }
-
-        // Check if exists in any lower layer
-        for (lower_fs, lower_node) in &self.lower_layers {
-            if self.resolve_in_layer(lower_fs, lower_node, path).is_ok() {
-                return true;
-            }
-        }
-
-        false
-    }
-
     /// Create an OverlayFS from an option string
     /// example: option = Some("upper=tmpfs,lower=cpiofs")
     pub fn create_from_option_string(
@@ -1249,52 +1335,17 @@ impl FileSystemOperations for OverlayFS {
             return Ok(node);
         }
 
-        // Check for whiteout
-        if self.is_whiteout(&child_path) {
-            return Err(FileSystemError::new(
-                FileSystemErrorKind::NotFound,
-                "File is hidden by whiteout",
-            ));
+        let metadata = self.get_metadata_for_path(&child_path)?;
+        let node = OverlayNode::new(
+            name.clone(),
+            child_path.clone(),
+            metadata.file_type,
+            self.inode_record(&child_path),
+        );
+        if let Some(ref fs) = *overlay_parent.overlay_fs.read() {
+            node.set_overlay_fs(Arc::clone(fs));
         }
-
-        // Try upper layer first
-        if let Some((ref upper_fs, ref upper_node)) = self.upper {
-            if let Ok(_) = self.resolve_in_layer(upper_fs, upper_node, &child_path) {
-                let metadata = self.get_metadata_for_path(&child_path)?;
-                let node = OverlayNode::new(
-                    name.clone(),
-                    child_path.clone(),
-                    metadata.file_type,
-                    self.inode_record(&child_path),
-                );
-                if let Some(ref fs) = *overlay_parent.overlay_fs.read() {
-                    node.set_overlay_fs(Arc::clone(fs));
-                }
-                return Ok(node);
-            }
-        }
-
-        // Try lower layers
-        for (lower_fs, lower_node) in &self.lower_layers {
-            if let Ok(_) = self.resolve_in_layer(lower_fs, lower_node, &child_path) {
-                let metadata = self.get_metadata_for_path(&child_path)?;
-                let node = OverlayNode::new(
-                    name.clone(),
-                    child_path.clone(),
-                    metadata.file_type,
-                    self.inode_record(&child_path),
-                );
-                if let Some(ref fs) = *overlay_parent.overlay_fs.read() {
-                    node.set_overlay_fs(Arc::clone(fs));
-                }
-                return Ok(node);
-            }
-        }
-
-        Err(FileSystemError::new(
-            FileSystemErrorKind::NotFound,
-            "File not found",
-        ))
+        Ok(node)
     }
 
     fn open(
@@ -1336,39 +1387,20 @@ impl FileSystemOperations for OverlayFS {
             )));
         }
 
-        // Check if this is a write operation
+        // Writing to a file only a lower layer holds copies it up first.
         let is_write_operation = (flags & 0x3) != 0; // O_WRONLY=1, O_RDWR=2
-        // If writing to a file that exists only in lower layer, copy it up first
-        if is_write_operation && self.file_exists_in_lower_only(&overlay_node_ref.path) {
+        let mut entry = self.visible(&overlay_node_ref.path)?;
+        if is_write_operation && !self.is_upper(&entry) {
             self.copy_up(&overlay_node_ref.path)?;
-        }
-        // Try upper layer first
-        if let Some((ref upper_mount, ref upper_node)) = self.upper {
-            if let Ok((node, mount)) =
-                self.resolve_in_layer_with_mount(upper_mount, upper_node, &overlay_node_ref.path)
-            {
-                return Self::open_backing(node, mount, flags);
+            entry = self.visible(&overlay_node_ref.path)?;
+            if !self.is_upper(&entry) {
+                return Err(FileSystemError::new(
+                    FileSystemErrorKind::PermissionDenied,
+                    "Cannot write to read-only overlay",
+                ));
             }
         }
-        // For write operations, we need an upper layer
-        if is_write_operation {
-            return Err(FileSystemError::new(
-                FileSystemErrorKind::PermissionDenied,
-                "Cannot write to read-only overlay",
-            ));
-        }
-        // Try lower layers for read operations
-        for (lower_mount, lower_node) in &self.lower_layers {
-            if let Ok((node, mount)) =
-                self.resolve_in_layer_with_mount(lower_mount, lower_node, &overlay_node_ref.path)
-            {
-                return Self::open_backing(node, mount, flags);
-            }
-        }
-        Err(FileSystemError::new(
-            FileSystemErrorKind::NotFound,
-            "File not found",
-        ))
+        Self::open_backing(entry.node, entry.mount, flags)
     }
 
     fn create(
@@ -1414,67 +1446,60 @@ impl FileSystemOperations for OverlayFS {
         } else {
             format!("{}/{}", overlay_parent.path, name)
         };
+        if name.starts_with(WHITEOUT_PREFIX) {
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::InvalidPath,
+                "Overlay names cannot start with .wh.",
+            ));
+        }
         // Creation is exclusive in the merged namespace, not only in upper.
         // In particular, mkdir must not shadow a packaged lower directory:
         // callers such as archive extraction rely on AlreadyExists to preserve
         // its contents. Check before copying parents or changing whiteouts.
-        if !self.is_whiteout(&child_path) {
-            for (mount, entry) in self.upper.iter().chain(self.lower_layers.iter()) {
-                match self.resolve_in_layer(mount, entry, &child_path) {
-                    Ok(_) => {
-                        return Err(FileSystemError::new(
-                            FileSystemErrorKind::AlreadyExists,
-                            "Entry already exists in overlay",
-                        ));
-                    }
-                    // A parent hidden by an upper directory can be a regular
-                    // file in a lower layer; it has no child to collide with.
-                    Err(error)
-                        if matches!(
-                            error.kind,
-                            FileSystemErrorKind::NotFound | FileSystemErrorKind::NotADirectory
-                        ) => {}
-                    Err(error) => return Err(error),
-                }
+        match self.stack(&child_path) {
+            Ok(_) => {
+                return Err(FileSystemError::new(
+                    FileSystemErrorKind::AlreadyExists,
+                    "Entry already exists in overlay",
+                ));
             }
+            // A parent hidden by an upper directory can be a regular file in
+            // a lower layer; it has no child to collide with.
+            Err(error)
+                if matches!(
+                    error.kind,
+                    FileSystemErrorKind::NotFound | FileSystemErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
         }
         // Ensure parent exists in upper layer (copy-up if needed)
-        if self.file_exists_in_lower_only(&overlay_parent.path) {
+        if !self.is_upper(&self.visible(&overlay_parent.path)?) {
             self.copy_up(&overlay_parent.path)?;
         }
-        // Remove any existing whiteout
-        if self.is_whiteout(&child_path) {
-            // Remove whiteout file
-            let whiteout_name = format!(".wh.{}", name);
-            let parent_path = if let Some(pos) = overlay_parent.path.rfind('/') {
-                &overlay_parent.path[..pos]
-            } else {
-                "/"
-            };
-            if let Ok(whiteout_parent) = self.resolve_in_layer(&upper.0, &upper.1, parent_path) {
-                if upper_fs.remove(&whiteout_parent, &whiteout_name).is_err() {
-                    return Err(FileSystemError::new(
-                        FileSystemErrorKind::NotFound,
-                        "Whiteout file not found",
-                    ));
-                }
-                // Successfully removed whiteout file
-            }
-        }
         let upper_parent = self.resolve_in_layer(&upper.0, &upper.1, &overlay_parent.path)?;
-        let fs = Self::fs_from_mount(&upper.0)?;
-        // let new_node = fs.create(&upper_parent, name, file_type, mode)?;
-        let new_node = match fs.create_labeled(&upper_parent, name, file_type, access, label, acl) {
-            Ok(node) => node,
-            Err(e) => {
-                // crate::println!(
-                //     "OverlayFS: Failed to create file '{}' in upper layer: {}",
-                //     name,
-                //     e.message
-                // );
-                return Err(e);
-            }
+        // An upper whiteout of the name hides it in the lower layers. The new
+        // entry shows over it; a new directory must also not merge with what
+        // the whiteout hid, so it is made opaque before the whiteout goes.
+        let whiteout = format!("{WHITEOUT_PREFIX}{name}");
+        let whiteouted = match upper_fs.lookup(&upper_parent, &whiteout) {
+            Ok(_) => true,
+            Err(error) if error.kind == FileSystemErrorKind::NotFound => false,
+            Err(error) => return Err(error),
         };
+        let new_node =
+            upper_fs.create_labeled(&upper_parent, name, file_type, access, label, acl)?;
+        if whiteouted {
+            if new_node.file_type()? == FileType::Directory {
+                if let Err(error) =
+                    upper_fs.create(&new_node, &OPAQUE.to_string(), FileType::RegularFile, 0o644)
+                {
+                    let _ = upper_fs.remove(&upper_parent, name);
+                    return Err(error);
+                }
+            }
+            // Left in place, the whiteout hides nothing the new entry does not.
+            let _ = upper_fs.remove(&upper_parent, &whiteout);
+        }
 
         // Return overlay node
         let metadata = new_node.metadata()?;
@@ -1510,45 +1535,39 @@ impl FileSystemOperations for OverlayFS {
             format!("{}/{}", overlay_parent.path, name)
         };
 
-        // If file exists in upper layer, remove it
-        if let Some((ref upper_mount, ref upper_entry)) = self.upper {
-            if let Ok(upper_parent) =
-                self.resolve_in_layer(upper_mount, upper_entry, &overlay_parent.path)
-            {
-                let fs = Self::fs_from_mount(upper_mount)?;
-                if fs.remove(&upper_parent, name).is_ok() {
-                    // If file also exists in lower layers, create whiteout
-                    for (lower_mount, lower_entry) in &self.lower_layers {
-                        if self
-                            .resolve_in_layer(lower_mount, lower_entry, &child_path)
-                            .is_ok()
-                        {
-                            self.create_whiteout(&child_path)?;
-                            break;
-                        }
+        let entry = self.visible(&child_path)?;
+        if entry.node.file_type()? == FileType::Directory
+            && !self.merged_entries(&child_path)?.is_empty()
+        {
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::DirectoryNotEmpty,
+                "Overlay directory is not empty",
+            ));
+        }
+        if self.is_upper(&entry) {
+            let (upper_mount, upper_root) = self.get_upper_layer()?;
+            let upper_fs = Self::fs_from_mount(&upper_mount)?;
+            let upper_parent =
+                self.resolve_in_layer(&upper_mount, &upper_root, &overlay_parent.path)?;
+            // An empty-looking upper directory can still hold whiteouts and
+            // an opaque marker.
+            if entry.node.file_type()? == FileType::Directory {
+                for marker in upper_fs.readdir(&entry.node)? {
+                    if marker.name.starts_with(WHITEOUT_PREFIX) {
+                        upper_fs.remove(&entry.node, &marker.name)?;
                     }
-                    self.inode_ids.write().by_path.remove(&child_path);
-                    return Ok(());
                 }
             }
+            upper_fs.remove(&upper_parent, name)?;
         }
-
-        // If file exists only in lower layers, create whiteout
-        for (lower_mount, lower_node) in &self.lower_layers {
-            if self
-                .resolve_in_layer(lower_mount, lower_node, &child_path)
-                .is_ok()
-            {
-                self.create_whiteout(&child_path)?;
-                self.inode_ids.write().by_path.remove(&child_path);
-                return Ok(());
-            }
+        // Hide whatever a lower layer still shows of the name.
+        match self.stack(&child_path) {
+            Ok(_) => self.create_whiteout(&child_path)?,
+            Err(error) if error.kind == FileSystemErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-
-        Err(FileSystemError::new(
-            FileSystemErrorKind::NotFound,
-            "File not found",
-        ))
+        self.inode_ids.write().by_path.remove(&child_path);
+        Ok(())
     }
 
     fn rename(
@@ -1593,7 +1612,6 @@ impl FileSystemOperations for OverlayFS {
         self.check_directory(overlay_node)?;
 
         let mut entries = Vec::new();
-        let mut seen_names = BTreeSet::new();
 
         // Get parent directory file_id for ".."
         let parent_path = overlay_node
@@ -1615,74 +1633,13 @@ impl FileSystemOperations for OverlayFS {
             file_type: FileType::Directory,
             file_id: parent_file_id,
         });
-        seen_names.insert(".".to_string());
-        seen_names.insert("..".to_string());
 
-        // Read from upper layer first
-        if let Some((ref upper_mount, ref upper_node)) = self.upper {
-            if let Ok(upper_node) =
-                self.resolve_in_layer(upper_mount, upper_node, &overlay_node.path)
-            {
-                let fs = upper_node
-                    .filesystem()
-                    .and_then(|w| w.upgrade())
-                    .ok_or_else(|| {
-                        FileSystemError::new(
-                            FileSystemErrorKind::NotSupported,
-                            "Node has no filesystem",
-                        )
-                    })?;
-                if let Ok(upper_entries) = fs.readdir(&upper_node) {
-                    for entry in upper_entries {
-                        // Skip whiteout files themselves and . .. entries
-                        if entry.name.starts_with(".wh.") || entry.name == "." || entry.name == ".."
-                        {
-                            continue;
-                        }
-                        if !seen_names.contains(&entry.name) {
-                            seen_names.insert(entry.name.clone());
-                            entries.push(entry);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Read from lower layers (skip entries already seen in upper layers)
-        for (lower_mount, lower_node) in &self.lower_layers {
-            if let Ok(lower_node) =
-                self.resolve_in_layer(lower_mount, lower_node, &overlay_node.path)
-            {
-                let fs = lower_node
-                    .filesystem()
-                    .and_then(|w| w.upgrade())
-                    .ok_or_else(|| {
-                        FileSystemError::new(
-                            FileSystemErrorKind::NotSupported,
-                            "Node has no filesystem",
-                        )
-                    })?;
-                if let Ok(lower_entries) = fs.readdir(&lower_node) {
-                    for entry in lower_entries {
-                        // Skip . .. entries and whiteout files
-                        if entry.name == "." || entry.name == ".." || entry.name.starts_with(".wh.")
-                        {
-                            continue;
-                        }
-                        let entry_full_path = if overlay_node.path == "/" {
-                            format!("/{}", entry.name)
-                        } else {
-                            format!("{}/{}", overlay_node.path, entry.name)
-                        };
-                        // Only add if not already seen and not hidden by whiteout
-                        if !seen_names.contains(&entry.name) && !self.is_whiteout(&entry_full_path)
-                        {
-                            seen_names.insert(entry.name.clone());
-                            entries.push(entry);
-                        }
-                    }
-                }
-            }
+        for (name, file_type) in self.merged_entries(&overlay_node.path)? {
+            entries.push(DirectoryEntryInternal {
+                name,
+                file_type,
+                file_id: 0,
+            });
         }
         for entry in &mut entries {
             if entry.name != "." && entry.name != ".." {
@@ -1722,9 +1679,6 @@ impl OverlayDirectoryObject {
         &self,
     ) -> Result<Vec<crate::fs::DirectoryEntryInternal>, FileSystemError> {
         let mut special_entries = Vec::new();
-        let mut all_entries = Vec::new();
-
-        let mut seen_names = BTreeSet::new();
 
         // The caller holds the namespace lock; do not recursively call lookup.
         let current_file_id = self.overlay_fs.get_metadata_for_path(&self.path)?.file_id;
@@ -1751,77 +1705,19 @@ impl OverlayDirectoryObject {
             size: 0,
             metadata: None,
         });
-        seen_names.insert(".".to_string());
-        seen_names.insert("..".to_string());
 
-        // Check upper layer first
-        if let Some((ref upper_mount, ref upper_node)) = self.overlay_fs.upper {
-            if let Ok(upper_dir_node) =
-                self.overlay_fs
-                    .resolve_in_layer(upper_mount, upper_node, &self.path)
-            {
-                // Try to get filesystem from mount and read directory
-                if let Ok(upper_fs) = Self::try_fs_from_mount(upper_mount) {
-                    if let Ok(upper_entries) = upper_fs.readdir(&upper_dir_node) {
-                        for entry in upper_entries {
-                            if entry.name == "." || entry.name == ".." {
-                                continue; // Skip, already added
-                            }
-
-                            // Check for whiteout
-                            if entry.name.starts_with(".wh.") {
-                                // Hide the corresponding file from lower layers
-                                let hidden_name = &entry.name[4..]; // Remove ".wh." prefix
-                                seen_names.insert(hidden_name.to_string());
-                                continue; // Don't add the whiteout file itself
-                            }
-
-                            if !seen_names.contains(&entry.name) {
-                                all_entries.push(crate::fs::DirectoryEntryInternal {
-                                    name: entry.name.clone(),
-                                    file_type: entry.file_type,
-                                    file_id: entry.file_id,
-                                    size: 0,
-                                    metadata: None,
-                                });
-                                seen_names.insert(entry.name);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Check lower layers
-        for (lower_mount, lower_node) in &self.overlay_fs.lower_layers {
-            if let Ok(lower_dir_node) =
-                self.overlay_fs
-                    .resolve_in_layer(lower_mount, lower_node, &self.path)
-            {
-                if let Ok(lower_fs) = Self::try_fs_from_mount(lower_mount) {
-                    if let Ok(lower_entries) = lower_fs.readdir(&lower_dir_node) {
-                        for entry in lower_entries {
-                            if entry.name == "." || entry.name == ".." {
-                                continue; // Skip, already added
-                            }
-
-                            // Only add if not already seen (upper layer takes precedence)
-                            if !seen_names.contains(&entry.name) {
-                                all_entries.push(crate::fs::DirectoryEntryInternal {
-                                    name: entry.name.clone(),
-                                    file_type: entry.file_type,
-                                    file_id: entry.file_id,
-                                    size: 0,
-                                    metadata: None,
-                                });
-                                seen_names.insert(entry.name);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        let mut all_entries: Vec<_> = self
+            .overlay_fs
+            .merged_entries(&self.path)?
+            .into_iter()
+            .map(|(name, file_type)| crate::fs::DirectoryEntryInternal {
+                name,
+                file_type,
+                file_id: 0,
+                size: 0,
+                metadata: None,
+            })
+            .collect();
         for entry in &mut all_entries {
             entry.file_id = self.overlay_fs.child_inode(&self.path, &entry.name);
         }
@@ -1829,27 +1725,6 @@ impl OverlayDirectoryObject {
         all_entries.sort_by(|a, b| a.file_id.cmp(&b.file_id));
         special_entries.extend(all_entries);
         Ok(special_entries)
-    }
-
-    /// Safe version of fs_from_mount that returns Result instead of panicking
-    fn try_fs_from_mount(
-        mount: &Arc<MountPoint>,
-    ) -> Result<Arc<dyn FileSystemOperations>, FileSystemError> {
-        let filesystem = mount.root.node().filesystem().ok_or_else(|| {
-            FileSystemError::new(
-                FileSystemErrorKind::BrokenFileSystem,
-                "Mount point has no filesystem",
-            )
-        })?;
-
-        let fs_ops = filesystem.upgrade().ok_or_else(|| {
-            FileSystemError::new(
-                FileSystemErrorKind::BrokenFileSystem,
-                "Filesystem operations are no longer available",
-            )
-        })?;
-
-        Ok(fs_ops)
     }
 }
 
@@ -2067,7 +1942,9 @@ driver_initcall!(register_driver);
 // ## Whiteout Files
 //
 // To hide `/merged/file.txt`, create `/overlay/.wh.file.txt` in upper layer.
-// This follows the standard overlay filesystem whiteout convention.
+// A whiteout in a lower layer hides the name in the layers below it, and a
+// directory holding `.wh..wh..opq` hides the same directory below it: the
+// conventions OCI image layers use.
 //
 
 // ========================================================================
