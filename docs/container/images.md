@@ -8,7 +8,7 @@ works the same on the QEMU VM and on user-mode Scarlet.
 scbox pull IMAGE
 scbox images
 scbox rmi IMAGE                       # and the blobs and layers no image uses
-scbox run [--detach] [--name ID] IMAGE [COMMAND [ARG...]]
+scbox run [--detach] [-it] [--name ID] IMAGE [COMMAND [ARG...]]
 scbox ps
 scbox stop ID                         # TERM
 scbox rm [--force] ID
@@ -24,7 +24,8 @@ itself.
 Hub's single-name repositories are under `library/`. `run` pulls an image it
 does not have, then runs it as `scrun run` runs a bundle: it waits for the
 container's process and exits with its status, or 125 if the container could
-not be started. With `--detach` it prints the container's ID; `scbox ps`, `stop` and `rm`
+not be started. With `-t` (`-it`, as with docker) the container gets a terminal of its own
+(see [the runtime](runtime.md)). With `--detach` it prints the container's ID; `scbox ps`, `stop` and `rm`
 (or `scrun state`, `kill` and `delete`) work on it as on any container.
 
 ## Pulling

@@ -21,6 +21,18 @@ up in the `PATH` of `process.env` inside the root filesystem. The container's
 process gets `scrun`'s standard streams. When one is a terminal, it is not
 the container's controlling terminal: a shell there runs without job
 control, as it would under runc with `terminal` false.
+
+With `process.terminal` true, `scrun run` gives the container a terminal of
+its own, as runc does in the foreground: it opens a pseudo-terminal, sends
+its slave as the container's streams, and copies between the master and its
+own terminal, which it puts in raw mode for the run and restores after.
+The daemon spawns the process in a new session with that terminal as its
+controlling terminal and its group in the foreground
+(`SpawnPlacement::NewSessionWithTerminal`), so a shell there has job control
+and Ctrl-C, Ctrl-Z and window size changes reach it through the terminal.
+A terminal needs the foreground: `--detach` is refused with one, as runc
+refuses it without `--console-socket`. The slave belongs to the host's
+`/dev/pts`, so the container's own `/dev/pts` does not list it.
 `run` waits for it, deletes the container and exits with its status, or 125
 if the container could not be started. Meanwhile it passes the hangup,
 interrupt, quit and terminate signals it receives to the container's process
@@ -128,7 +140,6 @@ mount stays writable, as on Linux.
 ## Not yet
 
 - PID, IPC, hostname and user isolation. `/proc` describes the whole system.
-- A terminal of the container's own.
 - `scrun kill` signals only the container's first process (forwarded
   signals reach its process group); there is no `--all`.
 - Resource limits.

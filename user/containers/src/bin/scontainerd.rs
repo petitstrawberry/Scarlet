@@ -501,7 +501,12 @@ impl Daemon {
             &handles,
             SpawnOptions {
                 abi: Some(LINUX_ABI),
-                placement: SpawnPlacement::NewSession,
+                // A terminal sent as the streams becomes the session's.
+                placement: if plan.terminal {
+                    SpawnPlacement::NewSessionWithTerminal(0)
+                } else {
+                    SpawnPlacement::NewSession
+                },
             },
         );
         let pid = match spawned {

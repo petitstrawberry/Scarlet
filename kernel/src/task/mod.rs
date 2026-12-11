@@ -2044,6 +2044,11 @@ impl Task {
         self.stop_reported.store(false, Ordering::SeqCst);
     }
 
+    /// Whether a stop is waiting to be reported, without reporting it.
+    pub fn has_unreported_stop(&self) -> bool {
+        self.stop_signal.load(Ordering::SeqCst) != 0 && !self.stop_reported.load(Ordering::SeqCst)
+    }
+
     /// The signal of a stop no waiter has reported yet, reporting it.
     pub fn take_stop_report(&self) -> Option<u8> {
         let signal = self.stop_signal.load(Ordering::SeqCst);

@@ -5,7 +5,7 @@
 //! scbox pull IMAGE
 //! scbox images
 //! scbox rmi IMAGE
-//! scbox run [--detach] [--name ID] IMAGE [COMMAND [ARG...]]
+//! scbox run [--detach] [-it] [--name ID] IMAGE [COMMAND [ARG...]]
 //! scbox ps
 //! scbox stop ID
 //! scbox rm [--force] ID
@@ -225,6 +225,7 @@ fn run(
     reference: &Reference,
     name: Option<String>,
     detach: bool,
+    tty: bool,
     command: &[String],
 ) -> Result<ExitCode, String> {
     let record = match store.images()?.get(&reference.to_string()) {
@@ -232,7 +233,10 @@ fn run(
         None => pull(store, reference)?,
     };
     let config = ImageConfig::parse(&store.read_blob(&record.config)?)?;
-    let spec = image::runtime_config(&config, command)?;
+    let mut spec = image::runtime_config(&config, command)?;
+    if let Some(process) = spec.process.as_mut() {
+        process.terminal = tty;
+    }
     let id = name.unwrap_or_else(container_id);
     // Containers run detached leave their layer behind until they are gone.
     if let Ok(Reply::List(states)) = client::request(&Request::List) {
@@ -321,6 +325,12 @@ enum Command {
         /// Start the container and print its ID instead of waiting for it.
         #[arg(short, long)]
         detach: bool,
+        /// Give the container a terminal of its own, bridged to this one.
+        #[arg(short, long)]
+        tty: bool,
+        /// Keep standard input open (it always is; accepted as docker's).
+        #[arg(short, long)]
+        interactive: bool,
         /// The container's ID.
         #[arg(long)]
         name: Option<String>,
@@ -353,16 +363,26 @@ fn command(command: Command) -> Result<ExitCode, String> {
         }
         Command::Run {
             detach,
+            tty,
+            interactive: _,
             name,
             image,
             command,
-        } => run(
-            &Store::open()?,
-            &Reference::parse(&image)?,
-            name,
-            detach,
-            &command,
-        ),
+        } => {
+            if detach && tty {
+                return Err(String::from(
+                    "a container with a terminal runs in the foreground only",
+                ));
+            }
+            run(
+                &Store::open()?,
+                &Reference::parse(&image)?,
+                name,
+                detach,
+                tty,
+                &command,
+            )
+        }
         Command::Ps => containers().map(|()| ExitCode::SUCCESS),
         Command::Stop { id } => client::done(client::request(&Request::Kill {
             id,
