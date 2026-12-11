@@ -57,18 +57,10 @@ the repository root are ignored by git.
 paths, owned by root with their permission bits; a later DIR writes over an
 earlier one. This is the way to put local files on a disk: they never enter
 the Nix store, which holds only what git tracks and may be pushed to a binary
-cache. `local/` at the repository root is ignored by git for them, one
-directory per kind:
-
-| Directory | Holds |
-|-----------|-------|
-| `local/nonfree` | Programs and assets that may not be redistributed |
-| `local/media` | Sample media and documents |
-| `local/unpackaged` | Redistributable programs not yet built by Nix |
+cache. `local/` at the repository root is ignored by git for them:
 
 ```sh
-nix run .#new-disk-aarch64-limine-full -- \
-  --overlay local/unpackaged --overlay local/nonfree --overlay local/media
+nix run .#new-disk-aarch64-limine-full -- --overlay local/rootfs
 ```
 
 `--boot PATH`, before DISK, boots another boot partition instead of the one
