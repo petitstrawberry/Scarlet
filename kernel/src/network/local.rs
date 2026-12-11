@@ -1248,46 +1248,92 @@ impl LocalSocket {
                     return Err(IpcError::ChannelEmpty);
                 }
             }
+            self.wait_for_segment(task_id, trapframe, deadline)?;
+        }
+    }
 
-            // If peer has shut down (or been dropped), don't block forever.
-            // We reuse the same conditions as read_blocking() uses for EOF.
+    /// Receive one handle-and-data record, waiting while nothing is queued.
+    ///
+    /// A server that accepts a connection may read before its client has
+    /// sent; an empty queue is not an error then. Another segment type first
+    /// still returns `ChannelEmpty` without skipping it.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_data_len` - Capacity of the destination buffer
+    /// * `task_id` - The receiving task, which may block
+    /// * `trapframe` - Its trap frame, for an interruptible wait
+    ///
+    /// # Returns
+    ///
+    /// The record as [`Self::recv_handle_and_data`] returns it, or
+    /// `PeerClosed` once the peer is gone with nothing queued.
+    pub fn recv_handle_and_data_blocking(
+        &self,
+        max_data_len: usize,
+        task_id: usize,
+        trapframe: &mut crate::arch::Trapframe,
+    ) -> Result<(KernelObject, HandleMetadata, Vec<u8>), crate::ipc::IpcError> {
+        use crate::ipc::IpcError;
+        let deadline = Self::timeout_deadline(self.read_timeout_ns());
+        loop {
+            if *self.state.read() != SocketState::Connected {
+                return Err(IpcError::InvalidState);
+            }
             {
-                let peer_weak_opt = self.peer_socket.read();
-                if let Some(peer_weak) = peer_weak_opt.as_ref() {
-                    if let Some(peer) = peer_weak.upgrade() {
-                        let peer_state = peer.state.read();
-                        if *peer_state == SocketState::Closed {
-                            return Err(IpcError::PeerClosed);
-                        }
-                    } else {
+                let read_buffer = self.read_buffer.read();
+                let mut queue = read_buffer.queue.write();
+                if !queue.is_empty() {
+                    return queue.pop_handle_data(max_data_len);
+                }
+            }
+            self.wait_for_segment(task_id, trapframe, deadline)?;
+        }
+    }
+
+    /// Wait for a segment to arrive on an empty receive queue, failing with
+    /// `PeerClosed` if none can come.
+    fn wait_for_segment(
+        &self,
+        task_id: usize,
+        trapframe: &mut crate::arch::Trapframe,
+        deadline: Option<u64>,
+    ) -> Result<(), crate::ipc::IpcError> {
+        use crate::ipc::IpcError;
+        // If peer has shut down (or been dropped), don't block forever.
+        // We reuse the same conditions as read_blocking() uses for EOF.
+        {
+            let peer_weak_opt = self.peer_socket.read();
+            if let Some(peer_weak) = peer_weak_opt.as_ref() {
+                if let Some(peer) = peer_weak.upgrade() {
+                    let peer_state = peer.state.read();
+                    if *peer_state == SocketState::Closed {
                         return Err(IpcError::PeerClosed);
                     }
                 } else {
                     return Err(IpcError::PeerClosed);
                 }
+            } else {
+                return Err(IpcError::PeerClosed);
             }
+        }
 
-            // If peer performed shutdown(), our read buffer is marked closed.
-            {
-                let read_buf = self.read_buffer.read();
-                let closed = read_buf.closed.read();
-                if *closed {
-                    return Err(IpcError::PeerClosed);
-                }
-            }
+        // If peer performed shutdown(), our read buffer is marked closed.
+        if *self.read_buffer.read().closed.read() {
+            return Err(IpcError::PeerClosed);
+        }
 
-            // No handle available, block the task
-            match self.handle_waker.wait_with_condition(
-                task_id,
-                trapframe,
-                Self::remaining_timeout_ns(deadline),
-                0,
-                || self.receive_can_progress(),
-            ) {
-                WaitResult::Interrupted => return Err(StreamError::Interrupted.into()),
-                WaitResult::TimedOut => return Err(IpcError::ChannelEmpty),
-                WaitResult::Woken => {}
-            }
+        // Nothing queued yet: block the task.
+        match self.handle_waker.wait_with_condition(
+            task_id,
+            trapframe,
+            Self::remaining_timeout_ns(deadline),
+            0,
+            || self.receive_can_progress(),
+        ) {
+            WaitResult::Interrupted => Err(StreamError::Interrupted.into()),
+            WaitResult::TimedOut => Err(IpcError::ChannelEmpty),
+            WaitResult::Woken => Ok(()),
         }
     }
 }
@@ -2537,6 +2583,11 @@ mod tests {
             client.recv_handle_blocking(id, &mut frame),
             Err(crate::ipc::IpcError::StreamError(StreamError::Interrupted))
         ));
+        // A record receive waits on an empty queue too, interruptibly.
+        assert!(matches!(
+            client.recv_handle_and_data_blocking(16, id, &mut frame),
+            Err(crate::ipc::IpcError::StreamError(StreamError::Interrupted))
+        ));
         assert_eq!(
             client.wait_until_ready(ReadyInterest::read(), &mut frame, None, 0),
             SelectWaitOutcome::Interrupted
@@ -2934,6 +2985,35 @@ mod tests {
             result.is_err(),
             "recv_handle should fail when queue is empty"
         );
+    }
+
+    #[test_case]
+    fn a_blocking_record_receive_takes_a_queued_record_and_reports_a_gone_peer() {
+        use crate::ipc::{IpcError, SharedMemory};
+        use alloc::sync::Arc;
+
+        let (sender, receiver) =
+            LocalSocket::create_connected_pair("server".to_string(), "client".to_string());
+        let shared_memory = match SharedMemory::new(4096, 0x3) {
+            Ok(shared_memory) => shared_memory,
+            Err(_) => return,
+        };
+        let object = KernelObject::from_shared_memory_object(Arc::new(shared_memory));
+        sender
+            .send_handle_and_data(object, HandleMetadata::default(), b"request")
+            .unwrap();
+        let mut frame = crate::arch::Trapframe::new();
+        let (_, _, data) = receiver
+            .recv_handle_and_data_blocking(16, 0, &mut frame)
+            .unwrap();
+        assert_eq!(data.as_slice(), b"request");
+
+        // Nothing more can come once the peer is gone: no wait.
+        drop(sender);
+        assert!(matches!(
+            receiver.recv_handle_and_data_blocking(16, 0, &mut frame),
+            Err(IpcError::PeerClosed)
+        ));
     }
 
     #[test_case]
