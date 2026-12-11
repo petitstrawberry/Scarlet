@@ -335,10 +335,27 @@ let
       # The layout to take the project's images from.
       layout ? layoutWith { inherit arch external; },
     }:
+    let
+      all = layout.images project;
+      # The images an image is composed from, by name.
+      parts =
+        image:
+        image.deps or [ ]
+        ++ map (layer: layer.source) (lib.filter (layer: layer.kind == "image") (image.layers or [ ]))
+        ++ map (partition: partition.source) (image.partitions or [ ]);
+      closure =
+        names:
+        let
+          more = lib.unique (names ++ lib.concatMap (name: parts all.${name}) names);
+        in
+        if more == names then names else closure more;
+    in
     scarlet-sdk.lib.mkImages (
       {
         inherit pkgs sdk target name;
-        images = layout.images project;
+        # mkImages takes every layer of what it is given as an input, so it is
+        # given only the selected images and those they are composed from.
+        images = if images == [ ] then all else lib.getAttrs (closure images) all;
         select = images;
       }
       // lib.optionalAttrs (kernel != null) (
@@ -432,7 +449,8 @@ rec {
 
   # What `nix run .#run-aarch64-limine-full` boots: the kernel and initramfs
   # on a boot partition whose kernel command line takes the root filesystem
-  # from a second disk. Only the initramfs's userspace is built.
+  # from a second disk. Only the packages the initramfs installs from are
+  # built, though each with every binary any image installs from it.
   scarlet-boot-aarch64-limine-full = image {
     project = "aarch64-limine-full";
     arch = "aarch64";
