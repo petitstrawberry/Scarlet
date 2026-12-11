@@ -6,6 +6,7 @@
 
 use alloc::sync::Arc;
 use core::convert::Infallible;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 pub mod wake;
 
@@ -27,6 +28,21 @@ pub trait Controller: Send + Sync {
 }
 
 static CONTROLLER: crate::sync::Once<Arc<dyn Controller>> = crate::sync::Once::new();
+
+/// The status init gave its power-off, for a platform that reports one.
+static EXIT_STATUS: AtomicU8 = AtomicU8::new(0);
+
+/// The status of the requested power-off: 0 unless init named one. Hosted
+/// Scarlet exits with it, so a host caller sees how a guest's work ended.
+pub fn exit_status() -> u8 {
+    EXIT_STATUS.load(Ordering::SeqCst)
+}
+
+/// Power off, reporting `status` to a platform that can carry it.
+pub fn power_off_with_status(status: u8) -> ! {
+    EXIT_STATUS.store(status, Ordering::SeqCst);
+    transition(Action::PowerOff)
+}
 
 /// Install the board's policy once, before userspace can request shutdown.
 /// Resource drivers expose operations; they do not compete for this registry.

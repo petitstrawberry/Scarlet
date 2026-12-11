@@ -2124,6 +2124,14 @@ pub fn sys_shutdown(trapframe: &mut Trapframe) -> usize {
             crate::println!("[SHUTDOWN] Rebooting...");
             crate::system_power::transition(crate::system_power::Action::Restart)
         }
+        // Power off with an exit status in the second argument.
+        2 => match u8::try_from(trapframe.get_arg(1)) {
+            Ok(status) => {
+                crate::println!("[SHUTDOWN] Powering off with status {}...", status);
+                crate::system_power::power_off_with_status(status)
+            }
+            Err(_) => SYSCALL_ERROR,
+        },
         _ => SYSCALL_ERROR,
     }
 }

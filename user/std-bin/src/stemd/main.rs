@@ -19,7 +19,7 @@ use scarlet_desktop_config::{
     DESKTOP_STEMD_RELOAD_APPLICATIONS_METHOD, DESKTOP_STEMD_SOCKET_PATH,
 };
 use scarlet_os::handle::capability::StreamOps;
-use scarlet_os::process::{ShutdownType, WAIT_NOHANG, shutdown, waitpid};
+use scarlet_os::process::{ShutdownType, WAIT_NOHANG, power_off_with_status, shutdown, waitpid};
 use scarlet_os::socket::Socket;
 use std::{
     format,
@@ -1256,7 +1256,8 @@ fn resolve_dependencies(services: &[Service]) -> Vec<Service> {
     sorted
 }
 
-fn handle_shutdown(stream: &StreamOps<'_>, action: PowerAction) {
+fn handle_shutdown(stream: &StreamOps<'_>, request: protocol::power::Request) {
+    let action = request.action;
     {
         let mut transition = POWER_TRANSITION.lock().expect("stemd mutex poisoned");
         if *transition {
@@ -1278,10 +1279,11 @@ fn handle_shutdown(stream: &StreamOps<'_>, action: PowerAction) {
     // All init threads retain TGID 1, including this IPC handler. Ordinary
     // process exit has closed user file handles; this is not a global sync or
     // unmount barrier for mappings or storage-device write caches.
-    shutdown(match action {
-        PowerAction::PowerOff => ShutdownType::PowerOff,
-        PowerAction::Reboot => ShutdownType::Reboot,
-    });
+    match action {
+        PowerAction::PowerOff if request.status != 0 => power_off_with_status(request.status),
+        PowerAction::PowerOff => shutdown(ShutdownType::PowerOff),
+        PowerAction::Reboot => shutdown(ShutdownType::Reboot),
+    }
 }
 
 fn read_until(
@@ -1499,8 +1501,8 @@ fn handle_ipc_client(client: Socket, session: bool) {
                     Err(error) => format!("ERROR: {}\n", error),
                 };
                 let _ = stream.write(response.as_bytes());
-            } else if let Some(action) = PowerAction::from_command(buffer[0]) {
-                handle_shutdown(&stream, action);
+            } else if let Some(request) = protocol::power::Request::from_command(&buffer[..n]) {
+                handle_shutdown(&stream, request);
             } else {
                 // Try to parse command as UTF-8 text
                 match core::str::from_utf8(&buffer[..n]) {
@@ -1512,7 +1514,13 @@ fn handle_ipc_client(client: Socket, session: bool) {
                             "status" => "stemd is running\n",
                             "help" => "Commands: status, help, launch_or_focus, shutdown, reboot\n",
                             "shutdown" | "reboot" => {
-                                handle_shutdown(&stream, PowerAction::from_text(cmd).unwrap());
+                                handle_shutdown(
+                                    &stream,
+                                    protocol::power::Request {
+                                        action: PowerAction::from_text(cmd).unwrap(),
+                                        status: 0,
+                                    },
+                                );
                                 return;
                             }
                             _ => "Unknown command\n",
