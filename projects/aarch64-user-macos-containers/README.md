@@ -11,6 +11,7 @@ nix profile install .#scbox     # or: nix run .#scbox -- run -it alpine sh
 scbox pull alpine
 scbox run alpine echo hello
 scbox run -it alpine sh
+scbox exec -it CONTAINER sh   # in a running container
 ```
 
 Only `linux/arm64` images run.
@@ -119,15 +120,16 @@ docker context use scbox     # or make it the default
 ```
 
 `docker run` (with `--rm`, `-d`, `-i`, `-t`, `-e`, `-w`, `--entrypoint`,
-`--name`, `-p` and `-v` with a Mac directory), `ps`, `logs`, `stop`, `kill`, `rm`,
-`inspect`, `wait`, `pull`, `images` and `rmi` work. The daemon keeps a table
+`--name`, `-p` and `-v` with a Mac directory), `exec` (with `-d`, `-i`, `-t`,
+`-e` and `-w`), `ps`, `logs`, `stop`, `kill`, `rm`, `inspect`, `wait`, `pull`,
+`images` and `rmi` work. The daemon keeps a table
 of the containers made through the API and runs each in the foreground in
 the instance, so it has their streams and status: `logs` shows what a
 container wrote, up to 4 MiB, while the daemon runs. Images are the guest's,
 the same ones `scbox` pulls and lists.
 
-Not yet: building (`docker build`), networks and named volumes, `exec`,
-`cp`, and containers that outlive the daemon.
+Not yet: building (`docker build`), networks and named volumes, `exec -u`
+with a user other than root, `cp`, and containers that outlive the daemon.
 
 ## State
 

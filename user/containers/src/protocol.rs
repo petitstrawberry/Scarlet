@@ -43,12 +43,38 @@ pub enum Request {
         /// for its foreground, not the process alone (as runc kill does).
         #[serde(default)]
         group: bool,
+        /// Signal this process run in the container by `Exec` instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exec: Option<String>,
     },
     Delete {
         id: String,
         force: bool,
     },
     List,
+    /// Run another process in a running container and wait for it to exit,
+    /// with the streams that come with the request as `Create`'s do:
+    /// standard input with it, then output and errors.
+    Exec(Execution),
+}
+
+/// A process to run in a running container, as `docker exec` runs one.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Execution {
+    /// The container.
+    pub id: String,
+    /// A name for the process, unique while it runs, for `Kill`.
+    pub exec: String,
+    pub args: Vec<String>,
+    /// Variables set over the container's own, as NAME=VALUE.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    /// The working directory, the container's when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The standard streams are a terminal, which becomes the process's own.
+    #[serde(default)]
+    pub terminal: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
