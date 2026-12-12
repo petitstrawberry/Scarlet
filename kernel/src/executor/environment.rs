@@ -19,12 +19,14 @@ struct EnvironmentState {
     identity: Option<SessionIdentity>,
 }
 
-/// An unprivileged identity: principal, primary group and supplementary groups.
+/// An identity: principal, primary group and supplementary groups, with the
+/// authority processes keep in it (none unless granted).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionIdentity {
     pub principal: u32,
     pub group: u32,
     pub supplementary: Vec<u32>,
+    pub authority: u32,
 }
 
 /// Sealing freezes the ABI mapping, not file contents or authorized mounts.
@@ -101,6 +103,22 @@ impl Environment {
             return Err("environment identity already set");
         }
         state.identity = Some(identity);
+        Ok(())
+    }
+
+    /// Let processes entering this Environment keep `authority` in its
+    /// identity, as a container's root keeps docker's default capabilities.
+    /// The identity must be set first.
+    pub fn set_authority(&self, authority: u32) -> Result<(), &'static str> {
+        let mut state = self.state.write();
+        if state.sealed {
+            return Err("environment is sealed");
+        }
+        let identity = state
+            .identity
+            .as_mut()
+            .ok_or("environment identity not set")?;
+        identity.authority = authority;
         Ok(())
     }
 

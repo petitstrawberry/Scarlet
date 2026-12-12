@@ -116,6 +116,15 @@ impl Credentials {
         Ok(())
     }
 
+    /// Give a session just entered `authority` to keep, through exec as well.
+    /// Only an Environment's identity, whose granter held it, grants this.
+    pub(crate) fn grant_session_authority(&mut self, authority: u32) {
+        self.permitted = authority;
+        self.active = authority;
+        self.inheritable = authority;
+        self.exec_reserved = Some(authority);
+    }
+
     /// Whether these credentials are exactly the session `enter_user_session`
     /// would produce for these identities: no authority left to drop.
     pub(crate) fn is_user_session(
@@ -260,6 +269,26 @@ impl Credentials {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test_case]
+    fn a_granted_session_keeps_its_authority_through_exec() {
+        let mut credentials = Credentials::bootstrap();
+        credentials
+            .enter_user_session(Principal(0), Group(0), alloc::vec![])
+            .unwrap();
+        let granted = MANAGE_OWNERS | CHANGE_PRINCIPAL | CHANGE_GROUPS | OVERRIDE_DAC;
+        credentials.grant_session_authority(granted);
+        assert!(credentials.permits(MANAGE_OWNERS));
+        credentials.apply_exec_reservation();
+        assert_eq!(credentials.active_authority(), granted);
+        assert_eq!(credentials.permitted_authority(), granted);
+        // What was not granted stays out of reach.
+        assert!(!credentials.permits(MANAGE_MOUNTS));
+        assert!(
+            credentials
+                .set_authority(granted | MANAGE_MOUNTS, granted)
+                .is_err()
+        );
+    }
     #[test_case]
     fn user_session_replaces_saved_ids_and_drops_every_authority_ceiling() {
         let mut credentials = Credentials::bootstrap();

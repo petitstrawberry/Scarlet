@@ -289,6 +289,7 @@ syscall_table! {
     EnvironmentCreateVeth = 1309 => crate::executor::syscall::sys_environment_create_veth,
     EnvironmentConfigureIpv4 = 1360 => crate::executor::syscall::sys_environment_configure_ipv4,
     EnvironmentSetIdentity = 1361 => crate::executor::syscall::sys_environment_set_identity,
+    EnvironmentSetAuthority = 1362 => crate::executor::syscall::sys_environment_set_authority,
     Invalid = 0 => |_: &mut Trapframe| {
         0
     },

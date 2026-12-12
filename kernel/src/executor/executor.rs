@@ -480,6 +480,9 @@ impl TransparentExecutor {
                     credentials
                         .enter_user_session(principal, group, supplementary)
                         .map_err(|_| failure("cannot enter the Environment identity"))?;
+                    if identity.authority != 0 {
+                        credentials.grant_session_authority(identity.authority);
+                    }
                 }
             }
         }

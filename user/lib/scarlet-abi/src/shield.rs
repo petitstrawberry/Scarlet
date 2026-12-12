@@ -316,3 +316,14 @@ pub struct RawInodeAccess {
 }
 
 const _: () = assert!(core::mem::size_of::<RawInodeAccess>() == 16);
+
+/// Authority a task can hold, as the kernel's credentials name it.
+pub mod authority {
+    pub const CHANGE_PRINCIPAL: u32 = 1;
+    pub const CHANGE_GROUPS: u32 = 2;
+    pub const MANAGE_MOUNTS: u32 = 4;
+    pub const MANAGE_RESOURCES: u32 = 8;
+    pub const MANAGE_OWNERS: u32 = 16;
+    pub const MANAGE_DEVICES: u32 = 32;
+    pub const OVERRIDE_DAC: u32 = 8192;
+}

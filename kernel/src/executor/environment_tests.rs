@@ -1262,7 +1262,13 @@ fn environment_identity_drops_authority_on_explicit_entry_and_survives_reentry()
         principal: 0,
         group: 0,
         supplementary: alloc::vec![10],
+        authority: 0,
     };
+    // Authority is granted to an identity, which comes first.
+    assert!(
+        env.set_authority(crate::shield::identity::MANAGE_OWNERS)
+            .is_err()
+    );
     env.set_identity(identity.clone()).unwrap();
     assert!(env.set_identity(identity).is_err());
     env.seal().unwrap();
