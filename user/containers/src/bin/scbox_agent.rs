@@ -390,6 +390,8 @@ fn serve(once: bool) -> Result<i32, String> {
                         let _ = send_process_control_to_group(Some(pid), control);
                     }
                 }
+                // The instance stops; running commands end with it.
+                Frame::Stop => return Ok(()),
                 // Frames only the guest sends.
                 Frame::Output { .. } | Frame::Exit { .. } => {}
             }

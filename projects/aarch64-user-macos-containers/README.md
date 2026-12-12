@@ -50,30 +50,40 @@ scbox --page-size 4k run IMAGE ...
 They then run slower, because memory the Mac can protect only in 16 KiB pages
 is emulated where it is mapped in 4 KiB pieces.
 
-## How a command runs
+## The daemon
 
-Each command boots an instance of its own and exits with the command's
-status:
+scbox's commands run in one long-running instance, the daemon, which the
+first command starts in the background:
 
-1. `scbox ARGS` boots the kernel with `init.job=` naming `scbox-agent
-   --once`, and `init.console=/dev/null`. The kernel gets a host link, a
-   byte stream between this process and the guest (`/dev/hostlink`).
-2. init hands the job to stemd. stemd starts the services, skipping the
-   console login, and waits for a default route (at most 15 seconds).
-3. scbox-agent reads the command, the guest's `scbox ARGS`, from the link
-   and runs it: on a pseudo-terminal of this terminal's size when standard
-   input is a terminal (raw while it runs, resized with it), and on pipes
-   otherwise, with standard output and error apart and input from a pipe
-   reaching it with its end. Interrupt, hang-up and terminate signals sent
-   to scbox reach the command, and `scbox run` passes them to the
-   container, as docker's does.
-4. When the command exits, scbox-agent exits with its status, stemd powers
-   off with it, and the macOS process exits with it. The console is not
-   this terminal: what the guest writes there goes to `scarlet.log`.
+```sh
+scbox system start     # start it now (commands start it when needed)
+scbox system status
+scbox system stop      # stop it and its containers
+```
 
-The instance boots in well under a second: `scbox run alpine true` takes
-about 0.3 s, and `scbox pull alpine` about 2.5 s. The kernel's and services'
-messages go to `scarlet.log`, not the terminal.
+The daemon boots the kernel with scbox-agent as its job and listens on a
+Unix socket in its state directory. Each command connects to it and is a
+session there: the daemon turns the command into the guest's `scbox ARGS`,
+and scbox-agent runs that over a host link, a byte stream between the
+daemon and the guest (`/dev/hostlink`), on a pseudo-terminal of this
+terminal's size when standard input is a terminal (raw while it runs,
+resized with it), and on pipes otherwise, with standard output and error
+apart and input from a pipe reaching it with its end. Interrupt, hang-up and
+terminate signals sent to scbox reach the command, and `scbox run` passes
+them to the container, as docker's does. A command that loses its client is
+hung up on.
+
+Since the instance stays up, containers outlive the command that started
+them (`run -d`, `ps`, `stop`, `rm`), commands run at the same time, and a
+command takes milliseconds rather than a boot: `scbox run alpine true` takes
+about 0.06 s once the daemon runs. When a command ends, the root disk is
+synced before its status comes back, so what it did survives the daemon
+being killed. `system stop`, or SIGTERM, SIGINT or SIGHUP to the daemon,
+powers the instance off.
+
+`--page-size` is the daemon's: a command asking for another page size than
+the running daemon's is refused; stop the daemon to change it. The kernel's
+and services' messages go to `scarlet.log`.
 
 `scbox -- COMMAND [ARG...]` runs any guest command the same way, for example
 `scbox -- sh`.
@@ -84,18 +94,21 @@ The root disk is kept in `~/Library/Application Support/scbox` (or
 `$SCBOX_HOME`), so pulled images stay. It is made from the shipped image on
 the first command, by an APFS clone. A disk made from another build of the
 image is refused, so a new build never discards pulled images silently.
-`scbox system reset` starts over from a new disk.
+`scbox system reset` starts over from a new disk; the daemon must be
+stopped first.
 
-One command at a time holds the disk; a second one is refused.
-`SCBOX_IMAGES` names another directory with the initramfs and the root
+The daemon holds the disk while it runs; its socket, process ID and log are
+beside it. `SCBOX_IMAGES` names another directory with the initramfs and the root
 filesystem.
 
 ## Not yet
 
-- **Containers that outlive a command**: `run --detach`, `ps`, `stop` and
-  `rm`, and concurrent commands, need a long-running instance with
-  scontainerd that the host CLI talks to. The host side could then also speak
-  the Docker Engine API, so `docker` and Compose work. See #684.
+- **Logs of detached containers**: a container started with `run -d` has
+  no standard streams yet (`docker logs` has no counterpart), and cannot
+  bind a Mac directory with `-v`, since a share lasts as long as the command
+  that made it.
+- **The Docker Engine API**, so that `docker` and Compose drive the daemon.
+  See #684.
 - **Named volumes** (`-v NAME:/path`): they need Linux ownership, which a Mac
   directory cannot hold, so they will live on a disk of the guest's.
 - **Shared mappings of files in a Mac directory**: a file under a `-v`

@@ -30,9 +30,8 @@ use std::{
     cell::RefCell,
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::Write,
-    os::fd::{AsRawFd, FromRawFd},
-    os::unix::ffi::OsStrExt,
+    os::fd::AsRawFd,
+    os::unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -48,10 +47,9 @@ const RAM_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const INITRAMFS: &str = "initramfs-aarch64-containers.cpio";
 const ROOTFS: &str = "rootfs-aarch64-containers.ext2";
 
-mod session;
-
-/// The guest command the link's session runs once the instance is up.
-static COMMAND: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+mod client;
+mod daemon;
+mod signals;
 
 thread_local! {
     static ROOT: RefCell<Option<RootImage>> = const { RefCell::new(None) };
@@ -88,17 +86,18 @@ fn populate(manager: &DeviceManager, priority: DriverPriority) {
                 std::process::exit(i32::from(result.is_err()))
             })?;
             let link = scarlet_hosted_devices::link::attach("hostlink", BOOT_CPU, LINK_IRQ)?;
-            session::start(link, std::mem::take(&mut *COMMAND.lock().unwrap()))?;
+            let setup = DAEMON
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| std::io::Error::other("the daemon's setup is missing"))?;
+            let sync_root = root_file.as_ref().and_then(|file| file.try_clone().ok());
+            daemon::start(link, &setup.socket, sync_root, setup.page_size)?;
             Ok(console)
         });
         match result {
             Ok(terminal) => {
-                let console = terminal.shutdown_handle();
-                let restore = Box::new(move || {
-                    session::restore_terminal();
-                    console();
-                });
-                job::register_power(restore, root_file);
+                job::register_power(terminal.shutdown_handle(), root_file);
                 TERMINAL.set(Some(terminal));
             }
             Err(error) => {
@@ -143,6 +142,25 @@ impl Paths {
     /// The image the root disk was made from.
     fn origin(&self) -> PathBuf {
         self.state.join("root.origin")
+    }
+
+    /// Where the daemon listens for clients. A socket's path must be short
+    /// (`SUN_LEN`); for a long state directory, this process works in it
+    /// and names the socket relative to it.
+    fn socket(&self) -> PathBuf {
+        let path = self.state.join("scbox.sock");
+        if path.as_os_str().len() < 100 {
+            return path;
+        }
+        match std::env::set_current_dir(&self.state) {
+            Ok(()) => PathBuf::from("scbox.sock"),
+            Err(_) => path,
+        }
+    }
+
+    /// The daemon's process ID, while it runs.
+    fn pid(&self) -> PathBuf {
+        self.state.join("daemon.pid")
     }
 
     fn log(&self) -> PathBuf {
@@ -262,27 +280,37 @@ fn lock(paths: &Paths) -> Result<File, String> {
     about = "Run Linux containers on this Mac, without a VM",
     arg_required_else_help = true
 )]
-struct HostCli {
+pub(crate) struct HostCli {
     /// The page size Linux programs see: host (16 KiB, the default), or 4k
-    /// for programs that assume 4 KiB pages, which then run slower.
+    /// for programs that assume 4 KiB pages, which then run slower. It is
+    /// the daemon's: change it by stopping the daemon.
     #[arg(long, value_enum)]
-    page_size: Option<PageSize>,
+    pub(crate) page_size: Option<PageSize>,
     #[command(subcommand)]
-    command: Option<HostCommand>,
+    pub(crate) command: Option<HostCommand>,
     /// Run any guest command, as `scbox -- COMMAND [ARG...]`.
     #[arg(last = true)]
-    raw: Vec<String>,
+    pub(crate) raw: Vec<String>,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum PageSize {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum PageSize {
     #[value(name = "4k")]
     FourKib,
     Host,
 }
 
+impl PageSize {
+    fn name(self) -> &'static str {
+        match self {
+            Self::FourKib => "4k",
+            Self::Host => "host",
+        }
+    }
+}
+
 #[derive(Subcommand)]
-enum HostCommand {
+pub(crate) enum HostCommand {
     #[command(flatten)]
     Guest(scbox_cli::Command),
     /// Manage scbox's own state on this Mac.
@@ -293,9 +321,19 @@ enum HostCommand {
 }
 
 #[derive(Subcommand)]
-enum SystemAction {
+pub(crate) enum SystemAction {
+    /// Start the daemon, which runs scbox's commands in one instance.
+    /// Commands start it when it is not running.
+    Start,
+    /// Stop the daemon and its containers.
+    Stop,
+    /// Tell whether the daemon runs.
+    Status,
     /// Start over from a new root disk; pulled images are lost.
     Reset,
+    /// Run as the daemon (what `start` does in the background).
+    #[command(hide = true)]
+    Daemon,
 }
 
 /// Where init mounts the directories shared with the guest (hostfs).
@@ -303,8 +341,13 @@ const HOST_SHARES: &str = "/host";
 
 /// Share the Mac directories of `-v` volumes with the guest, and name them by
 /// their place in the guest instead. Other sources are left to the guest's
-/// scbox, which reports what it does not support.
-fn share_volumes(volumes: &mut [String]) -> Result<(), String> {
+/// scbox, which reports what it does not support. The shares' names start
+/// with `prefix` and are added to `shares`.
+fn share_volumes(
+    volumes: &mut [String],
+    prefix: &str,
+    shares: &mut Vec<String>,
+) -> Result<(), String> {
     for (index, volume) in volumes.iter_mut().enumerate() {
         let Some((source, rest)) = volume.split_once(':') else {
             continue;
@@ -313,61 +356,78 @@ fn share_volumes(volumes: &mut [String]) -> Result<(), String> {
             continue;
         }
         let read_only = rest.rsplit(':').next() == Some("ro") && rest.contains(':');
-        let name = format!("volume{index}");
+        let name = format!("{prefix}volume{index}");
         hostfs::add_share(&name, Path::new(source), read_only)
             .map_err(|error| format!("{source}: {error}"))?;
+        shares.push(name.clone());
         *volume = format!("{HOST_SHARES}/{name}:{rest}");
     }
     Ok(())
 }
 
-/// The guest command for a command of the guest's scbox.
-fn guest_command(mut command: scbox_cli::Command) -> Result<Vec<OsString>, String> {
+/// The guest command for a command of the guest's scbox. Mac directories it
+/// binds are shared under `prefix`, and their shares added to `shares`.
+pub(crate) fn guest_command(
+    mut command: scbox_cli::Command,
+    prefix: &str,
+    shares: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
     use scbox_cli::Command;
-    // Each command is an instance of its own, so nothing outlives it.
-    let outlives = match &command {
-        Command::Ps => Some("ps"),
-        Command::Stop { .. } => Some("stop"),
-        Command::Rm { .. } => Some("rm"),
-        Command::Run { detach: true, .. } => Some("run --detach"),
-        _ => None,
-    };
-    if let Some(command) = outlives {
-        return Err(format!(
-            "`scbox {command}` needs containers that outlive a command, which this scbox \
-             does not keep yet: each command runs in an instance of its own"
+    if let Command::Run {
+        detach: true,
+        volume,
+        ..
+    } = &command
+        && volume.iter().any(|volume| volume.starts_with('/'))
+    {
+        // A share lives as long as the client's command, not the container.
+        return Err(String::from(
+            "a detached container cannot bind a Mac directory yet",
         ));
     }
     if let Command::Run { volume, .. } = &mut command {
-        share_volumes(volume)?;
+        share_volumes(volume, prefix, shares)?;
     }
-    let mut args = vec![OsString::from("scbox")];
-    args.extend(command.to_args().into_iter().map(OsString::from));
+    let mut args = vec![String::from("scbox")];
+    args.extend(command.to_args());
     Ok(args)
 }
 
-/// Keep the terminal for the guest: the kernel's messages go to the log.
-/// Returns this program's own stderr, for its errors.
-fn redirect_messages(paths: &Paths) -> Result<File, String> {
+/// Send the kernel's and services' messages to the log; nothing reads this
+/// daemon's standard input or output.
+fn redirect_messages(paths: &Paths) -> Result<(), String> {
     let log = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(paths.log())
         .map_err(|error| format!("{}: {error}", paths.log().display()))?;
-    // SAFETY: duplicating and replacing standard descriptors this process owns.
+    let null = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .map_err(|error| format!("/dev/null: {error}"))?;
+    // SAFETY: replacing standard descriptors this process owns.
     unsafe {
-        let own = libc::dup(libc::STDERR_FILENO);
-        if own < 0 || libc::dup2(log.as_raw_fd(), libc::STDERR_FILENO) < 0 {
+        if libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) < 0
+            || libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) < 0
+            || libc::dup2(log.as_raw_fd(), libc::STDERR_FILENO) < 0
+        {
             return Err(String::from("cannot redirect messages to the log"));
         }
-        // The guest command's standard error is this process's original one.
-        session::set_error_output(libc::dup(own));
-        Ok(File::from_raw_fd(own))
     }
+    Ok(())
 }
 
-fn boot(paths: &Paths, command: &[OsString], parameters: &[String]) -> Result<(), String> {
+/// What the daemon's instance needs once its devices are up.
+struct DaemonSetup {
+    socket: PathBuf,
+    page_size: Option<PageSize>,
+}
+
+static DAEMON: std::sync::Mutex<Option<DaemonSetup>> = std::sync::Mutex::new(None);
+
+fn boot(paths: &Paths, page_size: Option<PageSize>) -> Result<(), String> {
     let initramfs = paths.images.join(INITRAMFS);
     let image =
         fs::read(&initramfs).map_err(|error| format!("{}: {error}", initramfs.display()))?;
@@ -375,21 +435,16 @@ fn boot(paths: &Paths, command: &[OsString], parameters: &[String]) -> Result<()
         return Err("Empty initramfs".into());
     }
     // init mounts the directories shared with the guest at /host.
+    let page_parameter = page_size.map(|size| format!("linux.page_size={}", size.name()));
     let mut extra = vec!["init.console=/dev/null", "hostfs=/host"];
-    extra.extend(parameters.iter().map(String::as_str));
-    // scbox-agent runs the command, sent over the link, and powers the
-    // instance off with its status.
-    *COMMAND.lock().unwrap() = command
-        .iter()
-        .map(|argument| {
-            argument
-                .to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| String::from("arguments must be UTF-8"))
-        })
-        .collect::<Result<_, _>>()?;
-    let agent = [OsString::from("scbox-agent"), OsString::from("--once")];
-    let cmdline = job::command_line(&agent, &extra)?;
+    extra.extend(page_parameter.as_deref());
+    *DAEMON.lock().unwrap() = Some(DaemonSetup {
+        socket: paths.socket(),
+        page_size,
+    });
+    // scbox-agent runs the clients' commands, sent over the link, until the
+    // daemon stops it; then the instance powers off.
+    let cmdline = job::command_line(&[OsString::from("scbox-agent")], &extra)?;
     ROOT.set(Some(RootImage::open(&paths.root()).map_err(|error| {
         format!("{}: {error}", paths.root().display())
     })?));
@@ -410,40 +465,144 @@ fn reset(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
-fn run(cli: HostCli) -> Result<(), String> {
-    let paths = Paths::find()?;
-    fs::create_dir_all(&paths.state)
-        .map_err(|error| format!("{}: {error}", paths.state.display()))?;
-    let _lock = lock(&paths)?;
-    let parameters: Vec<String> = cli
-        .page_size
-        .map(|size| match size {
-            PageSize::FourKib => String::from("linux.page_size=4k"),
-            PageSize::Host => String::from("linux.page_size=host"),
-        })
-        .into_iter()
-        .collect();
-    let command = match cli.command {
-        Some(HostCommand::System {
-            action: SystemAction::Reset,
-        }) => return reset(&paths),
-        Some(HostCommand::Guest(command)) => guest_command(command)?,
-        None => cli.raw.into_iter().map(OsString::from).collect(),
+/// Run as the daemon until its instance powers off.
+fn daemon(paths: &Paths, page_size: Option<PageSize>) -> Result<(), String> {
+    // Another daemon holds the state already.
+    let Ok(_lock) = lock(paths) else {
+        return Ok(());
     };
-    prepare_root(&paths)?;
-    let mut own_stderr = redirect_messages(&paths)?;
-    // Only failures before the guest runs come back here; the guest ends this
-    // process when its command exits.
-    let error = match boot(&paths, &command, &parameters) {
+    redirect_messages(paths)?;
+    prepare_root(paths)?;
+    fs::write(paths.pid(), std::process::id().to_string())
+        .map_err(|error| format!("{}: {error}", paths.pid().display()))?;
+    signals::catch(&daemon::STOPPING);
+    // Only failures before the guest runs come back here; the instance's
+    // power-off ends this process.
+    let error = match boot(paths, page_size) {
         Ok(()) => String::from("the instance stopped without a status"),
         Err(error) => error,
     };
-    let _ = writeln!(
-        own_stderr,
-        "scbox: {error}\nscbox: see {}",
-        paths.log().display()
-    );
+    eprintln!("scbox: {error}");
     std::process::exit(1)
+}
+
+/// A connection to the daemon, which is started when it does not run.
+fn connect(paths: &Paths, page_size: Option<PageSize>) -> Result<UnixStream, String> {
+    if let Ok(stream) = UnixStream::connect(paths.socket()) {
+        return Ok(stream);
+    }
+    let exe = std::env::current_exe().map_err(|error| format!("cannot find scbox: {error}"))?;
+    let mut command = std::process::Command::new(exe);
+    if let Some(size) = page_size {
+        command.args(["--page-size", size.name()]);
+    }
+    command
+        .args(["system", "daemon"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: setsid is async-signal-safe; the daemon leaves this terminal's
+    // session, so the terminal's signals and hang-up do not reach it.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot start the scbox daemon: {error}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        if let Ok(stream) = UnixStream::connect(paths.socket()) {
+            return Ok(stream);
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            // Another daemon may have won the race; otherwise this one failed.
+            if let Ok(stream) = UnixStream::connect(paths.socket()) {
+                return Ok(stream);
+            }
+            // The daemon's last word says why.
+            let log = fs::read_to_string(paths.log()).unwrap_or_default();
+            let last = log
+                .rfind("scbox: ")
+                .map(|start| log[start + "scbox: ".len()..].trim_end());
+            return Err(match last {
+                Some(reason) => format!(
+                    "the scbox daemon did not start: {reason}\n(see {})",
+                    paths.log().display()
+                ),
+                None => format!(
+                    "the scbox daemon did not start; see {}",
+                    paths.log().display()
+                ),
+            });
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            return Err(String::from("the scbox daemon did not answer"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Whether the daemon runs: it holds the lock while it does.
+fn daemon_runs(paths: &Paths) -> bool {
+    lock(paths).is_err()
+}
+
+fn stop(paths: &Paths) -> Result<(), String> {
+    let Ok(mut stream) = UnixStream::connect(paths.socket()) else {
+        println!("scbox: the daemon is not running");
+        return Ok(());
+    };
+    scbox_cli::link::Frame::Stop
+        .write_to(&mut stream)
+        .map_err(|error| format!("cannot stop the daemon: {error}"))?;
+    let started = std::time::Instant::now();
+    while daemon_runs(paths) {
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            return Err(String::from("the scbox daemon did not stop"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    println!("scbox: the daemon stopped");
+    Ok(())
+}
+
+fn run(cli: HostCli, args: Vec<String>) -> Result<i32, String> {
+    let paths = Paths::find()?;
+    fs::create_dir_all(&paths.state)
+        .map_err(|error| format!("{}: {error}", paths.state.display()))?;
+    match &cli.command {
+        Some(HostCommand::System { action }) => {
+            match action {
+                SystemAction::Daemon => daemon(&paths, cli.page_size)?,
+                SystemAction::Start => {
+                    connect(&paths, cli.page_size)?;
+                    println!("scbox: the daemon is running");
+                }
+                SystemAction::Stop => stop(&paths)?,
+                SystemAction::Status => {
+                    if daemon_runs(&paths) {
+                        let pid = fs::read_to_string(paths.pid()).unwrap_or_default();
+                        println!("scbox: the daemon is running (pid {})", pid.trim());
+                    } else {
+                        println!("scbox: the daemon is not running");
+                    }
+                }
+                SystemAction::Reset => {
+                    let _lock = lock(&paths).map_err(|_| {
+                        String::from("the daemon is running; stop it first (scbox system stop)")
+                    })?;
+                    reset(&paths)?;
+                }
+            }
+            return Ok(0);
+        }
+        _ => {}
+    }
+    let daemon = connect(&paths, cli.page_size)?;
+    client::run(daemon, args).map_err(|error| error.to_string())
 }
 
 fn main() -> ExitCode {
@@ -456,18 +615,35 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    // Signals for this process reach the guest command instead.
-    session::catch_forwarded_signals();
-    let cli = match HostCli::try_parse_from(std::iter::once(OsString::from("scbox")).chain(args)) {
+    let cli = match HostCli::try_parse_from(
+        std::iter::once(OsString::from("scbox")).chain(args.iter().cloned()),
+    ) {
         Ok(cli) => cli,
         // Help and usage errors, with clap's exit status.
         Err(error) => error.exit(),
     };
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+    let Ok(args) = args
+        .into_iter()
+        .map(|argument| argument.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("scbox: arguments must be UTF-8");
+        return ExitCode::from(125);
+    };
+    // A client's signals reach its command; the daemon catches its own.
+    if !matches!(
+        cli.command,
+        Some(HostCommand::System {
+            action: SystemAction::Daemon
+        })
+    ) {
+        signals::catch(&client::FORWARDED);
+    }
+    match run(cli, args) {
+        Ok(status) => ExitCode::from(status.clamp(0, 255) as u8),
         Err(error) => {
             eprintln!("scbox: {error}");
-            ExitCode::FAILURE
+            ExitCode::from(125)
         }
     }
 }
