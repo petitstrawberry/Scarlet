@@ -94,8 +94,14 @@ impl CreateConfig {
             interactive: self.open_stdin,
             name: Some(name.to_owned()),
             volume: self.host_config.binds.clone().unwrap_or_default(),
-            // The daemon relays published ports itself.
-            publish: Vec::new(),
+            // The daemon relays published ports on the Mac itself; the
+            // guest publishes their ports in the instance.
+            publish: self
+                .publishes()
+                .unwrap_or_default()
+                .iter()
+                .map(|port| format!("{}:{}", port.host_port, port.container_port))
+                .collect(),
             env: self.env.clone().unwrap_or_default(),
             workdir: (!self.working_dir.is_empty()).then(|| self.working_dir.clone()),
             entrypoint,

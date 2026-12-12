@@ -386,20 +386,17 @@ pub(crate) fn guest_command(
     publish: &mut Option<(String, Vec<scbox_cli::Publish>)>,
 ) -> Result<Vec<String>, String> {
     use scbox_cli::Command;
-    // Published ports are relayed by the daemon, to a container it names.
+    // Published ports are relayed on the Mac by the daemon, to a container
+    // it names. The guest publishes them too, in the instance, as it does
+    // for a `scbox run -p` of its own; there the Mac's addresses mean
+    // nothing, so it is given the ports alone.
     if let Command::Run {
-        detach,
         name,
         publish: ports,
         ..
     } = &mut command
         && !ports.is_empty()
     {
-        if *detach {
-            return Err(String::from(
-                "a detached container cannot publish ports yet; run it in the foreground",
-            ));
-        }
         let parsed = ports
             .iter()
             .map(|port| scbox_cli::Publish::parse(port))
@@ -407,8 +404,11 @@ pub(crate) fn guest_command(
         let name = name
             .get_or_insert_with(|| format!("{prefix}container"))
             .clone();
+        *ports = parsed
+            .iter()
+            .map(|port| format!("{}:{}", port.host_port, port.container_port))
+            .collect();
         *publish = Some((name, parsed));
-        ports.clear();
     }
     if let Command::Run {
         detach: true,

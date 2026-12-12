@@ -90,7 +90,36 @@ pub struct Creation {
     /// `root.path` is not read.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub layers: usize,
+    /// TCP ports of this instance relayed to the container's, while it runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish: Vec<PortMapping>,
 }
+
+/// A published port: connections to `host_address:host_port` in this
+/// instance reach the container's `container_port`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortMapping {
+    pub host_address: String,
+    pub host_port: u16,
+    pub container_port: u16,
+}
+
+impl std::fmt::Display for PortMapping {
+    /// As docker shows one: `0.0.0.0:8080->80/tcp`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let address = &self.host_address;
+        if address.contains(':') {
+            write!(f, "[{address}]")?;
+        } else {
+            write!(f, "{address}")?;
+        }
+        write!(f, ":{}->{}/tcp", self.host_port, self.container_port)
+    }
+}
+
+/// The state annotation listing a container's published ports, as
+/// `PortMapping`s shown and joined with ", ".
+pub const PORTS_ANNOTATION: &str = "org.scarlet.ports";
 
 fn is_zero(value: &usize) -> bool {
     *value == 0

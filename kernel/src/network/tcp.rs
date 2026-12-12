@@ -976,6 +976,33 @@ impl TcpSocket {
         Ok(())
     }
 
+    /// Whether binding `address:port` would take a port another socket
+    /// listens on, at the same address or one either of them covers
+    /// (0.0.0.0). As on Linux, address reuse does not make a second
+    /// listener.
+    fn port_in_use(&self, address: Ipv4Address, port: u16) -> bool {
+        let Some(tcp_layer) = self.tcp_layer.upgrade() else {
+            return false;
+        };
+        let Some(sockets) = tcp_layer.registered_sockets(port) else {
+            return false;
+        };
+        sockets
+            .iter()
+            .filter_map(|weak| weak.upgrade())
+            .any(|socket| {
+                if core::ptr::eq(Arc::as_ptr(&socket), self)
+                    || socket.get_state() != TcpState::Listen
+                {
+                    return false;
+                }
+                match *socket.local_ip.lock() {
+                    Some(theirs) => theirs.is_any() || address.is_any() || theirs == address,
+                    None => true,
+                }
+            })
+    }
+
     fn try_loopback_connect(&self, addr: Ipv4Address, port: u16) -> Result<bool, SocketError> {
         if addr.0[0] != 127 {
             return Ok(false);
@@ -3016,6 +3043,9 @@ impl SocketControl for TcpSocket {
                 } else {
                     inet.port
                 };
+                if inet.port != 0 && self.port_in_use(Ipv4Address::from_bytes(inet.addr), port) {
+                    return Err(SocketError::AddressInUse);
+                }
 
                 self.register_local_port(port)?;
                 *self.local_ip.lock() = Some(Ipv4Address::from_bytes(inet.addr));

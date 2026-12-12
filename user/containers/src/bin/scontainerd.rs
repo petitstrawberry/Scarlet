@@ -16,10 +16,13 @@
 
 use scarlet_containers::oci::{self, MountStep, Plan, plan};
 use scarlet_containers::protocol::{
-    self, ContainerState, Creation, Execution, MAX_LAYERS, MAX_REQUEST_BYTES, Reply, Request,
-    SOCKET_PATH,
+    self, ContainerState, Creation, Execution, MAX_LAYERS, MAX_REQUEST_BYTES, PORTS_ANNOTATION,
+    Reply, Request, SOCKET_PATH,
 };
 use scarlet_containers::terminal::{Pty, TERMINAL_RECORD};
+
+#[path = "scontainerd/ports.rs"]
+mod ports;
 use scarlet_os::{
     Handle,
     environment::{
@@ -142,6 +145,8 @@ struct Container {
     /// Kept until the container stops.
     lease: Option<NetworkLease>,
     started: Option<Started>,
+    /// Its published ports, relayed until the container stops.
+    ports: Option<ports::Relay>,
 }
 
 impl Container {
@@ -153,6 +158,9 @@ impl Container {
         };
         let mut annotations = self.annotations.clone();
         // Where the container can be reached in this instance's network.
+        if let Some(relay) = &self.ports {
+            annotations.insert(String::from(PORTS_ANNOTATION), relay.describe());
+        }
         if let Some(lease) = &self.lease {
             let address = subnet_address(lease.slot, 2).0;
             annotations.insert(
@@ -451,6 +459,11 @@ impl Daemon {
         } else {
             (streams, None)
         };
+        if !creation.publish.is_empty() && !plan.own_network {
+            return Err(String::from(
+                "publishing ports needs the container's own network",
+            ));
+        }
         let environment = Environment::create().map_err(|_| "cannot create Environment")?;
         environment
             .set_root(LINUX_ABI, &view)
@@ -478,6 +491,19 @@ impl Daemon {
         environment
             .seal()
             .map_err(|_| "cannot seal the Environment")?;
+        // Bound now, so a port in use fails the container before it starts.
+        let ports = match (&lease, creation.publish.is_empty()) {
+            (_, true) => None,
+            (Some(lease), false) => Some(ports::publish(
+                &creation.publish,
+                subnet_address(lease.slot, 2),
+            )?),
+            (None, false) => {
+                return Err(String::from(
+                    "publishing ports needs the container's own network",
+                ));
+            }
+        };
         let mut plan = plan;
         let (path, mut executable) = oci::executable_candidates(&plan)
             .into_iter()
@@ -510,6 +536,7 @@ impl Daemon {
             })),
             lease,
             started: None,
+            ports,
         };
         let mut containers = self.containers.lock().unwrap();
         if containers.contains_key(&creation.id) {
@@ -588,6 +615,8 @@ impl Daemon {
             if let Some(container) = containers.get_mut(&id) {
                 container.status = Status::Stopped(status);
                 container.lease = None;
+                // Its relay stops on its own; nothing waits under this lock.
+                container.ports = None;
                 // As docker's do, processes run in it end with the container.
                 if let Some(started) = container.started.take() {
                     for pid in started.execs.into_values() {
@@ -923,7 +952,12 @@ impl Daemon {
                     .recv_handle()
                     .map_err(|_| "missing stderr handle")?;
                 let mut sent = false;
-                let result = self.exec(&execution, [first, stdout, stderr], connection, &mut sent);
+                let result = self.exec(
+                    &execution,
+                    [inheritable(first), inheritable(stdout), inheritable(stderr)],
+                    connection,
+                    &mut sent,
+                );
                 if execution.terminal && !sent {
                     self.refuse_terminal(connection);
                 }
@@ -933,6 +967,22 @@ impl Daemon {
             Request::List => Ok(Reply::List(self.list())),
         }
     }
+}
+
+/// Let a process's standard stream survive its execs. A handle mapped into
+/// a process keeps close-on-exec, which an opened handle (such as the
+/// /dev/null a detached container gets) has; its children would then start
+/// without the stream.
+fn inheritable(handle: Handle) -> Handle {
+    // SAFETY: scalar handle and flag; no pointers.
+    unsafe {
+        syscall2(
+            Syscall::HandleSetDescriptorFlags,
+            handle.as_raw() as usize,
+            0,
+        )
+    };
+    handle
 }
 
 /// Whether a creation gives its process a terminal.
@@ -993,7 +1043,11 @@ fn receive_handles(
     let binds = (0..binds)
         .map(|_| next("bind mount source"))
         .collect::<Result<_, _>>()?;
-    Ok(([stdin, stdout, stderr], rootfs, binds))
+    Ok((
+        [inheritable(stdin), inheritable(stdout), inheritable(stderr)],
+        rootfs,
+        binds,
+    ))
 }
 
 fn listen() -> Result<Socket, &'static str> {

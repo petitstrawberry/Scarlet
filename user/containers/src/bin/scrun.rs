@@ -103,6 +103,7 @@ fn open_bundle(id: &str, directory: &str) -> Result<Bundle, String> {
             bundle,
             config,
             layers: 0,
+            publish: Vec::new(),
         },
         rootfs,
         binds,

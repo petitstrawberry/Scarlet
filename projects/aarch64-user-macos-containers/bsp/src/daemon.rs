@@ -45,6 +45,9 @@ pub struct Prepared {
     pub shares: Vec<String>,
     /// The guest container's name and the ports it publishes.
     pub publish: Option<(String, Vec<scbox_cli::Publish>)>,
+    /// The command starts a container and returns (`run -d`), so its ports
+    /// are relayed after it ends, while the container runs.
+    pub detached: bool,
 }
 
 pub struct Daemon {
@@ -54,9 +57,50 @@ pub struct Daemon {
     next: AtomicU32,
     root: Option<File>,
     page_size: Option<PageSize>,
+    /// Relays of detached containers' ports, by container, kept while the
+    /// container runs.
+    kept: Mutex<HashMap<String, crate::ports::Relay>>,
+    reaping: std::sync::Once,
 }
 
 impl Daemon {
+    /// Keep relaying a detached container's ports until it is gone.
+    pub fn keep_relay(self: &Arc<Self>, name: String, relay: crate::ports::Relay) {
+        self.kept.lock().unwrap().insert(name, relay);
+        let daemon = self.clone();
+        self.reaping.call_once(|| {
+            let _ = thread::Builder::new()
+                .name("scbox-daemon-reaper".into())
+                .spawn(move || daemon.reap());
+        });
+    }
+
+    /// Drop the relays of containers that stopped or went away.
+    fn reap(&self) {
+        loop {
+            thread::sleep(std::time::Duration::from_secs(2));
+            if self.kept.lock().unwrap().is_empty() {
+                continue;
+            }
+            let argv = ["scbox", "ps", "--format", "json"]
+                .map(String::from)
+                .to_vec();
+            let Ok((0, output, _)) = self.collect_quietly(argv) else {
+                continue;
+            };
+            let running: Vec<String> = String::from_utf8_lossy(&output)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|state| state["status"] == "running")
+                .filter_map(|state| state["id"].as_str().map(str::to_owned))
+                .collect();
+            self.kept
+                .lock()
+                .unwrap()
+                .retain(|name, _| running.contains(name));
+        }
+    }
+
     fn send(&self, frame: Frame) -> io::Result<()> {
         self.link.lock().unwrap().write_all(&frame.encode())
     }
@@ -71,7 +115,10 @@ impl Daemon {
     /// are left for the daemon to relay.
     pub fn prepare(&self, command: scbox_cli::Command, session: u32) -> Result<Prepared, String> {
         let prefix = format!("session{session}-");
-        let mut prepared = Prepared::default();
+        let mut prepared = Prepared {
+            detached: matches!(&command, scbox_cli::Command::Run { detach: true, .. }),
+            ..Prepared::default()
+        };
         prepared.argv = guest_command(
             command,
             &prefix,
@@ -212,6 +259,8 @@ pub fn start(
         next: AtomicU32::new(1),
         root,
         page_size,
+        kept: Mutex::default(),
+        reaping: std::sync::Once::new(),
     });
 
     // Frames from the guest, to their sessions.
@@ -315,6 +364,7 @@ fn serve(daemon: &Arc<Daemon>, mut client: UnixStream) {
         argv,
         shares,
         publish,
+        detached,
     } = match prepare(daemon, &args, session) {
         Ok(prepared) => prepared,
         Err(message) => return refuse(&mut client, &message, 125),
@@ -337,10 +387,17 @@ fn serve(daemon: &Arc<Daemon>, mut client: UnixStream) {
     };
     let owner = daemon.clone();
     let writer = thread::spawn(move || {
-        // The ports stay relayed while this thread waits for the command.
-        let _relay = relay;
+        // The ports stay relayed while this thread waits for the command,
+        // and for a container it started in the background, while that runs.
+        let mut relay = relay;
         while let Ok(frame) = frames.recv() {
             let done = matches!(frame, Frame::Exit { .. });
+            if let Frame::Exit { status: 0, .. } = frame
+                && detached
+                && let (Some(kept), Some((name, _))) = (relay.take(), &publish)
+            {
+                owner.keep_relay(name.clone(), kept);
+            }
             if done {
                 // What the command wrote is on the disk before it is done.
                 owner.finish(session, &shares);
