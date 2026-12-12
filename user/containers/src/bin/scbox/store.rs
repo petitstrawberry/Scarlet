@@ -5,6 +5,7 @@
 //! /var/lib/scbox/blobs/sha256/<hex>   manifests, configurations, layer archives
 //! /var/lib/scbox/layers/v1/<hex>      unpacked layers, by uncompressed digest
 //! /var/lib/scbox/containers/<id>/     each container's own files, its top layer
+//! /var/lib/scbox/volumes/<name>/_data named volumes
 //! /var/lib/scbox/tmp/                 work in progress
 //! /var/lib/scbox/images.json          reference -> manifest and configuration
 //! ```
@@ -32,6 +33,27 @@ const LAYER_FORMAT: &str = "v1";
 pub struct Image {
     pub manifest: Digest,
     pub config: Digest,
+}
+
+/// Set a file's permission bits. Owners cannot be set here and set-id bits
+/// cannot be kept: only the permission bits are.
+pub fn set_mode(view: &VfsView, path: &Path, mode: u32) -> io::Result<()> {
+    let text = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let handle = view
+        .open(text, 0)
+        .map_err(|_| io::Error::other("cannot open to set its mode"))?;
+    // SAFETY: the handle is live for the call, and the mode is a scalar.
+    let status = unsafe {
+        syscall2(
+            Syscall::FileSetMode,
+            handle.as_raw() as usize,
+            (mode & 0o777) as usize,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::other("cannot set the mode"));
+    }
+    Ok(())
 }
 
 pub struct Store {
@@ -103,6 +125,65 @@ impl Store {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
+    }
+
+    pub fn volume_path(&self, name: &str) -> PathBuf {
+        self.root.join("volumes").join(name).join("_data")
+    }
+
+    /// Make the volume `name` with what `fill` puts in its directory. It
+    /// appears only once filled; if another command made it meanwhile,
+    /// that one is kept.
+    pub fn create_volume(
+        &self,
+        name: &str,
+        fill: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<PathBuf, String> {
+        let volumes = self.root.join("volumes");
+        fs::create_dir_all(&volumes).map_err(|e| error(volumes.display(), e))?;
+        let scratch = self.scratch("volume");
+        let result = (|| {
+            let data = scratch.join("_data");
+            fs::create_dir_all(&data).map_err(|e| error(data.display(), e))?;
+            fill(&data)?;
+            set_mode(
+                &VfsView::current().map_err(|_| "no current View")?,
+                &data,
+                0o755,
+            )
+            .map_err(|e| error(data.display(), e))?;
+            let target = volumes.join(name);
+            if fs::rename(&scratch, &target).is_err() && !self.volume_path(name).is_dir() {
+                return Err(format!("cannot create volume {name}"));
+            }
+            Ok(self.volume_path(name))
+        })();
+        let _ = fs::remove_dir_all(&scratch);
+        result
+    }
+
+    /// The volumes' names, sorted.
+    pub fn volumes(&self) -> Result<Vec<String>, String> {
+        let volumes = self.root.join("volumes");
+        let entries = match fs::read_dir(&volumes) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(error(volumes.display(), e)),
+        };
+        let mut names = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect::<Vec<_>>();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Remove the volume `name` and what is in it.
+    pub fn remove_volume(&self, name: &str) -> Result<(), String> {
+        let volume = self.root.join("volumes").join(name);
+        if !volume.is_dir() {
+            return Err(format!("no such volume: {name}"));
+        }
+        fs::remove_dir_all(&volume).map_err(|e| error(volume.display(), e))
     }
 
     /// A fresh path under `tmp/`.
@@ -276,26 +357,8 @@ impl Unpacker {
         })
     }
 
-    /// Owners cannot be set here and set-id bits cannot be kept: only the
-    /// permission bits are.
     fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
-        let text = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-        let handle = self
-            .view
-            .open(text, 0)
-            .map_err(|_| io::Error::other("cannot open to set its mode"))?;
-        // SAFETY: the handle is live for the call, and the mode is a scalar.
-        let status = unsafe {
-            syscall2(
-                Syscall::FileSetMode,
-                handle.as_raw() as usize,
-                (mode & 0o777) as usize,
-            )
-        };
-        if status != 0 {
-            return Err(io::Error::other("cannot set the mode"));
-        }
-        Ok(())
+        set_mode(&self.view, path, mode)
     }
 
     /// The path of an entry, making missing parent directories and refusing

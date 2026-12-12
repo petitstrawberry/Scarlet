@@ -124,9 +124,7 @@ impl Mount {
             return Err(format!("volume {text} is not SOURCE:DESTINATION[:ro|rw]"));
         }
         if !source.starts_with('/') {
-            return Err(format!(
-                "volume source {source} is not an absolute path; named volumes are not supported"
-            ));
+            return Err(format!("volume source {source} is not an absolute path"));
         }
         if !destination.starts_with('/') {
             return Err(format!(
