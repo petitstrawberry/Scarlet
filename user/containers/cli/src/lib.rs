@@ -45,7 +45,8 @@ pub enum Command {
         /// The container's ID.
         #[arg(long)]
         name: Option<String>,
-        /// Bind a directory into the container: SOURCE:DESTINATION[:ro|rw].
+        /// Mount a volume or bind a directory into the container:
+        /// NAME:DESTINATION[:ro|rw] or /SOURCE:DESTINATION[:ro|rw].
         #[arg(short, long = "volume")]
         volume: Vec<String>,
         /// Publish a container's TCP port on the host:
@@ -98,6 +99,28 @@ pub enum Command {
         #[arg(short, long)]
         force: bool,
         id: String,
+    },
+    /// Manage named volumes.
+    Volume {
+        #[command(subcommand)]
+        action: VolumeAction,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand, PartialEq, Eq)]
+pub enum VolumeAction {
+    /// Create a volume (`run -v NAME:...` also does, on first use).
+    Create { name: String },
+    /// List the volumes.
+    Ls {
+        /// `json`: one JSON object per volume.
+        #[arg(long)]
+        format: Option<String>,
+    },
+    /// Remove volumes no container uses, with what is in them.
+    Rm {
+        #[arg(required = true)]
+        names: Vec<String>,
     },
 }
 
@@ -193,6 +216,20 @@ impl Command {
                 args.push(id.clone());
                 args
             }
+            Self::Volume { action } => match action {
+                VolumeAction::Create { name } => words(&["volume", "create", name]),
+                VolumeAction::Ls { format } => {
+                    let mut args = words(&["volume", "ls"]);
+                    args.extend(format.iter().map(|format| format!("--format={format}")));
+                    args
+                }
+                VolumeAction::Rm { names } => {
+                    let mut args = words(&["volume", "rm"]);
+                    // A name cannot start with '-'.
+                    args.extend(names.iter().cloned());
+                    args
+                }
+            },
         }
     }
 }
@@ -233,6 +270,11 @@ mod tests {
             vec!["run", "--volume=/x:/y", "alpine", "--", "ls", "-l"],
             vec!["ps"],
             vec!["ps", "--format=json"],
+            vec!["volume", "create", "data"],
+            vec!["volume", "ls"],
+            vec!["volume", "ls", "--format", "json"],
+            vec!["volume", "rm", "a", "b"],
+            vec!["run", "-v", "data:/data", "alpine"],
             vec![
                 "run",
                 "-e",
