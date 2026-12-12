@@ -51,6 +51,14 @@ pub enum Frame {
     Exit { session: u32, status: i32 },
     /// To the daemon, and from it to the agent: stop the instance.
     Stop,
+    /// Host to guest: connect to TCP `port` at `address` in the instance;
+    /// the session's input and output are the connection's bytes, and its
+    /// Exit is the connection's end (status 0) or a failure to connect.
+    Connect {
+        session: u32,
+        address: String,
+        port: u16,
+    },
 }
 
 const START: u8 = 1;
@@ -62,6 +70,7 @@ const OUTPUT: u8 = 6;
 const ERROR_OUTPUT: u8 = 7;
 const EXIT: u8 = 8;
 const STOP: u8 = 9;
+const CONNECT: u8 = 10;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
@@ -76,7 +85,8 @@ impl Frame {
             | Self::Resize { session, .. }
             | Self::Signal { session, .. }
             | Self::Output { session, .. }
-            | Self::Exit { session, .. } => *session,
+            | Self::Exit { session, .. }
+            | Self::Connect { session, .. } => *session,
             Self::Stop => 0,
         }
     }
@@ -103,6 +113,11 @@ impl Frame {
             },
             Self::Exit { status, .. } => Self::Exit { session, status },
             Self::Stop => Self::Stop,
+            Self::Connect { address, port, .. } => Self::Connect {
+                session,
+                address,
+                port,
+            },
         }
     }
 
@@ -151,6 +166,11 @@ impl Frame {
             ),
             Self::Exit { status, .. } => (EXIT, status.to_le_bytes().to_vec()),
             Self::Stop => (STOP, Vec::new()),
+            Self::Connect { address, port, .. } => {
+                let mut payload = port.to_le_bytes().to_vec();
+                payload.extend(address.as_bytes());
+                (CONNECT, payload)
+            }
         };
         let mut bytes = Vec::with_capacity(9 + payload.len());
         bytes.push(kind);
@@ -248,6 +268,17 @@ impl Frame {
                 ),
             },
             STOP => Self::Stop,
+            CONNECT => {
+                if payload.len() < 2 {
+                    return Err(invalid("short connect"));
+                }
+                Self::Connect {
+                    session,
+                    port: u16::from_le_bytes([payload[0], payload[1]]),
+                    address: String::from_utf8(payload[2..].to_vec())
+                        .map_err(|_| invalid("an address is not UTF-8"))?,
+                }
+            }
             _ => return Err(invalid("unknown frame")),
         }))
     }
@@ -296,6 +327,11 @@ mod tests {
                 status: 130,
             },
             Frame::Stop,
+            Frame::Connect {
+                session: 3,
+                address: String::from("10.88.1.2"),
+                port: 8080,
+            },
         ];
         let mut wire = Vec::new();
         for frame in &frames {
