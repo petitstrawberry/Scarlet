@@ -19,6 +19,7 @@ use scarlet_containers::protocol::{
     self, ContainerState, Creation, Execution, MAX_LAYERS, MAX_REQUEST_BYTES, Reply, Request,
     SOCKET_PATH,
 };
+use scarlet_containers::terminal::{Pty, TERMINAL_RECORD};
 use scarlet_os::{
     Handle,
     environment::{
@@ -414,13 +415,15 @@ impl Daemon {
             .map_err(|_| String::from("cannot open the stacked root"))
     }
 
+    /// Prepare a container. With a terminal, its streams are a new
+    /// pseudo-terminal of its own devpts, whose master is returned.
     fn create(
         &self,
         creation: &Creation,
         streams: [Handle; 3],
         rootfs: Vec<Handle>,
         binds: Vec<Handle>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Handle>, String> {
         if !protocol::is_container_id(&creation.id) {
             return Err(String::from("invalid container ID"));
         }
@@ -441,6 +444,13 @@ impl Daemon {
             self.layered_root(&rootfs)?
         };
         let view = self.build_view(&plan, &rootfs, &binds)?;
+        let (streams, master) = if plan.terminal {
+            let pty = Pty::open_in(&view)
+                .map_err(|error| format!("the container's terminal: {error}"))?;
+            (pty.streams()?, Some(pty.master))
+        } else {
+            (streams, None)
+        };
         let environment = Environment::create().map_err(|_| "cannot create Environment")?;
         environment
             .set_root(LINUX_ABI, &view)
@@ -506,7 +516,7 @@ impl Daemon {
             return Err(format!("container {} already exists", creation.id));
         }
         containers.insert(creation.id.clone(), container);
-        Ok(())
+        Ok(master)
     }
 
     fn start(self: &Arc<Self>, id: &str) -> Result<i32, String> {
@@ -679,11 +689,16 @@ impl Daemon {
         rootfs: Vec<Handle>,
         binds: Vec<Handle>,
         connection: &Arc<Socket>,
+        terminal_sent: &mut bool,
     ) -> Result<i32, String> {
-        self.create(creation, streams, rootfs, binds)?;
+        let master = self.create(creation, streams, rootfs, binds)?;
         if let Err(error) = self.start(&creation.id) {
             let _ = self.delete(&creation.id, true);
             return Err(error);
+        }
+        if let Some(master) = master {
+            send_terminal(connection, &master, true);
+            *terminal_sent = true;
         }
         let finished = Arc::new(AtomicBool::new(false));
         {
@@ -717,6 +732,7 @@ impl Daemon {
         execution: &Execution,
         streams: [Handle; 3],
         connection: &Arc<Socket>,
+        terminal_sent: &mut bool,
     ) -> Result<i32, String> {
         let id = &execution.id;
         if execution.args.is_empty() {
@@ -771,6 +787,13 @@ impl Daemon {
                 .map_err(|_| format!("{}: interpreter {} not found", path, command[0]))?;
             args = command;
         }
+        let (streams, master) = if execution.terminal {
+            let pty = Pty::open_in(&started.view)
+                .map_err(|error| format!("the process's terminal: {error}"))?;
+            (pty.streams()?, Some(pty.master))
+        } else {
+            (streams, None)
+        };
         let handles: Vec<_> = streams
             .iter()
             .zip(0..)
@@ -799,6 +822,10 @@ impl Daemon {
         started.execs.insert(execution.exec.clone(), pid);
         drop(containers);
         drop(streams);
+        if let Some(master) = master {
+            send_terminal(connection, &master, true);
+            *terminal_sent = true;
+        }
 
         let finished = Arc::new(AtomicBool::new(false));
         {
@@ -831,6 +858,14 @@ impl Daemon {
         Ok(status)
     }
 
+    /// A request with a terminal that failed still gets its first record,
+    /// for the client waiting on it, with a handle of no use.
+    fn refuse_terminal(&self, connection: &Socket) {
+        if let Ok(null) = self.builder.open("/dev/null", 2) {
+            send_terminal(connection, &null, false);
+        }
+    }
+
     fn serve(self: &Arc<Self>, connection: Socket) {
         let connection = Arc::new(connection);
         let reply = self.handle(&connection).unwrap_or_else(Reply::Error);
@@ -852,13 +887,23 @@ impl Daemon {
         match request {
             Request::Create(creation) => {
                 let (streams, rootfs, binds) = receive_handles(connection, first, &creation)?;
+                if has_terminal(&creation) {
+                    return Err(String::from(
+                        "a container with a terminal runs in the foreground only",
+                    ));
+                }
                 self.create(&creation, streams, rootfs, binds)?;
                 Ok(Reply::Done)
             }
             Request::Run(creation) => {
+                let terminal = has_terminal(&creation);
                 let (streams, rootfs, binds) = receive_handles(connection, first, &creation)?;
-                self.run(&creation, streams, rootfs, binds, connection)
-                    .map(Reply::Exited)
+                let mut sent = false;
+                let result = self.run(&creation, streams, rootfs, binds, connection, &mut sent);
+                if terminal && !sent {
+                    self.refuse_terminal(connection);
+                }
+                result.map(Reply::Exited)
             }
             Request::Start { id } => self.start(&id).map(|_| Reply::Done),
             Request::State { id } => self.state(&id).map(Reply::State),
@@ -877,13 +922,32 @@ impl Daemon {
                 let stderr = connection
                     .recv_handle()
                     .map_err(|_| "missing stderr handle")?;
-                self.exec(&execution, [first, stdout, stderr], connection)
-                    .map(Reply::Exited)
+                let mut sent = false;
+                let result = self.exec(&execution, [first, stdout, stderr], connection, &mut sent);
+                if execution.terminal && !sent {
+                    self.refuse_terminal(connection);
+                }
+                result.map(Reply::Exited)
             }
             Request::Delete { id, force } => self.delete(&id, force).map(|_| Reply::Done),
             Request::List => Ok(Reply::List(self.list())),
         }
     }
+}
+
+/// Whether a creation gives its process a terminal.
+fn has_terminal(creation: &Creation) -> bool {
+    serde_json::from_str::<oci::Spec>(&creation.config)
+        .ok()
+        .and_then(|spec| spec.process)
+        .is_some_and(|process| process.terminal)
+}
+
+/// The first record of a request with a terminal: its master, or with
+/// `made` false, a stand-in for a terminal that was not made.
+fn send_terminal(connection: &Socket, handle: &Handle, made: bool) {
+    let word: &[u8] = if made { TERMINAL_RECORD } else { b"error" };
+    let _ = connection.send_handle_and_data(handle, word);
 }
 
 /// Send `signal` to the process group `pid` leads.

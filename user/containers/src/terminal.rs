@@ -35,8 +35,15 @@ pub struct Pty {
 impl Pty {
     pub fn open() -> Result<Self, String> {
         let view = VfsView::current().map_err(|_| "no current View")?;
+        Self::open_in(&view)
+    }
+
+    /// A pair from `view`'s own `/dev/pts`, as a container's terminal comes
+    /// from its devpts, so that it finds its terminal's name there.
+    pub fn open_in(view: &VfsView) -> Result<Self, String> {
         let master = view
             .open("/dev/ptmx", O_RDWR)
+            .or_else(|_| view.open("/dev/pts/ptmx", O_RDWR))
             .map_err(|_| "cannot open a pseudo-terminal")?;
         control(&master, SCTL_PTY_SET_LOCKED, 0).ok_or("cannot unlock the pseudo-terminal")?;
         let number =
@@ -46,7 +53,38 @@ impl Pty {
             .map_err(|_| "cannot open the pseudo-terminal's slave")?;
         Ok(Self { master, slave })
     }
+
+    /// The slave as one of a process's standard streams. It must survive
+    /// the process's execs: a handle mapped into it keeps close-on-exec,
+    /// which an opened handle has.
+    pub fn stream(&self) -> Result<Handle, String> {
+        let handle = self
+            .slave
+            .duplicate()
+            .map_err(|_| String::from("cannot share the terminal"))?;
+        // SAFETY: scalar handle and flag; no pointers.
+        let cleared = unsafe {
+            scarlet_sys::syscall2(
+                scarlet_sys::Syscall::HandleSetDescriptorFlags,
+                handle.as_raw() as usize,
+                0,
+            )
+        };
+        if cleared != 0 {
+            return Err(String::from("cannot share the terminal"));
+        }
+        Ok(handle)
+    }
+
+    /// The slave as all three standard streams.
+    pub fn streams(&self) -> Result<[Handle; 3], String> {
+        Ok([self.stream()?, self.stream()?, self.stream()?])
+    }
 }
+
+/// What scontainerd sends first for a request with a terminal, with the
+/// terminal's master; anything else comes with a handle of no use.
+pub const TERMINAL_RECORD: &[u8] = b"terminal";
 
 /// Copy the window size of `from` (a terminal) to the terminal behind `to`.
 pub fn copy_window_size(from: &Handle, to: &Handle) {

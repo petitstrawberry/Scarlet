@@ -147,89 +147,51 @@ impl Drop for Forwarding {
     }
 }
 
-/// A process's standard streams, and the terminal behind them if any.
+/// A process's standard streams. With a terminal, scontainerd makes it in
+/// the container and sends its master back; these then stand in.
 struct Streams {
     handles: [Handle; 3],
-    pty: Option<crate::terminal::Pty>,
+    terminal: bool,
     raw: Option<crate::terminal::RawMode>,
 }
 
 impl Streams {
-    /// With `terminal`, a pseudo-terminal of the process's own, bridged to
-    /// this process's terminal, as runc gives one; with `foreground`, this
-    /// process's streams; otherwise /dev/null.
+    /// With `foreground` or `terminal`, this process's streams (and its
+    /// terminal raw, with `terminal`); otherwise /dev/null.
     fn new(terminal: bool, foreground: bool) -> Result<Self, String> {
-        let (pty, raw) = if terminal {
-            let raw = crate::terminal::RawMode::enter(duplicate(0)?)?;
-            let pty = crate::terminal::Pty::open()?;
-            crate::terminal::copy_window_size(&duplicate(0)?, &pty.master);
-            (Some(pty), Some(raw))
+        let raw = if terminal {
+            Some(crate::terminal::RawMode::enter(duplicate(0)?)?)
         } else {
-            (None, None)
+            None
         };
-        let handles = match &pty {
-            Some(pty) => {
-                // As standard streams the slave must survive the process's
-                // execs: a handle mapped into it keeps close-on-exec, which
-                // an opened handle has.
-                let slave = || {
-                    let handle = pty
-                        .slave
-                        .duplicate()
-                        .map_err(|_| String::from("cannot share the terminal"))?;
-                    // SAFETY: scalar handle and flag; no pointers.
-                    let cleared = unsafe {
-                        scarlet_sys::syscall2(
-                            Syscall::HandleSetDescriptorFlags,
-                            handle.as_raw() as usize,
-                            0,
-                        )
-                    };
-                    if cleared != 0 {
-                        return Err(String::from("cannot share the terminal"));
-                    }
-                    Ok(handle)
-                };
-                [slave()?, slave()?, slave()?]
-            }
-            None if foreground => [duplicate(0)?, duplicate(1)?, duplicate(2)?],
+        let handles = if terminal || foreground {
+            [duplicate(0)?, duplicate(1)?, duplicate(2)?]
+        } else {
             // A detached container does not hold this process's streams,
             // which whoever runs scbox waits on to end.
-            None => {
-                let view = scarlet_os::environment::VfsView::current()
-                    .map_err(|_| String::from("no current View"))?;
-                let null = || {
-                    view.open("/dev/null", 2)
-                        .map_err(|_| String::from("cannot open /dev/null"))
-                };
-                [null()?, null()?, null()?]
-            }
+            let view = scarlet_os::environment::VfsView::current()
+                .map_err(|_| String::from("no current View"))?;
+            let null = || {
+                view.open("/dev/null", 2)
+                    .map_err(|_| String::from("cannot open /dev/null"))
+            };
+            [null()?, null()?, null()?]
         };
-        Ok(Self { handles, pty, raw })
-    }
-
-    /// Pass signals, and with a terminal window changes, on to container
-    /// `id`, or to its process `exec`.
-    fn forward(&self, id: String, exec: Option<String>) -> Result<Option<Forwarding>, String> {
-        let window = match &self.pty {
-            Some(pty) => Some((
-                duplicate(0)?,
-                pty.master
-                    .duplicate()
-                    .map_err(|_| "cannot share the terminal")?,
-            )),
-            None => None,
-        };
-        Ok(Forwarding::start(id, exec, window))
+        Ok(Self {
+            handles,
+            terminal,
+            raw,
+        })
     }
 
     /// Send `request` with the streams, then `more` handles, and wait for
-    /// the reply while bridging the terminal.
+    /// the reply. With `forward`, signals (and with a terminal, window
+    /// changes) go on to container `id`, or to its process `exec`.
     fn exchange(
         self,
         request: &Request,
         more: &[&Handle],
-        forwarding: Option<Forwarding>,
+        forward: Option<(String, Option<String>)>,
     ) -> Result<Reply, String> {
         let connection = connect()?;
         let body = serde_json::to_vec(request).map_err(|_| "cannot encode the request")?;
@@ -241,16 +203,37 @@ impl Streams {
                 .send_handle(handle)
                 .map_err(|_| "cannot send the root filesystem")?;
         }
-        // The process holds the slave now.
         drop(self.handles);
-        let bridge = match self.pty {
-            Some(pty) => {
-                drop(pty.slave);
-                Some(crate::terminal::Bridge::start(
-                    &pty.master,
-                    duplicate(0)?,
-                    duplicate(1)?,
-                )?)
+        let mut master = None;
+        if self.terminal {
+            let mut word = [0u8; 16];
+            if let Ok((handle, length)) = connection.recv_handle_and_data(&mut word)
+                && &word[..length] == crate::terminal::TERMINAL_RECORD
+            {
+                crate::terminal::copy_window_size(&duplicate(0)?, &handle);
+                master = Some(handle);
+            }
+        }
+        let bridge = match &master {
+            Some(master) => Some(crate::terminal::Bridge::start(
+                master,
+                duplicate(0)?,
+                duplicate(1)?,
+            )?),
+            None => None,
+        };
+        let forwarding = match forward {
+            Some((id, exec)) => {
+                let window = match &master {
+                    Some(master) => Some((
+                        duplicate(0)?,
+                        master
+                            .duplicate()
+                            .map_err(|_| "cannot share the terminal")?,
+                    )),
+                    None => None,
+                };
+                Forwarding::start(id, exec, window)
             }
             None => None,
         };
@@ -287,26 +270,22 @@ pub fn create(
         ));
     }
     let streams = Streams::new(terminal, run)?;
-    let forwarding = if run {
-        streams.forward(creation.id.clone(), None)?
-    } else {
-        None
-    };
+    let forward = run.then(|| (creation.id.clone(), None));
     let request = if run {
         Request::Run(creation)
     } else {
         Request::Create(creation)
     };
     let more: Vec<&Handle> = root.iter().chain(binds).collect();
-    streams.exchange(&request, &more, forwarding)
+    streams.exchange(&request, &more, forward)
 }
 
 /// Run a process in a running container with this process's standard
 /// streams, or a terminal of its own, and wait for it to exit.
 pub fn exec(execution: Execution) -> Result<Reply, String> {
     let streams = Streams::new(execution.terminal, true)?;
-    let forwarding = streams.forward(execution.id.clone(), Some(execution.exec.clone()))?;
-    streams.exchange(&Request::Exec(execution), &[], forwarding)
+    let forward = Some((execution.id.clone(), Some(execution.exec.clone())));
+    streams.exchange(&Request::Exec(execution), &[], forward)
 }
 
 /// Turn a reply that should be `Done` into a result.
