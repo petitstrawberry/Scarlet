@@ -120,7 +120,14 @@ fn mmap_for_task(abi: &mut LinuxAbi, trapframe: &Trapframe, task: &crate::task::
 
     // Include the partial final Linux page for both fixed and freely placed
     // VMAs. This is the page size supplied to the dynamic linker in AT_PAGESZ.
-    let Some(aligned_length) = length.checked_next_multiple_of(PAGE_SIZE) else {
+    // A mapping the kernel places covers whole host pages, the page size
+    // advertised to Linux userspace on such a host.
+    let granule = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) == 0 {
+        alignment
+    } else {
+        PAGE_SIZE
+    };
+    let Some(aligned_length) = length.checked_next_multiple_of(granule) else {
         return to_result(errno::EINVAL);
     };
 
