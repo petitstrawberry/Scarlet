@@ -32,10 +32,15 @@ use scarlet_containers::image::{
 use scarlet_containers::protocol::{Creation, Reply, Request};
 use scarlet_containers::{client, oci};
 use scarlet_os::environment::VfsView;
+use scarlet_os::ipc::{
+    EventInfo, event_types, process_control, register_event_handler, unregister_event_handler,
+};
 use scbox_cli::{Cli, Command};
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use store::Store;
 
 /// Exit status when the container could not be started (as `docker run`).
@@ -215,6 +220,62 @@ fn remove(store: &Store, reference: &Reference) -> Result<(), String> {
     Ok(())
 }
 
+/// Signals received while a container runs, as a bit per signal number.
+static PENDING_SIGNALS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn record_signal(event: &EventInfo) {
+    if event.content_type != event_types::PROCESS_CONTROL {
+        return;
+    }
+    let signal = match event.content_data[0] as u32 {
+        process_control::HANGUP => 1,
+        process_control::INTERRUPT => 2,
+        process_control::QUIT => 3,
+        process_control::TERMINATE => 15,
+        _ => return,
+    };
+    PENDING_SIGNALS.fetch_or(1 << signal, Ordering::Relaxed);
+}
+
+/// Forwards this process's interrupt, quit, hang-up and terminate signals
+/// to a container's process group until dropped.
+struct SignalProxy {
+    done: Arc<AtomicBool>,
+}
+
+impl SignalProxy {
+    fn start(id: String) -> Option<Self> {
+        // SAFETY: the handler only sets an atomic and stays for the program.
+        unsafe { register_event_handler(event_types::PROCESS_CONTROL, record_signal, false) }
+            .ok()?;
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let pending = PENDING_SIGNALS.swap(0, Ordering::Relaxed);
+                for signal in [1, 2, 3, 15] {
+                    if pending & (1 << signal) != 0 {
+                        let _ = client::request(&Request::Kill {
+                            id: id.clone(),
+                            signal,
+                            group: true,
+                        });
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        Some(Self { done })
+    }
+}
+
+impl Drop for SignalProxy {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        let _ = unregister_event_handler(event_types::PROCESS_CONTROL);
+    }
+}
+
 fn container_id() -> String {
     let mut random = [0u8; 6];
     let _ = getrandom::getrandom(&mut random);
@@ -291,7 +352,11 @@ fn run(
         println!("{id}");
         return Ok(ExitCode::SUCCESS);
     }
+    // As docker's run does without a terminal: signals for this process go
+    // to the container while it runs in the foreground.
+    let proxy = SignalProxy::start(id.clone());
     let reply = client::create(creation, &layers, &binds, true);
+    drop(proxy);
     drop(layers);
     let _ = std::fs::remove_dir_all(&own);
     match reply? {
