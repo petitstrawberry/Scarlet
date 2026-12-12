@@ -25,12 +25,12 @@ mod store;
 
 use clap::{Parser, Subcommand};
 use registry::Registry;
-use scarlet_containers::client;
 use scarlet_containers::image::{
     self, Digest, ImageConfig, Reference, Served, host_architecture, layer_compression,
     parse_served, select_platform,
 };
 use scarlet_containers::protocol::{Creation, Reply, Request};
+use scarlet_containers::{client, oci};
 use scarlet_os::environment::VfsView;
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -226,6 +226,7 @@ fn run(
     name: Option<String>,
     detach: bool,
     tty: bool,
+    volumes: &[String],
     command: &[String],
 ) -> Result<ExitCode, String> {
     let record = match store.images()?.get(&reference.to_string()) {
@@ -237,6 +238,10 @@ fn run(
     if let Some(process) = spec.process.as_mut() {
         process.terminal = tty;
     }
+    let volumes = volumes
+        .iter()
+        .map(|volume| oci::Mount::volume(volume))
+        .collect::<Result<Vec<_>, _>>()?;
     let id = name.unwrap_or_else(container_id);
     // Containers run detached leave their layer behind until they are gone.
     if let Ok(Reply::List(states)) = client::request(&Request::List) {
@@ -260,6 +265,16 @@ fn run(
                 .map_err(|_| format!("layer {diff_id} is missing; pull {reference} again"))?,
         );
     }
+    // The daemon takes each bind's source as a directory handle, in order.
+    let binds = volumes
+        .iter()
+        .map(|volume| {
+            let source = volume.source.as_deref().unwrap_or_default();
+            view.open(source, 0)
+                .map_err(|_| format!("cannot open {source}, the source of a volume"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    spec.mounts.extend(volumes);
     let creation = Creation {
         id: id.clone(),
         bundle: reference.to_string(),
@@ -267,7 +282,7 @@ fn run(
         layers: layers.len(),
     };
     if detach {
-        if let Err(error) = client::done(client::create(creation, &layers, &[], false)) {
+        if let Err(error) = client::done(client::create(creation, &layers, &binds, false)) {
             let _ = std::fs::remove_dir_all(&own);
             return Err(error);
         }
@@ -275,7 +290,7 @@ fn run(
         println!("{id}");
         return Ok(ExitCode::SUCCESS);
     }
-    let reply = client::create(creation, &layers, &[], true);
+    let reply = client::create(creation, &layers, &binds, true);
     drop(layers);
     let _ = std::fs::remove_dir_all(&own);
     match reply? {
@@ -334,6 +349,9 @@ enum Command {
         /// The container's ID.
         #[arg(long)]
         name: Option<String>,
+        /// Bind a directory into the container: SOURCE:DESTINATION[:ro|rw].
+        #[arg(short, long = "volume")]
+        volume: Vec<String>,
         image: String,
         /// The command to run in place of the image's.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -366,6 +384,7 @@ fn command(command: Command) -> Result<ExitCode, String> {
             tty,
             interactive: _,
             name,
+            volume,
             image,
             command,
         } => {
@@ -380,6 +399,7 @@ fn command(command: Command) -> Result<ExitCode, String> {
                 name,
                 detach,
                 tty,
+                &volume,
                 &command,
             )
         }

@@ -104,6 +104,45 @@ pub struct Mount {
 }
 
 impl Mount {
+    /// The bind mount docker's `-v SOURCE:DESTINATION[:OPTIONS]` asks for,
+    /// where OPTIONS is `ro` or `rw`. The source is a directory of the
+    /// caller's, named by an absolute path; named volumes are not supported.
+    pub fn volume(text: &str) -> Result<Self, String> {
+        let mut parts = text.split(':');
+        let (source, destination) = match (parts.next(), parts.next()) {
+            (Some(source), Some(destination)) => (source, destination),
+            _ => return Err(format!("volume {text} is not SOURCE:DESTINATION[:ro|rw]")),
+        };
+        let mut options = vec![String::from("rbind")];
+        if let Some(mode) = parts.next() {
+            match mode {
+                "ro" | "rw" => options.push(mode.to_owned()),
+                _ => return Err(format!("volume option {mode} is not ro or rw")),
+            }
+        }
+        if parts.next().is_some() {
+            return Err(format!("volume {text} is not SOURCE:DESTINATION[:ro|rw]"));
+        }
+        if !source.starts_with('/') {
+            return Err(format!(
+                "volume source {source} is not an absolute path; named volumes are not supported"
+            ));
+        }
+        if !destination.starts_with('/') {
+            return Err(format!(
+                "volume destination {destination} is not an absolute path"
+            ));
+        }
+        Ok(Self {
+            destination: destination.to_owned(),
+            kind: Some(String::from("bind")),
+            source: Some(source.to_owned()),
+            options,
+            uid_mappings: None,
+            gid_mappings: None,
+        })
+    }
+
     /// Whether the mount binds a directory of the caller's into the container.
     pub fn is_bind(&self) -> bool {
         self.kind.as_deref() == Some("bind")
@@ -697,6 +736,35 @@ mod tests {
                     && options == "mode=1777,size=65536k"
                     && *restrictions == NO_PRIVILEGE_GAIN | NO_EXECUTE | NO_DEVICES
         ));
+    }
+
+    #[test]
+    fn volumes_become_bind_mounts_the_plan_accepts() {
+        let volume = Mount::volume("/srv/data:/data:ro").unwrap();
+        assert_eq!(volume.destination, "/data");
+        assert_eq!(volume.source.as_deref(), Some("/srv/data"));
+        assert_eq!(volume.options, ["rbind", "ro"]);
+        assert!(volume.is_bind());
+        assert_eq!(Mount::volume("/a:/b").unwrap().options, ["rbind"]);
+        for bad in ["data:/data", "/a:b", "/a", "/a:/b:rx", "/a:/b:ro:x"] {
+            assert!(Mount::volume(bad).is_err(), "{bad}");
+        }
+
+        let mut spec = example();
+        spec.mounts.push(volume);
+        spec.mounts.push(Mount::volume("/src:/work").unwrap());
+        let plan = plan(&spec).unwrap();
+        assert_eq!(plan.binds, 2);
+        assert!(plan.mounts.iter().any(|step| matches!(
+            step,
+            MountStep::Bind { destination, source: 0, recursive: true, restrictions }
+                if destination == "/data" && *restrictions == READ_ONLY
+        )));
+        assert!(plan.mounts.iter().any(|step| matches!(
+            step,
+            MountStep::Bind { destination, source: 1, recursive: true, restrictions: 0 }
+                if destination == "/work"
+        )));
     }
 
     #[test]
