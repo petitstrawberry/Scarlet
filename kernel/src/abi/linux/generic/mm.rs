@@ -14,6 +14,37 @@ use crate::{
     vm::vmem::{MemoryArea, VirtualMemoryMap},
 };
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// The page size chosen on the kernel command line; 0 follows the host.
+static PAGE_SIZE_CHOICE: AtomicUsize = AtomicUsize::new(0);
+
+/// Apply `linux.page_size=` from the kernel command line: `4k` (or `4096`)
+/// shows Linux programs 4 KiB pages, `host` the host's page size (the
+/// default). Programs that assume 4 KiB pages need `4k` on a host with larger
+/// pages, where they run slower: partly mapped host pages are emulated.
+pub fn configure_page_size(cmdline: &str) {
+    for value in cmdline
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix("linux.page_size="))
+    {
+        match value {
+            "4k" | "4K" | "4096" => PAGE_SIZE_CHOICE.store(PAGE_SIZE, Ordering::Relaxed),
+            "host" => PAGE_SIZE_CHOICE.store(0, Ordering::Relaxed),
+            _ => crate::println!("[linux] ignoring linux.page_size={}: use 4k or host", value),
+        }
+    }
+}
+
+/// The page size Linux programs see: AT_PAGESZ and the granule of mappings
+/// the kernel places. It is the host's page size on a hosted kernel unless
+/// `linux.page_size=4k` was given, and 4 KiB elsewhere.
+pub(crate) fn page_size() -> usize {
+    match PAGE_SIZE_CHOICE.load(Ordering::Relaxed) {
+        0 => crate::vm::execution_page_size(),
+        size => size,
+    }
+}
 
 // Leave low addresses available for fixed executable images and Wine's PE
 // reservations. In particular, Wine's large virtual page table must not occupy
@@ -119,11 +150,10 @@ fn mmap_for_task(abi: &mut LinuxAbi, trapframe: &Trapframe, task: &crate::task::
     }
 
     // Include the partial final Linux page for both fixed and freely placed
-    // VMAs. This is the page size supplied to the dynamic linker in AT_PAGESZ.
-    // A mapping the kernel places covers whole host pages, the page size
-    // advertised to Linux userspace on such a host.
+    // VMAs. A mapping the kernel places covers whole pages of the size
+    // advertised to Linux userspace in AT_PAGESZ.
     let granule = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) == 0 {
-        alignment
+        page_size()
     } else {
         PAGE_SIZE
     };

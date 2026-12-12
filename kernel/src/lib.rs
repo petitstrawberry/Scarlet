@@ -1032,6 +1032,8 @@ fn start_prepared_kernel(boot: PreparedBoot<'_, impl FnOnce()>) -> ! {
     println!("[boot] Retrying deferred devices after root filesystem initialization...");
     device_manager.retry_deferred_probes();
 
+    crate::abi::linux::generic::mm::configure_page_size(boot.cmdline);
+
     /* Apply network configuration from cmdline */
     #[cfg(feature = "network")]
     {

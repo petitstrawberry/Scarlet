@@ -304,14 +304,40 @@ fn redirect_messages(paths: &Paths) -> Result<File, String> {
     }
 }
 
-fn boot(paths: &Paths, command: &[OsString]) -> Result<(), String> {
+/// Options of this program before the command: `--page-size 4k|host` sets
+/// the page size Linux programs see (see `linux.page_size=`). Returns the
+/// kernel parameters and the remaining arguments.
+fn host_options(mut args: &[OsString]) -> Result<(Vec<String>, &[OsString]), String> {
+    let mut parameters = Vec::new();
+    loop {
+        let (value, rest) = match args.first().and_then(|arg| arg.to_str()) {
+            Some("--page-size") => match args.get(1).and_then(|value| value.to_str()) {
+                Some(value) => (value, &args[2..]),
+                None => return Err(String::from("--page-size takes 4k or host")),
+            },
+            Some(arg) if arg.starts_with("--page-size=") => {
+                (&arg["--page-size=".len()..], &args[1..])
+            }
+            _ => return Ok((parameters, args)),
+        };
+        if !matches!(value, "4k" | "host") {
+            return Err(format!("--page-size takes 4k or host, not {value}"));
+        }
+        parameters.push(format!("linux.page_size={value}"));
+        args = rest;
+    }
+}
+
+fn boot(paths: &Paths, command: &[OsString], parameters: &[String]) -> Result<(), String> {
     let initramfs = paths.images.join(INITRAMFS);
     let image =
         fs::read(&initramfs).map_err(|error| format!("{}: {error}", initramfs.display()))?;
     if image.is_empty() {
         return Err("Empty initramfs".into());
     }
-    let cmdline = job::command_line(command, &["init.console=/dev/null"])?;
+    let mut extra = vec!["init.console=/dev/null"];
+    extra.extend(parameters.iter().map(String::as_str));
+    let cmdline = job::command_line(command, &extra)?;
     ROOT.set(Some(RootImage::open(&paths.root()).map_err(|error| {
         format!("{}: {error}", paths.root().display())
     })?));
@@ -337,6 +363,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
     fs::create_dir_all(&paths.state)
         .map_err(|error| format!("{}: {error}", paths.state.display()))?;
     let _lock = lock(&paths)?;
+    let (parameters, args) = host_options(args)?;
     if args == [OsStr::new("system"), OsStr::new("reset")] {
         return reset(&paths);
     }
@@ -345,7 +372,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
     let mut own_stderr = redirect_messages(&paths)?;
     // Only failures before the guest runs come back here; the guest ends this
     // process when its command exits.
-    let error = match boot(&paths, &command) {
+    let error = match boot(&paths, &command, &parameters) {
         Ok(()) => String::from("the instance stopped without a status"),
         Err(error) => error,
     };

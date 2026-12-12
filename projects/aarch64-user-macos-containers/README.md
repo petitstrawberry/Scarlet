@@ -20,6 +20,20 @@ leave x18 to the platform and keep segments on 16 KiB pages, as macOS needs.
 Programs from images are ordinary Linux binaries, which may use x18; the
 hosted runtime rewrites such code, which costs time where it is hot.
 
+## Page size
+
+Linux programs see 16 KiB pages, the Mac's own, as on a 16 KiB-page Linux
+kernel (Asahi Linux, Raspberry Pi 5). Most arm64 programs work with any page
+size. A few assume 4 KiB pages, for example those built with a jemalloc whose
+page size is fixed at build time; run them with `--page-size 4k`:
+
+```sh
+scbox --page-size 4k run IMAGE ...
+```
+
+They then run slower, because memory the Mac can protect only in 16 KiB pages
+is emulated where it is mapped in 4 KiB pieces.
+
 ## How a command runs
 
 Each command boots an instance of its own and exits with the command's
