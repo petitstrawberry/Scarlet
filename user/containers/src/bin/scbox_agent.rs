@@ -282,6 +282,65 @@ fn start(
     Ok(())
 }
 
+/// Connect to TCP `port` at `address` as session `session`: the session's
+/// input goes to the connection and what comes back is its output, until
+/// either side ends.
+fn connect(
+    session: u32,
+    address: &str,
+    port: u16,
+    frames: &mpsc::Sender<Frame>,
+    sessions: &Sessions,
+) -> Result<(), String> {
+    let stream = std::net::TcpStream::connect((address, port))
+        .map_err(|error| format!("cannot connect to {address}:{port}: {error}"))?;
+    let mut to_peer = stream
+        .try_clone()
+        .map_err(|error| format!("cannot share a connection: {error}"))?;
+    let (input_sender, input_queue) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        while let Ok(bytes) = input_queue.recv() {
+            if to_peer.write_all(&bytes).is_err() {
+                return;
+            }
+        }
+        // The host's side ended: so does this side's writing.
+        let _ = to_peer.shutdown(std::net::Shutdown::Write);
+    });
+    sessions.lock().unwrap().insert(
+        session,
+        Session {
+            pid: 0,
+            input: Some(input_sender),
+            terminal: None,
+        },
+    );
+    let frames = frames.clone();
+    let sessions = sessions.clone();
+    thread::spawn(move || {
+        let mut from_peer = stream;
+        let mut buffer = vec![0u8; 16 * 1024];
+        loop {
+            match from_peer.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let frame = Frame::Output {
+                        session,
+                        stream: Stream::Output,
+                        data: buffer[..count].to_vec(),
+                    };
+                    if frames.send(frame).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        sessions.lock().unwrap().remove(&session);
+        let _ = frames.send(Frame::Exit { session, status: 0 });
+    });
+    Ok(())
+}
+
 fn control(number: u8) -> Option<ProcessControl> {
     Some(match number {
         1 => ProcessControl::Hangup,
@@ -386,8 +445,23 @@ fn serve(once: bool) -> Result<i32, String> {
                         .unwrap()
                         .get(&session)
                         .map(|session| session.pid);
-                    if let (Some(pid), Some(control)) = (pid, control(number)) {
+                    // A connection has no process to signal.
+                    if let (Some(pid @ 1..), Some(control)) = (pid, control(number)) {
                         let _ = send_process_control_to_group(Some(pid), control);
+                    }
+                }
+                Frame::Connect {
+                    session,
+                    address,
+                    port,
+                } => {
+                    if let Err(error) = connect(session, &address, port, &frames, &sessions) {
+                        let _ = frames.send(Frame::Output {
+                            session,
+                            stream: Stream::Error,
+                            data: format!("scbox-agent: {error}\n").into_bytes(),
+                        });
+                        let _ = frames.send(Frame::Exit { session, status: 1 });
                     }
                 }
                 // The instance stops; running commands end with it.

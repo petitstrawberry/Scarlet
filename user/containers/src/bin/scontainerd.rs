@@ -84,6 +84,9 @@ impl Drop for NetworkLease {
     }
 }
 
+/// The state annotation that gives a container's address.
+const ADDRESS_ANNOTATION: &str = "org.scarlet.address";
+
 fn subnet_address(slot: usize, host: u8) -> Ipv4Address {
     Ipv4Address::new(10, 88, slot as u8 + 1, host)
 }
@@ -134,13 +137,25 @@ impl Container {
             Status::Running(pid) => ("running", Some(*pid)),
             Status::Stopped(_) => ("stopped", None),
         };
+        let mut annotations = self.annotations.clone();
+        // Where the container can be reached in this instance's network.
+        if let Some(lease) = &self.lease {
+            let address = subnet_address(lease.slot, 2).0;
+            annotations.insert(
+                String::from(ADDRESS_ANNOTATION),
+                format!(
+                    "{}.{}.{}.{}",
+                    address[0], address[1], address[2], address[3]
+                ),
+            );
+        }
         ContainerState {
             oci_version: String::from(oci::OCI_VERSION),
             id: id.to_owned(),
             status: status.to_owned(),
             pid,
             bundle: self.bundle.clone(),
-            annotations: self.annotations.clone(),
+            annotations,
         }
     }
 }
