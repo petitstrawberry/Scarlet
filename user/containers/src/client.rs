@@ -203,7 +203,18 @@ pub fn create(
             };
             [slave()?, slave()?, slave()?]
         }
-        None => [duplicate(0)?, duplicate(1)?, duplicate(2)?],
+        None if run => [duplicate(0)?, duplicate(1)?, duplicate(2)?],
+        // A detached container does not hold this process's streams, which
+        // whoever runs scbox waits on to end.
+        None => {
+            let view = scarlet_os::environment::VfsView::current()
+                .map_err(|_| String::from("no current View"))?;
+            let null = || {
+                view.open("/dev/null", 2)
+                    .map_err(|_| String::from("cannot open /dev/null"))
+            };
+            [null()?, null()?, null()?]
+        }
     };
     let connection = connect()?;
     let forwarding = if run {

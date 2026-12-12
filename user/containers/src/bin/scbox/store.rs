@@ -84,13 +84,22 @@ impl Store {
     }
 
     /// Remove the layers of containers that no longer exist.
+    /// A layer changed in the last few minutes may belong to a run that has
+    /// made it and not yet created its container, so it is left for later.
     pub fn sweep_containers(&self, live: &[String]) {
+        const SETTLED: std::time::Duration = std::time::Duration::from_secs(300);
         let Ok(entries) = fs::read_dir(self.root.join("containers")) else {
             return;
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !live.contains(&name) {
+            let settled = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= SETTLED);
+            if !live.contains(&name) && settled {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
