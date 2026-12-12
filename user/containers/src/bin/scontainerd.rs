@@ -923,7 +923,12 @@ impl Daemon {
                     .recv_handle()
                     .map_err(|_| "missing stderr handle")?;
                 let mut sent = false;
-                let result = self.exec(&execution, [first, stdout, stderr], connection, &mut sent);
+                let result = self.exec(
+                    &execution,
+                    [inheritable(first), inheritable(stdout), inheritable(stderr)],
+                    connection,
+                    &mut sent,
+                );
                 if execution.terminal && !sent {
                     self.refuse_terminal(connection);
                 }
@@ -933,6 +938,22 @@ impl Daemon {
             Request::List => Ok(Reply::List(self.list())),
         }
     }
+}
+
+/// Let a process's standard stream survive its execs. A handle mapped into
+/// a process keeps close-on-exec, which an opened handle (such as the
+/// /dev/null a detached container gets) has; its children would then start
+/// without the stream.
+fn inheritable(handle: Handle) -> Handle {
+    // SAFETY: scalar handle and flag; no pointers.
+    unsafe {
+        syscall2(
+            Syscall::HandleSetDescriptorFlags,
+            handle.as_raw() as usize,
+            0,
+        )
+    };
+    handle
 }
 
 /// Whether a creation gives its process a terminal.
@@ -993,7 +1014,11 @@ fn receive_handles(
     let binds = (0..binds)
         .map(|_| next("bind mount source"))
         .collect::<Result<_, _>>()?;
-    Ok(([stdin, stdout, stderr], rootfs, binds))
+    Ok((
+        [inheritable(stdin), inheritable(stdout), inheritable(stderr)],
+        rootfs,
+        binds,
+    ))
 }
 
 fn listen() -> Result<Socket, &'static str> {
