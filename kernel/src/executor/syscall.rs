@@ -244,7 +244,25 @@ handler!(sys_environment_set_identity, |task, tf| {
         principal,
         group,
         supplementary,
+        authority: 0,
     })?;
+    Ok(0)
+});
+handler!(sys_environment_set_authority, |task, tf| {
+    // Processes placed in the Environment keep this authority in its
+    // identity. Only authority the caller holds can be granted.
+    use crate::shield::identity::{ALL_AUTHORITY, CHANGE_GROUPS, CHANGE_PRINCIPAL};
+    let env = environment(&task, tf.get_arg(0), true)?;
+    let authority = u32::try_from(tf.get_arg(1)).map_err(|_| "invalid authority")?;
+    if authority & !ALL_AUTHORITY != 0 {
+        return Err("unknown authority");
+    }
+    let credentials = task.credentials.read();
+    if !credentials.permits(CHANGE_PRINCIPAL | CHANGE_GROUPS) || !credentials.permits(authority) {
+        return Err("authority required");
+    }
+    drop(credentials);
+    env.set_authority(authority)?;
     Ok(0)
 });
 handler!(sys_environment_configure_ipv4, |task, tf| {

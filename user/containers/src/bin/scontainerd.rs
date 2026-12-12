@@ -435,6 +435,18 @@ impl Daemon {
         environment
             .set_identity(plan.uid, plan.gid, &plan.groups)
             .map_err(|_| "cannot set the process identity")?;
+        // As docker's default capabilities let a container's root: change
+        // files' owners, become another user or group, and pass permission
+        // checks, all within the container's own view. Images such as nginx
+        // chown their directories and switch their workers to a user.
+        if plan.uid == 0 {
+            use scarlet_abi::shield::authority::{
+                CHANGE_GROUPS, CHANGE_PRINCIPAL, MANAGE_OWNERS, OVERRIDE_DAC,
+            };
+            environment
+                .set_authority(CHANGE_PRINCIPAL | CHANGE_GROUPS | MANAGE_OWNERS | OVERRIDE_DAC)
+                .map_err(|_| "cannot give the container's root its authority")?;
+        }
         let lease = if plan.own_network {
             self.connect_network(&environment, plan.nat)?
         } else {

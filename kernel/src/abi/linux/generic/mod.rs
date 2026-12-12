@@ -695,6 +695,7 @@ syscall_table! {
     Pwrite64 = 68 => fs::sys_pwrite64,
     Preadv = 69 => fs::sys_preadv,
     Pwritev = 70 => fs::sys_pwritev,
+    Sendfile = 71 => fs::sys_sendfile,
     Pselect6 = 72 => fs::sys_pselect6,
     Ppoll = 73 => fs::sys_ppoll,
     Signalfd4 = 74 => signalfd::sys_signalfd4,

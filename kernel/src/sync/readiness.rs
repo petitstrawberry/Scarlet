@@ -8,7 +8,7 @@ extern crate alloc;
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::sync::IrqSpinLock;
 use crate::sync::waker::Waker;
@@ -30,11 +30,18 @@ impl ReadinessRegistration {
     pub fn generation(&self) -> u64 {
         *self.listener.generation.lock()
     }
+
+    /// Whether the event source this subscribes to is gone, as when the
+    /// object it belonged to was closed for the last time.
+    pub fn source_closed(&self) -> bool {
+        self.listener.source_closed.load(Ordering::Acquire)
+    }
 }
 
 struct ReadinessListener {
     generation: IrqSpinLock<u64>,
     target: Weak<Waker>,
+    source_closed: AtomicBool,
 }
 
 impl ReadinessListener {
@@ -42,6 +49,7 @@ impl ReadinessListener {
         Self {
             generation: IrqSpinLock::new(0),
             target,
+            source_closed: AtomicBool::new(false),
         }
     }
 
@@ -50,6 +58,16 @@ impl ReadinessListener {
         let mut generation = self.generation.lock();
         *generation = generation.wrapping_add(1);
         Some(target)
+    }
+}
+
+impl Drop for ReadinessSource {
+    fn drop(&mut self) {
+        for subscriber in self.subscribers.lock().drain(..) {
+            if let Some(listener) = subscriber.upgrade() {
+                listener.source_closed.store(true, Ordering::Release);
+            }
+        }
     }
 }
 

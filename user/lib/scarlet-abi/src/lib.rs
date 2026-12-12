@@ -1016,6 +1016,8 @@ pub enum Syscall {
     EnvironmentConfigureIpv4 = 1360,
     /// Run processes placed in an Environment as an unprivileged user.
     EnvironmentSetIdentity = 1361,
+    /// Let processes placed in an Environment keep some authority.
+    EnvironmentSetAuthority = 1362,
     Invalid = 0,
     Exit = 1,
     Clone = 2,

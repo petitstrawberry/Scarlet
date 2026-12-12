@@ -446,6 +446,21 @@ impl Environment {
         .map(|_| ())
     }
 
+    /// Let processes placed in this Environment keep `authority` (bits of
+    /// `scarlet_abi::shield::authority`) in its identity, set first. Only
+    /// authority the caller holds can be granted.
+    pub fn set_authority(&self, authority: u32) -> HandleResult<()> {
+        // SAFETY: scalar arguments only.
+        result(unsafe {
+            syscall2(
+                Syscall::EnvironmentSetAuthority,
+                self.raw(),
+                authority as usize,
+            )
+        })
+        .map(|_| ())
+    }
+
     /// Adopt a transferred Environment handle without changing its authority.
     pub fn from_handle(handle: Handle) -> HandleResult<Self> {
         if handle.object_info().object_type
