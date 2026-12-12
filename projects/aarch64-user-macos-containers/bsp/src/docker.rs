@@ -153,7 +153,18 @@ impl Container {
             "Created": self.created,
             "State": status_name,
             "Status": status_text,
-            "Ports": [],
+            "Ports": self
+                .config
+                .publishes()
+                .unwrap_or_default()
+                .iter()
+                .map(|port| json!({
+                    "IP": port.host_address,
+                    "PrivatePort": port.container_port,
+                    "PublicPort": port.host_port,
+                    "Type": "tcp",
+                }))
+                .collect::<Vec<_>>(),
             "Labels": {},
             "Mounts": [],
             "HostConfig": { "NetworkMode": "default" },
@@ -525,12 +536,23 @@ impl Engine {
         }
         let session = self.daemon.next_session();
         let guest_name = &container.id[..12];
-        let (argv, shares) = match self
+        let prepared = match self
             .daemon
             .prepare(container.config.run_command(guest_name), session)
         {
             Ok(prepared) => prepared,
             Err(message) => return http::error(writer, 500, &message),
+        };
+        let (argv, shares) = (prepared.argv, prepared.shares);
+        // Ports are bound before the container starts, so one in use fails it.
+        let ports = container.config.publishes().unwrap_or_default();
+        let relay = if ports.is_empty() {
+            None
+        } else {
+            match crate::ports::publish(&self.daemon, &ports, guest_name) {
+                Ok(relay) => Some(relay),
+                Err(message) => return http::error(writer, 500, &message),
+            }
         };
         let window =
             container
@@ -567,6 +589,8 @@ impl Engine {
         let engine = self.clone();
         let remove_on_exit = container.config.host_config.auto_remove;
         thread::spawn(move || {
+            // The ports stay relayed while the container runs.
+            let _relay = relay;
             while let Ok(frame) = frames.recv() {
                 match frame {
                     Frame::Output { stream, data, .. } => {

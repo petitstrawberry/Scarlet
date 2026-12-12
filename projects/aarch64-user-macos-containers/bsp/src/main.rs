@@ -50,6 +50,7 @@ const ROOTFS: &str = "rootfs-aarch64-containers.ext2";
 mod client;
 mod daemon;
 mod docker;
+mod ports;
 mod signals;
 
 thread_local! {
@@ -382,8 +383,33 @@ pub(crate) fn guest_command(
     mut command: scbox_cli::Command,
     prefix: &str,
     shares: &mut Vec<String>,
+    publish: &mut Option<(String, Vec<scbox_cli::Publish>)>,
 ) -> Result<Vec<String>, String> {
     use scbox_cli::Command;
+    // Published ports are relayed by the daemon, to a container it names.
+    if let Command::Run {
+        detach,
+        name,
+        publish: ports,
+        ..
+    } = &mut command
+        && !ports.is_empty()
+    {
+        if *detach {
+            return Err(String::from(
+                "a detached container cannot publish ports yet; run it in the foreground",
+            ));
+        }
+        let parsed = ports
+            .iter()
+            .map(|port| scbox_cli::Publish::parse(port))
+            .collect::<Result<Vec<_>, _>>()?;
+        let name = name
+            .get_or_insert_with(|| format!("{prefix}container"))
+            .clone();
+        *publish = Some((name, parsed));
+        ports.clear();
+    }
     if let Command::Run {
         detach: true,
         volume,
