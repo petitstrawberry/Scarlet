@@ -1157,7 +1157,7 @@ impl EventManager {
                     return Err(EventError::GroupNotFound);
                 }
 
-                for &task_id in &targets {
+                for task_id in Self::one_task_per_process(&targets) {
                     if let Err(e) = self.deliver_to_task(task_id, event.clone()) {
                         self.handle_delivery_failure(event.metadata.sender, &e, &event);
                     }
@@ -1227,6 +1227,23 @@ impl EventManager {
             }
         }
         Ok(())
+    }
+
+    /// A group's event reaches each process once, as a signal to a process
+    /// group does: through its thread-group leader when that is a member,
+    /// otherwise through its first member thread.
+    fn one_task_per_process(members: &[u32]) -> alloc::vec::Vec<u32> {
+        let mut chosen: alloc::vec::Vec<(usize, u32)> = alloc::vec::Vec::new();
+        for &task_id in members {
+            let process = crate::sched::scheduler::get_task_by_id(task_id as usize)
+                .map_or(task_id as usize, |task| task.get_thread_group_id());
+            match chosen.iter_mut().find(|(group, _)| *group == process) {
+                Some(entry) if task_id as usize == process => entry.1 = task_id,
+                Some(_) => {}
+                None => chosen.push((process, task_id)),
+            }
+        }
+        chosen.into_iter().map(|(_, task_id)| task_id).collect()
     }
 
     /// Deliver event to a specific task

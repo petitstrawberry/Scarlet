@@ -162,6 +162,18 @@ impl HostTerminal {
     /// a guest byte. Ctrl-] followed by q requests host shutdown even when the guest is
     /// stalled. The callback runs on the host thread after terminal restore
     /// and can stop the instance without entering Scarlet.
+    /// A console that is not the host's terminal: what the guest writes to
+    /// it goes to this process's standard error, and nothing is read. For
+    /// instances whose commands reach the host by another way.
+    #[cfg(target_os = "macos")]
+    pub fn attach_log(
+        cpu: CpuId,
+        irq: InterruptId,
+        stop: impl FnOnce(io::Result<()>) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::attach_transport(cpu, irq, RawTerminal::to_log, stop)
+    }
+
     pub fn attach(
         path: &Path,
         cpu: CpuId,
@@ -355,6 +367,32 @@ impl RawTerminal {
                         Ok(0) => return,
                         Ok(n) => {
                             let _ = io::stdout().write_all(&buf[..n]);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => return,
+                    }
+                }
+            })?;
+        Ok(Self {
+            file: File::from(std::os::fd::OwnedFd::from(port)),
+            saved: None,
+        })
+    }
+
+    // The console's output goes to standard error; its input never comes.
+    #[cfg(target_os = "macos")]
+    fn to_log() -> io::Result<Self> {
+        let (port, mut reader) = UnixStream::pair()?;
+        port.set_nonblocking(true)?;
+        thread::Builder::new()
+            .name("scarlet-console-log".into())
+            .spawn(move || {
+                let mut buf = [0; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            let _ = io::stderr().write_all(&buf[..n]);
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => return,

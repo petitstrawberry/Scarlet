@@ -55,15 +55,21 @@ is emulated where it is mapped in 4 KiB pieces.
 Each command boots an instance of its own and exits with the command's
 status:
 
-1. `scbox ARGS` boots the kernel with `init.job=`, which holds `scbox ARGS`
-   hex-encoded, and `init.console=/dev/null`.
+1. `scbox ARGS` boots the kernel with `init.job=` naming `scbox-agent
+   --once`, and `init.console=/dev/null`. The kernel gets a host link, a
+   byte stream between this process and the guest (`/dev/hostlink`).
 2. init hands the job to stemd. stemd starts the services, skipping the
    console login, and waits for a default route (at most 15 seconds).
-3. stemd runs the guest's `scbox ARGS` on the console through `console-job`,
-   which gives it the console as its controlling terminal and a foreground
-   process group of its own.
-4. When it exits, stemd powers off with its status, and the macOS process
-   exits with that status.
+3. scbox-agent reads the command, the guest's `scbox ARGS`, from the link
+   and runs it: on a pseudo-terminal of this terminal's size when standard
+   input is a terminal (raw while it runs, resized with it), and on pipes
+   otherwise, with standard output and error apart and input from a pipe
+   reaching it with its end. Interrupt, hang-up and terminate signals sent
+   to scbox reach the command, and `scbox run` passes them to the
+   container, as docker's does.
+4. When the command exits, scbox-agent exits with its status, stemd powers
+   off with it, and the macOS process exits with it. The console is not
+   this terminal: what the guest writes there goes to `scarlet.log`.
 
 The instance boots in well under a second: `scbox run alpine true` takes
 about 0.3 s, and `scbox pull alpine` about 2.5 s. The kernel's and services'
@@ -90,9 +96,6 @@ filesystem.
   `rm`, and concurrent commands, need a long-running instance with
   scontainerd that the host CLI talks to. The host side could then also speak
   the Docker Engine API, so `docker` and Compose work. See #684.
-- **Pipes**: the guest's output reaches the host through the console, a
-  terminal: without one, lines end in `\r\n`, and standard input from a pipe
-  does not reach the container. Standard error is not separate.
 - **Named volumes** (`-v NAME:/path`): they need Linux ownership, which a Mac
   directory cannot hold, so they will live on a disk of the guest's.
 - **Shared mappings of files in a Mac directory**: a file under a `-v`
