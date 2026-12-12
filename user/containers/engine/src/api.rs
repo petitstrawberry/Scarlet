@@ -1,7 +1,7 @@
 //! The Docker Engine API's JSON, as far as the daemon serves it, and how it
 //! maps onto the guest's scbox.
 
-use scbox_cli::Command;
+use scbox_cli::{Command, Publish};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -46,15 +46,34 @@ impl CreateConfig {
                 config.user
             ));
         }
-        if config
-            .host_config
-            .port_bindings
-            .as_ref()
-            .is_some_and(|bindings| !bindings.is_empty())
-        {
-            return Err(String::from("published ports (-p) are not supported yet"));
-        }
+        config.publishes()?;
         Ok(config)
+    }
+
+    /// The ports `PortBindings` publishes: `{"80/tcp": [{"HostIp": "",
+    /// "HostPort": "8080"}]}`.
+    pub fn publishes(&self) -> Result<Vec<Publish>, String> {
+        let mut publishes = Vec::new();
+        for (port, bindings) in self.host_config.port_bindings.iter().flatten() {
+            let (number, protocol) = port.split_once('/').unwrap_or((port, "tcp"));
+            if protocol != "tcp" {
+                return Err(format!("{port}: only TCP ports can be published"));
+            }
+            for binding in bindings.as_array().into_iter().flatten() {
+                let address = binding["HostIp"].as_str().unwrap_or_default();
+                let host_port = binding["HostPort"].as_str().unwrap_or_default();
+                if host_port.is_empty() {
+                    return Err(format!("{port}: give the host port (-p HOST:{number})"));
+                }
+                let text = if address.is_empty() {
+                    format!("{host_port}:{number}")
+                } else {
+                    format!("[{address}]:{host_port}:{number}")
+                };
+                publishes.push(Publish::parse(&text)?);
+            }
+        }
+        Ok(publishes)
     }
 
     /// The guest's `scbox run` for this container, in the foreground: the
@@ -74,6 +93,8 @@ impl CreateConfig {
             interactive: self.open_stdin,
             name: Some(name.to_owned()),
             volume: self.host_config.binds.clone().unwrap_or_default(),
+            // The daemon relays published ports itself.
+            publish: Vec::new(),
             env: self.env.clone().unwrap_or_default(),
             workdir: (!self.working_dir.is_empty()).then(|| self.working_dir.clone()),
             entrypoint,
@@ -265,6 +286,27 @@ mod tests {
             CreateConfig::parse(br#"{"Image":"x","HostConfig":{"PortBindings":{"80/tcp":[{}]}}}"#)
                 .is_err()
         );
+        assert!(
+            CreateConfig::parse(
+                br#"{"Image":"x","HostConfig":{"PortBindings":{"53/udp":[{"HostPort":"53"}]}}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn port_bindings_become_published_ports() {
+        let config = CreateConfig::parse(
+            br#"{"Image":"nginx","HostConfig":{"PortBindings":{"80/tcp":[{"HostIp":"","HostPort":"8080"}],"443/tcp":[{"HostIp":"127.0.0.1","HostPort":"8443"}]}}}"#,
+        )
+        .unwrap();
+        let mut ports = config.publishes().unwrap();
+        ports.sort_by_key(|port| port.container_port);
+        assert_eq!(ports[0].host_port, 8080);
+        assert_eq!(ports[0].host_address, "0.0.0.0");
+        assert_eq!(ports[0].container_port, 80);
+        assert_eq!(ports[1].host_address, "127.0.0.1");
+        assert_eq!(ports[1].host_port, 8443);
     }
 
     #[test]
