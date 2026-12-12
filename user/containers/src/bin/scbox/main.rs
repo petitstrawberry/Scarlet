@@ -176,7 +176,44 @@ async fn fetch(store: &Store, reference: &Reference) -> Result<store::Image, Str
     })
 }
 
-fn list(store: &Store) -> Result<(), String> {
+/// Whether a `--format` asks for JSON; any other format is refused.
+fn json(format: Option<&str>) -> Result<bool, String> {
+    match format {
+        None => Ok(false),
+        Some("json") => Ok(true),
+        Some(other) => Err(format!("format {other} is not supported; use json")),
+    }
+}
+
+fn list(store: &Store, json_lines: bool) -> Result<(), String> {
+    if json_lines {
+        for (reference, record) in store.images()? {
+            let config = store
+                .read_blob(&record.config)
+                .and_then(|body| ImageConfig::parse(&body))
+                .ok();
+            let size: u64 = store
+                .read_blob(&record.manifest)
+                .ok()
+                .and_then(|body| match parse_served(None, &body) {
+                    Ok(Served::Manifest(manifest)) => {
+                        Some(manifest.layers.iter().map(|layer| layer.size).sum())
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let line = serde_json::json!({
+                "reference": reference,
+                "config": record.config.to_string(),
+                "manifest": record.manifest.to_string(),
+                "created": config.as_ref().and_then(|config| config.created.clone()),
+                "layers": config.as_ref().map(|config| config.rootfs.diff_ids.len()),
+                "size": size,
+            });
+            println!("{line}");
+        }
+        return Ok(());
+    }
     println!("{:<48} {:<12} {:>6}", "IMAGE", "ID", "LAYERS");
     for (reference, record) in store.images()? {
         let layers = store
@@ -289,6 +326,7 @@ fn run(
     detach: bool,
     tty: bool,
     volumes: &[String],
+    overrides: &image::Overrides,
     command: &[String],
 ) -> Result<ExitCode, String> {
     let record = match store.images()?.get(&reference.to_string()) {
@@ -296,7 +334,7 @@ fn run(
         None => pull(store, reference)?,
     };
     let config = ImageConfig::parse(&store.read_blob(&record.config)?)?;
-    let mut spec = image::runtime_config(&config, command)?;
+    let mut spec = image::runtime_config_with(&config, command, overrides)?;
     if let Some(process) = spec.process.as_mut() {
         process.terminal = tty;
     }
@@ -366,12 +404,19 @@ fn run(
     }
 }
 
-fn containers() -> Result<(), String> {
+fn containers(json_lines: bool) -> Result<(), String> {
     let states = match client::request(&Request::List)? {
         Reply::List(states) => states,
         Reply::Error(error) => return Err(error),
         _ => return Err(String::from("unexpected reply from scontainerd")),
     };
+    if json_lines {
+        for state in states {
+            let line = serde_json::to_string(&state).map_err(|error| error.to_string())?;
+            println!("{line}");
+        }
+        return Ok(());
+    }
     println!("{:<24} {:<8} {:>8}  IMAGE", "ID", "STATUS", "PID");
     for state in states {
         let pid = state.pid.map_or(String::from("-"), |pid| pid.to_string());
@@ -388,7 +433,9 @@ fn command(command: Command) -> Result<ExitCode, String> {
         Command::Pull { image } => {
             pull(&Store::open()?, &Reference::parse(&image)?).map(|_| ExitCode::SUCCESS)
         }
-        Command::Images => list(&Store::open()?).map(|()| ExitCode::SUCCESS),
+        Command::Images { format } => {
+            list(&Store::open()?, json(format.as_deref())?).map(|()| ExitCode::SUCCESS)
+        }
         Command::Rmi { image } => {
             remove(&Store::open()?, &Reference::parse(&image)?).map(|()| ExitCode::SUCCESS)
         }
@@ -398,9 +445,17 @@ fn command(command: Command) -> Result<ExitCode, String> {
             interactive: _,
             name,
             volume,
+            env,
+            workdir,
+            entrypoint,
             image,
             command,
         } => {
+            let overrides = image::Overrides {
+                env,
+                workdir,
+                entrypoint,
+            };
             if detach && tty {
                 return Err(String::from(
                     "a container with a terminal runs in the foreground only",
@@ -413,10 +468,11 @@ fn command(command: Command) -> Result<ExitCode, String> {
                 detach,
                 tty,
                 &volume,
+                &overrides,
                 &command,
             )
         }
-        Command::Ps => containers().map(|()| ExitCode::SUCCESS),
+        Command::Ps { format } => containers(json(format.as_deref())?).map(|()| ExitCode::SUCCESS),
         Command::Stop { id } => client::done(client::request(&Request::Kill {
             id,
             signal: 15,
