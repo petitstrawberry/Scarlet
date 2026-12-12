@@ -16,6 +16,7 @@ s:
   (s.bin "userprogram" "sh" "/bin/sh")
   (s.bin "userprogram" "run-as" "/bin/run-as")
   (s.bin "userprogram" "login" "/bin/login")
+  (s.bin "userprogram" "console-job" "/bin/console-job")
   (s.bin "scarlet-std-bin" "stemd" "/bin/stemd")
   (s.bin "scarlet-std-bin" "logd" "/bin/logd")
   (s.bin "scarlet-std-bin" "logctl" "/bin/logctl")

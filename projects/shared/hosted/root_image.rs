@@ -77,6 +77,12 @@ impl RootImage {
         self.file.sync_all()
     }
 
+    /// Another handle to the image file, to make its writes durable when the
+    /// instance ends.
+    pub fn file(&self) -> io::Result<File> {
+        self.file.try_clone()
+    }
+
     fn transfer_offset(&self, sector: usize, length: usize) -> io::Result<u64> {
         if length != 0
             && length.is_multiple_of(SECTOR_SIZE)

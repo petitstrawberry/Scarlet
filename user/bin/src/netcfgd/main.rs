@@ -42,6 +42,7 @@ const READY_NOTIFY_ATTEMPTS: usize = 20;
 const READY_NOTIFY_DELAY_MS: u64 = 25;
 const LEASE_RETRY_INTERVAL_SECS: u64 = 30;
 const LEASE_POLL_INTERVAL_SECS: u64 = 1;
+const LEASE_JOB_POLL_INTERVAL_MS: u64 = 20;
 use scarlet_abi::network::{IPV4_CLEAR, IPV4_HAS_GATEWAY, IPV4_MAKE_DEFAULT};
 
 #[derive(Clone, Debug)]
@@ -699,7 +700,13 @@ fn maintain_interfaces(mut configuration: NetworkConfig, directory: &str) -> ! {
             notify_service_ready();
             ready = true;
         }
-        thread::sleep(Duration::from_secs(LEASE_POLL_INTERVAL_SECS));
+        // A lease in progress is picked up as soon as it lands: whoever waits
+        // for the network (a job at boot) should not wait out a whole poll.
+        if jobs.is_empty() {
+            thread::sleep(Duration::from_secs(LEASE_POLL_INTERVAL_SECS));
+        } else {
+            thread::sleep(Duration::from_millis(LEASE_JOB_POLL_INTERVAL_MS));
+        }
     }
 }
 

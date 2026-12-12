@@ -4,7 +4,7 @@
 extern crate scarlet_std as std;
 mod bootstrap;
 
-use std::{environment::HandleMapping, println, vec::Vec};
+use std::{environment::HandleMapping, format, println, vec, vec::Vec};
 
 fn boot() -> Result<core::convert::Infallible, &'static str> {
     let args = std::env::args_vec();
@@ -43,12 +43,25 @@ fn boot() -> Result<core::convert::Infallible, &'static str> {
         source: policy_factory.as_handle(),
         target: views.len() as u32 + 3,
     });
+    // A job (init.job=, its arguments hex-encoded) is for stemd to run on the
+    // console in place of a login, powering off with its status afterwards.
+    let job = match bootstrap::cmdline_value(cmdline, "init.job=") {
+        Some(job) if !job.is_empty() && job.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(format!("STEMD_JOB={job}"))
+        }
+        Some(_) => return Err("init.job must be hex-encoded"),
+        None => None,
+    };
+    let mut environment_variables = vec!["PATH=/bin:/usr/bin", "HOME=/root"];
+    if let Some(job) = &job {
+        environment_variables.push(job);
+    }
     println!("init: starting {} in the default Environment", program);
     environment
         .exec(
             &executable,
             &[program],
-            &["PATH=/bin:/usr/bin", "HOME=/root"],
+            &environment_variables,
             "/",
             &handles,
         )
@@ -59,6 +72,12 @@ fn boot() -> Result<core::convert::Infallible, &'static str> {
 fn main() -> i32 {
     if let Err(error) = boot() {
         println!("init: {}", error);
+        // A job's caller waits for its status; do not leave it hanging.
+        let args = std::env::args_vec();
+        let cmdline = args.get(1).map(|s| s.as_str()).unwrap_or("");
+        if bootstrap::cmdline_value(cmdline, "init.job=").is_some() {
+            scarlet_os::process::power_off_with_status(1);
+        }
     }
     // A failed transition leaves the bootstrap alive; never start a partial env.
     loop {

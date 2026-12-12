@@ -858,8 +858,15 @@ pub fn sys_socket_recv_handle_and_data(trapframe: &mut Trapframe) -> usize {
         return usize::MAX;
     }
 
-    // Receive handle and data atomically
-    let (object, metadata, data) = match local_socket.recv_handle_and_data(max_data_len) {
+    // Receive handle and data atomically. A blocking socket waits for a
+    // record, as recv_handle does: a server may read a connection it has just
+    // accepted before the client has sent anything.
+    let received = if local_socket.is_nonblocking() {
+        local_socket.recv_handle_and_data(max_data_len)
+    } else {
+        local_socket.recv_handle_and_data_blocking(max_data_len, task.get_id(), trapframe)
+    };
+    let (object, metadata, data) = match received {
         Ok(entry) => entry,
         Err(crate::ipc::IpcError::BufferTooSmall { required }) => {
             if required_len_ptr != 0

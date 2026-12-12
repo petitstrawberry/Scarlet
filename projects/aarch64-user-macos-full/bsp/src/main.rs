@@ -65,13 +65,14 @@ fn populate(
         return;
     }
     if let Some(root) = ROOT.take() {
+        let root_file = root.file().ok();
         let block = Arc::new(RootBlock::attach(root, 0, 16).expect("Cannot attach root device"));
         manager.register_device_with_name(block.name().into(), block);
         let stop = match HostTerminal::attach_console(0, 17, |result| {
             std::process::exit(i32::from(result.is_err()))
         }) {
             Ok(terminal) => {
-                register_power(terminal.shutdown_handle());
+                scarlet_hosted_devices::job::register_power(terminal.shutdown_handle(), root_file);
                 let stop = terminal.shutdown_handle();
                 TERMINAL.set(Some(terminal));
                 Some(stop)
@@ -96,45 +97,11 @@ fn populate(
     }
 }
 
-/// Powering off ends this process, with the status the guest gave, once the
-/// host terminal has its own settings back. A guest cannot restart it.
-struct HostedPower {
-    restore_terminal: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-impl scarlet::system_power::Controller for HostedPower {
-    fn name(&self) -> &'static str {
-        "hosted process exit"
-    }
-
-    fn transition(
-        &self,
-        action: scarlet::system_power::Action,
-    ) -> scarlet::system_power::PowerResult {
-        if action != scarlet::system_power::Action::PowerOff {
-            return Err("hosted Scarlet cannot restart; power off and start it again");
-        }
-        // Root image writes are synchronized before the guest sees them done.
-        if let Some(restore) = self.restore_terminal.lock().ok().and_then(|mut r| r.take()) {
-            restore();
-        }
-        std::process::exit(i32::from(scarlet::system_power::exit_status()))
-    }
-}
-
-fn register_power(restore_terminal: Box<dyn FnOnce() + Send>) {
-    let power = Arc::new(HostedPower {
-        restore_terminal: std::sync::Mutex::new(Some(restore_terminal)),
-    });
-    if let Err(error) = scarlet::system_power::register(power) {
-        eprintln!("scarlet: power control: {error}");
-    }
-}
-
 fn boot_images(
     initramfs: &Path,
     root: &Path,
     display: Option<window::BootDisplay>,
+    cmdline: &str,
 ) -> Result<(), String> {
     scarlet_module_prototype::force_link();
     let image = std::fs::read(initramfs).map_err(|e| format!("{}: {e}", initramfs.display()))?;
@@ -147,11 +114,7 @@ fn boot_images(
     ));
     let platform =
         scarlet::hosted::prepare(scarlet::hosted::DEFAULT_VCPUS, 8 * 1024 * 1024 * 1024)?;
-    platform.boot(
-        &image,
-        "root=/dev/hostroot rootfstype=ext2 rootwait",
-        scarlet::DeviceSource::Hosted(populate),
-    )
+    platform.boot(&image, cmdline, scarlet::DeviceSource::Hosted(populate))
 }
 
 fn main() -> ExitCode {
@@ -176,16 +139,26 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        [initramfs, rootfs] => {
+        [initramfs, rootfs, rest @ ..] if rest.is_empty() || rest[0] == "--" => {
             let initramfs = std::path::PathBuf::from(initramfs);
             let rootfs = std::path::PathBuf::from(rootfs);
+            let cmdline = match scarlet_hosted_devices::job::command_line(
+                rest.get(1..).unwrap_or_default(),
+                &[],
+            ) {
+                Ok(cmdline) => cmdline,
+                Err(error) => {
+                    eprintln!("scarlet: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
             match window::run(move |display| {
                 if display.is_some() {
-                    return boot_images(&initramfs, &rootfs, display);
+                    return boot_images(&initramfs, &rootfs, display, &cmdline);
                 }
                 gpu::run_offscreen(move |endpoint| {
                     GPU.set(endpoint);
-                    boot_images(&initramfs, &rootfs, None)
+                    boot_images(&initramfs, &rootfs, None, &cmdline)
                 })
             }) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -196,7 +169,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: scarlet [--inspect-root] INITRAMFS ROOTFS");
+            eprintln!("usage: scarlet [--inspect-root] INITRAMFS ROOTFS [-- COMMAND [ARG...]]");
             ExitCode::FAILURE
         }
     }

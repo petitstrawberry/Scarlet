@@ -220,6 +220,16 @@ let
         };
     };
 
+  # The macOS container host runs its guests as hosted iOS does: x18 is the
+  # platform's and pages are 16 KiB. Built with the iOS ABI, its programs
+  # never use x18, which the macOS runtime would otherwise trap into and
+  # rewrite at every entry to such code (memcpy, sha256, inflate, TLS).
+  containersLayout = layoutWith {
+    arch = "aarch64";
+    abi = abis.ios;
+    projects = [ "aarch64-user-macos-containers" ];
+  };
+
   # The iOS projects: their images use the iOS ABI and install the boot
   # fixtures. Desktop's images take files from Minimum, and the guest SGFX
   # driver from the macOS project.
@@ -539,6 +549,14 @@ rec {
     target = "aarch64-unknown-none-elf";
   };
 
+  # The initramfs and root filesystem of the macOS container host (scbox).
+  scarlet-image-aarch64-user-macos-containers = image {
+    project = "aarch64-user-macos-containers";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    layout = containersLayout;
+  };
+
   scarlet-kernel-aarch64-limine-microvm = kernel {
     project = "aarch64-limine-microvm";
     target = "aarch64-unknown-none-elf";
@@ -568,7 +586,7 @@ rec {
   };
 }
 # Hosted kernels are host programs, built only on the host they run on.
-// lib.optionalAttrs (system == "aarch64-darwin") {
+// lib.optionalAttrs (system == "aarch64-darwin") rec {
   # Scarlet as a macOS program, run by
   # projects/aarch64-user-macos-full/tools/run_macos.sh.
   scarlet-kernel-aarch64-user-macos-full = kernel {
@@ -578,4 +596,32 @@ rec {
     paths = [ "/projects/shared/hosted" ];
     vendorHash = "sha256-cKC4nRE5oRdxrpbZYPbtI9JwiXjylhTXT7AHqiyk+8M=";
   };
+
+  # The macOS container host's kernel, a macOS program.
+  scarlet-kernel-aarch64-user-macos-containers = kernel {
+    project = "aarch64-user-macos-containers";
+    target = "aarch64-apple-darwin";
+    hosted = true;
+    paths = [ "/projects/shared/hosted" ];
+    vendorHash = "sha256-iC9SNDTchGFyD3Wi3gyZXVH/70P063UrT95cq+9CwsE=";
+  };
+
+  # `scbox` for macOS: the container host's kernel as bin/scbox, which finds
+  # its images in share/scbox. `nix profile install .#scbox` puts it on PATH.
+  scbox =
+    let
+      kernel = scarlet-kernel-aarch64-user-macos-containers;
+      images = image {
+        project = "aarch64-user-macos-containers";
+        arch = "aarch64";
+        target = "aarch64-unknown-none-elf";
+        layout = containersLayout;
+      };
+    in
+    pkgs.runCommand "scbox" { meta.mainProgram = "scbox"; } ''
+      mkdir -p $out/bin $out/share/scbox
+      cp ${kernel}/kernel.elf $out/bin/scbox
+      ln -s ${images}/initramfs-aarch64-containers.cpio $out/share/scbox/
+      ln -s ${images}/rootfs-aarch64-containers.ext2 $out/share/scbox/
+    '';
 }
