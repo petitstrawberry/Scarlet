@@ -4880,25 +4880,19 @@ pub fn sys_mkdirat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         Ok(path) => path,
         Err(_) => return errno::to_result(errno::EFAULT),
     };
-    if path.is_empty() {
-        return errno::to_result(errno::ENOENT);
-    }
-    // NOTE: Currently only AT_FDCWD is supported
-    if dirfd != -100 && !path.starts_with('/') {
-        // AT_FDCWD
-        return errno::to_result(errno::EBADF);
-    }
-
-    let abs_path = match to_absolute_path_v2(&task, &path) {
-        Ok(p) => p,
-        Err(()) => return errno::to_result(errno::EIO),
-    };
     let vfs = match task.vfs.read().clone() {
         Some(v) => v,
         None => return errno::to_result(errno::EIO),
     };
+    let abs_path = match path_at_to_absolute(abi, &task, &vfs, dirfd, &path) {
+        Ok(path) => path,
+        Err(error) => return errno::to_result(error),
+    };
     match vfs.create_file_with_mode(&abs_path, FileType::Directory, mode) {
         Ok(()) => 0,
+        // Linux reports an existing final component, "/" included, as
+        // EEXIST before anything else; `mkdir -p` relies on it.
+        Err(_) if vfs.metadata(&abs_path).is_ok() => errno::to_result(errno::EEXIST),
         Err(error) => errno::to_result(errno::from_fs_error(&error)),
     }
 }
