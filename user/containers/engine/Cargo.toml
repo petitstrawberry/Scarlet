@@ -1,0 +1,15 @@
+[package]
+name = "scbox-engine"
+version = "0.1.0"
+edition = "2024"
+workspace = "../../../.cargo"
+
+# The Docker Engine API, as the macOS host's scbox daemon serves it: HTTP
+# requests, the API's JSON, and the attach stream's framing. The daemon runs
+# the guest's scbox for each request; this crate holds what can be tested on
+# the host.
+
+[dependencies]
+scbox-cli = { path = "../cli" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
