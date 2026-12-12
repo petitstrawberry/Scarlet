@@ -26,7 +26,7 @@
       "-T",
       "../lds/user_aarch64.ld",
       "-z",
-      "max-page-size=0x1000",
+      "max-page-size=0x10000",
       "--entry=_entry"
     ]
   },
