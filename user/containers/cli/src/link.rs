@@ -49,6 +49,8 @@ pub enum Frame {
     /// Guest to host: the command ended with this status (a signal is
     /// 128 + its number, as shells report it).
     Exit { session: u32, status: i32 },
+    /// To the daemon, and from it to the agent: stop the instance.
+    Stop,
 }
 
 const START: u8 = 1;
@@ -59,6 +61,7 @@ const SIGNAL: u8 = 5;
 const OUTPUT: u8 = 6;
 const ERROR_OUTPUT: u8 = 7;
 const EXIT: u8 = 8;
+const STOP: u8 = 9;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
@@ -74,6 +77,32 @@ impl Frame {
             | Self::Signal { session, .. }
             | Self::Output { session, .. }
             | Self::Exit { session, .. } => *session,
+            Self::Stop => 0,
+        }
+    }
+
+    /// This frame for another session; the session's own frames only.
+    pub fn for_session(self, session: u32) -> Self {
+        match self {
+            Self::Start {
+                window, term, argv, ..
+            } => Self::Start {
+                session,
+                window,
+                term,
+                argv,
+            },
+            Self::Input { data, .. } => Self::Input { session, data },
+            Self::InputEnd { .. } => Self::InputEnd { session },
+            Self::Resize { window, .. } => Self::Resize { session, window },
+            Self::Signal { number, .. } => Self::Signal { session, number },
+            Self::Output { stream, data, .. } => Self::Output {
+                session,
+                stream,
+                data,
+            },
+            Self::Exit { status, .. } => Self::Exit { session, status },
+            Self::Stop => Self::Stop,
         }
     }
 
@@ -121,6 +150,7 @@ impl Frame {
                 data.clone(),
             ),
             Self::Exit { status, .. } => (EXIT, status.to_le_bytes().to_vec()),
+            Self::Stop => (STOP, Vec::new()),
         };
         let mut bytes = Vec::with_capacity(9 + payload.len());
         bytes.push(kind);
@@ -217,6 +247,7 @@ impl Frame {
                         .map_err(|_| invalid("bad status"))?,
                 ),
             },
+            STOP => Self::Stop,
             _ => return Err(invalid("unknown frame")),
         }))
     }
@@ -264,6 +295,7 @@ mod tests {
                 session: 2,
                 status: 130,
             },
+            Frame::Stop,
         ];
         let mut wire = Vec::new();
         for frame in &frames {
