@@ -95,7 +95,7 @@ filesystem.
   does not reach the container. Standard error is not separate.
 - **Named volumes** (`-v NAME:/path`): they need Linux ownership, which a Mac
   directory cannot hold, so they will live on a disk of the guest's.
-- **Memory-mapping files in a Mac directory**: `mmap` of a file under a `-v`
-  directory fails, so programs that map their inputs (linkers, some
-  databases) do not work on files there yet.
+- **Shared mappings of files in a Mac directory**: a file under a `-v`
+  directory can be mapped privately (as loaders and linkers do), not with
+  `MAP_SHARED`.
 - **Published ports** (`-p`).

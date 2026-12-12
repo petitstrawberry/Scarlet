@@ -8,7 +8,9 @@
 //! Reads and writes go straight to the host, so changes made on the host show
 //! at once. The guest is shown as the owner of every file (ownership on the
 //! host is the host user's) and changing the owner succeeds without effect;
-//! mode bits and times are the host's. Memory mapping is not supported yet.
+//! mode bits and times are the host's. Files can be mapped privately, which
+//! copies each page from the host when it is first touched; shared mappings
+//! are refused.
 
 pub mod host;
 
@@ -555,17 +557,16 @@ impl ControlOps for HostFile {
     }
 }
 
+/// Private mappings are demand-filled from `read_at` by the hosted kernel's
+/// private file views, page by page as they are first touched. A shared
+/// mapping would have to see the host's later writes, so it is refused.
 impl MemoryMappingOps for HostFile {
     fn get_mapping_info(
         &self,
         _offset: usize,
         _length: usize,
     ) -> Result<MemoryMappingInfo, &'static str> {
-        Err("hostfs files cannot be mapped yet")
-    }
-
-    fn supports_mmap(&self) -> bool {
-        false
+        Err("hostfs files can be mapped privately only")
     }
 }
 
