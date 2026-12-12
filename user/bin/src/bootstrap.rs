@@ -147,6 +147,22 @@ pub fn backing(cmdline: &str, require_disk: bool) -> Result<VfsView, &'static st
             Err(error) => println!("init: /boot unavailable: {}", error),
         }
     }
+    if let Some(target) = cmdline_value(cmdline, "hostfs=") {
+        // Directories the host shares, on a hosted kernel that offers them.
+        let result = (|| {
+            if !target.starts_with('/') || target.contains(',') {
+                return Err("hostfs must name an absolute path");
+            }
+            view_directory(&global, target)?;
+            global
+                .mount(target, "hostfs", "")
+                .map_err(|_| "cannot mount hostfs")
+        })();
+        match result {
+            Ok(()) => println!("init: mounted the host's shares at {}", target),
+            Err(error) => println!("init: host shares unavailable: {}", error),
+        }
+    }
     Ok(global)
 }
 

@@ -1,0 +1,11 @@
+[package]
+name = "scbox-cli"
+version = "0.1.0"
+edition = "2024"
+workspace = "../../../.cargo"
+
+# scbox's command line, shared by the guest's scbox and the macOS host's, so
+# both read the same arguments the same way.
+
+[dependencies]
+clap = { version = "4.5.32", features = ["derive"] }

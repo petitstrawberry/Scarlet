@@ -23,7 +23,7 @@
 mod registry;
 mod store;
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use registry::Registry;
 use scarlet_containers::image::{
     self, Digest, ImageConfig, Reference, Served, host_architecture, layer_compression,
@@ -32,6 +32,7 @@ use scarlet_containers::image::{
 use scarlet_containers::protocol::{Creation, Reply, Request};
 use scarlet_containers::{client, oci};
 use scarlet_os::environment::VfsView;
+use scbox_cli::{Cli, Command};
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::process::ExitCode;
@@ -315,59 +316,6 @@ fn containers() -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-#[derive(Parser)]
-#[command(
-    name = "scbox",
-    about = "Pull OCI images and run containers of them, as docker does"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Pull an image into the store.
-    Pull { image: String },
-    /// List the images in the store.
-    Images,
-    /// Remove an image, and the blobs and layers no other image uses.
-    Rmi { image: String },
-    /// Run a container of an image, pulling it first if needed.
-    Run {
-        /// Start the container and print its ID instead of waiting for it.
-        #[arg(short, long)]
-        detach: bool,
-        /// Give the container a terminal of its own, bridged to this one.
-        #[arg(short, long)]
-        tty: bool,
-        /// Keep standard input open (it always is; accepted as docker's).
-        #[arg(short, long)]
-        interactive: bool,
-        /// The container's ID.
-        #[arg(long)]
-        name: Option<String>,
-        /// Bind a directory into the container: SOURCE:DESTINATION[:ro|rw].
-        #[arg(short, long = "volume")]
-        volume: Vec<String>,
-        image: String,
-        /// The command to run in place of the image's.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
-    /// List the containers.
-    Ps,
-    /// Stop a container (TERM).
-    Stop { id: String },
-    /// Delete a container.
-    Rm {
-        /// Kill it first if it is running.
-        #[arg(short, long)]
-        force: bool,
-        id: String,
-    },
 }
 
 fn command(command: Command) -> Result<ExitCode, String> {

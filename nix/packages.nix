@@ -602,8 +602,12 @@ rec {
     project = "aarch64-user-macos-containers";
     target = "aarch64-apple-darwin";
     hosted = true;
-    paths = [ "/projects/shared/hosted" ];
-    vendorHash = "sha256-iC9SNDTchGFyD3Wi3gyZXVH/70P063UrT95cq+9CwsE=";
+    # The host reads scbox's command line with the guest's definition.
+    paths = [
+      "/projects/shared/hosted"
+      "/user/containers/cli"
+    ];
+    vendorHash = "sha256-4wZvqbit46IIOgt2SXc7oX4cYW/WhGAVpLaf9/u3x0A=";
   };
 
   # `scbox` for macOS: the container host's kernel as bin/scbox, which finds

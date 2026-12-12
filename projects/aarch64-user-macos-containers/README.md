@@ -20,6 +20,22 @@ leave x18 to the platform and keep segments on 16 KiB pages, as macOS needs.
 Programs from images are ordinary Linux binaries, which may use x18; the
 hosted runtime rewrites such code, which costs time where it is hot.
 
+## Mac directories
+
+`-v` binds a directory of the Mac into the container, as docker's does:
+
+```sh
+scbox run -v ~/src:/src alpine ls /src
+scbox run -v ~/data:/data:ro alpine cat /data/config
+```
+
+The kernel shows the directory to the guest through hostfs: the guest sees
+the shares the host adds, mounted at `/host` in the instance, and never a Mac
+path. Reads and writes go straight to the Mac's files, so changes from either
+side show at once. Symbolic links are the guest's to follow, so a link never
+leads outside the directory. The container is shown as the owner of every
+file, changing the owner does nothing, and mode bits and times are the Mac's.
+
 ## Page size
 
 Linux programs see 16 KiB pages, the Mac's own, as on a 16 KiB-page Linux
@@ -77,4 +93,9 @@ filesystem.
 - **Pipes**: the guest's output reaches the host through the console, a
   terminal: without one, lines end in `\r\n`, and standard input from a pipe
   does not reach the container. Standard error is not separate.
-- **Host directories** (`-v`) and **published ports** (`-p`).
+- **Named volumes** (`-v NAME:/path`): they need Linux ownership, which a Mac
+  directory cannot hold, so they will live on a disk of the guest's.
+- **Shared mappings of files in a Mac directory**: a file under a `-v`
+  directory can be mapped privately (as loaders and linkers do), not with
+  `MAP_SHARED`.
+- **Published ports** (`-p`).
