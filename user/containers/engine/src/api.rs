@@ -223,9 +223,87 @@ pub fn pull_error(message: &str) -> Vec<u8> {
     body
 }
 
+/// The body of `POST /containers/{id}/exec`, as far as scbox runs it.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ExecConfig {
+    pub cmd: Vec<String>,
+    pub env: Option<Vec<String>>,
+    pub working_dir: String,
+    pub tty: bool,
+    pub attach_stdin: bool,
+    pub attach_stdout: bool,
+    pub attach_stderr: bool,
+    pub user: String,
+    pub privileged: bool,
+    pub console_size: Option<[u16; 2]>,
+}
+
+impl ExecConfig {
+    pub fn parse(body: &[u8]) -> Result<Self, String> {
+        let config: Self = serde_json::from_slice(body).map_err(|error| error.to_string())?;
+        if config.cmd.is_empty() {
+            return Err(String::from("No exec command specified"));
+        }
+        if !config.user.is_empty() && !matches!(config.user.as_str(), "root" | "0" | "0:0") {
+            return Err(format!(
+                "only root can run processes here, not {}",
+                config.user
+            ));
+        }
+        Ok(config)
+    }
+
+    /// The guest's scbox command that runs this in container `name`.
+    pub fn command(&self, name: &str) -> Command {
+        Command::Exec {
+            tty: self.tty,
+            interactive: self.attach_stdin,
+            env: self.env.clone().unwrap_or_default(),
+            workdir: (!self.working_dir.is_empty()).then(|| self.working_dir.clone()),
+            id: name.to_owned(),
+            command: self.cmd.clone(),
+        }
+    }
+}
+
+/// The body of `POST /exec/{id}/start`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ExecStart {
+    pub detach: bool,
+    pub tty: bool,
+    pub console_size: Option<[u16; 2]>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_configs_become_scbox_exec() {
+        let config = ExecConfig::parse(
+            br#"{"Cmd":["sh","-c","ls -l"],"Env":["A=1"],"WorkingDir":"/tmp","Tty":true,"AttachStdin":true,"AttachStdout":true,"AttachStderr":true,"User":""}"#,
+        )
+        .unwrap();
+        let args = config.command("abc").to_args();
+        assert_eq!(
+            args,
+            [
+                "exec",
+                "--tty",
+                "--interactive",
+                "--env=A=1",
+                "--workdir=/tmp",
+                "abc",
+                "sh",
+                "-c",
+                "ls -l"
+            ]
+        );
+        assert!(ExecConfig::parse(br#"{"Cmd":[]}"#).is_err());
+        assert!(ExecConfig::parse(br#"{"Cmd":["id"],"User":"nobody"}"#).is_err());
+    }
 
     /// The body `docker run --rm alpine echo hi` sent (29.8.2), cut short.
     const CREATE: &str = r#"{"Hostname":"","Domainname":"","User":"","AttachStdin":false,"AttachStdout":true,"AttachStderr":true,"Tty":false,"OpenStdin":false,"StdinOnce":false,"Env":null,"Cmd":["echo","hi"],"Image":"alpine","Volumes":{},"WorkingDir":"","Entrypoint":null,"Labels":{},"HostConfig":{"Binds":null,"ContainerIDFile":"","LogConfig":{"Type":"","Config":{}},"NetworkMode":"default","PortBindings":{},"RestartPolicy":{"Name":"no","MaximumRetryCount":0},"AutoRemove":true,"ConsoleSize":[0,0],"Devices":[]}}"#;
