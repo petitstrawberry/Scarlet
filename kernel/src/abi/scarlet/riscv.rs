@@ -360,6 +360,28 @@ impl ScarletAbi {
         task: &crate::task::Task,
     ) -> Result<EventProcessOutcome, &'static str> {
         match ptype {
+            // As POSIX does for SIGTERM and SIGQUIT, a registered handler
+            // receives these, so a program can pass them on or clean up.
+            // Kill cannot be caught.
+            ProcessControlType::Terminate | ProcessControlType::Quit
+                if self
+                    .get_event_handler(&EventContent::ProcessControl(ptype))
+                    .is_some() =>
+            {
+                let handler = self
+                    .get_event_handler(&EventContent::ProcessControl(ptype))
+                    .unwrap();
+                self.invoke_user_handler(
+                    handler,
+                    Event::direct_process_control(
+                        task.get_id() as u32,
+                        ptype,
+                        EventPriority::High,
+                        true,
+                    ),
+                    task,
+                )
+            }
             ProcessControlType::Terminate | ProcessControlType::Kill | ProcessControlType::Quit => {
                 // Exit the task with appropriate status
                 let exit_code = match ptype {
