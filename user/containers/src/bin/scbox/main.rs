@@ -29,7 +29,7 @@ use scarlet_containers::image::{
     self, Digest, ImageConfig, Reference, Served, host_architecture, layer_compression,
     parse_served, select_platform,
 };
-use scarlet_containers::protocol::{Creation, Reply, Request};
+use scarlet_containers::protocol::{Creation, Execution, Reply, Request};
 use scarlet_containers::{client, oci};
 use scarlet_os::environment::VfsView;
 use scarlet_os::ipc::{
@@ -296,6 +296,7 @@ impl SignalProxy {
                             id: id.clone(),
                             signal,
                             group: true,
+                            exec: None,
                         });
                     }
                 }
@@ -479,10 +480,33 @@ fn command(command: Command) -> Result<ExitCode, String> {
             )
         }
         Command::Ps { format } => containers(json(format.as_deref())?).map(|()| ExitCode::SUCCESS),
+        Command::Exec {
+            tty,
+            interactive: _,
+            env,
+            workdir,
+            id,
+            command,
+        } => {
+            let execution = Execution {
+                id,
+                exec: format!("exec-{}", std::process::id()),
+                args: command,
+                env,
+                cwd: workdir,
+                terminal: tty,
+            };
+            match client::exec(execution)? {
+                Reply::Exited(status) => Ok(ExitCode::from(u8::try_from(status).unwrap_or(255))),
+                Reply::Error(error) => Err(error),
+                _ => Err(String::from("unexpected reply from scontainerd")),
+            }
+        }
         Command::Stop { id } => client::done(client::request(&Request::Kill {
             id,
             signal: 15,
             group: false,
+            exec: None,
         }))
         .map(|()| ExitCode::SUCCESS),
         Command::Rm { force, id } => {
@@ -500,7 +524,7 @@ fn command(command: Command) -> Result<ExitCode, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let starting = matches!(cli.command, Command::Run { .. });
+    let starting = matches!(cli.command, Command::Run { .. } | Command::Exec { .. });
     match command(cli.command) {
         Ok(code) => code,
         Err(error) => {

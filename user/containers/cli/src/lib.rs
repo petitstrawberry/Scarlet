@@ -72,6 +72,24 @@ pub enum Command {
         #[arg(long)]
         format: Option<String>,
     },
+    /// Run a command in a running container.
+    Exec {
+        /// Give the command a terminal of its own, bridged to this one.
+        #[arg(short, long)]
+        tty: bool,
+        /// Keep standard input open (it always is; accepted as docker's).
+        #[arg(short, long)]
+        interactive: bool,
+        /// Set an environment variable: NAME=VALUE.
+        #[arg(short, long = "env")]
+        env: Vec<String>,
+        /// The working directory in the container.
+        #[arg(short, long)]
+        workdir: Option<String>,
+        id: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Stop a container (TERM).
     Stop { id: String },
     /// Delete a container.
@@ -141,6 +159,31 @@ impl Command {
                 args.extend(format.iter().map(|format| format!("--format={format}")));
                 args
             }
+            Self::Exec {
+                tty,
+                interactive,
+                env,
+                workdir,
+                id,
+                command,
+            } => {
+                let mut args: Vec<String> = words(&["exec"]);
+                if *tty {
+                    args.push(String::from("--tty"));
+                }
+                if *interactive {
+                    args.push(String::from("--interactive"));
+                }
+                args.extend(env.iter().map(|variable| format!("--env={variable}")));
+                if let Some(workdir) = workdir {
+                    args.push(format!("--workdir={workdir}"));
+                }
+                // The ID cannot start with '-'; the command after it is
+                // the process's, hyphens and all.
+                args.push(id.clone());
+                args.extend(command.iter().cloned());
+                args
+            }
             Self::Stop { id } => words(&["stop", id]),
             Self::Rm { force, id } => {
                 let mut args = words(&["rm"]);
@@ -172,6 +215,8 @@ mod tests {
             vec!["images", "--format", "json"],
             vec!["rmi", "alpine"],
             vec!["run", "alpine"],
+            vec!["exec", "web", "sh"],
+            vec!["exec", "-it", "-e", "A=1", "-w", "/tmp", "web", "ls", "-l", "--", "-x"],
             vec![
                 "run",
                 "-dit",
