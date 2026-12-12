@@ -14,7 +14,7 @@
 
 pub mod host;
 
-use host::{Path, Share, Status};
+use host::{Dir, Status};
 use scarlet::{
     arch::Trapframe,
     fs::{
@@ -35,15 +35,15 @@ use scarlet::{
 use std::{
     any::Any,
     collections::BTreeMap,
-    ffi::OsStr,
+    ffi::{CStr, CString, OsStr},
     io,
     os::fd::{AsRawFd, OwnedFd},
     sync::{Arc, Mutex, OnceLock, RwLock, Weak},
 };
 
-/// Shares by name, in the order the host added them.
-fn shares() -> &'static RwLock<BTreeMap<String, Arc<Share>>> {
-    static SHARES: OnceLock<RwLock<BTreeMap<String, Arc<Share>>>> = OnceLock::new();
+/// Shares by name.
+fn shares() -> &'static RwLock<BTreeMap<String, Dir>> {
+    static SHARES: OnceLock<RwLock<BTreeMap<String, Dir>>> = OnceLock::new();
     SHARES.get_or_init(Default::default)
 }
 
@@ -62,13 +62,14 @@ pub fn add_share(name: &str, path: &std::path::Path, read_only: bool) -> io::Res
             format!("share name {name:?} is not letters, digits, '.', '_' and '-'"),
         ));
     }
-    let share = Arc::new(Share::open(path, read_only)?);
+    let share = Dir::share(path, read_only)?;
     shares().write().unwrap().insert(name.to_owned(), share);
     Ok(())
 }
 
 /// Register the `hostfs` filesystem driver with the kernel.
 pub fn register() {
+    host::raise_descriptor_limit();
     get_fs_driver_manager().register_driver(Box::new(HostFsDriver));
 }
 
@@ -86,6 +87,7 @@ fn error(error: io::Error) -> FileSystemError {
         libc::ELOOP => FileSystemErrorKind::TooManySymlinks,
         libc::EINVAL | libc::ENAMETOOLONG => FileSystemErrorKind::InvalidPath,
         libc::EBUSY => FileSystemErrorKind::Busy,
+        libc::EMFILE | libc::ENFILE => FileSystemErrorKind::Busy,
         _ => FileSystemErrorKind::IoError,
     };
     FileSystemError::new(kind, "hostfs")
@@ -95,46 +97,22 @@ fn invalid(message: &'static str) -> FileSystemError {
     FileSystemError::new(FileSystemErrorKind::InvalidOperation, message)
 }
 
+fn read_only() -> FileSystemError {
+    FileSystemError::new(FileSystemErrorKind::ReadOnly, "hostfs: read-only share")
+}
+
 /// The guest identity shown as every file's owner.
 fn caller() -> ActiveIdentity {
     InodeAccess::for_creation(0).owner
 }
 
-fn file_type(share: &Share, path: &Path, status: &Status) -> FileType {
-    match status.kind() {
-        libc::S_IFDIR => FileType::Directory,
-        libc::S_IFREG => FileType::RegularFile,
-        libc::S_IFLNK => FileType::SymbolicLink(
-            share
-                .read_link(path)
-                .map(|target| String::from_utf8_lossy(&target).into_owned())
-                .unwrap_or_default(),
-        ),
-        libc::S_IFIFO => FileType::Pipe,
-        _ => FileType::Unknown,
-    }
-}
-
 /// An inode number unique across shares on different host volumes.
-fn file_id(status: &Status) -> u64 {
-    (status.0.st_ino as u64) ^ ((status.0.st_dev as u64).rotate_left(40))
+fn file_id(inode: u64, device: u64) -> u64 {
+    inode ^ device.rotate_left(40)
 }
 
-fn metadata(share: &Share, path: &Path, status: &Status) -> FileMetadata {
-    let seconds = |value: libc::time_t| u64::try_from(value).unwrap_or(0);
-    FileMetadata {
-        file_type: file_type(share, path, status),
-        size: usize::try_from(status.0.st_size).unwrap_or(0),
-        permissions: FilePermission::Inode(InodeAccess {
-            owner: caller(),
-            mode: u32::from(status.0.st_mode) & 0o7777,
-        }),
-        created_time: seconds(status.0.st_birthtime),
-        modified_time: seconds(status.0.st_mtime),
-        accessed_time: seconds(status.0.st_atime),
-        file_id: file_id(status),
-        link_count: u32::from(status.0.st_nlink),
-    }
+fn status_id(status: &Status) -> u64 {
+    file_id(status.0.st_ino as u64, status.0.st_dev as u64)
 }
 
 pub struct HostFs {
@@ -142,19 +120,87 @@ pub struct HostFs {
     root: Arc<HostNode>,
 }
 
-/// Where a node is: hostfs's own root, or a path in a share.
-#[derive(Clone)]
+/// Where a node is.
 enum Place {
+    /// hostfs's own root, which lists the shares.
     Root,
-    Shared { share: Arc<Share>, path: Path },
+    /// A share's own directory.
+    Share(Dir),
+    /// An entry of a shared directory, by its name there. A directory keeps
+    /// its own descriptor, so the entries below it need no path walk.
+    Entry {
+        parent: Arc<dyn VfsNode>,
+        name: CString,
+        directory: Option<Dir>,
+    },
 }
 
 pub struct HostNode {
     filesystem: Weak<HostFs>,
     place: Place,
-    /// The host inode this node was looked up as; a different inode at the
-    /// same path later is a different file.
+    /// The host inode this node was looked up as; a different inode under
+    /// the same name later is a different file.
     id: u64,
+}
+
+impl HostNode {
+    fn of(node: &Arc<dyn VfsNode>) -> Result<&HostNode, FileSystemError> {
+        node.as_any()
+            .downcast_ref::<HostNode>()
+            .ok_or_else(|| invalid("hostfs: node of another filesystem"))
+    }
+
+    /// This node's own directory, when it is a shared directory.
+    fn directory(&self) -> Option<&Dir> {
+        match &self.place {
+            Place::Share(directory) => Some(directory),
+            Place::Entry { directory, .. } => directory.as_ref(),
+            Place::Root => None,
+        }
+    }
+
+    /// The directory holding this entry, and its name there.
+    fn entry(&self) -> Option<(&Dir, &CStr)> {
+        match &self.place {
+            Place::Entry { parent, name, .. } => {
+                Some((HostNode::of(parent).ok()?.directory()?, name.as_c_str()))
+            }
+            _ => None,
+        }
+    }
+
+    fn status(&self) -> io::Result<Status> {
+        match (self.directory(), self.entry()) {
+            (Some(directory), _) => directory.own_status(),
+            (None, Some((parent, name))) => parent.status(name),
+            (None, None) => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        }
+    }
+
+    fn shared(&self) -> Result<(), FileSystemError> {
+        match self.place {
+            Place::Root => Err(FileSystemError::new(
+                FileSystemErrorKind::PermissionDenied,
+                "hostfs: the root lists the host's shares",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Change this node: a directory through its own descriptor, anything
+    /// else by its name in its directory.
+    fn change(
+        &self,
+        change: impl FnOnce(&Dir, Option<&CStr>) -> io::Result<()>,
+    ) -> Result<(), FileSystemError> {
+        self.shared()?;
+        match (self.directory(), self.entry()) {
+            (Some(directory), _) => change(directory, None),
+            (None, Some((parent, name))) => change(parent, Some(name)),
+            (None, None) => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        }
+        .map_err(error)
+    }
 }
 
 impl HostFs {
@@ -169,60 +215,64 @@ impl HostFs {
         })
     }
 
-    fn node(&self, share: Arc<Share>, path: Path) -> Result<Arc<HostNode>, FileSystemError> {
-        let status = share.status(&path).map_err(error)?;
+    fn share(&self, directory: Dir) -> Result<Arc<HostNode>, FileSystemError> {
+        let status = directory.own_status().map_err(error)?;
         Ok(Arc::new(HostNode {
             filesystem: self.root.filesystem.clone(),
-            id: file_id(&status),
-            place: Place::Shared { share, path },
+            place: Place::Share(directory),
+            id: status_id(&status),
         }))
     }
 
-    /// The share and path of `name` in the directory `parent`.
-    fn child(
+    /// The node of `name` in the directory `parent`.
+    fn entry(
         &self,
         parent: &Arc<dyn VfsNode>,
-        name: &str,
-    ) -> Result<(Arc<Share>, Path), FileSystemError> {
-        match &HostNode::of(parent)?.place {
-            Place::Root => Err(FileSystemError::new(
+        name: CString,
+    ) -> Result<Arc<HostNode>, FileSystemError> {
+        let directory = Self::directory_of(parent)?;
+        let status = directory.status(&name).map_err(error)?;
+        let own = if status.kind() == libc::S_IFDIR {
+            Some(directory.directory(&name).map_err(error)?)
+        } else {
+            None
+        };
+        Ok(Arc::new(HostNode {
+            filesystem: self.root.filesystem.clone(),
+            id: status_id(&status),
+            place: Place::Entry {
+                parent: parent.clone(),
+                name,
+                directory: own,
+            },
+        }))
+    }
+
+    /// The shared directory `node`, where a guest may name entries.
+    fn directory_of(node: &Arc<dyn VfsNode>) -> Result<&Dir, FileSystemError> {
+        let host = HostNode::of(node)?;
+        if matches!(host.place, Place::Root) {
+            return Err(FileSystemError::new(
                 FileSystemErrorKind::PermissionDenied,
                 "hostfs: shares are added by the host",
-            )),
-            Place::Shared { share, path } => Ok((
-                share.clone(),
-                path.child(name)
-                    .ok_or_else(|| invalid("hostfs: invalid name"))?,
-            )),
+            ));
         }
-    }
-}
-
-impl HostNode {
-    fn of(node: &Arc<dyn VfsNode>) -> Result<&HostNode, FileSystemError> {
-        node.as_any()
-            .downcast_ref::<HostNode>()
-            .ok_or_else(|| invalid("hostfs: node of another filesystem"))
+        host.directory()
+            .ok_or_else(|| FileSystemError::new(FileSystemErrorKind::NotADirectory, "hostfs"))
     }
 
-    fn shared(&self) -> Result<(&Arc<Share>, &Path), FileSystemError> {
-        match &self.place {
-            Place::Shared { share, path } => Ok((share, path)),
-            Place::Root => Err(FileSystemError::new(
-                FileSystemErrorKind::PermissionDenied,
-                "hostfs: the root lists the host's shares",
-            )),
-        }
+    fn name(name: &str) -> Result<CString, FileSystemError> {
+        host::name(name).map_err(|_| invalid("hostfs: invalid name"))
     }
 }
 
 impl VfsNode for HostNode {
     fn cached_name_is_current(&self) -> bool {
-        match &self.place {
-            Place::Root => true,
-            Place::Shared { share, path } => share
-                .status(path)
-                .is_ok_and(|status| file_id(&status) == self.id),
+        match self.entry() {
+            Some((parent, name)) => parent
+                .status(name)
+                .is_ok_and(|status| status_id(&status) == self.id),
+            None => true,
         }
     }
 
@@ -235,8 +285,8 @@ impl VfsNode for HostNode {
     }
 
     fn metadata(&self) -> Result<FileMetadata, FileSystemError> {
-        match &self.place {
-            Place::Root => Ok(FileMetadata {
+        if matches!(self.place, Place::Root) {
+            return Ok(FileMetadata {
                 file_type: FileType::Directory,
                 size: 0,
                 permissions: FilePermission::Inode(InodeAccess {
@@ -251,17 +301,34 @@ impl VfsNode for HostNode {
                 accessed_time: 0,
                 file_id: self.id,
                 link_count: 2,
-            }),
-            Place::Shared { share, path } => {
-                let status = share.status(path).map_err(error)?;
-                Ok(metadata(share, path, &status))
-            }
+            });
         }
+        let status = self.status().map_err(error)?;
+        let file_type = match status.kind() {
+            libc::S_IFDIR => FileType::Directory,
+            libc::S_IFREG => FileType::RegularFile,
+            libc::S_IFLNK => FileType::SymbolicLink(self.read_link().unwrap_or_default()),
+            libc::S_IFIFO => FileType::Pipe,
+            _ => FileType::Unknown,
+        };
+        let seconds = |value: libc::time_t| u64::try_from(value).unwrap_or(0);
+        Ok(FileMetadata {
+            file_type,
+            size: usize::try_from(status.0.st_size).unwrap_or(0),
+            permissions: FilePermission::Inode(InodeAccess {
+                owner: caller(),
+                mode: u32::from(status.0.st_mode) & 0o7777,
+            }),
+            created_time: seconds(status.0.st_birthtime),
+            modified_time: seconds(status.0.st_mtime),
+            accessed_time: seconds(status.0.st_atime),
+            file_id: status_id(&status),
+            link_count: u32::from(status.0.st_nlink),
+        })
     }
 
     fn set_mode(&self, mode: u32) -> Result<(), FileSystemError> {
-        let (share, path) = self.shared()?;
-        share.set_mode(path, mode).map_err(error)
+        self.change(|directory, name| directory.set_mode(name, mode))
     }
 
     fn set_owner_identity(
@@ -270,19 +337,18 @@ impl VfsNode for HostNode {
         _group: Option<Group>,
     ) -> Result<(), FileSystemError> {
         // Files belong to the host user; a guest's chown changes nothing.
-        self.shared().map(drop)
+        self.shared()
     }
 
     fn set_times(&self, times: FileTimeUpdate) -> Result<(), FileSystemError> {
-        let (share, path) = self.shared()?;
-        share
-            .set_times(path, times.accessed, times.modified)
-            .map_err(error)
+        self.change(|directory, name| directory.set_times(name, times.accessed, times.modified))
     }
 
     fn read_link(&self) -> Result<String, FileSystemError> {
-        let (share, path) = self.shared()?;
-        let target = share.read_link(path).map_err(error)?;
+        let (parent, name) = self
+            .entry()
+            .ok_or_else(|| invalid("hostfs: not a symbolic link"))?;
+        let target = parent.read_link(name).map_err(error)?;
         String::from_utf8(target).map_err(|_| invalid("hostfs: link target is not UTF-8"))
     }
 
@@ -301,29 +367,25 @@ impl FileSystemOperations for HostFs {
         parent: &Arc<dyn VfsNode>,
         name: &String,
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
-        let node: Arc<HostNode> = match &HostNode::of(parent)?.place {
-            Place::Root => {
-                let share = shares()
-                    .read()
-                    .unwrap()
-                    .get(name.as_str())
-                    .cloned()
-                    .ok_or_else(|| {
-                        FileSystemError::new(FileSystemErrorKind::NotFound, "hostfs: no such share")
-                    })?;
-                self.node(share, Path::root())?
-            }
-            Place::Shared { share, path } if name == ".." => match path.parent() {
-                Some(parent) => self.node(share.clone(), parent)?,
-                None => self.root.clone(),
-            },
-            Place::Shared { share, path } => self.node(
-                share.clone(),
-                path.child(name)
-                    .ok_or_else(|| invalid("hostfs: invalid name"))?,
-            )?,
-        };
-        Ok(node)
+        let host = HostNode::of(parent)?;
+        if name == ".." {
+            return Ok(match &host.place {
+                Place::Entry { parent, .. } => parent.clone(),
+                _ => self.root.clone(),
+            });
+        }
+        if matches!(host.place, Place::Root) {
+            let share = shares()
+                .read()
+                .unwrap()
+                .get(name.as_str())
+                .cloned()
+                .ok_or_else(|| {
+                    FileSystemError::new(FileSystemErrorKind::NotFound, "hostfs: no such share")
+                })?;
+            return Ok(self.share(share)?);
+        }
+        Ok(self.entry(parent, Self::name(name)?)?)
     }
 
     fn open(
@@ -332,13 +394,14 @@ impl FileSystemOperations for HostFs {
         flags: u32,
     ) -> Result<Arc<dyn FileObject>, FileSystemError> {
         let host = HostNode::of(node)?;
-        if host.metadata()?.file_type == FileType::Directory {
+        if matches!(host.place, Place::Root) || host.directory().is_some() {
             return Ok(Arc::new(HostDirectory {
                 node: node.clone(),
                 position: Mutex::new(0),
+                entries: Mutex::new(None),
             }));
         }
-        let (share, path) = host.shared()?;
+        let (parent, name) = host.entry().ok_or_else(|| invalid("hostfs: not a file"))?;
         let access = match flags & 0x3 {
             0 => libc::O_RDONLY,
             1 => libc::O_WRONLY,
@@ -346,8 +409,8 @@ impl FileSystemOperations for HostFs {
         };
         // O_APPEND
         let append = flags & 0x400 != 0;
-        let fd = share
-            .open_file(path, access | if append { libc::O_APPEND } else { 0 })
+        let fd = parent
+            .open_file(name, access | if append { libc::O_APPEND } else { 0 })
             .map_err(error)?;
         Ok(Arc::new(HostFile {
             node: node.clone(),
@@ -364,11 +427,12 @@ impl FileSystemOperations for HostFs {
         file_type: FileType,
         mode: u32,
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
-        let (share, path) = self.child(parent, name)?;
+        let directory = Self::directory_of(parent)?;
+        let host_name = Self::name(name)?;
         match &file_type {
-            FileType::RegularFile => share.create_file(&path, mode),
-            FileType::Directory => share.create_directory(&path, mode),
-            FileType::SymbolicLink(target) => share.create_link(&path, OsStr::new(target)),
+            FileType::RegularFile => directory.create_file(&host_name, mode),
+            FileType::Directory => directory.create_directory(&host_name, mode),
+            FileType::SymbolicLink(target) => directory.create_link(&host_name, OsStr::new(target)),
             _ => {
                 return Err(FileSystemError::new(
                     FileSystemErrorKind::NotSupported,
@@ -377,12 +441,13 @@ impl FileSystemOperations for HostFs {
             }
         }
         .map_err(error)?;
-        Ok(self.node(share, path)?)
+        Ok(self.entry(parent, host_name)?)
     }
 
     fn remove(&self, parent: &Arc<dyn VfsNode>, name: &String) -> Result<(), FileSystemError> {
-        let (share, path) = self.child(parent, name)?;
-        share.remove(&path).map_err(error)
+        Self::directory_of(parent)?
+            .remove(&Self::name(name)?)
+            .map_err(error)
     }
 
     fn readdir(
@@ -399,32 +464,42 @@ impl FileSystemOperations for HostFs {
             entry(String::from("."), FileType::Directory, host.id),
             entry(String::from(".."), FileType::Directory, 0),
         ];
-        match &host.place {
-            Place::Root => {
-                for (name, share) in shares().read().unwrap().iter() {
-                    let id = share
-                        .status(&Path::root())
-                        .map(|status| file_id(&status))
-                        .unwrap_or(0);
-                    entries.push(entry(name.clone(), FileType::Directory, id));
-                }
+        if matches!(host.place, Place::Root) {
+            for (name, share) in shares().read().unwrap().iter() {
+                let id = share
+                    .own_status()
+                    .map(|status| status_id(&status))
+                    .unwrap_or(0);
+                entries.push(entry(name.clone(), FileType::Directory, id));
             }
-            Place::Shared { share, path } => {
-                for (name, _) in share.list(path).map_err(error)? {
-                    let Ok(name) = String::from_utf8(name) else {
-                        continue;
-                    };
-                    let Some(child) = path.child(&name) else {
-                        continue;
-                    };
-                    // A name removed since the listing is left out.
-                    let Ok(status) = share.status(&child) else {
-                        continue;
-                    };
-                    let file_type = file_type(share, &child, &status);
-                    entries.push(entry(name, file_type, file_id(&status)));
-                }
-            }
+            return Ok(entries);
+        }
+        let directory = host
+            .directory()
+            .ok_or_else(|| FileSystemError::new(FileSystemErrorKind::NotADirectory, "hostfs"))?;
+        let device = directory.own_status().map_err(error)?.0.st_dev as u64;
+        // The listing tells each entry's kind and inode; only an entry whose
+        // kind it leaves out is looked at on its own.
+        for listed in directory.list().map_err(error)? {
+            let Ok(name) = String::from_utf8(listed.name) else {
+                continue;
+            };
+            let kind = match listed.kind {
+                0 => match host::name(&name).and_then(|host_name| directory.status(&host_name)) {
+                    Ok(status) => status.kind(),
+                    // Removed since the listing.
+                    Err(_) => continue,
+                },
+                kind => kind,
+            };
+            let file_type = match kind {
+                libc::S_IFDIR => FileType::Directory,
+                libc::S_IFREG => FileType::RegularFile,
+                libc::S_IFLNK => FileType::SymbolicLink(String::new()),
+                libc::S_IFIFO => FileType::Pipe,
+                _ => FileType::Unknown,
+            };
+            entries.push(entry(name, file_type, file_id(listed.inode, device)));
         }
         Ok(entries)
     }
@@ -447,16 +522,18 @@ impl FileSystemOperations for HostFs {
         link_name: &String,
         target: &Arc<dyn VfsNode>,
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
-        let (share, link) = self.child(link_parent, link_name)?;
-        let (target_share, existing) = HostNode::of(target)?.shared()?;
-        if !Arc::ptr_eq(&share, target_share) {
-            return Err(FileSystemError::new(
-                FileSystemErrorKind::CrossDevice,
-                "hostfs",
-            ));
+        let directory = Self::directory_of(link_parent)?;
+        let link = Self::name(link_name)?;
+        let (existing_directory, existing) = HostNode::of(target)?
+            .entry()
+            .ok_or_else(|| invalid("hostfs: cannot link a directory"))?;
+        if directory.read_only {
+            return Err(read_only());
         }
-        share.hard_link(existing, &link).map_err(error)?;
-        Ok(self.node(share, link)?)
+        existing_directory
+            .hard_link(existing, directory, &link)
+            .map_err(error)?;
+        Ok(self.entry(link_parent, link)?)
     }
 
     fn rename(
@@ -466,15 +543,13 @@ impl FileSystemOperations for HostFs {
         new_parent: &Arc<dyn VfsNode>,
         new_name: &String,
     ) -> Result<(), FileSystemError> {
-        let (share, from) = self.child(old_parent, old_name)?;
-        let (other, to) = self.child(new_parent, new_name)?;
-        if !Arc::ptr_eq(&share, &other) {
-            return Err(FileSystemError::new(
-                FileSystemErrorKind::CrossDevice,
-                "hostfs",
-            ));
+        let from = Self::directory_of(old_parent)?;
+        let to = Self::directory_of(new_parent)?;
+        if to.read_only {
+            return Err(read_only());
         }
-        share.rename(&from, &to).map_err(error)
+        from.rename(&Self::name(old_name)?, to, &Self::name(new_name)?)
+            .map_err(error)
     }
 }
 
@@ -668,17 +743,23 @@ impl FileObject for HostFile {
 struct HostDirectory {
     node: Arc<dyn VfsNode>,
     position: Mutex<usize>,
+    /// The listing being read, taken when reading starts at the beginning.
+    entries: Mutex<Option<Vec<DirectoryEntryInternal>>>,
 }
 
 impl StreamOps for HostDirectory {
     fn read(&self, buffer: &mut [u8]) -> Result<usize, StreamError> {
-        let filesystem = self
-            .node
-            .filesystem()
-            .and_then(|filesystem| filesystem.upgrade())
-            .ok_or(StreamError::IoError)?;
-        let entries = filesystem.readdir(&self.node).map_err(StreamError::from)?;
         let mut position = self.position.lock().unwrap();
+        let mut listing = self.entries.lock().unwrap();
+        if *position == 0 || listing.is_none() {
+            let filesystem = self
+                .node
+                .filesystem()
+                .and_then(|filesystem| filesystem.upgrade())
+                .ok_or(StreamError::IoError)?;
+            *listing = Some(filesystem.readdir(&self.node).map_err(StreamError::from)?);
+        }
+        let entries = listing.as_ref().unwrap();
         let Some(internal) = entries.get(*position) else {
             return Ok(0);
         };
