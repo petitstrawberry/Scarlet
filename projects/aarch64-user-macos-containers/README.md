@@ -88,6 +88,30 @@ and services' messages go to `scarlet.log`.
 `scbox -- COMMAND [ARG...]` runs any guest command the same way, for example
 `scbox -- sh`.
 
+## Docker
+
+The daemon also serves the Docker Engine API, on `docker.sock` beside its
+other files, so `docker` and tools built on its API can drive it:
+
+```sh
+scbox system start
+docker context create scbox \
+  --docker "host=unix://$HOME/Library/Application Support/scbox/docker.sock"
+docker --context scbox run --rm alpine echo hello
+docker context use scbox     # or make it the default
+```
+
+`docker run` (with `--rm`, `-d`, `-i`, `-t`, `-e`, `-w`, `--entrypoint`,
+`--name` and `-v` with a Mac directory), `ps`, `logs`, `stop`, `kill`, `rm`,
+`inspect`, `wait`, `pull`, `images` and `rmi` work. The daemon keeps a table
+of the containers made through the API and runs each in the foreground in
+the instance, so it has their streams and status: `logs` shows what a
+container wrote, up to 4 MiB, while the daemon runs. Images are the guest's,
+the same ones `scbox` pulls and lists.
+
+Not yet: building (`docker build`), published ports (`-p`), networks and
+named volumes, `exec`, `cp`, and containers that outlive the daemon.
+
 ## State
 
 The root disk is kept in `~/Library/Application Support/scbox` (or
@@ -107,8 +131,6 @@ filesystem.
   no standard streams yet (`docker logs` has no counterpart), and cannot
   bind a Mac directory with `-v`, since a share lasts as long as the command
   that made it.
-- **The Docker Engine API**, so that `docker` and Compose drive the daemon.
-  See #684.
 - **Named volumes** (`-v NAME:/path`): they need Linux ownership, which a Mac
   directory cannot hold, so they will live on a disk of the guest's.
 - **Shared mappings of files in a Mac directory**: a file under a `-v`

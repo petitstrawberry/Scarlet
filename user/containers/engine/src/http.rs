@@ -241,12 +241,10 @@ pub fn upgrade(writer: &mut impl Write, terminal: bool) -> io::Result<()> {
     writer.flush()
 }
 
-/// What a reader has left after the request's head: bytes the client sent
-/// after it, on a hijacked connection.
-pub fn leftover(reader: &mut impl BufRead) -> Vec<u8> {
-    let buffered = reader.fill_buf().map(<[u8]>::to_vec).unwrap_or_default();
-    reader.consume(buffered.len());
-    buffered
+/// What a reader already holds after the request: bytes the client sent
+/// after it, on a hijacked connection. It does not wait for more.
+pub fn leftover<R: Read>(reader: &io::BufReader<R>) -> Vec<u8> {
+    reader.buffer().to_vec()
 }
 
 /// Discard a request body that was not read (unused by this server, which

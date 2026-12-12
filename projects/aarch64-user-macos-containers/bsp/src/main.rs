@@ -42,13 +42,14 @@ const ROOT_IRQ: InterruptId = 16;
 const CONSOLE_IRQ: InterruptId = 17;
 const LINK_IRQ: InterruptId = 18;
 const ETHERNET_IRQ: InterruptId = 19;
-const RAM_BYTES: usize = 4 * 1024 * 1024 * 1024;
+pub(crate) const RAM_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 const INITRAMFS: &str = "initramfs-aarch64-containers.cpio";
 const ROOTFS: &str = "rootfs-aarch64-containers.ext2";
 
 mod client;
 mod daemon;
+mod docker;
 mod signals;
 
 thread_local! {
@@ -92,7 +93,8 @@ fn populate(manager: &DeviceManager, priority: DriverPriority) {
                 .take()
                 .ok_or_else(|| std::io::Error::other("the daemon's setup is missing"))?;
             let sync_root = root_file.as_ref().and_then(|file| file.try_clone().ok());
-            daemon::start(link, &setup.socket, sync_root, setup.page_size)?;
+            let daemon = daemon::start(link, &setup.socket, sync_root, setup.page_size)?;
+            docker::start(daemon, &setup.docker_socket)?;
             Ok(console)
         });
         match result {
@@ -144,16 +146,25 @@ impl Paths {
         self.state.join("root.origin")
     }
 
-    /// Where the daemon listens for clients. A socket's path must be short
-    /// (`SUN_LEN`); for a long state directory, this process works in it
-    /// and names the socket relative to it.
+    /// Where the daemon listens for clients.
     fn socket(&self) -> PathBuf {
-        let path = self.state.join("scbox.sock");
+        self.socket_named("scbox.sock")
+    }
+
+    /// Where the daemon serves the Docker Engine API.
+    fn docker_socket(&self) -> PathBuf {
+        self.socket_named("docker.sock")
+    }
+
+    /// A socket's path must be short (`SUN_LEN`); for a long state directory,
+    /// this process works in it and names the socket relative to it.
+    fn socket_named(&self, name: &str) -> PathBuf {
+        let path = self.state.join(name);
         if path.as_os_str().len() < 100 {
             return path;
         }
         match std::env::set_current_dir(&self.state) {
-            Ok(()) => PathBuf::from("scbox.sock"),
+            Ok(()) => PathBuf::from(name),
             Err(_) => path,
         }
     }
@@ -422,6 +433,7 @@ fn redirect_messages(paths: &Paths) -> Result<(), String> {
 /// What the daemon's instance needs once its devices are up.
 struct DaemonSetup {
     socket: PathBuf,
+    docker_socket: PathBuf,
     page_size: Option<PageSize>,
 }
 
@@ -440,6 +452,7 @@ fn boot(paths: &Paths, page_size: Option<PageSize>) -> Result<(), String> {
     extra.extend(page_parameter.as_deref());
     *DAEMON.lock().unwrap() = Some(DaemonSetup {
         socket: paths.socket(),
+        docker_socket: paths.docker_socket(),
         page_size,
     });
     // scbox-agent runs the clients' commands, sent over the link, until the
@@ -586,6 +599,12 @@ fn run(cli: HostCli, args: Vec<String>) -> Result<i32, String> {
                     if daemon_runs(&paths) {
                         let pid = fs::read_to_string(paths.pid()).unwrap_or_default();
                         println!("scbox: the daemon is running (pid {})", pid.trim());
+                        // The socket for `docker`: docker context create
+                        // scbox --docker "host=unix://PATH".
+                        println!(
+                            "scbox: Docker Engine API at unix://{}",
+                            paths.state.join("docker.sock").display()
+                        );
                     } else {
                         println!("scbox: the daemon is not running");
                     }
