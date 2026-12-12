@@ -117,6 +117,10 @@ struct EpollInterest {
     epoll_handle: u32,
     fd: i32,
     watched_handle: u32,
+    /// The watched object itself. A closed descriptor's number and handle
+    /// can both come back for another object, which must not inherit this
+    /// registration, as on Linux, where closing the file ends it.
+    watched_object: usize,
     events: u32,
     data: u64,
     subscriptions: Option<Vec<crate::sync::readiness::ReadinessRegistration>>,
@@ -191,6 +195,14 @@ impl EpollDelivery {
 }
 
 impl EpollInterest {
+    /// Whether this registration outlived what it watched: the object is
+    /// gone, or another one now has its descriptor and handle.
+    fn is_stale(&self, task: &crate::task::Task) -> bool {
+        self.subscriptions
+            .as_ref()
+            .is_some_and(|registrations| registrations.iter().any(|r| r.source_closed()))
+            || watched_identity(task, self.watched_handle) != self.watched_object
+    }
     fn generations(&self) -> Vec<u64> {
         self.subscriptions
             .as_ref()
@@ -207,6 +219,22 @@ impl EpollInterest {
             .lock()
             .pending(self.events, ready, &self.generations())
     }
+}
+
+/// What `watched_object` records for `handle` in `task`: the object's
+/// address, or for an epoll its registry handle, which is never reused.
+fn watched_identity(task: &crate::task::Task, handle: u32) -> usize {
+    if is_epoll_handle(handle) {
+        return handle as usize;
+    }
+    task.handle_table
+        .get(handle)
+        .and_then(|object| {
+            object.as_selectable().map(|selectable| {
+                selectable as *const dyn crate::object::capability::Selectable as *const () as usize
+            })
+        })
+        .unwrap_or(0)
 }
 
 fn epoll_interests() -> &'static IrqRwSpinLock<Vec<EpollInterest>> {
@@ -312,7 +340,7 @@ fn epoll_ready_events(abi: &LinuxAbi, task: &crate::task::Task, interest: &Epoll
     let Some(handle) = abi.get_handle(interest.fd as usize) else {
         return 0;
     };
-    if handle != interest.watched_handle {
+    if handle != interest.watched_handle || interest.is_stale(task) {
         return 0;
     }
     if is_epoll_handle(handle) {
@@ -336,7 +364,9 @@ fn epoll_ready_events(abi: &LinuxAbi, task: &crate::task::Task, interest: &Epoll
                 .cloned()
                 .collect();
             for child in children {
-                if abi.get_handle(child.fd as usize) != Some(child.watched_handle) {
+                if abi.get_handle(child.fd as usize) != Some(child.watched_handle)
+                    || child.is_stale(task)
+                {
                     continue;
                 }
                 if is_epoll_handle(child.watched_handle) {
@@ -1567,6 +1597,11 @@ pub fn sys_openat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         if super::proc_fd::is_self_fd_directory(&absolute) {
             return super::proc_fd::open_self_fd_directory(abi, &task, flags);
         }
+        // `/dev/stdout`, `/proc/self/fd/1` and links to them (images link
+        // their logs to `/dev/stdout`) open what the descriptor has.
+        if let Some(fd) = own_descriptor(&vfs, &absolute) {
+            return reopen_descriptor(abi, &task, fd, flags);
+        }
         if let Some(fd) = super::mount_namespace::open(abi, &task, &absolute, flags) {
             return fd;
         }
@@ -1747,6 +1782,75 @@ pub fn sys_openat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             }
         }
         Err(_) => errno::to_result(errno::ENFILE), // Handle table full
+    }
+}
+
+/// The descriptor a path names when it is one of the process's own:
+/// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N` and
+/// `/proc/self/fd/N`, or a symbolic link that leads to one.
+fn own_descriptor(vfs: &crate::fs::VfsManager, absolute: &str) -> Option<usize> {
+    let named = |path: &str| -> Option<usize> {
+        match path {
+            "/dev/stdin" => return Some(0),
+            "/dev/stdout" => return Some(1),
+            "/dev/stderr" => return Some(2),
+            _ => {}
+        }
+        ["/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/"]
+            .iter()
+            .find_map(|prefix| path.strip_prefix(prefix))
+            .and_then(|number| number.parse().ok())
+    };
+    let mut path = String::from(absolute);
+    let options = crate::fs::vfs_v2::manager::PathResolutionOptions { no_follow: true };
+    // As many links as path resolution follows.
+    for _ in 0..40 {
+        if let Some(fd) = named(&path) {
+            return Some(fd);
+        }
+        let (entry, _) = vfs.resolve_path_with_options(&path, &options).ok()?;
+        let FileType::SymbolicLink(target) = entry.node().file_type().ok()? else {
+            return None;
+        };
+        path = if target.starts_with('/') {
+            target
+        } else {
+            let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+            alloc::format!("{directory}/{target}")
+        };
+    }
+    None
+}
+
+/// Open descriptor `fd` again, as Linux opens `/proc/self/fd/N`: a new
+/// descriptor for the same open file.
+fn reopen_descriptor(abi: &mut LinuxAbi, task: &crate::task::Task, fd: usize, flags: i32) -> usize {
+    let Some(old_handle) = abi.get_handle(fd) else {
+        return errno::to_result(errno::ENOENT);
+    };
+    let Some((object, metadata)) = task.handle_table.clone_for_dup(old_handle) else {
+        return errno::to_result(errno::ENOENT);
+    };
+    let Ok(handle) = task.handle_table.insert_with_metadata(object, metadata) else {
+        return errno::to_result(errno::ENFILE);
+    };
+    match abi.allocate_fd(handle as u32) {
+        Ok(new_fd) => {
+            if let Some(status) = abi.get_file_status_flags(fd) {
+                let _ = abi.set_file_status_flags(new_fd, status);
+            }
+            let cloexec = if flags & O_CLOEXEC != 0 {
+                FD_CLOEXEC
+            } else {
+                0
+            };
+            let _ = abi.set_fd_flags(new_fd, cloexec);
+            new_fd
+        }
+        Err(_) => {
+            let _ = task.handle_table.remove(handle);
+            errno::to_result(errno::EMFILE)
+        }
     }
 }
 
@@ -2165,6 +2269,109 @@ pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         }
         Err(error) => errno::to_result(stream_error_to_errno(error)),
     }
+}
+
+/// sendfile(out_fd, in_fd, offset, count): copy from a file to any writable
+/// descriptor, through a kernel buffer. With `offset`, the file is read there
+/// and its own position stays; without, from and past its position.
+pub fn sys_sendfile(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+    use crate::library::std::usercopy::{copy_from_user, copy_to_user};
+    use crate::object::capability::selectable::{ReadyInterest, SelectWaitOutcome};
+    let task = mytask().unwrap();
+    let out_fd = trapframe.get_arg(0);
+    let in_fd = trapframe.get_arg(1);
+    let offset_address = trapframe.get_arg(2);
+    let count = trapframe.get_arg(3);
+    trapframe.increment_pc_next(&task);
+
+    let input = match io_handle(abi, &task, in_fd, false) {
+        Ok(handle) => task.handle_table.get(handle),
+        Err(error) => return errno::to_result(error),
+    };
+    let Some(input) = input else {
+        return errno::to_result(errno::EBADF);
+    };
+    let Some(file) = input.as_file() else {
+        return errno::to_result(errno::EINVAL);
+    };
+    let output = match io_handle(abi, &task, out_fd, true) {
+        Ok(handle) => task.handle_table.get(handle),
+        Err(error) => return errno::to_result(error),
+    };
+    let Some(output) = output else {
+        return errno::to_result(errno::EBADF);
+    };
+    let Some(stream) = output.as_stream() else {
+        return errno::to_result(errno::EINVAL);
+    };
+
+    let position = if offset_address != 0 {
+        let mut bytes = [0u8; 8];
+        if copy_from_user(&task, offset_address, &mut bytes).is_err() {
+            return errno::to_result(errno::EFAULT);
+        }
+        let position = i64::from_ne_bytes(bytes);
+        if position < 0 {
+            return errno::to_result(errno::EINVAL);
+        }
+        position as u64
+    } else {
+        match file.seek(SeekFrom::Current(0)) {
+            Ok(position) => position,
+            Err(error) => return errno::to_result(stream_error_to_errno(error)),
+        }
+    };
+    let nonblocking = current_file_status_flags(abi, &task, out_fd)
+        .is_some_and(|flags| flags as i32 & O_NONBLOCK != 0)
+        || output
+            .as_selectable()
+            .is_some_and(|selectable| selectable.is_nonblocking());
+
+    // One bounded chunk per call; a short count is legal and callers loop.
+    let length = count.min(256 * 1024);
+    if length == 0 {
+        return 0;
+    }
+    let mut buffer = Vec::new();
+    if buffer.try_reserve_exact(length).is_err() {
+        return errno::to_result(errno::ENOMEM);
+    }
+    buffer.resize(length, 0);
+    let read = match file.read_at(position, &mut buffer) {
+        Ok(read) => read.min(length),
+        Err(StreamError::EndOfStream) => 0,
+        Err(error) => return errno::to_result(stream_error_to_errno(error)),
+    };
+    if read == 0 {
+        return 0;
+    }
+    let written = loop {
+        match stream.write(&buffer[..read]) {
+            Ok(written) => break written.min(read),
+            Err(StreamError::WouldBlock) if !nonblocking => {
+                let Some(selectable) = output.as_selectable() else {
+                    return errno::to_result(errno::EAGAIN);
+                };
+                if linux_poll_interrupted(abi, &task)
+                    || selectable.wait_until_ready(ReadyInterest::write(), trapframe, None, 0)
+                        == SelectWaitOutcome::Interrupted
+                    || linux_poll_interrupted(abi, &task)
+                {
+                    return errno::to_result(errno::EINTR);
+                }
+            }
+            Err(error) => return errno::to_result(stream_error_to_errno(error)),
+        }
+    };
+    let next = position + written as u64;
+    if offset_address != 0 {
+        if copy_to_user(&task, offset_address, &(next as i64).to_ne_bytes()).is_err() {
+            return errno::to_result(errno::EFAULT);
+        }
+    } else if let Err(error) = file.seek(SeekFrom::Start(next)) {
+        return errno::to_result(stream_error_to_errno(error));
+    }
+    written
 }
 
 pub fn sys_preadv(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
@@ -3314,6 +3521,7 @@ fn ioctl_for_task(
     arg: usize,
 ) -> usize {
     const FIONBIO: u32 = 0x5421;
+    const FIOASYNC: u32 = 0x5452;
 
     // Get handle from Linux fd
     let handle = match abi.get_handle(fd) {
@@ -3379,6 +3587,48 @@ fn ioctl_for_task(
         && let Some(result) = super::socket::netlink::interface_ioctl(task, request as usize, arg)
     {
         return result;
+    }
+
+    // Signal-driven I/O is recorded but SIGIO is not sent, as with F_SETOWN.
+    // nginx sets it on its worker channels, which it reads through epoll.
+    if request == FIOASYNC && kernel_object.as_socket().is_some() {
+        let mut bytes = [0u8; 4];
+        if crate::library::std::usercopy::copy_from_user(task, arg, &mut bytes).is_err() {
+            return errno::to_result(errno::EFAULT);
+        }
+        let flags = abi.get_file_status_flags(fd).unwrap_or(0);
+        let flags = if i32::from_ne_bytes(bytes) != 0 {
+            flags | O_ASYNC as u32
+        } else {
+            flags & !(O_ASYNC as u32)
+        };
+        if abi.set_file_status_flags(fd, flags).is_err() {
+            return errno::to_result(errno::EBADF);
+        }
+        return 0;
+    }
+
+    // FIONBIO is F_SETFL's O_NONBLOCK for any file: nginx sets it on an
+    // eventfd.
+    if request == FIONBIO && kernel_object.as_socket().is_none() {
+        let mut bytes = [0u8; 4];
+        if crate::library::std::usercopy::copy_from_user(task, arg, &mut bytes).is_err() {
+            return errno::to_result(errno::EFAULT);
+        }
+        let enabled = i32::from_ne_bytes(bytes) != 0;
+        let flags = abi.get_file_status_flags(fd).unwrap_or(0);
+        let flags = if enabled {
+            flags | O_NONBLOCK as u32
+        } else {
+            flags & !(O_NONBLOCK as u32)
+        };
+        if abi.set_file_status_flags(fd, flags).is_err() {
+            return errno::to_result(errno::EBADF);
+        }
+        if let Some(selectable) = kernel_object.as_selectable() {
+            selectable.set_nonblocking(enabled);
+        }
+        return 0;
     }
 
     if request == FIONBIO {
@@ -3779,13 +4029,15 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                     arg
                 );
             }
-            // TODO: Implement F_SETOWN
+            // SIGIO is not sent, so the owner is not kept; signal-driven
+            // I/O users such as nginx's channels also read through epoll.
+            return 0;
         }
         F_GETOWN => {
             if LOG_FCNTL {
                 crate::println!("[sys_fcntl] F_GETOWN: fd={} - NOT IMPLEMENTED", fd);
             }
-            // TODO: Implement F_GETOWN
+            return 0;
         }
         F_SETSIG => {
             if LOG_FCNTL {
@@ -5325,7 +5577,20 @@ pub fn sys_epoll_ctl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 None
             };
 
+            let watched_object = watched_identity(&task, watched_handle);
             let mut interests = epoll_interests().write();
+            // A registration left by a closed descriptor whose number and
+            // handle came back for this object ended with that close.
+            interests.retain(|interest| {
+                let stale = interest.epoll_handle == epoll_handle
+                    && interest.fd == fd
+                    && interest.watched_handle == watched_handle
+                    && (interest.watched_object != watched_object || interest.is_stale(&task));
+                if stale {
+                    interest.delivery.lock().active = false;
+                }
+                !stale
+            });
             if op == EPOLL_CTL_ADD && is_epoll_handle(watched_handle) {
                 let mut pending = vec![watched_handle];
                 let mut visited = Vec::new();
@@ -5374,6 +5639,7 @@ pub fn sys_epoll_ctl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                     epoll_handle,
                     fd,
                     watched_handle,
+                    watched_object,
                     events,
                     data,
                     inhibitor,
