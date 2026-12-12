@@ -37,11 +37,11 @@ pub fn command_line(job: &[OsString], extra: &[&str]) -> Result<String, String> 
 }
 
 /// Powering off ends this process, with the status the guest gave, once the
-/// root image's writes are durable and the host terminal has its own
+/// disk images' writes are durable and the host terminal has its own
 /// settings back. A guest cannot restart it.
 struct HostedPower {
     restore_terminal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    root: Option<std::fs::File>,
+    disks: Vec<std::fs::File>,
 }
 
 impl scarlet::system_power::Controller for HostedPower {
@@ -56,10 +56,10 @@ impl scarlet::system_power::Controller for HostedPower {
         if action != scarlet::system_power::Action::PowerOff {
             return Err("hosted Scarlet cannot restart; power off and start it again");
         }
-        if let Some(root) = &self.root
-            && let Err(error) = root.sync_all()
-        {
-            eprintln!("scarlet: cannot synchronize the root image: {error}");
+        for disk in &self.disks {
+            if let Err(error) = disk.sync_all() {
+                eprintln!("scarlet: cannot synchronize a disk image: {error}");
+            }
         }
         if let Some(restore) = self
             .restore_terminal
@@ -73,13 +73,13 @@ impl scarlet::system_power::Controller for HostedPower {
     }
 }
 
-/// Make powering off end this process. It first synchronizes `root`, the
-/// root image, and `restore_terminal` gives the host terminal its settings
+/// Make powering off end this process. It first synchronizes `disks`, the
+/// disk images, and `restore_terminal` gives the host terminal its settings
 /// back.
-pub fn register_power(restore_terminal: Box<dyn FnOnce() + Send>, root: Option<std::fs::File>) {
+pub fn register_power(restore_terminal: Box<dyn FnOnce() + Send>, disks: Vec<std::fs::File>) {
     let power = Arc::new(HostedPower {
         restore_terminal: Mutex::new(Some(restore_terminal)),
-        root,
+        disks,
     });
     if let Err(error) = scarlet::system_power::register(power) {
         eprintln!("scarlet: power control: {error}");
