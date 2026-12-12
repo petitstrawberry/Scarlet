@@ -278,6 +278,12 @@ impl VfsNode for HostNode {
             .map_err(error)
     }
 
+    fn read_link(&self) -> Result<String, FileSystemError> {
+        let (share, path) = self.shared()?;
+        let target = share.read_link(path).map_err(error)?;
+        String::from_utf8(target).map_err(|_| invalid("hostfs: link target is not UTF-8"))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
