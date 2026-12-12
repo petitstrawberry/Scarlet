@@ -15,7 +15,7 @@
 use crate::daemon::Daemon;
 use scbox_cli::link::{Frame, Stream, WindowSize};
 use scbox_engine::{
-    api::{self, CreateConfig},
+    api::{self, CreateConfig, ExecConfig, ExecStart},
     http::{self, Request},
 };
 use serde_json::{Value, json};
@@ -211,6 +211,48 @@ fn rfc3339(seconds: i64) -> String {
 pub struct Engine {
     daemon: Arc<Daemon>,
     containers: Mutex<HashMap<String, Arc<Container>>>,
+    execs: Mutex<HashMap<String, Arc<Exec>>>,
+}
+
+/// A process `docker exec` runs in a container: made by `exec`, run by
+/// `start` as a session of the guest's `scbox exec`.
+struct Exec {
+    id: String,
+    container: Arc<Container>,
+    config: ExecConfig,
+    state: Mutex<ExecState>,
+}
+
+#[derive(Default)]
+struct ExecState {
+    running: bool,
+    exit_code: Option<i32>,
+    session: Option<u32>,
+}
+
+impl Exec {
+    fn inspect(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        json!({
+            "ID": self.id,
+            "ContainerID": self.container.id,
+            "Running": state.running,
+            "ExitCode": state.exit_code,
+            "OpenStdin": self.config.attach_stdin,
+            "OpenStdout": self.config.attach_stdout,
+            "OpenStderr": self.config.attach_stderr,
+            "CanRemove": false,
+            "DetachKeys": "",
+            "Pid": 0,
+            "ProcessConfig": {
+                "tty": self.config.tty,
+                "entrypoint": self.config.cmd[0],
+                "arguments": self.config.cmd[1..],
+                "privileged": false,
+                "user": self.config.user,
+            },
+        })
+    }
 }
 
 /// Serve the Docker Engine API at `socket`.
@@ -219,6 +261,7 @@ pub fn start(daemon: Arc<Daemon>, socket: &Path) -> io::Result<()> {
     let engine = Arc::new(Engine {
         daemon,
         containers: Mutex::default(),
+        execs: Mutex::default(),
     });
     thread::Builder::new()
         .name("scbox-docker-accept".into())
@@ -334,6 +377,36 @@ impl Engine {
                 }
                 None => no_container(&mut writer, key),
             },
+            ("POST", ["containers", key, "exec"]) => match self.find(key) {
+                Some(container) => self.create_exec(container, &request, &mut writer),
+                None => no_container(&mut writer, key),
+            },
+            ("POST", ["exec", id, "start"]) => match self.find_exec(id) {
+                Some(exec) => {
+                    let early = http::leftover(&reader);
+                    self.start_exec(exec, &request, writer, early)
+                }
+                None => no_exec(&mut writer, id),
+            },
+            ("GET", ["exec", id, "json"]) => match self.find_exec(id) {
+                Some(exec) => http::json(&mut writer, 200, &exec.inspect()),
+                None => no_exec(&mut writer, id),
+            },
+            ("POST", ["exec", id, "resize"]) => match self.find_exec(id) {
+                Some(exec) => {
+                    let size = |name: &str| request.query.get(name).and_then(|n| n.parse().ok());
+                    if let (Some(rows), Some(columns), Some(session)) =
+                        (size("h"), size("w"), exec.state.lock().unwrap().session)
+                    {
+                        let window = WindowSize { rows, columns };
+                        let _ = self
+                            .daemon
+                            .to_session(session, Frame::Resize { session, window });
+                    }
+                    http::respond(&mut writer, 200, "text/plain", b"")
+                }
+                None => no_exec(&mut writer, id),
+            },
             ("GET", ["containers", key, "logs"]) => match self.find(key) {
                 Some(container) => logs(&container, &request, &mut writer),
                 None => no_container(&mut writer, key),
@@ -414,6 +487,194 @@ impl Engine {
                         .as_str()
                         .is_some_and(|id| id.trim_start_matches("sha256:").starts_with(name))
             }))
+    }
+
+    fn find_exec(&self, id: &str) -> Option<Arc<Exec>> {
+        self.execs.lock().unwrap().get(id).cloned()
+    }
+
+    fn create_exec(
+        &self,
+        container: Arc<Container>,
+        request: &Request,
+        writer: &mut UnixStream,
+    ) -> io::Result<()> {
+        let config = match ExecConfig::parse(&request.body) {
+            Ok(config) => config,
+            Err(message) => return http::error(writer, 400, &message),
+        };
+        if container.state.lock().unwrap().status != Status::Running {
+            return http::error(
+                writer,
+                409,
+                &format!("container {} is not running", container.id),
+            );
+        }
+        let id = new_id();
+        self.execs.lock().unwrap().insert(
+            id.clone(),
+            Arc::new(Exec {
+                id: id.clone(),
+                container,
+                config,
+                state: Mutex::default(),
+            }),
+        );
+        http::json(writer, 201, &json!({ "Id": id }))
+    }
+
+    /// Run an exec as a session. Attached, the connection carries its
+    /// streams until it exits; detached, it runs on its own.
+    fn start_exec(
+        self: &Arc<Self>,
+        exec: Arc<Exec>,
+        request: &Request,
+        mut connection: UnixStream,
+        early: Vec<u8>,
+    ) -> io::Result<()> {
+        let start: ExecStart = serde_json::from_slice(&request.body).unwrap_or_default();
+        {
+            let mut state = exec.state.lock().unwrap();
+            if state.running || state.exit_code.is_some() {
+                drop(state);
+                return http::error(&mut connection, 409, "exec instance already started");
+            }
+            state.running = true;
+        }
+        let session = self.daemon.next_session();
+        let prepared = match self
+            .daemon
+            .prepare(exec.config.command(&exec.container.id[..12]), session)
+        {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                exec.state.lock().unwrap().running = false;
+                return http::error(&mut connection, 500, &message);
+            }
+        };
+        let shares = prepared.shares;
+        let window =
+            exec.config
+                .tty
+                .then(|| match start.console_size.or(exec.config.console_size) {
+                    Some([rows, columns]) if rows > 0 && columns > 0 => {
+                        WindowSize { rows, columns }
+                    }
+                    _ => WindowSize {
+                        rows: 24,
+                        columns: 80,
+                    },
+                });
+        let frames = match self
+            .daemon
+            .open(session, prepared.argv, window, String::from("xterm"))
+        {
+            Ok(frames) => frames,
+            Err(_) => {
+                exec.state.lock().unwrap().running = false;
+                return http::error(&mut connection, 500, "the instance is stopping");
+            }
+        };
+        exec.state.lock().unwrap().session = Some(session);
+        let attached = if start.detach {
+            http::respond(&mut connection, 200, "text/plain", b"")?;
+            None
+        } else {
+            http::upgrade(&mut connection, exec.config.tty)?;
+            Some(connection.try_clone()?)
+        };
+
+        // Input: from the connection, while it is attached and asked for.
+        if attached.is_some() && exec.config.attach_stdin {
+            let daemon = self.daemon.clone();
+            let mut input = connection.try_clone()?;
+            thread::spawn(move || {
+                if !early.is_empty()
+                    && daemon
+                        .to_session(
+                            session,
+                            Frame::Input {
+                                session,
+                                data: early,
+                            },
+                        )
+                        .is_err()
+                {
+                    return;
+                }
+                let mut buffer = vec![0u8; 16 * 1024];
+                loop {
+                    match input.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            let frame = Frame::Input {
+                                session,
+                                data: buffer[..count].to_vec(),
+                            };
+                            if daemon.to_session(session, frame).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                if daemon.is_open(session) {
+                    let _ = daemon.to_session(session, Frame::InputEnd { session });
+                }
+            });
+        } else {
+            let _ = self.daemon.to_session(session, Frame::InputEnd { session });
+        }
+
+        // Output: to the connection, until the process exits.
+        let engine = self.clone();
+        thread::spawn(move || {
+            let mut attached = attached;
+            while let Ok(frame) = frames.recv() {
+                match frame {
+                    Frame::Output { stream, data, .. } => {
+                        let (number, wanted) = match stream {
+                            Stream::Output => (1, exec.config.attach_stdout),
+                            Stream::Error => (2, exec.config.attach_stderr),
+                        };
+                        if let Some(connection) = attached.as_mut().filter(|_| wanted) {
+                            let bytes = if exec.config.tty {
+                                data
+                            } else {
+                                api::multiplexed(number, &data)
+                            };
+                            if connection.write_all(&bytes).is_err() {
+                                attached = None;
+                            }
+                        }
+                    }
+                    Frame::Exit { status, .. } => {
+                        engine.daemon.finish(session, &shares);
+                        {
+                            // The status is there before the client, seeing
+                            // its stream end, asks for it.
+                            let mut state = exec.state.lock().unwrap();
+                            state.running = false;
+                            state.exit_code = Some(status);
+                            state.session = None;
+                        }
+                        if let Some(connection) = attached.take() {
+                            let _ = connection.shutdown(std::net::Shutdown::Both);
+                        }
+                        // Docker keeps exec instances a while; one minute
+                        // is enough for a client to read the status.
+                        let engine = engine.clone();
+                        let id = exec.id.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_secs(60));
+                            engine.execs.lock().unwrap().remove(&id);
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(())
     }
 
     fn create(&self, request: &Request, writer: &mut UnixStream) -> io::Result<()> {
@@ -800,6 +1061,10 @@ impl Engine {
             Err(message) => http::error(writer, 500, &message),
         }
     }
+}
+
+fn no_exec(writer: &mut UnixStream, id: &str) -> io::Result<()> {
+    http::error(writer, 404, &format!("No such exec instance: {id}"))
 }
 
 fn no_container(writer: &mut UnixStream, key: &str) -> io::Result<()> {
