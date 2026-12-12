@@ -170,6 +170,39 @@ impl LinkDevice {
     fn hung_up(&self) -> bool {
         self.shared.queues.lock().unwrap().host_closed
     }
+
+    /// Put the calling task to sleep until `ready`, woken by this device's
+    /// interrupt; a signal ends the wait.
+    fn wait(&self, ready: impl FnMut() -> bool) -> Result<(), StreamError> {
+        let task = mytask().ok_or(StreamError::WouldBlock)?;
+        match self.readiness.wait_with_condition(
+            task.get_id(),
+            task.get_trapframe(),
+            None,
+            0,
+            ready,
+        ) {
+            WaitResult::Interrupted => Err(StreamError::Interrupted),
+            _ => Ok(()),
+        }
+    }
+
+    /// Queue as much as fits now; 0 when nothing does.
+    fn queue(&self, bytes: &[u8]) -> Result<usize, &'static str> {
+        let count = {
+            let mut queues = self.shared.queues.lock().unwrap();
+            if queues.host_closed {
+                return Err("Host link closed");
+            }
+            let count = (CAPACITY - queues.to_host.len()).min(bytes.len());
+            queues.to_host.extend(&bytes[..count]);
+            count
+        };
+        if count != 0 {
+            self.shared.host_wake.notify_all();
+        }
+        Ok(count)
+    }
 }
 
 struct LinkIrq(Weak<LinkDevice>);
@@ -244,33 +277,29 @@ impl CharDevice for LinkDevice {
         count
     }
 
-    /// Queue as much as fits; an error only when nothing does.
+    /// Queue the bytes, waiting while the host's queue is full.
     fn write(&self, bytes: &[u8]) -> Result<usize, &'static str> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let count = {
-            let mut queues = self.shared.queues.lock().unwrap();
-            if queues.host_closed {
-                return Err("Host link closed");
+        loop {
+            let count = self.queue(bytes)?;
+            if count != 0 {
+                return Ok(count);
             }
-            let count = (CAPACITY - queues.to_host.len()).min(bytes.len());
-            queues.to_host.extend(&bytes[..count]);
-            count
-        };
-        if count == 0 {
-            return Err("Host link is full");
+            self.wait(|| self.can_write() || self.hung_up())
+                .map_err(|_| "Interrupted")?;
         }
-        self.shared.host_wake.notify_all();
-        Ok(count)
     }
 
+    /// Wait for bytes, as a pipe does; end of stream once the host closed.
     fn try_read(&self, buffer: &mut [u8]) -> Result<usize, StreamError> {
-        let count = self.read(buffer);
-        if count == 0 && !buffer.is_empty() && !self.hung_up() {
-            Err(StreamError::WouldBlock)
-        } else {
-            Ok(count)
+        loop {
+            let count = self.read(buffer);
+            if count != 0 || buffer.is_empty() || self.hung_up() {
+                return Ok(count);
+            }
+            self.wait(|| self.can_read() || self.hung_up())?;
         }
     }
 

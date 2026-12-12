@@ -41,11 +41,17 @@ use std::{
 const BOOT_CPU: CpuId = 0;
 const ROOT_IRQ: InterruptId = 16;
 const CONSOLE_IRQ: InterruptId = 17;
+const LINK_IRQ: InterruptId = 18;
 const ETHERNET_IRQ: InterruptId = 19;
 const RAM_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 const INITRAMFS: &str = "initramfs-aarch64-containers.cpio";
 const ROOTFS: &str = "rootfs-aarch64-containers.ext2";
+
+mod session;
+
+/// The guest command the link's session runs once the instance is up.
+static COMMAND: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 thread_local! {
     static ROOT: RefCell<Option<RootImage>> = const { RefCell::new(None) };
@@ -76,13 +82,23 @@ fn populate(manager: &DeviceManager, priority: DriverPriority) {
         let root_file = root.file().ok();
         let result = RootBlock::attach(root, BOOT_CPU, ROOT_IRQ).and_then(|block| {
             manager.register_device_with_name(block.name().into(), Arc::new(block));
-            HostTerminal::attach_console(BOOT_CPU, CONSOLE_IRQ, |result| {
+            // Commands reach the guest over the link, so the console is not
+            // this terminal: what the guest writes there goes to the log.
+            let console = HostTerminal::attach_log(BOOT_CPU, CONSOLE_IRQ, |result| {
                 std::process::exit(i32::from(result.is_err()))
-            })
+            })?;
+            let link = scarlet_hosted_devices::link::attach("hostlink", BOOT_CPU, LINK_IRQ)?;
+            session::start(link, std::mem::take(&mut *COMMAND.lock().unwrap()))?;
+            Ok(console)
         });
         match result {
             Ok(terminal) => {
-                job::register_power(terminal.shutdown_handle(), root_file);
+                let console = terminal.shutdown_handle();
+                let restore = Box::new(move || {
+                    session::restore_terminal();
+                    console();
+                });
+                job::register_power(restore, root_file);
                 TERMINAL.set(Some(terminal));
             }
             Err(error) => {
@@ -345,6 +361,8 @@ fn redirect_messages(paths: &Paths) -> Result<File, String> {
         if own < 0 || libc::dup2(log.as_raw_fd(), libc::STDERR_FILENO) < 0 {
             return Err(String::from("cannot redirect messages to the log"));
         }
+        // The guest command's standard error is this process's original one.
+        session::set_error_output(libc::dup(own));
         Ok(File::from_raw_fd(own))
     }
 }
@@ -359,7 +377,19 @@ fn boot(paths: &Paths, command: &[OsString], parameters: &[String]) -> Result<()
     // init mounts the directories shared with the guest at /host.
     let mut extra = vec!["init.console=/dev/null", "hostfs=/host"];
     extra.extend(parameters.iter().map(String::as_str));
-    let cmdline = job::command_line(command, &extra)?;
+    // scbox-agent runs the command, sent over the link, and powers the
+    // instance off with its status.
+    *COMMAND.lock().unwrap() = command
+        .iter()
+        .map(|argument| {
+            argument
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| String::from("arguments must be UTF-8"))
+        })
+        .collect::<Result<_, _>>()?;
+    let agent = [OsString::from("scbox-agent"), OsString::from("--once")];
+    let cmdline = job::command_line(&agent, &extra)?;
     ROOT.set(Some(RootImage::open(&paths.root()).map_err(|error| {
         format!("{}: {error}", paths.root().display())
     })?));
@@ -426,6 +456,8 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
+    // Signals for this process reach the guest command instead.
+    session::catch_forwarded_signals();
     let cli = match HostCli::try_parse_from(std::iter::once(OsString::from("scbox")).chain(args)) {
         Ok(cli) => cli,
         // Help and usage errors, with clap's exit status.
