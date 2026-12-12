@@ -115,6 +115,39 @@ fn status_id(status: &Status) -> u64 {
     file_id(status.0.st_ino as u64, status.0.st_dev as u64)
 }
 
+fn fd_status(fd: &OwnedFd) -> io::Result<Status> {
+    let mut status = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut status) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Status(status))
+}
+
+/// The metadata of a host entry; `target` is a link's target.
+fn metadata(status: &Status, target: Option<String>) -> FileMetadata {
+    let file_type = match status.kind() {
+        libc::S_IFDIR => FileType::Directory,
+        libc::S_IFREG => FileType::RegularFile,
+        libc::S_IFLNK => FileType::SymbolicLink(target.unwrap_or_default()),
+        libc::S_IFIFO => FileType::Pipe,
+        _ => FileType::Unknown,
+    };
+    let seconds = |value: libc::time_t| u64::try_from(value).unwrap_or(0);
+    FileMetadata {
+        file_type,
+        size: usize::try_from(status.0.st_size).unwrap_or(0),
+        permissions: FilePermission::Inode(InodeAccess {
+            owner: caller(),
+            mode: u32::from(status.0.st_mode) & 0o7777,
+        }),
+        created_time: seconds(status.0.st_birthtime),
+        modified_time: seconds(status.0.st_mtime),
+        accessed_time: seconds(status.0.st_atime),
+        file_id: status_id(status),
+        link_count: u32::from(status.0.st_nlink),
+    }
+}
+
 pub struct HostFs {
     id: FileSystemId,
     root: Arc<HostNode>,
@@ -141,6 +174,9 @@ pub struct HostNode {
     /// The host inode this node was looked up as; a different inode under
     /// the same name later is a different file.
     id: u64,
+    /// A descriptor of this file while it is open, for its status once its
+    /// name is gone or names another file.
+    open: Mutex<Weak<OwnedFd>>,
 }
 
 impl HostNode {
@@ -170,10 +206,22 @@ impl HostNode {
     }
 
     fn status(&self) -> io::Result<Status> {
-        match (self.directory(), self.entry()) {
-            (Some(directory), _) => directory.own_status(),
+        let named = match (self.directory(), self.entry()) {
+            (Some(directory), _) => return directory.own_status(),
             (None, Some((parent, name))) => parent.status(name),
-            (None, None) => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            (None, None) => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        };
+        if named
+            .as_ref()
+            .is_ok_and(|status| status_id(status) == self.id)
+        {
+            return named;
+        }
+        // Removed or replaced since it was looked up: an open descriptor
+        // still has this file.
+        match self.open.lock().unwrap().upgrade() {
+            Some(fd) => fd_status(&fd),
+            None => named,
         }
     }
 
@@ -211,6 +259,7 @@ impl HostFs {
                 filesystem: filesystem.clone(),
                 place: Place::Root,
                 id: 1,
+                open: Mutex::new(Weak::new()),
             }),
         })
     }
@@ -221,6 +270,7 @@ impl HostFs {
             filesystem: self.root.filesystem.clone(),
             place: Place::Share(directory),
             id: status_id(&status),
+            open: Mutex::new(Weak::new()),
         }))
     }
 
@@ -245,6 +295,7 @@ impl HostFs {
                 name,
                 directory: own,
             },
+            open: Mutex::new(Weak::new()),
         }))
     }
 
@@ -304,27 +355,8 @@ impl VfsNode for HostNode {
             });
         }
         let status = self.status().map_err(error)?;
-        let file_type = match status.kind() {
-            libc::S_IFDIR => FileType::Directory,
-            libc::S_IFREG => FileType::RegularFile,
-            libc::S_IFLNK => FileType::SymbolicLink(self.read_link().unwrap_or_default()),
-            libc::S_IFIFO => FileType::Pipe,
-            _ => FileType::Unknown,
-        };
-        let seconds = |value: libc::time_t| u64::try_from(value).unwrap_or(0);
-        Ok(FileMetadata {
-            file_type,
-            size: usize::try_from(status.0.st_size).unwrap_or(0),
-            permissions: FilePermission::Inode(InodeAccess {
-                owner: caller(),
-                mode: u32::from(status.0.st_mode) & 0o7777,
-            }),
-            created_time: seconds(status.0.st_birthtime),
-            modified_time: seconds(status.0.st_mtime),
-            accessed_time: seconds(status.0.st_atime),
-            file_id: status_id(&status),
-            link_count: u32::from(status.0.st_nlink),
-        })
+        let target = (status.kind() == libc::S_IFLNK).then(|| self.read_link().unwrap_or_default());
+        Ok(metadata(&status, target))
     }
 
     fn set_mode(&self, mode: u32) -> Result<(), FileSystemError> {
@@ -412,6 +444,8 @@ impl FileSystemOperations for HostFs {
         let fd = parent
             .open_file(name, access | if append { libc::O_APPEND } else { 0 })
             .map_err(error)?;
+        let fd = Arc::new(fd);
+        *host.open.lock().unwrap() = Arc::downgrade(&fd);
         Ok(Arc::new(HostFile {
             node: node.clone(),
             fd,
@@ -556,7 +590,7 @@ impl FileSystemOperations for HostFs {
 /// An open host file. Reads and writes go to the host at once.
 struct HostFile {
     node: Arc<dyn VfsNode>,
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
     append: bool,
     position: Mutex<u64>,
 }
@@ -598,12 +632,13 @@ impl HostFile {
         Ok(written as usize)
     }
 
+    /// The open file's own status, whatever its name is now.
+    fn status(&self) -> Result<Status, StreamError> {
+        fd_status(&self.fd).map_err(stream_error)
+    }
+
     fn size(&self) -> Result<u64, StreamError> {
-        let mut status = unsafe { std::mem::zeroed::<libc::stat>() };
-        if unsafe { libc::fstat(self.fd.as_raw_fd(), &mut status) } < 0 {
-            return Err(stream_error(io::Error::last_os_error()));
-        }
-        Ok(u64::try_from(status.st_size).unwrap_or(0))
+        Ok(u64::try_from(self.status()?.0.st_size).unwrap_or(0))
     }
 }
 
@@ -681,7 +716,8 @@ impl FileObject for HostFile {
     }
 
     fn metadata(&self) -> Result<FileMetadata, StreamError> {
-        self.node.metadata().map_err(StreamError::from)
+        // A file renamed or removed since it was opened is still this one.
+        Ok(metadata(&self.status()?, None))
     }
 
     fn set_times(&self, times: FileTimeUpdate) -> Result<(), StreamError> {
