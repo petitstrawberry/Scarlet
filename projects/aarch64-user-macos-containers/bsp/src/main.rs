@@ -50,6 +50,11 @@ thread_local! {
 }
 
 scarlet::late_initcall!(register_ethernet);
+scarlet::driver_initcall!(register_hostfs);
+
+fn register_hostfs() {
+    scarlet_hosted_devices::hostfs::register();
+}
 
 fn register_ethernet() {
     let library = std::env::var_os("SCARLET_HOSTED_SLIRP")
@@ -335,7 +340,8 @@ fn boot(paths: &Paths, command: &[OsString], parameters: &[String]) -> Result<()
     if image.is_empty() {
         return Err("Empty initramfs".into());
     }
-    let mut extra = vec!["init.console=/dev/null"];
+    // init mounts the directories shared with the guest at /host.
+    let mut extra = vec!["init.console=/dev/null", "hostfs=/host"];
     extra.extend(parameters.iter().map(String::as_str));
     let cmdline = job::command_line(command, &extra)?;
     ROOT.set(Some(RootImage::open(&paths.root()).map_err(|error| {
