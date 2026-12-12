@@ -445,12 +445,18 @@ fn command(command: Command) -> Result<ExitCode, String> {
             interactive: _,
             name,
             volume,
+            publish,
             env,
             workdir,
             entrypoint,
             image,
             command,
         } => {
+            if !publish.is_empty() {
+                return Err(String::from(
+                    "publishing ports needs the macOS host's scbox, which relays them",
+                ));
+            }
             let overrides = image::Overrides {
                 env,
                 workdir,
