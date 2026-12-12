@@ -219,6 +219,7 @@ fn command(command: Command) -> Result<ExitCode, String> {
                 id,
                 signal,
                 group: false,
+                exec: None,
             }))
         }
         Command::Delete { force, id } => done(request(&Request::Delete { id, force })),

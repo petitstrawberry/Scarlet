@@ -16,7 +16,8 @@
 
 use scarlet_containers::oci::{self, MountStep, Plan, plan};
 use scarlet_containers::protocol::{
-    self, ContainerState, Creation, MAX_LAYERS, MAX_REQUEST_BYTES, Reply, Request, SOCKET_PATH,
+    self, ContainerState, Creation, Execution, MAX_LAYERS, MAX_REQUEST_BYTES, Reply, Request,
+    SOCKET_PATH,
 };
 use scarlet_os::{
     Handle,
@@ -111,9 +112,20 @@ fn uplink(except: &str) -> Option<String> {
 /// Everything needed to start a created container's process.
 struct Prepared {
     environment: Environment,
+    view: VfsView,
     executable: Handle,
     plan: Plan,
     streams: [Handle; 3],
+}
+
+/// What a running container keeps for processes `Exec` runs in it.
+struct Started {
+    environment: Environment,
+    view: VfsView,
+    env: Vec<String>,
+    cwd: String,
+    /// Those processes, by name.
+    execs: HashMap<String, i32>,
 }
 
 enum Status {
@@ -128,6 +140,7 @@ struct Container {
     status: Status,
     /// Kept until the container stops.
     lease: Option<NetworkLease>,
+    started: Option<Started>,
 }
 
 impl Container {
@@ -480,11 +493,13 @@ impl Daemon {
             annotations: plan.annotations.clone(),
             status: Status::Created(Box::new(Prepared {
                 environment,
+                view,
                 executable,
                 plan,
                 streams,
             })),
             lease,
+            started: None,
         };
         let mut containers = self.containers.lock().unwrap();
         if containers.contains_key(&creation.id) {
@@ -509,6 +524,7 @@ impl Daemon {
         };
         let Prepared {
             environment,
+            view,
             executable,
             plan,
             streams,
@@ -545,6 +561,13 @@ impl Daemon {
             }
         };
         container.status = Status::Running(pid);
+        container.started = Some(Started {
+            environment,
+            view,
+            env: plan.env.clone(),
+            cwd: plan.cwd.clone(),
+            execs: HashMap::new(),
+        });
         drop(containers);
 
         let daemon = Arc::clone(self);
@@ -555,13 +578,19 @@ impl Daemon {
             if let Some(container) = containers.get_mut(&id) {
                 container.status = Status::Stopped(status);
                 container.lease = None;
+                // As docker's do, processes run in it end with the container.
+                if let Some(started) = container.started.take() {
+                    for pid in started.execs.into_values() {
+                        let _ = kill_group(pid, SIGKILL);
+                    }
+                }
             }
             daemon.stopped.notify_all();
         });
         Ok(pid)
     }
 
-    fn kill(&self, id: &str, signal: i32, group: bool) -> Result<(), String> {
+    fn kill(&self, id: &str, signal: i32, group: bool, exec: Option<&str>) -> Result<(), String> {
         let containers = self.containers.lock().unwrap();
         let container = containers
             .get(id)
@@ -569,24 +598,20 @@ impl Daemon {
         let Status::Running(pid) = container.status else {
             return Err(format!("container {id} is not running"));
         };
+        let pid = match exec {
+            Some(exec) => *container
+                .started
+                .as_ref()
+                .and_then(|started| started.execs.get(exec))
+                .ok_or_else(|| format!("no process {exec} in container {id}"))?,
+            None => pid,
+        };
         if !(1..=64).contains(&signal) {
             return Err(format!("invalid signal {signal}"));
         }
         // The container's process leads its own session and process group.
         if group {
-            use scarlet_os::ipc::{ProcessControl, send_process_control_to_group};
-            let control = match signal {
-                1 => ProcessControl::Hangup,
-                2 => ProcessControl::Interrupt,
-                3 => ProcessControl::Quit,
-                9 => ProcessControl::Kill,
-                15 => ProcessControl::Terminate,
-                18 => ProcessControl::Continue,
-                19 => ProcessControl::Stop,
-                _ => return Err(format!("signal {signal} cannot be sent to a group")),
-            };
-            return send_process_control_to_group(Some(pid as u32), control)
-                .map_err(|_| format!("cannot signal container {id}"));
+            return kill_group(pid, signal).map_err(|_| format!("cannot signal container {id}"));
         }
         // SAFETY: scalar PID and signal; no pointers.
         let result = unsafe { syscall2(Syscall::Kill, pid as usize, signal as usize) };
@@ -620,7 +645,7 @@ impl Daemon {
             if !force {
                 return Err(format!("container {id} is running"));
             }
-            let _ = self.kill(id, SIGKILL, true);
+            let _ = self.kill(id, SIGKILL, true, None);
             self.wait(id);
         }
         self.containers.lock().unwrap().remove(id);
@@ -675,7 +700,7 @@ impl Daemon {
                     }
                 }
                 if !finished.load(Ordering::Acquire) {
-                    let _ = daemon.kill(&id, SIGKILL, true);
+                    let _ = daemon.kill(&id, SIGKILL, true, None);
                 }
             });
         }
@@ -683,6 +708,127 @@ impl Daemon {
         finished.store(true, Ordering::Release);
         let _ = self.delete(&creation.id, true);
         status.ok_or_else(|| String::from("lost the container process"))
+    }
+
+    /// Run a process in a running container and wait for it. A client that
+    /// goes away takes the process with it.
+    fn exec(
+        &self,
+        execution: &Execution,
+        streams: [Handle; 3],
+        connection: &Arc<Socket>,
+    ) -> Result<i32, String> {
+        let id = &execution.id;
+        if execution.args.is_empty() {
+            return Err(String::from("no command to run"));
+        }
+        let mut containers = self.containers.lock().unwrap();
+        let started = containers
+            .get_mut(id)
+            .filter(|container| matches!(container.status, Status::Running(_)))
+            .and_then(|container| container.started.as_mut())
+            .ok_or_else(|| format!("container {id} is not running"))?;
+        if started.execs.contains_key(&execution.exec) {
+            return Err(format!("process {} already runs in {id}", execution.exec));
+        }
+        // The container's variables, each set again replaced.
+        let mut env: Vec<String> = started
+            .env
+            .iter()
+            .filter(|entry| {
+                let name = entry.split('=').next().unwrap_or_default();
+                !execution
+                    .env
+                    .iter()
+                    .any(|set| set.split('=').next() == Some(name))
+            })
+            .cloned()
+            .collect();
+        env.extend(execution.env.iter().cloned());
+        let cwd = execution.cwd.clone().unwrap_or_else(|| started.cwd.clone());
+        let mut args = execution.args.clone();
+        let (path, mut executable) = oci::program_candidates(&args[0], &env, &cwd)
+            .into_iter()
+            .find_map(|path| {
+                started
+                    .view
+                    .open(&path, 0)
+                    .ok()
+                    .map(|handle| (path, handle))
+            })
+            .ok_or_else(|| format!("{}: not found in the container", args[0]))?;
+        let mut header = [0u8; 256];
+        let read = executable
+            .as_stream()
+            .ok()
+            .and_then(|stream| stream.read(&mut header).ok())
+            .unwrap_or(0);
+        if let Some(command) = oci::script_command(&header[..read], &path, &args) {
+            let command = command?;
+            executable = started
+                .view
+                .open(&command[0], 0)
+                .map_err(|_| format!("{}: interpreter {} not found", path, command[0]))?;
+            args = command;
+        }
+        let handles: Vec<_> = streams
+            .iter()
+            .zip(0..)
+            .map(|(source, target)| HandleMapping { source, target })
+            .collect();
+        let arg_refs: Vec<_> = args.iter().map(String::as_str).collect();
+        let env_refs: Vec<_> = env.iter().map(String::as_str).collect();
+        let pid = started
+            .environment
+            .spawn_with_options(
+                &executable,
+                &arg_refs,
+                &env_refs,
+                &cwd,
+                &handles,
+                SpawnOptions {
+                    abi: Some(LINUX_ABI),
+                    placement: if execution.terminal {
+                        SpawnPlacement::NewSessionWithTerminal(0)
+                    } else {
+                        SpawnPlacement::NewSession
+                    },
+                },
+            )
+            .map_err(|_| format!("cannot start {}", args[0]))? as i32;
+        started.execs.insert(execution.exec.clone(), pid);
+        drop(containers);
+        drop(streams);
+
+        let finished = Arc::new(AtomicBool::new(false));
+        {
+            let connection = Arc::clone(connection);
+            let finished = Arc::clone(&finished);
+            std::thread::spawn(move || {
+                let mut byte = [0u8; 1];
+                while let Ok(stream) = connection.as_stream() {
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                if !finished.load(Ordering::Acquire) {
+                    let _ = kill_group(pid, SIGKILL);
+                }
+            });
+        }
+        let (_, status) = waitpid(pid, 0);
+        finished.store(true, Ordering::Release);
+        if let Some(started) = self
+            .containers
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .and_then(|container| container.started.as_mut())
+        {
+            started.execs.remove(&execution.exec);
+        }
+        Ok(status)
     }
 
     fn serve(self: &Arc<Self>, connection: Socket) {
@@ -716,13 +862,44 @@ impl Daemon {
             }
             Request::Start { id } => self.start(&id).map(|_| Reply::Done),
             Request::State { id } => self.state(&id).map(Reply::State),
-            Request::Kill { id, signal, group } => {
-                self.kill(&id, signal, group).map(|_| Reply::Done)
+            Request::Kill {
+                id,
+                signal,
+                group,
+                exec,
+            } => self
+                .kill(&id, signal, group, exec.as_deref())
+                .map(|_| Reply::Done),
+            Request::Exec(execution) => {
+                let stdout = connection
+                    .recv_handle()
+                    .map_err(|_| "missing stdout handle")?;
+                let stderr = connection
+                    .recv_handle()
+                    .map_err(|_| "missing stderr handle")?;
+                self.exec(&execution, [first, stdout, stderr], connection)
+                    .map(Reply::Exited)
             }
             Request::Delete { id, force } => self.delete(&id, force).map(|_| Reply::Done),
             Request::List => Ok(Reply::List(self.list())),
         }
     }
+}
+
+/// Send `signal` to the process group `pid` leads.
+fn kill_group(pid: i32, signal: i32) -> Result<(), ()> {
+    use scarlet_os::ipc::{ProcessControl, send_process_control_to_group};
+    let control = match signal {
+        1 => ProcessControl::Hangup,
+        2 => ProcessControl::Interrupt,
+        3 => ProcessControl::Quit,
+        9 => ProcessControl::Kill,
+        15 => ProcessControl::Terminate,
+        18 => ProcessControl::Continue,
+        19 => ProcessControl::Stop,
+        _ => return Err(()),
+    };
+    send_process_control_to_group(Some(pid as u32), control).map_err(|_| ())
 }
 
 /// Receive the handles after a creation request: stdout, stderr, the root

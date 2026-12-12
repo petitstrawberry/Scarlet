@@ -671,16 +671,20 @@ pub fn script_command(
 /// does, a name without a slash is looked up in the process's PATH, and a
 /// relative path is taken from the working directory.
 pub fn executable_candidates(plan: &Plan) -> Vec<String> {
-    let program = &plan.args[0];
+    program_candidates(&plan.args[0], &plan.env, &plan.cwd)
+}
+
+/// The paths to try for `program`, with environment `env` and working
+/// directory `cwd`, as `executable_candidates` does for a container's own.
+pub fn program_candidates(program: &str, env: &[String], cwd: &str) -> Vec<String> {
     let join = |directory: &str| format!("{}/{program}", directory.trim_end_matches('/'));
     if program.starts_with('/') {
-        return vec![program.clone()];
+        return vec![program.to_owned()];
     }
     if program.contains('/') {
-        return vec![join(&plan.cwd)];
+        return vec![join(cwd)];
     }
-    let path = plan
-        .env
+    let path = env
         .iter()
         .rev()
         .find_map(|entry| entry.strip_prefix("PATH="))
