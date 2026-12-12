@@ -44,15 +44,19 @@ the Mac, as docker's does (all of the Mac's addresses unless an IP is
 given):
 
 ```sh
-scbox run -p 8080:80 IMAGE
+scbox run -d -p 8080:80 IMAGE
 docker --context scbox run -d -p 8080:80 IMAGE
 ```
 
 The daemon listens on the Mac's port and relays each connection over the
 host link to the container's address in the instance, as docker's userland
 proxy does; nothing in the guest's network translates addresses. A port in
-use refuses the command. Only TCP is relayed, and a container `scbox run
--d` starts cannot publish ports yet (through the Docker API it can).
+use refuses the command. Only TCP is relayed. A detached container's port
+stays published until the container stops.
+
+Inside the instance, `scbox -- scbox run -p 8080:80 IMAGE` publishes the
+port on the instance's own addresses: scontainerd listens there and relays
+to the container for as long as it runs, and `scbox -- scbox ps` lists it.
 
 ## Page size
 
@@ -164,4 +168,4 @@ filesystem.
 - **Shared mappings of files in a Mac directory**: a file under a `-v`
   directory can be mapped privately (as loaders and linkers do), not with
   `MAP_SHARED`.
-- **UDP ports**, and ports for containers `scbox run -d` starts.
+- **UDP ports**.
