@@ -16,8 +16,8 @@ use host::{Path, Share, Status};
 use scarlet::{
     arch::Trapframe,
     fs::{
-        DirectoryEntry, FileMetadata, FilePermission, FileSystemDriver,
-        FileSystemError, FileSystemErrorKind, FileSystemType, FileTimeUpdate, FileType, SeekFrom,
+        DirectoryEntry, FileMetadata, FilePermission, FileSystemDriver, FileSystemError,
+        FileSystemErrorKind, FileSystemType, FileTimeUpdate, FileType, SeekFrom,
         get_fs_driver_manager,
         vfs_v2::core::{DirectoryEntryInternal, FileSystemId, FileSystemOperations, VfsNode},
     },
@@ -301,9 +301,14 @@ impl FileSystemOperations for HostFs {
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
         let node: Arc<HostNode> = match &HostNode::of(parent)?.place {
             Place::Root => {
-                let share = shares().read().unwrap().get(name.as_str()).cloned().ok_or_else(|| {
-                    FileSystemError::new(FileSystemErrorKind::NotFound, "hostfs: no such share")
-                })?;
+                let share = shares()
+                    .read()
+                    .unwrap()
+                    .get(name.as_str())
+                    .cloned()
+                    .ok_or_else(|| {
+                        FileSystemError::new(FileSystemErrorKind::NotFound, "hostfs: no such share")
+                    })?;
                 self.node(share, Path::root())?
             }
             Place::Shared { share, path } if name == ".." => match path.parent() {
@@ -378,7 +383,10 @@ impl FileSystemOperations for HostFs {
         share.remove(&path).map_err(error)
     }
 
-    fn readdir(&self, node: &Arc<dyn VfsNode>) -> Result<Vec<DirectoryEntryInternal>, FileSystemError> {
+    fn readdir(
+        &self,
+        node: &Arc<dyn VfsNode>,
+    ) -> Result<Vec<DirectoryEntryInternal>, FileSystemError> {
         let host = HostNode::of(node)?;
         let entry = |name: String, file_type: FileType, file_id: u64| DirectoryEntryInternal {
             name,
@@ -392,7 +400,10 @@ impl FileSystemOperations for HostFs {
         match &host.place {
             Place::Root => {
                 for (name, share) in shares().read().unwrap().iter() {
-                    let id = share.status(&Path::root()).map(|status| file_id(&status)).unwrap_or(0);
+                    let id = share
+                        .status(&Path::root())
+                        .map(|status| file_id(&status))
+                        .unwrap_or(0);
                     entries.push(entry(name.clone(), FileType::Directory, id));
                 }
             }
@@ -437,7 +448,10 @@ impl FileSystemOperations for HostFs {
         let (share, link) = self.child(link_parent, link_name)?;
         let (target_share, existing) = HostNode::of(target)?.shared()?;
         if !Arc::ptr_eq(&share, target_share) {
-            return Err(FileSystemError::new(FileSystemErrorKind::CrossDevice, "hostfs"));
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::CrossDevice,
+                "hostfs",
+            ));
         }
         share.hard_link(existing, &link).map_err(error)?;
         Ok(self.node(share, link)?)
@@ -453,7 +467,10 @@ impl FileSystemOperations for HostFs {
         let (share, from) = self.child(old_parent, old_name)?;
         let (other, to) = self.child(new_parent, new_name)?;
         if !Arc::ptr_eq(&share, &other) {
-            return Err(FileSystemError::new(FileSystemErrorKind::CrossDevice, "hostfs"));
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::CrossDevice,
+                "hostfs",
+            ));
         }
         share.rename(&from, &to).map_err(error)
     }
@@ -475,7 +492,12 @@ impl HostFile {
     fn pread(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, StreamError> {
         let offset = libc::off_t::try_from(offset).map_err(|_| StreamError::InvalidArgument)?;
         let read = unsafe {
-            libc::pread(self.fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), offset)
+            libc::pread(
+                self.fd.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                offset,
+            )
         };
         if read < 0 {
             return Err(stream_error(io::Error::last_os_error()));
@@ -485,8 +507,14 @@ impl HostFile {
 
     fn pwrite(&self, offset: u64, buffer: &[u8]) -> Result<usize, StreamError> {
         let offset = libc::off_t::try_from(offset).map_err(|_| StreamError::InvalidArgument)?;
-        let written =
-            unsafe { libc::pwrite(self.fd.as_raw_fd(), buffer.as_ptr().cast(), buffer.len(), offset) };
+        let written = unsafe {
+            libc::pwrite(
+                self.fd.as_raw_fd(),
+                buffer.as_ptr().cast(),
+                buffer.len(),
+                offset,
+            )
+        };
         if written < 0 {
             return Err(stream_error(io::Error::last_os_error()));
         }
@@ -528,7 +556,11 @@ impl ControlOps for HostFile {
 }
 
 impl MemoryMappingOps for HostFile {
-    fn get_mapping_info(&self, _offset: usize, _length: usize) -> Result<MemoryMappingInfo, &'static str> {
+    fn get_mapping_info(
+        &self,
+        _offset: usize,
+        _length: usize,
+    ) -> Result<MemoryMappingInfo, &'static str> {
         Err("hostfs files cannot be mapped yet")
     }
 
@@ -602,7 +634,8 @@ impl FileObject for HostFile {
             *position = end + written as u64;
             return Ok(written);
         }
-        let written = unsafe { libc::write(self.fd.as_raw_fd(), buffer.as_ptr().cast(), buffer.len()) };
+        let written =
+            unsafe { libc::write(self.fd.as_raw_fd(), buffer.as_ptr().cast(), buffer.len()) };
         if written < 0 {
             return Err(stream_error(io::Error::last_os_error()));
         }
@@ -659,7 +692,9 @@ impl StreamOps for HostDirectory {
         if buffer.len() < size {
             return Err(StreamError::InvalidArgument);
         }
-        let bytes = unsafe { std::slice::from_raw_parts((&entry as *const DirectoryEntry).cast::<u8>(), size) };
+        let bytes = unsafe {
+            std::slice::from_raw_parts((&entry as *const DirectoryEntry).cast::<u8>(), size)
+        };
         buffer[..size].copy_from_slice(bytes);
         *position += 1;
         Ok(size)
@@ -677,7 +712,11 @@ impl ControlOps for HostDirectory {
 }
 
 impl MemoryMappingOps for HostDirectory {
-    fn get_mapping_info(&self, _offset: usize, _length: usize) -> Result<MemoryMappingInfo, &'static str> {
+    fn get_mapping_info(
+        &self,
+        _offset: usize,
+        _length: usize,
+    ) -> Result<MemoryMappingInfo, &'static str> {
         Err("directories cannot be mapped")
     }
 

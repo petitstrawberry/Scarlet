@@ -126,7 +126,11 @@ impl Share {
     }
 
     /// Run `operation` on the directory holding `path` and its last name.
-    fn at<T>(&self, path: &Path, operation: impl FnOnce(RawFd, &CStr) -> io::Result<T>) -> io::Result<T> {
+    fn at<T>(
+        &self,
+        path: &Path,
+        operation: impl FnOnce(RawFd, &CStr) -> io::Result<T>,
+    ) -> io::Result<T> {
         let (parent, name) = path
             .split()
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -149,7 +153,12 @@ impl Share {
         } else {
             self.at(path, |directory, name| {
                 check(unsafe {
-                    libc::fstatat(directory, name.as_ptr(), &mut status, libc::AT_SYMLINK_NOFOLLOW)
+                    libc::fstatat(
+                        directory,
+                        name.as_ptr(),
+                        &mut status,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
                 })
             })?;
         }
@@ -160,7 +169,12 @@ impl Share {
         self.at(path, |directory, name| {
             let mut buffer = vec![0u8; libc::PATH_MAX as usize];
             let length = unsafe {
-                libc::readlinkat(directory, name.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len())
+                libc::readlinkat(
+                    directory,
+                    name.as_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
             };
             if length < 0 {
                 return Err(io::Error::last_os_error());
@@ -225,7 +239,11 @@ impl Share {
                 libc::openat(
                     directory,
                     name.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW,
                     (mode & 0o7777) as libc::c_uint,
                 )
             })?;
@@ -237,8 +255,10 @@ impl Share {
     pub fn create_directory(&self, path: &Path, mode: u32) -> io::Result<()> {
         self.writable()?;
         self.at(path, |directory, name| {
-            check(unsafe { libc::mkdirat(directory, name.as_ptr(), (mode & 0o7777) as libc::mode_t) })
-                .map(drop)
+            check(unsafe {
+                libc::mkdirat(directory, name.as_ptr(), (mode & 0o7777) as libc::mode_t)
+            })
+            .map(drop)
         })
     }
 
@@ -267,7 +287,12 @@ impl Share {
         self.at(from, |from_directory, from_name| {
             self.at(to, |to_directory, to_name| {
                 check(unsafe {
-                    libc::renameat(from_directory, from_name.as_ptr(), to_directory, to_name.as_ptr())
+                    libc::renameat(
+                        from_directory,
+                        from_name.as_ptr(),
+                        to_directory,
+                        to_name.as_ptr(),
+                    )
                 })
                 .map(drop)
             })
@@ -279,7 +304,13 @@ impl Share {
         self.at(existing, |from_directory, from_name| {
             self.at(link, |to_directory, to_name| {
                 check(unsafe {
-                    libc::linkat(from_directory, from_name.as_ptr(), to_directory, to_name.as_ptr(), 0)
+                    libc::linkat(
+                        from_directory,
+                        from_name.as_ptr(),
+                        to_directory,
+                        to_name.as_ptr(),
+                        0,
+                    )
                 })
                 .map(drop)
             })
@@ -298,7 +329,12 @@ impl Share {
     }
 
     /// Set the access and modification times, in seconds; None leaves one.
-    pub fn set_times(&self, path: &Path, accessed: Option<u64>, modified: Option<u64>) -> io::Result<()> {
+    pub fn set_times(
+        &self,
+        path: &Path,
+        accessed: Option<u64>,
+        modified: Option<u64>,
+    ) -> io::Result<()> {
         self.writable()?;
         let time = |seconds: Option<u64>| match seconds {
             Some(seconds) => libc::timespec {
@@ -312,11 +348,17 @@ impl Share {
         };
         let times = [time(accessed), time(modified)];
         if path.is_root() {
-            return check(unsafe { libc::futimens(self.root.as_raw_fd(), times.as_ptr()) }).map(drop);
+            return check(unsafe { libc::futimens(self.root.as_raw_fd(), times.as_ptr()) })
+                .map(drop);
         }
         self.at(path, |directory, name| {
             check(unsafe {
-                libc::utimensat(directory, name.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+                libc::utimensat(
+                    directory,
+                    name.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
             })
             .map(drop)
         })
@@ -362,7 +404,10 @@ mod tests {
             assert_eq!(share.status(&path).unwrap().kind(), libc::S_IFLNK);
             assert!(share.open_file(&path, libc::O_RDONLY).is_err(), "{name}");
         }
-        assert_eq!(share.read_link(&root.child("relative").unwrap()).unwrap(), b"../secret");
+        assert_eq!(
+            share.read_link(&root.child("relative").unwrap()).unwrap(),
+            b"../secret"
+        );
         // A link in the middle of a path is refused, not followed.
         let through = root.child("up").unwrap().child("secret").unwrap();
         assert!(share.status(&through).is_err());
@@ -390,7 +435,12 @@ mod tests {
 
         let moved = Path::root().child("moved").unwrap();
         share.rename(&file, &moved).unwrap();
-        let names: Vec<_> = share.list(&Path::root()).unwrap().into_iter().map(|(name, _)| name).collect();
+        let names: Vec<_> = share
+            .list(&Path::root())
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
         assert!(names.contains(&b"moved".to_vec()) && names.contains(&b"inner".to_vec()));
         share.remove(&moved).unwrap();
         share.remove(&inner).unwrap();
