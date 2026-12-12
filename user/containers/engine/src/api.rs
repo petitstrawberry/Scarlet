@@ -59,6 +59,7 @@ impl CreateConfig {
             if protocol != "tcp" {
                 return Err(format!("{port}: only TCP ports can be published"));
             }
+
             for binding in bindings.as_array().into_iter().flatten() {
                 let address = binding["HostIp"].as_str().unwrap_or_default();
                 let host_port = binding["HostPort"].as_str().unwrap_or_default();
