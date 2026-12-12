@@ -127,6 +127,15 @@ filesystem.
 
 ## Not yet
 
+- **Programs linked at a fixed address below 4 GiB**: a guest runs at its own
+  addresses inside a macOS process, and arm64 macOS keeps the first 4 GiB of
+  every process for `__PAGEZERO` (it kills a program with less). Static,
+  non-PIE binaries linked there cannot run: `hello-world`, and Go programs
+  built as static executables, which Go links at `0x10000`. scbox refuses
+  them (`cannot start`; `scarlet.log` says why). Position-independent
+  programs, which most distributions build, run. A Hypervisor.framework
+  executor, with guest page tables of its own, would lift this (#684).
+
 - **Logs of detached containers**: a container started with `run -d` has
   no standard streams yet (`docker logs` has no counterpart), and cannot
   bind a Mac directory with `-v`, since a share lasts as long as the command

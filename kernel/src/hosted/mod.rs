@@ -25,6 +25,18 @@ use crate::{
 
 pub const DEFAULT_VCPUS: usize = if cfg!(target_os = "ios") { 1 } else { 4 };
 
+/// The lowest guest address a hosted worker can map. A guest runs at its own
+/// addresses in a host process, and Darwin keeps the first 4 GiB of every
+/// arm64 process for `__PAGEZERO` (a process with less is killed), so an
+/// image linked at a fixed address below that cannot run here.
+pub(crate) fn lowest_guest_address() -> usize {
+    if cfg!(target_vendor = "apple") {
+        0x1_0000_0000
+    } else {
+        0
+    }
+}
+
 /// Minimum protection granule available to a hosted native executable.
 pub(crate) fn executable_page_size() -> usize {
     scarlet_hosted_runtime::ram::host_page_size()
