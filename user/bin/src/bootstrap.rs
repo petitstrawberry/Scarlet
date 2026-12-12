@@ -6,6 +6,7 @@ use std::{
     fs::{self, File},
     handle::Handle,
     println,
+    string::String,
     time::Duration,
     vec::Vec,
 };
@@ -162,6 +163,25 @@ pub fn backing(cmdline: &str, require_disk: bool) -> Result<VfsView, &'static st
             Ok(()) => println!("init: mounted the host's shares at {}", target),
             Err(error) => println!("init: host shares unavailable: {}", error),
         }
+    }
+    if let Some(device) = cmdline_value(cmdline, "data=") {
+        // A data disk asked for must be there: what belongs on it would
+        // otherwise be written to the root disk, and lost with it.
+        let target = cmdline_value(cmdline, "datadir=").unwrap_or("/data");
+        let fstype = cmdline_value(cmdline, "datafstype=").unwrap_or("ext2");
+        if !device.starts_with("/dev/") || device.contains(',') || !target.starts_with('/') {
+            return Err("data and datadir must name absolute paths");
+        }
+        let mut path = String::new();
+        for part in target.split('/').filter(|part| !part.is_empty()) {
+            path.push('/');
+            path.push_str(part);
+            view_directory(&global, &path)?;
+        }
+        global
+            .mount(target, fstype, &format!("device={},rw", device))
+            .map_err(|_| "cannot mount the data disk")?;
+        println!("init: mounted {} ({}) at {}", device, fstype, target);
     }
     Ok(global)
 }
