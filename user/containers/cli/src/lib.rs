@@ -24,7 +24,11 @@ pub enum Command {
     /// Pull an image into the store.
     Pull { image: String },
     /// List the images in the store.
-    Images,
+    Images {
+        /// `json`: one JSON object per image.
+        #[arg(long)]
+        format: Option<String>,
+    },
     /// Remove an image, and the blobs and layers no other image uses.
     Rmi { image: String },
     /// Run a container of an image, pulling it first if needed.
@@ -44,13 +48,26 @@ pub enum Command {
         /// Bind a directory into the container: SOURCE:DESTINATION[:ro|rw].
         #[arg(short, long = "volume")]
         volume: Vec<String>,
+        /// Set an environment variable: NAME=VALUE.
+        #[arg(short, long = "env")]
+        env: Vec<String>,
+        /// The working directory in the container.
+        #[arg(short, long)]
+        workdir: Option<String>,
+        /// The program to run in place of the image's entrypoint ("" for none).
+        #[arg(long)]
+        entrypoint: Option<String>,
         image: String,
         /// The command to run in place of the image's.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
     /// List the containers.
-    Ps,
+    Ps {
+        /// `json`: one JSON object per container.
+        #[arg(long)]
+        format: Option<String>,
+    },
     /// Stop a container (TERM).
     Stop { id: String },
     /// Delete a container.
@@ -68,7 +85,11 @@ impl Command {
         let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect();
         match self {
             Self::Pull { image } => words(&["pull", image]),
-            Self::Images => words(&["images"]),
+            Self::Images { format } => {
+                let mut args = words(&["images"]);
+                args.extend(format.iter().map(|format| format!("--format={format}")));
+                args
+            }
             Self::Rmi { image } => words(&["rmi", image]),
             Self::Run {
                 detach,
@@ -76,6 +97,9 @@ impl Command {
                 interactive,
                 name,
                 volume,
+                env,
+                workdir,
+                entrypoint,
                 image,
                 command,
             } => {
@@ -93,13 +117,24 @@ impl Command {
                     args.push(format!("--name={name}"));
                 }
                 args.extend(volume.iter().map(|volume| format!("--volume={volume}")));
+                args.extend(env.iter().map(|variable| format!("--env={variable}")));
+                if let Some(workdir) = workdir {
+                    args.push(format!("--workdir={workdir}"));
+                }
+                if let Some(entrypoint) = entrypoint {
+                    args.push(format!("--entrypoint={entrypoint}"));
+                }
                 // The image cannot start with '-' as an option would; the
                 // command after it is the container's, hyphens and all.
                 args.push(image.clone());
                 args.extend(command.iter().cloned());
                 args
             }
-            Self::Ps => words(&["ps"]),
+            Self::Ps { format } => {
+                let mut args = words(&["ps"]);
+                args.extend(format.iter().map(|format| format!("--format={format}")));
+                args
+            }
             Self::Stop { id } => words(&["stop", id]),
             Self::Rm { force, id } => {
                 let mut args = words(&["rm"]);
@@ -128,6 +163,7 @@ mod tests {
         let commands = [
             vec!["pull", "alpine"],
             vec!["images"],
+            vec!["images", "--format", "json"],
             vec!["rmi", "alpine"],
             vec!["run", "alpine"],
             vec![
@@ -145,6 +181,19 @@ mod tests {
             ],
             vec!["run", "--volume=/x:/y", "alpine", "--", "ls", "-l"],
             vec!["ps"],
+            vec!["ps", "--format=json"],
+            vec![
+                "run",
+                "-e",
+                "A=1",
+                "--env=B=2",
+                "-w",
+                "/w",
+                "--entrypoint",
+                "",
+                "alpine",
+                "ls",
+            ],
             vec!["stop", "web"],
             vec!["rm", "-f", "web"],
         ];

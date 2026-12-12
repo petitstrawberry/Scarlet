@@ -11,6 +11,8 @@ scarlet = { path = "../../../kernel", default-features = false, features = ["hos
 scarlet-hosted-devices = { path = "../../shared/hosted", features = ["network"] }
 scarlet-hosted-runtime = { path = "../../../kernel/hosted/runtime" }
 scbox-cli = { path = "../../../user/containers/cli" }
+scbox-engine = { path = "../../../user/containers/engine" }
+serde_json = "1"
 
 [[bin]]
 name = "scarlet"

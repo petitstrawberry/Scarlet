@@ -5,7 +5,8 @@
 //! with the client's own arguments, then input, window sizes and signals.
 //! The daemon turns the arguments into the guest's command (sharing `-v`
 //! directories for the session), gives the session a number of its own on
-//! the link, and relays frames both ways until the command's status.
+//! the link, and relays frames both ways until the command's status. The
+//! Docker Engine API (`docker.rs`) runs its commands as sessions too.
 //!
 //! When a command ends, the root disk is synced before its status reaches the
 //! client, so what it wrote survives the daemon. A Stop frame or SIGTERM,
@@ -15,7 +16,7 @@
 use crate::{HostCli, HostCommand, PageSize, guest_command, signals};
 use clap::Parser;
 use scarlet_hosted_devices::{hostfs, link::Link};
-use scbox_cli::link::{Frame, Stream};
+use scbox_cli::link::{Frame, Stream, WindowSize};
 use std::{
     collections::HashMap,
     fs::File,
@@ -36,7 +37,7 @@ use std::{
 /// Signals that stop the daemon.
 pub const STOPPING: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
-struct Daemon {
+pub struct Daemon {
     link: Mutex<Link>,
     /// Where each session's frames from the guest go.
     sessions: Mutex<HashMap<u32, mpsc::Sender<Frame>>>,
@@ -49,6 +50,97 @@ impl Daemon {
     fn send(&self, frame: Frame) -> io::Result<()> {
         self.link.lock().unwrap().write_all(&frame.encode())
     }
+
+    /// A number for a new session.
+    pub fn next_session(&self) -> u32 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The guest's command for a command of the guest's scbox, with the
+    /// shares made for session `session`.
+    pub fn prepare(
+        &self,
+        command: scbox_cli::Command,
+        session: u32,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let prefix = format!("session{session}-");
+        let mut shares = Vec::new();
+        let argv = guest_command(command, &prefix, &mut shares)?;
+        Ok((argv, shares))
+    }
+
+    /// Start `argv` in the guest as session `session`; the guest's frames
+    /// for it arrive on the returned receiver until its Exit.
+    pub fn open(
+        &self,
+        session: u32,
+        argv: Vec<String>,
+        window: Option<WindowSize>,
+        term: String,
+    ) -> io::Result<mpsc::Receiver<Frame>> {
+        let (sender, frames) = mpsc::channel();
+        self.sessions.lock().unwrap().insert(session, sender);
+        let started = self.send(Frame::Start {
+            session,
+            window,
+            term,
+            argv,
+        });
+        if started.is_err() {
+            self.sessions.lock().unwrap().remove(&session);
+        }
+        started.map(|()| frames)
+    }
+
+    /// Pass a client's frame to session `session`.
+    pub fn to_session(&self, session: u32, frame: Frame) -> io::Result<()> {
+        self.send(frame.for_session(session))
+    }
+
+    pub fn is_open(&self, session: u32) -> bool {
+        self.sessions.lock().unwrap().contains_key(&session)
+    }
+
+    /// A session has ended: what it did is made durable and its shares go.
+    pub fn finish(&self, session: u32, shares: &[String]) {
+        if let Some(root) = &self.root {
+            let _ = root.sync_all();
+        }
+        self.sessions.lock().unwrap().remove(&session);
+        for share in shares {
+            hostfs::remove_share(share);
+        }
+    }
+
+    /// Run `argv` in the guest without input; its status, output and errors.
+    pub fn collect(&self, argv: Vec<String>) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+        let session = self.next_session();
+        let frames = self
+            .open(session, argv, None, String::new())
+            .map_err(|_| String::from("the instance is stopping"))?;
+        let _ = self.to_session(session, Frame::InputEnd { session });
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        while let Ok(frame) = frames.recv() {
+            match frame {
+                Frame::Output {
+                    stream: Stream::Output,
+                    data,
+                    ..
+                } => output.extend(data),
+                Frame::Output { data, .. } => errors.extend(data),
+                Frame::Exit { status, .. } => {
+                    self.finish(session, &[]);
+                    return Ok((status, output, errors));
+                }
+                _ => {}
+            }
+        }
+        Err(String::from("the instance stopped"))
+    }
+
+    pub fn stop(&self) {
+        let _ = self.send(Frame::Stop);
+    }
 }
 
 /// Serve clients at `socket` over the guest's `link`.
@@ -57,12 +149,8 @@ pub fn start(
     socket: &Path,
     root: Option<File>,
     page_size: Option<PageSize>,
-) -> io::Result<()> {
-    // This daemon holds the state directory's lock, so a socket left here
-    // is a stale one.
-    let _ = std::fs::remove_file(socket);
-    let listener = UnixListener::bind(socket)?;
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+) -> io::Result<Arc<Daemon>> {
+    let listener = listen(socket)?;
     let reader = link.handle();
     let daemon = Arc::new(Daemon {
         link: Mutex::new(link),
@@ -92,21 +180,31 @@ pub fn start(
         .name("scbox-daemon-signals".into())
         .spawn(move || {
             if signals::next().is_some() {
-                let _ = stopping.send(Frame::Stop);
+                stopping.stop();
             }
         })?;
 
+    let serving = daemon.clone();
     thread::Builder::new()
         .name("scbox-daemon-accept".into())
         .spawn(move || {
             for client in listener.incoming().flatten() {
-                let daemon = daemon.clone();
+                let daemon = serving.clone();
                 let _ = thread::Builder::new()
                     .name("scbox-daemon-client".into())
                     .spawn(move || serve(&daemon, client));
             }
         })?;
-    Ok(())
+    Ok(daemon)
+}
+
+/// Listen at `socket`, for this user only. This daemon holds the state
+/// directory's lock, so a socket left there is a stale one.
+pub fn listen(socket: &Path) -> io::Result<UnixListener> {
+    let _ = std::fs::remove_file(socket);
+    let listener = UnixListener::bind(socket)?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 struct LinkReader(Link);
@@ -145,12 +243,7 @@ fn prepare(
         ));
     }
     match cli.command {
-        Some(HostCommand::Guest(command)) => {
-            let prefix = format!("session{session}-");
-            let mut shares = Vec::new();
-            let argv = guest_command(command, &prefix, &mut shares)?;
-            Ok((argv, shares))
-        }
+        Some(HostCommand::Guest(command)) => daemon.prepare(command, session),
         Some(HostCommand::System { .. }) => Err(String::from("system commands are the client's")),
         None => Ok((cli.raw, Vec::new())),
     }
@@ -161,31 +254,17 @@ fn serve(daemon: &Arc<Daemon>, mut client: UnixStream) {
         Ok(Some(Frame::Start {
             window, term, argv, ..
         })) => (window, term, argv),
-        Ok(Some(Frame::Stop)) => {
-            let _ = daemon.send(Frame::Stop);
-            return;
-        }
+        Ok(Some(Frame::Stop)) => return daemon.stop(),
         _ => return,
     };
-    let session = daemon.next.fetch_add(1, Ordering::Relaxed);
+    let session = daemon.next_session();
     let (argv, shares) = match prepare(daemon, &args, session) {
         Ok(prepared) => prepared,
         Err(message) => return refuse(&mut client, &message, 125),
     };
-    let (sender, frames) = mpsc::channel();
-    daemon.sessions.lock().unwrap().insert(session, sender);
-    if daemon
-        .send(Frame::Start {
-            session,
-            window,
-            term,
-            argv,
-        })
-        .is_err()
-    {
-        daemon.sessions.lock().unwrap().remove(&session);
+    let Ok(frames) = daemon.open(session, argv, window, term) else {
         return refuse(&mut client, "the instance is stopping", 125);
-    }
+    };
 
     // The guest's frames for this session, to the client.
     let Ok(mut to_client) = client.try_clone() else {
@@ -197,13 +276,7 @@ fn serve(daemon: &Arc<Daemon>, mut client: UnixStream) {
             let done = matches!(frame, Frame::Exit { .. });
             if done {
                 // What the command wrote is on the disk before it is done.
-                if let Some(root) = &owner.root {
-                    let _ = root.sync_all();
-                }
-                owner.sessions.lock().unwrap().remove(&session);
-                for share in &shares {
-                    hostfs::remove_share(share);
-                }
+                owner.finish(session, &shares);
             }
             let _ = frame.for_session(0).write_to(&mut to_client);
             if done {
@@ -217,19 +290,17 @@ fn serve(daemon: &Arc<Daemon>, mut client: UnixStream) {
     // The client's frames, to the guest as this session's.
     loop {
         match Frame::read_from(&mut client) {
-            Ok(Some(Frame::Stop)) => {
-                let _ = daemon.send(Frame::Stop);
-            }
+            Ok(Some(Frame::Stop)) => daemon.stop(),
             Ok(Some(frame)) => {
-                if daemon.send(frame.for_session(session)).is_err() {
+                if daemon.to_session(session, frame).is_err() {
                     break;
                 }
             }
             // The client went away: hang up on its command, as a closed
             // terminal does.
             _ => {
-                if daemon.sessions.lock().unwrap().contains_key(&session) {
-                    let _ = daemon.send(Frame::Signal { session, number: 1 });
+                if daemon.is_open(session) {
+                    let _ = daemon.to_session(session, Frame::Signal { session, number: 1 });
                 }
                 break;
             }

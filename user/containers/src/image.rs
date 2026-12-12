@@ -330,6 +330,9 @@ pub fn layer_compression(media_type: &str) -> Result<Compression, String> {
 /// An image's configuration, the parts a container is run from.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ImageConfig {
+    /// When the image was made (RFC 3339), if it says.
+    #[serde(default)]
+    pub created: Option<String>,
     #[serde(default)]
     pub architecture: String,
     #[serde(default)]
@@ -394,10 +397,31 @@ pub fn layers<'a>(
         .collect())
 }
 
+/// What a run changes of an image's process, as docker's `run` options do.
+#[derive(Clone, Debug, Default)]
+pub struct Overrides {
+    /// `NAME=VALUE` variables added to (or replacing) the image's.
+    pub env: Vec<String>,
+    /// The working directory in place of the image's.
+    pub workdir: Option<String>,
+    /// The program in place of the image's entrypoint; empty for none. The
+    /// image's `Cmd` is not used with it, as with docker's `--entrypoint`.
+    pub entrypoint: Option<String>,
+}
+
 /// The runtime configuration of a container of an image: the image's
 /// command (`command` in place of its `Cmd` if given), environment and
 /// working directory, with a network of its own reaching the host's.
 pub fn runtime_config(image: &ImageConfig, command: &[String]) -> Result<oci::Spec, String> {
+    runtime_config_with(image, command, &Overrides::default())
+}
+
+/// [`runtime_config`] with a run's `overrides`.
+pub fn runtime_config_with(
+    image: &ImageConfig,
+    command: &[String],
+    overrides: &Overrides,
+) -> Result<oci::Spec, String> {
     let empty = ContainerConfig::default();
     let config = image.config.as_ref().unwrap_or(&empty);
     match config.user.as_deref().unwrap_or("") {
@@ -408,11 +432,15 @@ pub fn runtime_config(image: &ImageConfig, command: &[String]) -> Result<oci::Sp
             ));
         }
     }
-    let mut args: Vec<String> = config.entrypoint.clone().unwrap_or_default();
-    if command.is_empty() {
-        args.extend(config.cmd.clone().unwrap_or_default());
-    } else {
+    let mut args: Vec<String> = match &overrides.entrypoint {
+        Some(entrypoint) if entrypoint.is_empty() => Vec::new(),
+        Some(entrypoint) => vec![entrypoint.clone()],
+        None => config.entrypoint.clone().unwrap_or_default(),
+    };
+    if !command.is_empty() {
         args.extend(command.iter().cloned());
+    } else if overrides.entrypoint.is_none() {
+        args.extend(config.cmd.clone().unwrap_or_default());
     }
     if args.is_empty() {
         return Err(String::from("the image has no command; give one"));
@@ -420,16 +448,19 @@ pub fn runtime_config(image: &ImageConfig, command: &[String]) -> Result<oci::Sp
     let mut spec = oci::example();
     let process = spec.process.as_mut().ok_or("no process")?;
     process.args = args;
-    if let Some(env) = &config.env {
-        let mut merged = process.env.clone();
-        for variable in env {
-            let name = variable.split('=').next().unwrap_or(variable);
-            merged.retain(|existing| existing.split('=').next() != Some(name));
-            merged.push(variable.clone());
-        }
-        process.env = merged;
+    let added = config.env.iter().flatten().chain(&overrides.env);
+    let mut merged = process.env.clone();
+    for variable in added {
+        let name = variable.split('=').next().unwrap_or(variable);
+        merged.retain(|existing| existing.split('=').next() != Some(name));
+        merged.push(variable.clone());
     }
-    process.cwd = match config.working_dir.as_deref() {
+    process.env = merged;
+    let workdir = overrides
+        .workdir
+        .as_deref()
+        .or(config.working_dir.as_deref());
+    process.cwd = match workdir {
         Some(dir) if dir.starts_with('/') => dir.to_owned(),
         Some("") | None => String::from("/"),
         Some(dir) => format!("/{dir}"),
@@ -619,6 +650,35 @@ mod tests {
 
     #[test]
     fn images_without_a_command_or_running_as_another_user_are_refused() {
+        let image_with = image(r#"{"Entrypoint":["/init"],"Cmd":["serve"],"Env":["A=1","B=2"]}"#);
+        let overridden = runtime_config_with(
+            &image_with,
+            &[],
+            &Overrides {
+                env: vec![String::from("B=3"), String::from("C=4")],
+                workdir: Some(String::from("/work")),
+                entrypoint: Some(String::from("sh")),
+            },
+        )
+        .unwrap();
+        let process = overridden.process.unwrap();
+        // With another entrypoint the image's Cmd is not used.
+        assert_eq!(process.args, ["sh"]);
+        assert!(process.env.contains(&String::from("A=1")));
+        assert!(process.env.contains(&String::from("B=3")));
+        assert!(!process.env.contains(&String::from("B=2")));
+        assert!(process.env.contains(&String::from("C=4")));
+        assert_eq!(process.cwd, "/work");
+        let no_entrypoint = runtime_config_with(
+            &image_with,
+            &[String::from("echo"), String::from("hi")],
+            &Overrides {
+                entrypoint: Some(String::new()),
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(no_entrypoint.process.unwrap().args, ["echo", "hi"]);
         assert!(runtime_config(&image("{}"), &[]).is_err());
         assert!(runtime_config(&image("null"), &[String::from("sh")]).is_ok());
         assert!(runtime_config(&image(r#"{"Cmd":["sh"],"User":"nginx"}"#), &[]).is_err());

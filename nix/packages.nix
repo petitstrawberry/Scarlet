@@ -606,8 +606,9 @@ rec {
     paths = [
       "/projects/shared/hosted"
       "/user/containers/cli"
+      "/user/containers/engine"
     ];
-    vendorHash = "sha256-4wZvqbit46IIOgt2SXc7oX4cYW/WhGAVpLaf9/u3x0A=";
+    vendorHash = "sha256-Z8bNlVBo3szeXZflm9vXz2SpePHG/RaecQyO1Su/C58=";
   };
 
   # `scbox` for macOS: the container host's kernel as bin/scbox, which finds
