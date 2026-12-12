@@ -8,10 +8,12 @@
 //! ```text
 //! scbox pull alpine
 //! scbox run -it alpine sh
+//! scbox run -v ~/src:/src alpine ls /src   a Mac directory in the container
 //! scbox -- COMMAND [ARG...]      run any guest command the same way
 //! scbox system reset             start over from a new root disk
 //! ```
 
+use clap::{Parser, Subcommand, ValueEnum};
 use scarlet::{
     device::{
         Device,
@@ -20,12 +22,13 @@ use scarlet::{
     interrupt::{CpuId, InterruptId},
 };
 use scarlet_hosted_devices::{
-    block::RootBlock, job, network as hosted_network, root_image::RootImage, terminal::HostTerminal,
+    block::RootBlock, hostfs, job, network as hosted_network, root_image::RootImage,
+    terminal::HostTerminal,
 };
 use scarlet_hosted_runtime::worker::{WORKER_ARG, run_worker};
 use std::{
     cell::RefCell,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::Write,
     os::fd::{AsRawFd, FromRawFd},
@@ -236,58 +239,95 @@ fn lock(paths: &Paths) -> Result<File, String> {
     Ok(file)
 }
 
-/// The guest command for these arguments, or None when this program handles
-/// them itself.
-fn guest_command(args: &[OsString]) -> Result<Vec<OsString>, String> {
-    if args.first().is_some_and(|arg| arg == "--") {
-        if args.len() == 1 {
-            return Err(String::from("-- takes a command"));
-        }
-        return Ok(args[1..].to_vec());
-    }
-    // Each command is an instance of its own, so nothing outlives it.
-    let subcommand = args.first().and_then(|arg| arg.to_str()).unwrap_or("");
-    match subcommand {
-        "ps" | "stop" | "rm" => {
-            return Err(format!(
-                "`scbox {subcommand}` needs containers that outlive a command, which this \
-                 scbox does not keep yet: each command runs in an instance of its own"
-            ));
-        }
-        "run" if detaches(&args[1..]) => {
-            return Err(String::from(
-                "`scbox run --detach` needs containers that outlive a command, which this \
-                 scbox does not keep yet: each command runs in an instance of its own",
-            ));
-        }
-        _ => {}
-    }
-    let mut command = vec![OsString::from("scbox")];
-    command.extend_from_slice(args);
-    Ok(command)
+/// The macOS scbox's command line: the guest's, with what concerns the host.
+#[derive(Parser)]
+#[command(
+    name = "scbox",
+    about = "Run Linux containers on this Mac, without a VM",
+    arg_required_else_help = true
+)]
+struct HostCli {
+    /// The page size Linux programs see: host (16 KiB, the default), or 4k
+    /// for programs that assume 4 KiB pages, which then run slower.
+    #[arg(long, value_enum)]
+    page_size: Option<PageSize>,
+    #[command(subcommand)]
+    command: Option<HostCommand>,
+    /// Run any guest command, as `scbox -- COMMAND [ARG...]`.
+    #[arg(last = true)]
+    raw: Vec<String>,
 }
 
-/// Whether `scbox run` options, before the image, ask to detach.
-fn detaches(run: &[OsString]) -> bool {
-    let mut options = run.iter().filter_map(|arg| arg.to_str());
-    while let Some(option) = options.next() {
-        match option {
-            "-d" | "--detach" => return true,
-            // Options that take a value.
-            "--name" => {
-                options.next();
-            }
-            _ if option.starts_with("--") => {}
-            _ if option.starts_with('-') && option.len() > 1 => {
-                if option[1..].contains('d') {
-                    return true;
-                }
-            }
-            // The image: the rest is the container's command.
-            _ => return false,
+#[derive(Clone, Copy, ValueEnum)]
+enum PageSize {
+    #[value(name = "4k")]
+    FourKib,
+    Host,
+}
+
+#[derive(Subcommand)]
+enum HostCommand {
+    #[command(flatten)]
+    Guest(scbox_cli::Command),
+    /// Manage scbox's own state on this Mac.
+    System {
+        #[command(subcommand)]
+        action: SystemAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SystemAction {
+    /// Start over from a new root disk; pulled images are lost.
+    Reset,
+}
+
+/// Where init mounts the directories shared with the guest (hostfs).
+const HOST_SHARES: &str = "/host";
+
+/// Share the Mac directories of `-v` volumes with the guest, and name them by
+/// their place in the guest instead. Other sources are left to the guest's
+/// scbox, which reports what it does not support.
+fn share_volumes(volumes: &mut [String]) -> Result<(), String> {
+    for (index, volume) in volumes.iter_mut().enumerate() {
+        let Some((source, rest)) = volume.split_once(':') else {
+            continue;
+        };
+        if !source.starts_with('/') {
+            continue;
         }
+        let read_only = rest.rsplit(':').next() == Some("ro") && rest.contains(':');
+        let name = format!("volume{index}");
+        hostfs::add_share(&name, Path::new(source), read_only)
+            .map_err(|error| format!("{source}: {error}"))?;
+        *volume = format!("{HOST_SHARES}/{name}:{rest}");
     }
-    false
+    Ok(())
+}
+
+/// The guest command for a command of the guest's scbox.
+fn guest_command(mut command: scbox_cli::Command) -> Result<Vec<OsString>, String> {
+    use scbox_cli::Command;
+    // Each command is an instance of its own, so nothing outlives it.
+    let outlives = match &command {
+        Command::Ps => Some("ps"),
+        Command::Stop { .. } => Some("stop"),
+        Command::Rm { .. } => Some("rm"),
+        Command::Run { detach: true, .. } => Some("run --detach"),
+        _ => None,
+    };
+    if let Some(command) = outlives {
+        return Err(format!(
+            "`scbox {command}` needs containers that outlive a command, which this scbox \
+             does not keep yet: each command runs in an instance of its own"
+        ));
+    }
+    if let Command::Run { volume, .. } = &mut command {
+        share_volumes(volume)?;
+    }
+    let mut args = vec![OsString::from("scbox")];
+    args.extend(command.to_args().into_iter().map(OsString::from));
+    Ok(args)
 }
 
 /// Keep the terminal for the guest: the kernel's messages go to the log.
@@ -306,30 +346,6 @@ fn redirect_messages(paths: &Paths) -> Result<File, String> {
             return Err(String::from("cannot redirect messages to the log"));
         }
         Ok(File::from_raw_fd(own))
-    }
-}
-
-/// Options of this program before the command: `--page-size 4k|host` sets
-/// the page size Linux programs see (see `linux.page_size=`). Returns the
-/// kernel parameters and the remaining arguments.
-fn host_options(mut args: &[OsString]) -> Result<(Vec<String>, &[OsString]), String> {
-    let mut parameters = Vec::new();
-    loop {
-        let (value, rest) = match args.first().and_then(|arg| arg.to_str()) {
-            Some("--page-size") => match args.get(1).and_then(|value| value.to_str()) {
-                Some(value) => (value, &args[2..]),
-                None => return Err(String::from("--page-size takes 4k or host")),
-            },
-            Some(arg) if arg.starts_with("--page-size=") => {
-                (&arg["--page-size=".len()..], &args[1..])
-            }
-            _ => return Ok((parameters, args)),
-        };
-        if !matches!(value, "4k" | "host") {
-            return Err(format!("--page-size takes 4k or host, not {value}"));
-        }
-        parameters.push(format!("linux.page_size={value}"));
-        args = rest;
     }
 }
 
@@ -364,16 +380,26 @@ fn reset(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
-fn run(args: &[OsString]) -> Result<(), String> {
+fn run(cli: HostCli) -> Result<(), String> {
     let paths = Paths::find()?;
     fs::create_dir_all(&paths.state)
         .map_err(|error| format!("{}: {error}", paths.state.display()))?;
     let _lock = lock(&paths)?;
-    let (parameters, args) = host_options(args)?;
-    if args == [OsStr::new("system"), OsStr::new("reset")] {
-        return reset(&paths);
-    }
-    let command = guest_command(args)?;
+    let parameters: Vec<String> = cli
+        .page_size
+        .map(|size| match size {
+            PageSize::FourKib => String::from("linux.page_size=4k"),
+            PageSize::Host => String::from("linux.page_size=host"),
+        })
+        .into_iter()
+        .collect();
+    let command = match cli.command {
+        Some(HostCommand::System {
+            action: SystemAction::Reset,
+        }) => return reset(&paths),
+        Some(HostCommand::Guest(command)) => guest_command(command)?,
+        None => cli.raw.into_iter().map(OsString::from).collect(),
+    };
     prepare_root(&paths)?;
     let mut own_stderr = redirect_messages(&paths)?;
     // Only failures before the guest runs come back here; the guest ends this
@@ -400,7 +426,12 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    match run(&args) {
+    let cli = match HostCli::try_parse_from(std::iter::once(OsString::from("scbox")).chain(args)) {
+        Ok(cli) => cli,
+        // Help and usage errors, with clap's exit status.
+        Err(error) => error.exit(),
+    };
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("scbox: {error}");

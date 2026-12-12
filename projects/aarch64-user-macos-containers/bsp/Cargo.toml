@@ -5,10 +5,12 @@ edition = "2024"
 publish = false
 
 [dependencies]
+clap = { version = "4.5.32", features = ["derive"] }
 libc = "0.2"
 scarlet = { path = "../../../kernel", default-features = false, features = ["hosted", "network", "user-fpu", "user-vector"] }
 scarlet-hosted-devices = { path = "../../shared/hosted", features = ["network"] }
 scarlet-hosted-runtime = { path = "../../../kernel/hosted/runtime" }
+scbox-cli = { path = "../../../user/containers/cli" }
 
 [[bin]]
 name = "scarlet"
