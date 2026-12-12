@@ -4,8 +4,8 @@ fn main() {
         let aarch64 = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64");
         let (base, page_size) = if aarch64 {
             // Keep the native interpreter in the hosted AArch64 image window
-            // with separate permissions on both 4 KiB and 16 KiB hosts.
-            ("--image-base=0x7801800000", "max-page-size=16384")
+            // with separate permissions on 4, 16 and 64 KiB pages.
+            ("--image-base=0x7801800000", "max-page-size=65536")
         } else {
             ("--image-base=0x40000000", "max-page-size=4096")
         };
@@ -20,6 +20,10 @@ fn main() {
             "--no-pie",
             "-z",
             page_size,
+            // Start every segment on its own page, so the kernel can map
+            // each with its own protection on any of these page sizes.
+            "-z",
+            "separate-loadable-segments",
         ] {
             println!("cargo:rustc-link-arg={argument}");
         }

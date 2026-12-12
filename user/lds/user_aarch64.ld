@@ -11,6 +11,10 @@ PHDRS {
   data PT_LOAD FLAGS(6);    /* R + W */
 }
 
+/*
+ * Segments start on 64 KiB boundaries, so each keeps its own pages on 4, 16
+ * and 64 KiB kernels, as the standard aarch64 target's default does.
+ */
 SECTIONS {
     . = ORIGIN(RAM);
 
@@ -22,11 +26,11 @@ SECTIONS {
         *(.text .text.*)
     } > RAM :text
 
-    .rodata ALIGN(0x1000) : {
+    .rodata ALIGN(0x10000) : {
         *(.rodata .rodata.*)
     } > RAM :rodata
 
-    .data ALIGN(0x1000) : {
+    .data ALIGN(0x10000) : {
         *(.data .data.*)
     } > RAM :data
 
