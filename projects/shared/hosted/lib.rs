@@ -9,6 +9,7 @@ pub mod audio;
 pub mod block;
 pub mod hostfs;
 pub mod job;
+pub mod link;
 #[cfg(feature = "network")]
 pub mod network;
 pub mod root_image;
