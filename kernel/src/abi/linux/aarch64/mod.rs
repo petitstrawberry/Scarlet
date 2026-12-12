@@ -454,11 +454,12 @@ fn register_linux_abi() {
 late_initcall!(register_linux_abi);
 
 /// Tell Linux userspace the host's page size where the host protects memory
-/// in larger pages than the guest's 4 KiB. Userspace then sizes its own
-/// mappings and guard pages in whole host pages, which a hosted worker can
-/// map natively; a partly mapped host page must be emulated on every access.
+/// in larger pages than the guest's 4 KiB, unless `linux.page_size=4k` asks
+/// for 4 KiB. Userspace then sizes its own mappings and guard pages in whole
+/// host pages, which a hosted worker can map natively; a partly mapped host
+/// page must be emulated on every access.
 fn advertise_host_pages(auxv: &mut [crate::task::elf_loader::AuxVec]) {
-    let page = crate::vm::execution_page_size() as u64;
+    let page = generic::mm::page_size() as u64;
     for entry in auxv.iter_mut() {
         if entry.a_type == crate::task::elf_loader::AT_PAGESZ && entry.a_val < page {
             entry.a_val = page;
