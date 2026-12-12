@@ -48,6 +48,10 @@ pub enum Command {
         /// Bind a directory into the container: SOURCE:DESTINATION[:ro|rw].
         #[arg(short, long = "volume")]
         volume: Vec<String>,
+        /// Publish a container's TCP port on the host:
+        /// [IP:]HOST_PORT:CONTAINER_PORT. Only the macOS host can.
+        #[arg(short, long = "publish")]
+        publish: Vec<String>,
         /// Set an environment variable: NAME=VALUE.
         #[arg(short, long = "env")]
         env: Vec<String>,
@@ -97,6 +101,7 @@ impl Command {
                 interactive,
                 name,
                 volume,
+                publish,
                 env,
                 workdir,
                 entrypoint,
@@ -117,6 +122,7 @@ impl Command {
                     args.push(format!("--name={name}"));
                 }
                 args.extend(volume.iter().map(|volume| format!("--volume={volume}")));
+                args.extend(publish.iter().map(|port| format!("--publish={port}")));
                 args.extend(env.iter().map(|variable| format!("--env={variable}")));
                 if let Some(workdir) = workdir {
                     args.push(format!("--workdir={workdir}"));
@@ -223,5 +229,74 @@ mod tests {
         assert_eq!(volume, ["/src:/work"]);
         assert_eq!(image, "alpine");
         assert_eq!(command, ["make", "-j4"]);
+    }
+}
+
+/// A published port: `[IP:]HOST_PORT:CONTAINER_PORT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Publish {
+    /// The host address to listen on; all of the host's when not given.
+    pub host_address: String,
+    pub host_port: u16,
+    pub container_port: u16,
+}
+
+impl Publish {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        // `/tcp` is the only protocol.
+        let text = text.strip_suffix("/tcp").unwrap_or(text);
+        if text.ends_with("/udp") {
+            return Err(format!("{text}: only TCP ports can be published"));
+        }
+        let parts: Vec<&str> = text.rsplitn(3, ':').collect();
+        let port = |part: &str| {
+            part.parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| format!("{text} is not [IP:]HOST_PORT:CONTAINER_PORT"))
+        };
+        match parts.as_slice() {
+            [container, host] => Ok(Self {
+                host_address: String::from("0.0.0.0"),
+                host_port: port(host)?,
+                container_port: port(container)?,
+            }),
+            [container, host, address] => Ok(Self {
+                host_address: address.trim_matches(['[', ']']).to_owned(),
+                host_port: port(host)?,
+                container_port: port(container)?,
+            }),
+            _ => Err(format!(
+                "{text} is not [IP:]HOST_PORT:CONTAINER_PORT; give the host port"
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::Publish;
+
+    #[test]
+    fn published_ports_parse() {
+        assert_eq!(
+            Publish::parse("8080:80").unwrap(),
+            Publish {
+                host_address: String::from("0.0.0.0"),
+                host_port: 8080,
+                container_port: 80
+            }
+        );
+        assert_eq!(
+            Publish::parse("127.0.0.1:8080:80/tcp")
+                .unwrap()
+                .host_address,
+            "127.0.0.1"
+        );
+        // An IPv6 host address has colons of its own.
+        assert_eq!(Publish::parse("[::1]:8080:80").unwrap().host_address, "::1");
+        for bad in ["80", "a:80", "8080:0", "8080:53/udp"] {
+            assert!(Publish::parse(bad).is_err(), "{bad}");
+        }
     }
 }
