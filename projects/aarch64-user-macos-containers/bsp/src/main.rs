@@ -42,6 +42,12 @@ const ROOT_IRQ: InterruptId = 16;
 const CONSOLE_IRQ: InterruptId = 17;
 const LINK_IRQ: InterruptId = 18;
 const ETHERNET_IRQ: InterruptId = 19;
+const DATA_IRQ: InterruptId = 20;
+
+/// The data disk's device in the guest, and where init mounts it: the
+/// store of the guest's scbox, with pulled images and containers' files.
+const DATA_DEVICE: &str = "hostdata";
+const DATA_DIRECTORY: &str = "/var/lib/scbox";
 pub(crate) const RAM_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 const INITRAMFS: &str = "initramfs-aarch64-containers.cpio";
@@ -55,6 +61,7 @@ mod signals;
 
 thread_local! {
     static ROOT: RefCell<Option<RootImage>> = const { RefCell::new(None) };
+    static DATA: RefCell<Option<RootImage>> = const { RefCell::new(None) };
     static TERMINAL: RefCell<Option<HostTerminal>> = const { RefCell::new(None) };
 }
 
@@ -79,9 +86,26 @@ fn populate(manager: &DeviceManager, priority: DriverPriority) {
         return;
     }
     if let Some(root) = ROOT.take() {
-        let root_file = root.file().ok();
+        let data = DATA.take();
+        // Each disk's writes are made durable when a command ends and when
+        // the instance powers off.
+        let disks = || {
+            [
+                root.file().ok(),
+                data.as_ref().and_then(|data| data.file().ok()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+        };
+        let power_disks = disks();
+        let sync_disks = disks();
         let result = RootBlock::attach(root, BOOT_CPU, ROOT_IRQ).and_then(|block| {
             manager.register_device_with_name(block.name().into(), Arc::new(block));
+            if let Some(data) = data {
+                let block = RootBlock::attach_named(DATA_DEVICE, data, BOOT_CPU, DATA_IRQ)?;
+                manager.register_device_with_name(block.name().into(), Arc::new(block));
+            }
             // Commands reach the guest over the link, so the console is not
             // this terminal: what the guest writes there goes to the log.
             let console = HostTerminal::attach_log(BOOT_CPU, CONSOLE_IRQ, |result| {
@@ -93,14 +117,13 @@ fn populate(manager: &DeviceManager, priority: DriverPriority) {
                 .unwrap()
                 .take()
                 .ok_or_else(|| std::io::Error::other("the daemon's setup is missing"))?;
-            let sync_root = root_file.as_ref().and_then(|file| file.try_clone().ok());
-            let daemon = daemon::start(link, &setup.socket, sync_root, setup.page_size)?;
+            let daemon = daemon::start(link, &setup.socket, sync_disks, setup.page_size)?;
             docker::start(daemon, &setup.docker_socket)?;
             Ok(console)
         });
         match result {
             Ok(terminal) => {
-                job::register_power(terminal.shutdown_handle(), root_file);
+                job::register_power(terminal.shutdown_handle(), power_disks);
                 TERMINAL.set(Some(terminal));
             }
             Err(error) => {
@@ -140,6 +163,12 @@ impl Paths {
 
     fn root(&self) -> PathBuf {
         self.state.join("root.ext2")
+    }
+
+    /// The data disk: the guest's image store, kept when the root disk is
+    /// made again.
+    fn data(&self) -> PathBuf {
+        self.state.join("data.ext2")
     }
 
     /// The image the root disk was made from.
@@ -199,7 +228,7 @@ fn prepare_root(paths: &Paths) -> Result<(), String> {
         if origin.trim() != identity {
             return Err(format!(
                 "the root disk {} was made from another Scarlet image\n\
-                 run `scbox system reset` to start over from this one (pulled images are lost)",
+                 run `scbox system reset` to start over from this one (pulled images are kept)",
                 root.display()
             ));
         }
@@ -216,6 +245,88 @@ fn prepare_root(paths: &Paths) -> Result<(), String> {
     fs::set_permissions(&partial, permissions).map_err(|error| error.to_string())?;
     fs::write(paths.origin(), format!("{identity}\n")).map_err(|error| error.to_string())?;
     fs::rename(&partial, &root).map_err(|error| error.to_string())
+}
+
+/// The empty data disk scbox ships, as the blocks of it that are not zero:
+/// `SPARSE01`, the disk's size (u64), then records of an offset (u64), a
+/// length (u32) and that many bytes; numbers are little-endian.
+const DATA_TEMPLATE: &str = "data.sparse";
+
+/// Make the data disk from the shipped empty one if there is none. It is
+/// never replaced: it holds what was pulled and made in the guest.
+fn prepare_data(paths: &Paths) -> Result<(), String> {
+    let data = paths.data();
+    if data.exists() {
+        // The guest would stop at boot, with no word here, on a disk it
+        // cannot mount; a damaged one is refused before.
+        return if is_ext2(&data) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the data disk {} is not an ext2 filesystem; move it away to start \
+                 with an empty one (pulled images are lost)",
+                data.display()
+            ))
+        };
+    }
+    let template = paths.images.join(DATA_TEMPLATE);
+    let bytes = fs::read(&template).map_err(|error| format!("{}: {error}", template.display()))?;
+    let partial = paths.state.join("data.ext2.partial");
+    let _ = fs::remove_file(&partial);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .map_err(|error| format!("{}: {error}", partial.display()))?;
+    let result = (|| {
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+        let (size, records) = sparse_records(&bytes)?;
+        // Unwritten, the rest is a hole that reads as zeros.
+        file.set_len(size).map_err(|error| error.to_string())?;
+        for (offset, block) in records {
+            file.write_all_at(block, offset)
+                .map_err(|error| error.to_string())?;
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o644))
+            .map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        fs::rename(&partial, &data).map_err(|error| error.to_string())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    result.map_err(|error| format!("cannot make the data disk {}: {error}", data.display()))
+}
+
+/// Whether the disk at `path` has an ext2 superblock's magic number.
+fn is_ext2(path: &Path) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut magic = [0u8; 2];
+    File::open(path)
+        .and_then(|file| file.read_exact_at(&mut magic, 1024 + 56))
+        .is_ok_and(|()| magic == [0x53, 0xef])
+}
+
+/// The size of a sparse image and its (offset, bytes) records.
+fn sparse_records(bytes: &[u8]) -> Result<(u64, Vec<(u64, &[u8])>), String> {
+    let invalid = || String::from("the shipped data disk is damaged");
+    let rest = bytes.strip_prefix(b"SPARSE01").ok_or_else(invalid)?;
+    let (size, mut rest) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
+    let size = u64::from_le_bytes(*size);
+    let mut records = Vec::new();
+    while !rest.is_empty() {
+        let (offset, after) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
+        let (length, after) = after.split_first_chunk::<4>().ok_or_else(invalid)?;
+        let offset = u64::from_le_bytes(*offset);
+        let length = u32::from_le_bytes(*length) as usize;
+        if after.len() < length || offset + length as u64 > size {
+            return Err(invalid());
+        }
+        let (block, after) = after.split_at(length);
+        records.push((offset, block));
+        rest = after;
+    }
+    Ok((size, records))
 }
 
 /// A copy-on-write clone where APFS offers one (the same volume), otherwise
@@ -341,7 +452,8 @@ pub(crate) enum SystemAction {
     Stop,
     /// Tell whether the daemon runs.
     Status,
-    /// Start over from a new root disk; pulled images are lost.
+    /// Start over from a new root disk. The data disk, with pulled images,
+    /// is kept.
     Reset,
     /// Run as the daemon (what `start` does in the background).
     #[command(hide = true)]
@@ -474,7 +586,14 @@ fn boot(paths: &Paths, page_size: Option<PageSize>) -> Result<(), String> {
     }
     // init mounts the directories shared with the guest at /host.
     let page_parameter = page_size.map(|size| format!("linux.page_size={}", size.name()));
-    let mut extra = vec!["init.console=/dev/null", "hostfs=/host"];
+    let data_device = format!("data=/dev/{DATA_DEVICE}");
+    let data_directory = format!("datadir={DATA_DIRECTORY}");
+    let mut extra = vec![
+        "init.console=/dev/null",
+        "hostfs=/host",
+        &data_device,
+        &data_directory,
+    ];
     extra.extend(page_parameter.as_deref());
     *DAEMON.lock().unwrap() = Some(DaemonSetup {
         socket: paths.socket(),
@@ -486,6 +605,9 @@ fn boot(paths: &Paths, page_size: Option<PageSize>) -> Result<(), String> {
     let cmdline = job::command_line(&[OsString::from("scbox-agent")], &extra)?;
     ROOT.set(Some(RootImage::open(&paths.root()).map_err(|error| {
         format!("{}: {error}", paths.root().display())
+    })?));
+    DATA.set(Some(RootImage::open(&paths.data()).map_err(|error| {
+        format!("{}: {error}", paths.data().display())
     })?));
     let platform = scarlet::hosted::prepare(scarlet::hosted::DEFAULT_VCPUS, RAM_BYTES)?;
     platform.boot(&image, &cmdline, scarlet::DeviceSource::Hosted(populate))
@@ -500,7 +622,7 @@ fn reset(paths: &Paths) -> Result<(), String> {
         }
     }
     prepare_root(paths)?;
-    println!("scbox: started over from a new root disk");
+    println!("scbox: started over from a new root disk; the data disk is kept");
     Ok(())
 }
 
@@ -512,6 +634,7 @@ fn daemon(paths: &Paths, page_size: Option<PageSize>) -> Result<(), String> {
     };
     redirect_messages(paths)?;
     prepare_root(paths)?;
+    prepare_data(paths)?;
     fs::write(paths.pid(), std::process::id().to_string())
         .map_err(|error| format!("{}: {error}", paths.pid().display()))?;
     signals::catch(&daemon::STOPPING);

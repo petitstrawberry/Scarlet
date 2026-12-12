@@ -26,7 +26,11 @@ use std::{
     sync::{Arc, Mutex, mpsc},
 };
 
+/// The root device's name: the kernel mounts `root=/dev/hostroot`.
+const ROOT_NAME: &str = "hostroot";
+
 pub struct RootBlock {
+    name: &'static str,
     size: usize,
     submissions: mpsc::Sender<Submission>,
     completions: Option<Arc<CompletionSource>>,
@@ -57,17 +61,28 @@ struct CompletionSource {
 impl RootBlock {
     /// Start the host service for synchronous boot probes.
     pub fn new(image: RootImage) -> io::Result<Self> {
-        Self::start(image, None)
+        Self::start(ROOT_NAME, image, None)
     }
 
     /// Attach a root device to the platform IRQ controller before scheduling.
     pub fn attach(image: RootImage, cpu: CpuId, line: InterruptId) -> io::Result<Self> {
+        Self::attach_named(ROOT_NAME, image, cpu, line)
+    }
+
+    /// Attach a disk image as the block device `name` (`/dev/<name>`), as
+    /// [`RootBlock::attach`] does the root.
+    pub fn attach_named(
+        name: &'static str,
+        image: RootImage,
+        cpu: CpuId,
+        line: InterruptId,
+    ) -> io::Result<Self> {
         let source = Arc::new(CompletionSource {
             cpu,
             line,
             inbox: Mutex::new(VecDeque::new()),
         });
-        let device = Self::start(image, Some(source.clone()))?;
+        let device = Self::start(name, image, Some(source.clone()))?;
         let controller = InterruptManager::global();
         controller
             .register_interrupt_source(line, source)
@@ -80,12 +95,16 @@ impl RootBlock {
         Ok(device)
     }
 
-    fn start(image: RootImage, completions: Option<Arc<CompletionSource>>) -> io::Result<Self> {
+    fn start(
+        name: &'static str,
+        image: RootImage,
+        completions: Option<Arc<CompletionSource>>,
+    ) -> io::Result<Self> {
         let size = image.size();
         let (submissions, receive) = mpsc::channel::<Submission>();
         let host_completions = completions.clone();
         std::thread::Builder::new()
-            .name("scarlet-root-image".into())
+            .name(format!("scarlet-{name}"))
             .spawn(move || {
                 while let Ok(submission) = receive.recv() {
                     let results = execute_batch(&image, submission.requests);
@@ -104,6 +123,7 @@ impl RootBlock {
                 }
             })?;
         Ok(Self {
+            name,
             size,
             submissions,
             completions,
@@ -157,7 +177,7 @@ impl InterruptSource for CompletionSource {
 
 impl Device for RootBlock {
     fn name(&self) -> &'static str {
-        "hostroot"
+        self.name
     }
 
     fn device_type(&self) -> DeviceType {

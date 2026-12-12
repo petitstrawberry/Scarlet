@@ -72,7 +72,10 @@ fn populate(
             std::process::exit(i32::from(result.is_err()))
         }) {
             Ok(terminal) => {
-                scarlet_hosted_devices::job::register_power(terminal.shutdown_handle(), root_file);
+                scarlet_hosted_devices::job::register_power(
+                    terminal.shutdown_handle(),
+                    root_file.into_iter().collect(),
+                );
                 let stop = terminal.shutdown_handle();
                 TERMINAL.set(Some(terminal));
                 Some(stop)
@@ -92,7 +95,9 @@ fn populate(
             }
         }
         if let Some(endpoint) = GPU.take() {
-            endpoint.register().expect("Cannot register headless SGFX device");
+            endpoint
+                .register()
+                .expect("Cannot register headless SGFX device");
         }
     }
 }

@@ -98,7 +98,7 @@ hung up on.
 Since the instance stays up, containers outlive the command that started
 them (`run -d`, `ps`, `stop`, `rm`), commands run at the same time, and a
 command takes milliseconds rather than a boot: `scbox run alpine true` takes
-about 0.06 s once the daemon runs. When a command ends, the root disk is
+about 0.06 s once the daemon runs. When a command ends, the disks are
 synced before its status comes back, so what it did survives the daemon
 being killed. `system stop`, or SIGTERM, SIGINT or SIGHUP to the daemon,
 powers the instance off.
@@ -137,14 +137,18 @@ with a user other than root, `cp`, and containers that outlive the daemon.
 
 ## State
 
-The root disk is kept in `~/Library/Application Support/scbox` (or
-`$SCBOX_HOME`), so pulled images stay. It is made from the shipped image on
-the first command, by an APFS clone. A disk made from another build of the
-image is refused, so a new build never discards pulled images silently.
-`scbox system reset` starts over from a new disk; the daemon must be
-stopped first.
+Two disks are kept in `~/Library/Application Support/scbox` (or
+`$SCBOX_HOME`):
 
-The daemon holds the disk while it runs; its socket, process ID and log are
+- `root.ext2`, the guest's system, made from the shipped image on the first
+  command by an APFS clone. A disk made from another build of the image is
+  refused; `scbox system reset` starts over from a new one (the daemon must
+  be stopped first).
+- `data.ext2`, the guest's `/var/lib/scbox`: pulled images and containers'
+  files. It is a sparse 64 GiB file made empty on the first command, and
+  neither a new build nor `system reset` touches it.
+
+The daemon holds the disks while it runs; its socket, process ID and log are
 beside it. `SCBOX_IMAGES` names another directory with the initramfs and the root
 filesystem.
 

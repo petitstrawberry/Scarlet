@@ -55,7 +55,8 @@ pub struct Daemon {
     /// Where each session's frames from the guest go.
     sessions: Mutex<HashMap<u32, mpsc::Sender<Frame>>>,
     next: AtomicU32,
-    root: Option<File>,
+    /// The disk images, synchronized as each session ends.
+    disks: Vec<File>,
     page_size: Option<PageSize>,
     /// Relays of detached containers' ports, by container, kept while the
     /// container runs.
@@ -187,8 +188,8 @@ impl Daemon {
 
     /// A session has ended: what it did is made durable and its shares go.
     pub fn finish(&self, session: u32, shares: &[String]) {
-        if let Some(root) = &self.root {
-            let _ = root.sync_all();
+        for disk in &self.disks {
+            let _ = disk.sync_all();
         }
         self.sessions.lock().unwrap().remove(&session);
         for share in shares {
@@ -248,7 +249,7 @@ impl Daemon {
 pub fn start(
     link: Link,
     socket: &Path,
-    root: Option<File>,
+    disks: Vec<File>,
     page_size: Option<PageSize>,
 ) -> io::Result<Arc<Daemon>> {
     let listener = listen(socket)?;
@@ -257,7 +258,7 @@ pub fn start(
         link: Mutex::new(link),
         sessions: Mutex::default(),
         next: AtomicU32::new(1),
-        root,
+        disks,
         page_size,
         kept: Mutex::default(),
         reaping: std::sync::Once::new(),
