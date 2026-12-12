@@ -4,6 +4,7 @@ members = [
     "../user/app-demo",
     "../user/bin",
     "../user/containers",
+    "../user/containers/cli",
     "../user/std-bin",
     "../user/tonic-demo",
     "../user/websocket-demo",
