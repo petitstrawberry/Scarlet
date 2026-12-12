@@ -944,6 +944,18 @@ fn load_elf_segments_with_base(
         }
         Ok(true)
     })?;
+    #[cfg(feature = "hosted")]
+    if let Some(low) = extents
+        .iter()
+        .find(|extent| extent.start < crate::hosted::lowest_guest_address())
+    {
+        return Err(elf_error(&format!(
+            "the image is linked at {:#x}, below {:#x}, the lowest address this host lets a guest use",
+            low.start,
+            crate::hosted::lowest_guest_address()
+        )));
+    }
+
     // A host page that is only partly mapped cannot be given to the guest
     // natively: every access to it would stop and be emulated. Where no other
     // segment or mapping shares the host page, the segment covers all of it,
