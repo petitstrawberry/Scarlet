@@ -7,6 +7,8 @@
 
 use clap::{Parser, Subcommand};
 
+pub mod link;
+
 #[derive(Debug, Parser, PartialEq, Eq)]
 #[command(
     name = "scbox",
