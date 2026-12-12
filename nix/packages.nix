@@ -622,11 +622,28 @@ rec {
         target = "aarch64-unknown-none-elf";
         layout = containersLayout;
       };
+      tools = "${source [
+        "/projects/aarch64-user-macos-containers/tools/sparse_image.py"
+      ]}/projects/aarch64-user-macos-containers/tools";
     in
-    pkgs.runCommand "scbox" { meta.mainProgram = "scbox"; } ''
-      mkdir -p $out/bin $out/share/scbox
-      cp ${kernel}/kernel.elf $out/bin/scbox
-      ln -s ${images}/initramfs-aarch64-containers.cpio $out/share/scbox/
-      ln -s ${images}/rootfs-aarch64-containers.ext2 $out/share/scbox/
-    '';
+    pkgs.runCommand "scbox"
+      {
+        meta.mainProgram = "scbox";
+        nativeBuildInputs = [
+          pkgs.e2fsprogs
+          pkgs.python3
+        ];
+      }
+      ''
+        mkdir -p $out/bin $out/share/scbox
+        cp ${kernel}/kernel.elf $out/bin/scbox
+        ln -s ${images}/initramfs-aarch64-containers.cpio $out/share/scbox/
+        ln -s ${images}/rootfs-aarch64-containers.ext2 $out/share/scbox/
+        # The data disk a new home starts with: an empty filesystem for the
+        # guest's image store, shipped as its blocks that are not zero.
+        E2FSPROGS_FAKE_TIME=1 mke2fs -q -F -t ext2 -b 4096 -i 65536 -L scbox-data \
+          -U clear -O ^dir_index -E root_owner=0:0 data.ext2 64G
+        python3 ${tools}/sparse_image.py data.ext2 $out/share/scbox/data.sparse
+        rm data.ext2
+      '';
 }
