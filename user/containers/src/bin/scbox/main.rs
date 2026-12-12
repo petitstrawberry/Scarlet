@@ -29,7 +29,9 @@ use scarlet_containers::image::{
     self, Digest, ImageConfig, Reference, Served, host_architecture, layer_compression,
     parse_served, select_platform,
 };
-use scarlet_containers::protocol::{Creation, Execution, Reply, Request};
+use scarlet_containers::protocol::{
+    Creation, Execution, PORTS_ANNOTATION, PortMapping, Reply, Request,
+};
 use scarlet_containers::{client, oci};
 use scarlet_os::environment::VfsView;
 use scarlet_os::ipc::{
@@ -327,6 +329,7 @@ fn run(
     detach: bool,
     tty: bool,
     volumes: &[String],
+    publish: &[PortMapping],
     overrides: &image::Overrides,
     command: &[String],
 ) -> Result<ExitCode, String> {
@@ -381,6 +384,7 @@ fn run(
         bundle: reference.to_string(),
         config: serde_json::to_string(&spec).map_err(|e| e.to_string())?,
         layers: layers.len(),
+        publish: publish.to_vec(),
     };
     if detach {
         if let Err(error) = client::done(client::create(creation, &layers, &binds, false)) {
@@ -418,12 +422,19 @@ fn containers(json_lines: bool) -> Result<(), String> {
         }
         return Ok(());
     }
-    println!("{:<24} {:<8} {:>8}  IMAGE", "ID", "STATUS", "PID");
+    println!(
+        "{:<24} {:<8} {:>8}  {:<32} PORTS",
+        "ID", "STATUS", "PID", "IMAGE"
+    );
     for state in states {
         let pid = state.pid.map_or(String::from("-"), |pid| pid.to_string());
+        let ports = state
+            .annotations
+            .get(PORTS_ANNOTATION)
+            .map_or("", String::as_str);
         println!(
-            "{:<24} {:<8} {:>8}  {}",
-            state.id, state.status, pid, state.bundle
+            "{:<24} {:<8} {:>8}  {:<32} {}",
+            state.id, state.status, pid, state.bundle, ports
         );
     }
     Ok(())
@@ -453,11 +464,16 @@ fn command(command: Command) -> Result<ExitCode, String> {
             image,
             command,
         } => {
-            if !publish.is_empty() {
-                return Err(String::from(
-                    "publishing ports needs the macOS host's scbox, which relays them",
-                ));
-            }
+            let publish = publish
+                .iter()
+                .map(|port| {
+                    scbox_cli::Publish::parse(port).map(|port| PortMapping {
+                        host_address: port.host_address,
+                        host_port: port.host_port,
+                        container_port: port.container_port,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let overrides = image::Overrides {
                 env,
                 workdir,
@@ -475,6 +491,7 @@ fn command(command: Command) -> Result<ExitCode, String> {
                 detach,
                 tty,
                 &volume,
+                &publish,
                 &overrides,
                 &command,
             )
