@@ -424,6 +424,23 @@ impl Engine {
                 self.inspect_image(&name.join("/"), &mut writer)
             }
             ("DELETE", ["images", name @ ..]) => self.remove_image(&name.join("/"), &mut writer),
+            ("GET", ["volumes"]) => match self.volumes() {
+                Ok(volumes) => http::json(
+                    &mut writer,
+                    200,
+                    &json!({ "Volumes": volumes, "Warnings": [] }),
+                ),
+                Err(message) => http::error(&mut writer, 500, &message),
+            },
+            ("POST", ["volumes", "create"]) => self.create_volume(&request, &mut writer),
+            ("GET", ["volumes", name]) => match self.volumes() {
+                Ok(volumes) => match volumes.into_iter().find(|volume| volume["Name"] == *name) {
+                    Some(volume) => http::json(&mut writer, 200, &volume),
+                    None => no_volume(&mut writer, name),
+                },
+                Err(message) => http::error(&mut writer, 500, &message),
+            },
+            ("DELETE", ["volumes", name]) => self.remove_volume(name, &mut writer),
             _ => http::error(
                 &mut writer,
                 404,
@@ -457,7 +474,7 @@ impl Engine {
             "ServerVersion": env!("CARGO_PKG_VERSION"),
             "NCPU": scarlet::hosted::DEFAULT_VCPUS,
             "MemTotal": crate::RAM_BYTES,
-            "Plugins": { "Volume": [], "Network": [], "Log": [] },
+            "Plugins": { "Volume": ["local"], "Network": [], "Log": [] },
             "SecurityOptions": [],
             "Warnings": [],
         })
@@ -1046,6 +1063,66 @@ impl Engine {
         }
     }
 
+    /// The guest's volumes, as the Docker API describes them.
+    fn volumes(&self) -> Result<Vec<Value>, String> {
+        let argv = ["scbox", "volume", "ls", "--format", "json"]
+            .map(String::from)
+            .to_vec();
+        let (status, output, errors) = self.daemon.collect(argv)?;
+        if status != 0 {
+            return Err(String::from_utf8_lossy(&errors).trim().to_owned());
+        }
+        Ok(String::from_utf8_lossy(&output)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|line| volume_object(&line))
+            .collect())
+    }
+
+    fn create_volume(&self, request: &Request, writer: &mut UnixStream) -> io::Result<()> {
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        // An unnamed volume gets a random name, as docker's does.
+        let name = match body["Name"].as_str() {
+            Some(name) if !name.is_empty() => name.to_owned(),
+            _ => new_id(),
+        };
+        let argv = ["scbox", "volume", "create", name.as_str()]
+            .map(String::from)
+            .to_vec();
+        match self.daemon.collect(argv) {
+            Ok((0, _, _)) => match self.volumes() {
+                Ok(volumes) => match volumes.into_iter().find(|volume| volume["Name"] == *name) {
+                    Some(volume) => http::json(writer, 201, &volume),
+                    None => http::error(writer, 500, &format!("volume {name} was not created")),
+                },
+                Err(message) => http::error(writer, 500, &message),
+            },
+            Ok((_, _, errors)) => {
+                let message = String::from_utf8_lossy(&errors);
+                http::error(writer, 400, message.trim().trim_start_matches("scbox: "))
+            }
+            Err(message) => http::error(writer, 500, &message),
+        }
+    }
+
+    fn remove_volume(&self, name: &str, writer: &mut UnixStream) -> io::Result<()> {
+        let argv = ["scbox", "volume", "rm", name].map(String::from).to_vec();
+        match self.daemon.collect(argv) {
+            Ok((0, _, _)) => http::respond(writer, 204, "text/plain", b""),
+            Ok((_, _, errors)) => {
+                let message = String::from_utf8_lossy(&errors);
+                let message = message
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start_matches("scbox: ");
+                let status = if message.contains("in use") { 409 } else { 404 };
+                http::error(writer, status, message)
+            }
+            Err(message) => http::error(writer, 500, &message),
+        }
+    }
+
     fn remove_image(&self, name: &str, writer: &mut UnixStream) -> io::Result<()> {
         let argv = vec![
             String::from("scbox"),
@@ -1061,6 +1138,23 @@ impl Engine {
             Err(message) => http::error(writer, 500, &message),
         }
     }
+}
+
+fn no_volume(writer: &mut UnixStream, name: &str) -> io::Result<()> {
+    http::error(writer, 404, &format!("get {name}: no such volume"))
+}
+
+/// A volume as the Docker API describes one, from a line of
+/// `scbox volume ls --format json`.
+fn volume_object(line: &Value) -> Value {
+    json!({
+        "Name": line["name"],
+        "Driver": "local",
+        "Mountpoint": line["mountpoint"],
+        "Scope": "local",
+        "Labels": {},
+        "Options": {},
+    })
 }
 
 fn no_exec(writer: &mut UnixStream, id: &str) -> io::Result<()> {
