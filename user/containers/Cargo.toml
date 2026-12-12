@@ -21,6 +21,10 @@ path = "src/bin/scontainerd.rs"
 name = "scbox"
 path = "src/bin/scbox/main.rs"
 
+[[bin]]
+name = "scbox-agent"
+path = "src/bin/scbox_agent.rs"
+
 [dependencies]
 clap = { version = "4.5.32", features = ["derive"] }
 scbox-cli = { path = "cli" }
