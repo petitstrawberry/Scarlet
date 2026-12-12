@@ -67,6 +67,11 @@ pub fn add_share(name: &str, path: &std::path::Path, read_only: bool) -> io::Res
     Ok(())
 }
 
+/// Stop sharing `name`. Files the guest has open stay open.
+pub fn remove_share(name: &str) {
+    shares().write().unwrap().remove(name);
+}
+
 /// Register the `hostfs` filesystem driver with the kernel.
 pub fn register() {
     host::raise_descriptor_limit();
