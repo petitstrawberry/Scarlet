@@ -2760,14 +2760,21 @@ pub fn sys_lseek(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         None => return errno::to_result(errno::ESPIPE),
     };
 
-    let whence = match whence {
-        0 if offset >= 0 => SeekFrom::Start(offset as u64),
-        1 => SeekFrom::Current(offset),
-        2 => SeekFrom::End(offset),
-        _ => return errno::to_result(errno::EINVAL),
+    if !(0..=2).contains(&whence) {
+        return errno::to_result(errno::EINVAL);
+    }
+    // POSIX seeking (past the end too) where the file implements it, as the
+    // native ABI seeks; otherwise the file's own cursor movement.
+    let result = match file.seek_signed(offset, whence as u32) {
+        Err(StreamError::NotSupported) => match whence {
+            0 if offset >= 0 => file.seek(SeekFrom::Start(offset as u64)),
+            0 => return errno::to_result(errno::EINVAL),
+            1 => file.seek(SeekFrom::Current(offset)),
+            _ => file.seek(SeekFrom::End(offset)),
+        },
+        result => result,
     };
-
-    match file.seek(whence) {
+    match result {
         Ok(pos) => pos as usize,
         Err(error) => errno::to_result(stream_error_to_errno(error)),
     }

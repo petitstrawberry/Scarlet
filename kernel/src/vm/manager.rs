@@ -2053,11 +2053,13 @@ impl VirtualMemoryManager {
         {
             return granule;
         }
+        // At most 128 KiB at a time, whatever the granule.
+        const LARGEST_SPAN: usize = 128 * 1024;
         let available = map.vmarea.size() / granule;
         let previous_granules = previous.vmarea.size() / granule;
         previous_granules
             .saturating_mul(2)
-            .clamp(1, 8)
+            .clamp(1, (LARGEST_SPAN / granule).max(1))
             .min(available)
             * granule
     }
@@ -2138,10 +2140,9 @@ impl VirtualMemoryManager {
                         // its current VMA. Other owners resolve one page at a time.
                         let granule = crate::vm::execution_page_size();
                         let group_base = page_vaddr & !(granule - 1);
-                        let within_group = granule > PAGE_SIZE
-                            && group_base >= memory_map.vmarea.start
+                        let within_group = group_base >= memory_map.vmarea.start
                             && group_base + granule - 1 <= memory_map.vmarea.end;
-                        let group_source = within_group
+                        let group_source = (granule > PAGE_SIZE && within_group)
                             .then(|| {
                                 owner.stable_physical_extent(
                                     (group_base - memory_map.vm_start) / PAGE_SIZE,
@@ -2149,7 +2150,13 @@ impl VirtualMemoryManager {
                                 )
                             })
                             .flatten();
-                        let zero_group = within_group && owner.has_immutable_zero_backing();
+                        // A hosted executor publishes every committed run as an
+                        // extent, so it takes zero runs (and the sequential
+                        // prefetch below) even at Scarlet's own page size: one
+                        // page per fault would split the VMA page by page.
+                        let zero_group = within_group
+                            && (granule > PAGE_SIZE || cfg!(feature = "hosted"))
+                            && owner.has_immutable_zero_backing();
                         let (base, size) = if zero_group || group_source.is_some() {
                             (group_base, granule)
                         } else {

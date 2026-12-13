@@ -44,6 +44,11 @@ pub enum ExecutionBackend {
 
 static EXECUTION_BACKEND: std::sync::OnceLock<ExecutionBackend> = std::sync::OnceLock::new();
 
+/// The backend [`prepare`] chose, if it has run.
+pub(crate) fn chosen_execution_backend() -> Option<ExecutionBackend> {
+    EXECUTION_BACKEND.get().copied()
+}
+
 /// The host wrote guest code. Under Hypervisor.framework every vCPU
 /// invalidates its own instruction cache before it next runs guest code, so
 /// there is nothing to do by address: returns whether that is the case.
@@ -101,11 +106,17 @@ fn choose_execution_backend() -> Result<ExecutionBackend, &'static str> {
     }
 }
 
-/// The lowest guest address a hosted worker can map. A guest runs at its own
-/// addresses in a host process, and Darwin keeps the first 4 GiB of every
-/// arm64 process for `__PAGEZERO` (a process with less is killed), so an
-/// image linked at a fixed address below that cannot run here.
+/// The lowest address a guest image can be loaded at. A worker runs a guest
+/// at its own addresses in a host process, and Darwin keeps the first 4 GiB
+/// of every arm64 process for `__PAGEZERO` (a process with less is killed),
+/// so there an image linked below that cannot run. A Hypervisor.framework
+/// guest has its own page tables: as on Linux (mmap_min_addr), only the
+/// first 64 KiB stay unmapped.
 pub(crate) fn lowest_guest_address() -> usize {
+    #[cfg(target_os = "macos")]
+    if EXECUTION_BACKEND.get() == Some(&ExecutionBackend::Hvf) {
+        return 0x1_0000;
+    }
     if cfg!(target_vendor = "apple") {
         0x1_0000_0000
     } else {
@@ -113,8 +124,14 @@ pub(crate) fn lowest_guest_address() -> usize {
     }
 }
 
-/// Minimum protection granule available to a hosted native executable.
+/// Minimum protection granule available to a hosted native executable: the
+/// host's page for workers, Scarlet's own (4 KiB) on Hypervisor.framework,
+/// whose stage-1 tables use a 4 KiB granule.
 pub(crate) fn executable_page_size() -> usize {
+    #[cfg(target_os = "macos")]
+    if EXECUTION_BACKEND.get() == Some(&ExecutionBackend::Hvf) {
+        return crate::environment::PAGE_SIZE;
+    }
     scarlet_hosted_runtime::ram::host_page_size()
         .ok()
         .filter(|size| *size >= crate::environment::PAGE_SIZE)
