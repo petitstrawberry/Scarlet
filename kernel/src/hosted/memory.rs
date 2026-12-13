@@ -93,6 +93,9 @@ impl SharedBacking {
 
 impl Drop for SharedBacking {
     fn drop(&mut self) {
+        // A VM must stop using the host memory before it is unmapped.
+        #[cfg(target_os = "macos")]
+        super::execution::hvf::forget_shared(self.base, SHARED_OBJECT_LIMIT);
         // A VMA can drop its last owner while holding a short Scarlet lock.
         // The host thread performs munmap and closes extent descriptors.
         MEMORY
@@ -136,6 +139,24 @@ pub(super) fn initialize(size: usize) -> Result<PhysicalMemoryArea, &'static str
         })
         .map_err(|_| "Hosted RAM arena is already initialized")?;
     Ok(area)
+}
+
+/// The RAM arena's host alias, physical base and length.
+pub(super) fn ram_alias() -> Option<(*mut u8, u64, usize)> {
+    let memory = MEMORY.get()?;
+    let len = (memory.area.end - memory.area.start + 1) as usize;
+    let range = memory.arena.resolve(memory.area.start, len)?;
+    Some((range.alias.as_ptr(), memory.area.start, len))
+}
+
+/// The host alias of `len` committed bytes of a shared object at `address`.
+pub(super) fn shared_alias(address: u64, len: usize) -> Option<*mut u8> {
+    let backing = {
+        let registry = SHARED.read().unwrap();
+        registry.frames.range(..=address).next_back()?.1.upgrade()?
+    };
+    let offset = usize::try_from(address - backing.base).ok()?;
+    Some(backing.reservation().alias(offset, len)?.as_ptr())
 }
 
 pub(crate) fn ram_area() -> Option<PhysicalMemoryArea> {

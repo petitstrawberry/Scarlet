@@ -12,6 +12,8 @@ pub mod cpu_binding;
 pub mod exclusive;
 #[cfg(not(target_os = "ios"))]
 mod fetched_instruction;
+#[cfg(target_os = "macos")]
+pub mod hvf;
 #[cfg(target_os = "ios")]
 pub mod in_process;
 #[cfg(not(target_os = "ios"))]
