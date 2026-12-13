@@ -4,6 +4,8 @@ mod admission_cache;
 mod boundary;
 #[cfg(not(target_os = "ios"))]
 mod data_access;
+#[cfg(target_os = "macos")]
+pub(super) mod hvf;
 #[cfg(target_os = "ios")]
 pub(super) mod in_process;
 mod stop_profile;
@@ -37,6 +39,8 @@ pub(crate) struct Image {
     file_code: Mutex<BTreeMap<MappingOrigin, Arc<[Range<usize>]>>>,
     #[cfg(not(target_os = "ios"))]
     session: Mutex<Option<Session>>,
+    #[cfg(target_os = "macos")]
+    hvf: Mutex<Option<hvf::Space>>,
     #[cfg(target_os = "ios")]
     local: Mutex<Option<Arc<in_process::LocalImage>>>,
 }
@@ -113,22 +117,44 @@ struct Running {
     interrupts: Arc<InterruptTarget>,
 }
 
-/// Remains valid for exactly one worker lifetime, even across an exec.
+/// Where an interrupt for a running guest goes.
 #[cfg(not(target_os = "ios"))]
-pub(super) struct InterruptTarget {
-    control: Arc<WorkerControl>,
-    gate: Arc<RunGate>,
-    process: Arc<WorkerProcess>,
+pub(super) enum InterruptTarget {
+    /// A worker, valid for exactly one worker lifetime, even across an exec.
+    Worker {
+        control: Arc<WorkerControl>,
+        gate: Arc<RunGate>,
+        process: Arc<WorkerProcess>,
+    },
+    /// The vCPU the permit names.
+    #[cfg(target_os = "macos")]
+    Hvf,
 }
 
 #[cfg(not(target_os = "ios"))]
 impl InterruptTarget {
     pub(super) fn request(&self, permit: RunPermit) {
-        if self.control.interrupt(permit).is_err() {
-            self.process
-                .terminate()
-                .expect("Cannot confirm worker death");
-            self.gate.confirm_worker_death();
+        match self {
+            Self::Worker {
+                control,
+                gate,
+                process,
+            } => {
+                if control.interrupt(permit).is_err() {
+                    process.terminate().expect("Cannot confirm worker death");
+                    gate.confirm_worker_death();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Hvf => hvf::kick_permit(permit),
+        }
+    }
+
+    fn worker(&self) -> (&Arc<RunGate>, &Arc<WorkerProcess>) {
+        match self {
+            Self::Worker { gate, process, .. } => (gate, process),
+            #[cfg(target_os = "macos")]
+            Self::Hvf => unreachable!("A worker session has a worker target"),
         }
     }
 }
@@ -142,13 +168,14 @@ impl Running {
         match thread.receive_stop() {
             Ok(stop)
                 if stop.identity == identity(self.permit)
-                    && self.interrupts.gate.acknowledge_stop(self.permit) =>
+                    && self.interrupts.worker().0.acknowledge_stop(self.permit) =>
             {
                 Ok(stop)
             }
             reply => {
-                self.interrupts.process.terminate()?;
-                self.interrupts.gate.confirm_worker_death();
+                let (gate, process) = self.interrupts.worker();
+                process.terminate()?;
+                gate.confirm_worker_death();
                 Err(reply
                     .err()
                     .unwrap_or_else(|| io::Error::other("Invalid worker stop identity")))
@@ -244,6 +271,10 @@ impl Image {
         self.invalidate_publication();
         #[cfg(target_os = "ios")]
         let _ = (start, end_inclusive);
+        #[cfg(target_os = "macos")]
+        if super::execution_backend() == super::ExecutionBackend::Hvf {
+            return hvf::invalidate_code(self);
+        }
         #[cfg(not(target_os = "ios"))]
         if let Some(session) = self.session.lock().unwrap().as_mut() {
             let first = session
@@ -264,6 +295,10 @@ impl Image {
     /// legacy translation. Never wait for a worker under an IRQ guard.
     #[cfg(not(target_os = "ios"))]
     pub(crate) fn try_parked(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if super::execution_backend() == super::ExecutionBackend::Hvf {
+            return hvf::try_parked(self);
+        }
         self.session.try_lock().is_ok_and(|session| {
             session
                 .as_ref()
@@ -275,6 +310,10 @@ impl Image {
     /// this snapshot. An acknowledgement never needs that transaction.
     #[cfg(not(target_os = "ios"))]
     pub(crate) fn quiesce(&self) {
+        #[cfg(target_os = "macos")]
+        if super::execution_backend() == super::ExecutionBackend::Hvf {
+            return hvf::quiesce(self);
+        }
         let mut session = self.session.lock().unwrap();
         if let Some(session) = session.as_mut() {
             let gate = session.gate.clone();
@@ -305,6 +344,8 @@ impl Image {
         match super::execution_backend() {
             #[cfg(not(target_os = "ios"))]
             super::ExecutionBackend::Workers => self.run_in_worker(task, tf),
+            #[cfg(target_os = "macos")]
+            super::ExecutionBackend::Hvf => hvf::run(self, task, tf),
             #[cfg(target_os = "ios")]
             super::ExecutionBackend::InProcess => self.run_in_process(task, tf),
         }
@@ -326,7 +367,7 @@ impl Image {
                 let worker = Worker::start()?;
                 let gate = Arc::new(RunGate::new(id));
                 *session = Some(Session {
-                    interrupts: Arc::new(InterruptTarget {
+                    interrupts: Arc::new(InterruptTarget::Worker {
                         control: worker.control(),
                         process: worker.process(),
                         gate: gate.clone(),

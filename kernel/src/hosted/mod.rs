@@ -36,6 +36,10 @@ pub enum ExecutionBackend {
     /// Guest text runs on the kernel's own carrier thread.
     #[cfg(target_os = "ios")]
     InProcess,
+    /// Guest EL0 code runs on Hypervisor.framework vCPUs; its exceptions
+    /// return to the kernel on the same thread (#710).
+    #[cfg(target_os = "macos")]
+    Hvf,
 }
 
 static EXECUTION_BACKEND: std::sync::OnceLock<ExecutionBackend> = std::sync::OnceLock::new();
@@ -47,10 +51,15 @@ pub fn execution_backend() -> ExecutionBackend {
         .expect("The hosted execution backend is chosen in prepare")
 }
 
-/// The only backend this host offers today.
+/// The backend this host runs guests with: on macOS, Hypervisor.framework
+/// when `SCARLET_HOSTED_BACKEND=hvf` asks for it, otherwise workers.
 fn default_execution_backend() -> ExecutionBackend {
     #[cfg(target_os = "ios")]
     return ExecutionBackend::InProcess;
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("SCARLET_HOSTED_BACKEND").is_some_and(|value| value == "hvf") {
+        return ExecutionBackend::Hvf;
+    }
     #[cfg(not(target_os = "ios"))]
     return ExecutionBackend::Workers;
 }
@@ -164,6 +173,10 @@ pub fn prepare(cpu_count: usize, ram_bytes: usize) -> Result<Platform, &'static 
     let bsp = cpu::CpuBinding::bind(0)?;
     let area = memory::initialize(ram_bytes)?;
     crate::mem::pmm::add_region(area)?;
+    #[cfg(target_os = "macos")]
+    if backend == ExecutionBackend::Hvf {
+        execution::hvf::initialize()?;
+    }
     interrupts::initialize(cpu_count)?;
     seed_wall_clock()?;
     RandomManager::register_entropy_source(Arc::new(HostEntropy));
