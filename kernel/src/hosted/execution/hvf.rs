@@ -117,7 +117,12 @@ core::arch::global_asm!(
     "_scarlet_hvf_el1_restore:",
     "    ldr x0, [sp, #304]",
     "    cbz x0, Lhvf_flushed",
+    "    tbz x0, #0, Lhvf_tlb_done",
     "    tlbi vmalle1",
+    "Lhvf_tlb_done:",
+    "    tbz x0, #1, Lhvf_icache_done",
+    "    ic iallu",
+    "Lhvf_icache_done:",
     "    dsb ish",
     "    isb",
     "Lhvf_flushed:",
@@ -203,6 +208,14 @@ const _: () = {
     assert!(core::mem::offset_of!(Frame, q) == 336);
     assert!(size_of::<Frame>() <= PAGE);
 };
+
+/// Bumped whenever newly published guest code may be stale in instruction
+/// caches: a vCPU behind it invalidates its instruction cache before running
+/// guest code (the host wrote the code through its data cache).
+static CODE: AtomicU64 = AtomicU64::new(1);
+/// Frame flush bits for the restore routine.
+const FLUSH_TLB: u64 = 1 << 0;
+const FLUSH_ICACHE: u64 = 1 << 1;
 
 /// Bumped whenever any stage-1 entry is removed or narrowed, or an ASID is
 /// reused: a vCPU that last flushed before must flush before running guest code.
@@ -490,19 +503,12 @@ impl Space {
         }
         // Code the host wrote must reach the guest's instruction fetch.
         let resync = core::mem::take(&mut self.resync_code);
-        let code = if resync { &desired } else { &added };
-        for (_, extent) in code
-            .iter()
-            .filter(|(_, e)| Perm::Execute.contained_in(e.perms))
+        if resync
+            || added
+                .iter()
+                .any(|(_, extent)| Perm::Execute.contained_in(extent.perms))
         {
-            for offset in (0..extent.len).step_by(PAGE) {
-                if let Some(alias) = crate::hosted::memory::alias_for(extent.pa + offset as u64) {
-                    // SAFETY: a resident page of guest memory.
-                    unsafe {
-                        scarlet_hosted_runtime::synchronize_instructions(alias as *const _, PAGE)
-                    };
-                }
-            }
+            CODE.fetch_add(1, Ordering::AcqRel);
         }
         if narrowed {
             SHOOTDOWN.fetch_add(1, Ordering::AcqRel);
@@ -534,6 +540,12 @@ fn kick_cpu(cpu: usize) {
             hvf::kick(id);
         }
     }
+}
+
+/// The host wrote guest code: every vCPU invalidates its instruction cache
+/// before it next runs guest code.
+pub(in crate::hosted) fn code_changed() {
+    CODE.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Stop the vCPU running `permit`'s Task.
@@ -580,6 +592,8 @@ struct Cpu {
     frame: ContiguousPages,
     /// The SHOOTDOWN value this vCPU last flushed its TLB for.
     flushed: u64,
+    /// The CODE value this vCPU last invalidated its instruction cache for.
+    code: u64,
     /// The TTBR0_EL1 value last set, to skip setting it again.
     ttbr0: u64,
 }
@@ -630,6 +644,7 @@ fn with_cpu<R>(f: impl FnOnce(&mut Cpu) -> io::Result<R>) -> io::Result<R> {
                 vcpu,
                 frame,
                 flushed: 0,
+                code: 0,
                 ttbr0: u64::MAX,
             });
         }
@@ -639,7 +654,7 @@ fn with_cpu<R>(f: impl FnOnce(&mut Cpu) -> io::Result<R>) -> io::Result<R> {
 
 /// Run `task`'s guest code on this hosted CPU's vCPU until it traps.
 pub(super) fn run(image: &Arc<Image>, task: &Task, tf: &mut Trapframe) -> io::Result<GuestRun> {
-    let (permit, gate, ttbr0) = {
+    let (permit, gate, ttbr0, _irq) = {
         let vm = &task.vm_manager;
         let _transaction = vm.mapping_transaction();
         let mut space = image.hvf.lock().unwrap();
@@ -648,8 +663,11 @@ pub(super) fn run(image: &Arc<Image>, task: &Task, tf: &mut Trapframe) -> io::Re
         }
         let space = space.as_mut().unwrap();
         space.publish(image, task)?;
-        // Waiting for the locks above may have moved this stack to another
-        // CPU: the permit names the CPU (and vCPU) that runs it.
+        // A vCPU belongs to the Darwin thread that made it, and preemption
+        // can resume this stack on another CPU's thread: hold it off from
+        // choosing the CPU until the guest has stopped and the permit is
+        // returned, so the permit names the CPU (and vCPU) that runs it.
+        let irq = crate::sync::irq_guard::IrqGuard::new();
         let cpu = crate::arch::get_cpu().get_cpuid();
         let id = task.get_id();
         let generation = scheduler::get_task_pool()
@@ -661,13 +679,14 @@ pub(super) fn run(image: &Arc<Image>, task: &Task, tf: &mut Trapframe) -> io::Re
             .map_err(|error| {
                 io::Error::other(alloc::format!("Address space cannot admit Task: {error:?}"))
             })?;
-        (permit, space.gate.clone(), space.ttbr0())
+        (permit, space.gate.clone(), space.ttbr0(), irq)
     };
     let target = MACHINE.get().expect("VM").interrupts.clone();
     super::super::interrupts::guest_entered(permit, Arc::downgrade(&target));
     let result = with_cpu(|cpu| cpu.enter(task, tf, ttbr0));
     super::super::interrupts::guest_stopped(permit);
     gate.acknowledge_stop(permit);
+    drop(_irq);
     let run = result?;
     super::stop_profile::record(task, tf, matches!(run, GuestRun::Resume));
     Ok(run)
@@ -683,7 +702,12 @@ impl Cpu {
     fn enter(&mut self, task: &Task, tf: &mut Trapframe, ttbr0: u64) -> io::Result<GuestRun> {
         let restore = MACHINE.get().expect("VM").restore;
         let shootdown = SHOOTDOWN.load(Ordering::Acquire);
-        let flush = shootdown != self.flushed;
+        let code = CODE.load(Ordering::Acquire);
+        let flush = if shootdown != self.flushed {
+            FLUSH_TLB
+        } else {
+            0
+        } | if code != self.code { FLUSH_ICACHE } else { 0 };
         {
             let frame = self.frame();
             for (slot, value) in frame.x.iter_mut().zip(tf.regs.reg.iter()) {
@@ -695,7 +719,7 @@ impl Cpu {
             // user code (SSBS clear serializes stores and later loads).
             frame.spsr = tf.spsr & 0xf000_0000 | SSBS;
             frame.tpidr = tf.tpidr_el0;
-            frame.flush = u64::from(flush);
+            frame.flush = flush;
             let state = task.vcpu.lock();
             for (slot, [low, high]) in frame.q.iter_mut().zip(state.fpu.v.iter()) {
                 *slot = *low as u128 | (*high as u128) << 64;
@@ -726,6 +750,7 @@ impl Cpu {
                 // The EL1 code saved the guest's state.
                 Exit::Exception { syndrome, .. } if syndrome >> 26 == 0x16 => {
                     self.flushed = shootdown;
+                    self.code = code;
                     let frame = self.frame();
                     for (value, saved) in tf.regs.reg.iter_mut().zip(frame.x.iter()) {
                         *value = *saved as usize;
@@ -760,6 +785,7 @@ impl Cpu {
                 Exit::Canceled if at_el0 => {
                     // Kicked while the guest ran: its state is in the vCPU.
                     self.flushed = shootdown;
+                    self.code = code;
                     self.read_live_state(task, tf);
                     return Ok(GuestRun::Resume);
                 }
@@ -772,6 +798,7 @@ impl Cpu {
                 // WFI and WFE trap to the host: treat them as a yield.
                 Exit::Exception { syndrome, .. } if syndrome >> 26 == 0x01 && at_el0 => {
                     self.flushed = shootdown;
+                    self.code = code;
                     self.read_live_state(task, tf);
                     tf.elr += 4;
                     return Ok(GuestRun::Resume);
