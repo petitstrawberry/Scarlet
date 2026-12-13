@@ -121,6 +121,10 @@ impl std::fmt::Display for PortMapping {
 /// `PortMapping`s shown and joined with ", ".
 pub const PORTS_ANNOTATION: &str = "org.scarlet.ports";
 
+/// The annotation naming the volumes a container mounts, joined with ",".
+/// A volume a container names is not removed.
+pub const VOLUMES_ANNOTATION: &str = "org.scarlet.volumes";
+
 fn is_zero(value: &usize) -> bool {
     *value == 0
 }

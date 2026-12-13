@@ -22,6 +22,7 @@
 
 mod registry;
 mod store;
+mod volumes;
 
 use clap::Parser;
 use registry::Registry;
@@ -30,14 +31,14 @@ use scarlet_containers::image::{
     parse_served, select_platform,
 };
 use scarlet_containers::protocol::{
-    Creation, Execution, PORTS_ANNOTATION, PortMapping, Reply, Request,
+    Creation, Execution, PORTS_ANNOTATION, PortMapping, Reply, Request, VOLUMES_ANNOTATION,
 };
 use scarlet_containers::{client, oci};
 use scarlet_os::environment::VfsView;
 use scarlet_os::ipc::{
     EventInfo, event_types, process_control, register_event_handler, unregister_event_handler,
 };
-use scbox_cli::{Cli, Command};
+use scbox_cli::{Cli, Command, VolumeAction};
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::process::ExitCode;
@@ -342,10 +343,38 @@ fn run(
     if let Some(process) = spec.process.as_mut() {
         process.terminal = tty;
     }
+    // The image's layers, topmost first, as the overlay wants them.
+    let image_layers: Vec<std::path::PathBuf> = config
+        .rootfs
+        .diff_ids
+        .iter()
+        .rev()
+        .map(|diff_id| store.layer_path(diff_id))
+        .collect();
+    // A named volume is bound as its directory in the store.
+    let mut named = Vec::new();
     let volumes = volumes
         .iter()
-        .map(|volume| oci::Mount::volume(volume))
+        .map(|volume| {
+            let (source, rest) = volume.split_once(':').unwrap_or((volume, ""));
+            if !volumes::is_named(source) {
+                return oci::Mount::volume(volume);
+            }
+            let destination = rest.split(':').next().unwrap_or_default();
+            if !destination.starts_with('/') {
+                return Err(format!(
+                    "volume destination {destination} is not an absolute path"
+                ));
+            }
+            let path = volumes::prepare(store, source, &image_layers, destination)?;
+            named.push(source.to_owned());
+            oci::Mount::volume(&format!("{}:{rest}", path.display()))
+        })
         .collect::<Result<Vec<_>, _>>()?;
+    if !named.is_empty() {
+        spec.annotations
+            .insert(String::from(VOLUMES_ANNOTATION), named.join(","));
+    }
     let id = name.unwrap_or_else(container_id);
     // Containers run detached leave their layer behind until they are gone.
     if let Ok(Reply::List(states)) = client::request(&Request::List) {
@@ -363,9 +392,9 @@ fn run(
     };
     // The overlay wants the topmost layer first; images list the base first.
     let mut layers = vec![open(&own)?];
-    for diff_id in config.rootfs.diff_ids.iter().rev() {
+    for (path, diff_id) in image_layers.iter().zip(config.rootfs.diff_ids.iter().rev()) {
         layers.push(
-            open(&store.layer_path(diff_id))
+            open(path)
                 .map_err(|_| format!("layer {diff_id} is missing; pull {reference} again"))?,
         );
     }
@@ -536,7 +565,73 @@ fn command(command: Command) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Volume { action } => volume(&Store::open()?, action).map(|()| ExitCode::SUCCESS),
     }
+}
+
+fn volume(store: &Store, action: VolumeAction) -> Result<(), String> {
+    match action {
+        VolumeAction::Create { name } => {
+            volumes::check_name(&name)?;
+            store.create_volume(&name, |_| Ok(()))?;
+            println!("{name}");
+        }
+        VolumeAction::Ls { format } => {
+            let json_lines = json(format.as_deref())?;
+            if !json_lines {
+                println!("VOLUME NAME");
+            }
+            for name in store.volumes()? {
+                if json_lines {
+                    let mountpoint = store.volume_path(&name);
+                    let line = serde_json::json!({
+                        "name": name,
+                        "mountpoint": mountpoint.to_string_lossy(),
+                    });
+                    println!("{line}");
+                } else {
+                    println!("{name}");
+                }
+            }
+        }
+        VolumeAction::Rm { names } => {
+            let states = match client::request(&Request::List)? {
+                Reply::List(states) => states,
+                Reply::Error(error) => return Err(error),
+                _ => return Err(String::from("unexpected reply from scontainerd")),
+            };
+            let mut failed = false;
+            for name in names {
+                // As docker's, a volume stays while a container names it.
+                let users: Vec<&str> = states
+                    .iter()
+                    .filter(|state| {
+                        state
+                            .annotations
+                            .get(VOLUMES_ANNOTATION)
+                            .is_some_and(|names| names.split(',').any(|used| used == name))
+                    })
+                    .map(|state| state.id.as_str())
+                    .collect();
+                let result = if users.is_empty() {
+                    store.remove_volume(&name)
+                } else {
+                    Err(format!("volume {name} is in use by {}", users.join(", ")))
+                };
+                match result {
+                    Ok(()) => println!("{name}"),
+                    Err(error) => {
+                        eprintln!("scbox: {error}");
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                return Err(String::from("some volumes were not removed"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {

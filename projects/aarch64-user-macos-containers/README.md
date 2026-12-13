@@ -37,6 +37,24 @@ side show at once. Symbolic links are the guest's to follow, so a link never
 leads outside the directory. The container is shown as the owner of every
 file, changing the owner does nothing, and mode bits and times are the Mac's.
 
+## Volumes
+
+`-v NAME:/path` mounts a named volume, a directory the guest keeps on its
+data disk until it is removed. Unlike a Mac directory, it holds Linux owners
+and modes, and a detached container can use it.
+
+```sh
+scbox run -v data:/data alpine sh -c 'date >> /data/log'
+scbox volume ls
+scbox volume rm data
+```
+
+A volume is made on first use (or by `scbox volume create`). It starts with
+what the image has at the path it is mounted on, as docker's does; the
+store cannot read full modes, so copied directories and executables get
+0755 and other files 0644, and root owns them all, as it owns the image's
+files. A volume a container (running or stopped) names cannot be removed.
+
 ## Published ports
 
 `-p [IP:]HOST_PORT:CONTAINER_PORT` makes a container's TCP port reachable on
@@ -124,15 +142,17 @@ docker context use scbox     # or make it the default
 ```
 
 `docker run` (with `--rm`, `-d`, `-i`, `-t`, `-e`, `-w`, `--entrypoint`,
-`--name`, `-p` and `-v` with a Mac directory), `exec` (with `-d`, `-i`, `-t`,
-`-e` and `-w`), `ps`, `logs`, `stop`, `kill`, `rm`, `inspect`, `wait`, `pull`,
-`images` and `rmi` work. The daemon keeps a table
+`--name`, `-p` and `-v` with a Mac directory or a volume), `exec` (with `-d`,
+`-i`, `-t`, `-e` and `-w`), `ps`, `logs`, `stop`, `kill`, `rm`, `inspect`,
+`wait`, `pull`, `images`, `rmi` and `volume create`, `ls`, `inspect` and
+`rm` work. The daemon keeps a table
 of the containers made through the API and runs each in the foreground in
 the instance, so it has their streams and status: `logs` shows what a
 container wrote, up to 4 MiB, while the daemon runs. Images are the guest's,
 the same ones `scbox` pulls and lists.
 
-Not yet: building (`docker build`), networks and named volumes, `exec -u`
+Not yet: building (`docker build`), networks, `--mount`, anonymous volumes
+(an image's `VOLUME`s), `exec -u`
 with a user other than root, `cp`, and containers that outlive the daemon.
 
 ## State
@@ -167,8 +187,6 @@ filesystem.
   no standard streams yet (`docker logs` has no counterpart), and cannot
   bind a Mac directory with `-v`, since a share lasts as long as the command
   that made it.
-- **Named volumes** (`-v NAME:/path`): they need Linux ownership, which a Mac
-  directory cannot hold, so they will live on a disk of the guest's.
 - **Shared mappings of files in a Mac directory**: a file under a `-v`
   directory can be mapped privately (as loaders and linkers do), not with
   `MAP_SHARED`.
