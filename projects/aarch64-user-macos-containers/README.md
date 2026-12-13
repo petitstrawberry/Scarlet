@@ -76,6 +76,18 @@ Inside the instance, `scbox -- scbox run -p 8080:80 IMAGE` publishes the
 port on the instance's own addresses: scontainerd listens there and relays
 to the container for as long as it runs, and `scbox -- scbox ps` lists it.
 
+## How guests run
+
+Linux programs run natively on the Mac's CPU. By default they run on
+Hypervisor.framework vCPUs: each program's code runs at EL0 in a VM that
+holds no operating system, with its own page tables, and every system call
+or fault returns to Scarlet in the scbox process. `scbox` is signed with the
+`com.apple.security.hypervisor` entitlement for this. Where the framework is
+unavailable, programs run in a worker process per address space instead,
+which is several times slower for system calls, faults, `fork` and `exec`.
+`SCARLET_HOSTED_BACKEND=hvf` or `=workers` in the daemon's environment
+insists on one; the log (`scarlet.log`) says which runs.
+
 ## Page size
 
 Linux programs see 16 KiB pages, the Mac's own, as on a 16 KiB-page Linux

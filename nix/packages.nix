@@ -74,6 +74,9 @@ let
       hosted ? false,
       # Further sources the BSP depends on by path.
       paths ? [ ],
+      # For a macOS host program: entitlements to sign kernel.elf with
+      # (ad-hoc), such as the hypervisor's.
+      entitlements ? null,
     }:
     let
       src = sourceWithProject project (
@@ -103,15 +106,33 @@ let
     in
     # A macOS host program links against the system libraries of the SDK,
     # which also tells rustc where it is.
-    if hosted && pkgs.stdenv.hostPlatform.isDarwin then
-      built.overrideAttrs (prev: {
-        buildInputs = (prev.buildInputs or [ ]) ++ [
-          pkgs.apple-sdk
-          pkgs.libiconv
-        ];
-      })
+    let
+      linked =
+        if hosted && pkgs.stdenv.hostPlatform.isDarwin then
+          built.overrideAttrs (prev: {
+            buildInputs = (prev.buildInputs or [ ]) ++ [
+              pkgs.apple-sdk
+              pkgs.libiconv
+            ];
+          })
+        else
+          built;
+    in
+    if entitlements == null then
+      linked
     else
-      built;
+      pkgs.runCommand "scarlet-kernel-${project}-signed"
+        {
+          nativeBuildInputs = [
+            pkgs.cctools # codesign_allocate, for sigtool's codesign
+            pkgs.darwin.sigtool
+          ];
+        }
+        ''
+          cp -R ${linked} $out
+          chmod -R u+w $out
+          codesign -f -s - --entitlements ${entitlements} $out/kernel.elf
+        '';
 
   # What other projects publish for Scarlet in their flakes, by
   # `<repo>/<path>`. With a userspace ABI of nix/abi.nix, the projects' own
@@ -593,6 +614,7 @@ rec {
     project = "aarch64-user-macos-full";
     target = "aarch64-apple-darwin";
     hosted = true;
+    entitlements = root + "/nix/hosted-hypervisor.entitlements";
     paths = [ "/projects/shared/hosted" ];
     vendorHash = "sha256-cKC4nRE5oRdxrpbZYPbtI9JwiXjylhTXT7AHqiyk+8M=";
   };
@@ -602,6 +624,7 @@ rec {
     project = "aarch64-user-macos-containers";
     target = "aarch64-apple-darwin";
     hosted = true;
+    entitlements = root + "/nix/hosted-hypervisor.entitlements";
     # The host reads scbox's command line with the guest's definition.
     paths = [
       "/projects/shared/hosted"
@@ -636,6 +659,7 @@ rec {
       }
       ''
         mkdir -p $out/bin $out/share/scbox
+        # Signed with the hypervisor entitlement (see the kernel's).
         cp ${kernel}/kernel.elf $out/bin/scbox
         ln -s ${images}/initramfs-aarch64-containers.cpio $out/share/scbox/
         ln -s ${images}/rootfs-aarch64-containers.ext2 $out/share/scbox/
