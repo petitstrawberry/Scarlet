@@ -82,6 +82,19 @@ fn checked_align_up(value: usize, alignment: usize) -> Option<usize> {
         .map(|aligned| aligned & !(alignment - 1))
 }
 
+/// Whether `start..=end` overlaps an address range the hosted runtime keeps
+/// for itself in every guest address space (its trampolines), which no
+/// guest mapping may take.
+#[cfg(all(feature = "hosted", target_os = "macos"))]
+fn reserved_for_host(start: usize, end: usize) -> bool {
+    scarlet_hosted_runtime::trampoline::overlaps_zone(start, end)
+}
+
+#[cfg(not(all(feature = "hosted", target_os = "macos")))]
+fn reserved_for_host(_: usize, _: usize) -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RelocationError {
     InvalidRange,
@@ -790,6 +803,9 @@ impl VirtualMemoryManager {
         maps: &mut BTreeMap<usize, VirtualMemoryMap>,
         map: VirtualMemoryMap,
     ) -> Result<(), &'static str> {
+        if reserved_for_host(map.vmarea.start, map.vmarea.end) {
+            return Err("Memory mapping overlaps a range reserved for the host");
+        }
         if let Some((_, prev_map)) = maps.range(..map.vmarea.start).next_back() {
             if prev_map.vmarea.end > map.vmarea.start {
                 return Err("Memory mapping overlaps with a preceding map");
@@ -1331,6 +1347,7 @@ impl VirtualMemoryManager {
         }
         let fits_in_place = source.checked_add(new_len - 1).is_some_and(|end| {
             end < g.mmap_limit
+                && !reserved_for_host(source, end)
                 && !g
                     .memmap
                     .range(..=end)
@@ -1432,9 +1449,9 @@ impl VirtualMemoryManager {
                 && start.is_multiple_of(PAGE_SIZE)
                 && length != 0
                 && length.is_multiple_of(PAGE_SIZE)
-                && start
-                    .checked_add(length - 1)
-                    .is_some_and(|end| end <= USER_LOWER_CANONICAL_END)
+                && start.checked_add(length - 1).is_some_and(|end| {
+                    end <= USER_LOWER_CANONICAL_END && !reserved_for_host(start, end)
+                })
         };
         if !valid(source) || !valid(destination) {
             return Err(RelocationError::InvalidRange);
@@ -2966,6 +2983,9 @@ impl VirtualMemoryManager {
             return Err("pmarea is not aligned to PAGE_SIZE");
         }
         Self::validate_mapping_direct_map_alias(&map)?;
+        if reserved_for_host(map.vmarea.start, map.vmarea.end) {
+            return Err("Memory mapping overlaps a range reserved for the host");
+        }
 
         let new_start = map.vmarea.start;
         let new_end = map.vmarea.end;

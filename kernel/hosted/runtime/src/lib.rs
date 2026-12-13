@@ -23,6 +23,8 @@ pub mod run_gate;
 #[cfg(target_os = "ios")]
 pub mod signed_image;
 pub mod smp;
+#[cfg(target_os = "macos")]
+pub mod trampoline;
 #[cfg(not(target_os = "ios"))]
 pub mod worker;
 #[cfg(not(target_os = "ios"))]

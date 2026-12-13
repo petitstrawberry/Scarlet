@@ -61,6 +61,9 @@ struct Control {
     #[cfg(target_os = "macos")]
     x18: u64,
     tls: u64,
+    // This thread's pthread slot mirroring `tls` for trampolines, or null.
+    #[cfg(target_os = "macos")]
+    tls_slot: *mut u64,
     #[cfg(target_os = "macos")]
     step: Option<NativeStep>,
     pending: Option<Registers>,
@@ -102,6 +105,18 @@ impl NativeStep {
             self.guest_pc.wrapping_add(offset)
         };
         completed
+    }
+}
+
+impl Control {
+    /// Set the guest's thread pointer, and its mirror for trampolines.
+    fn set_tls(&mut self, value: u64) {
+        self.tls = value;
+        #[cfg(target_os = "macos")]
+        if !self.tls_slot.is_null() {
+            // SAFETY: This thread's own TSD slot, live as long as the thread.
+            unsafe { self.tls_slot.write(value) };
+        }
     }
 }
 
@@ -266,6 +281,8 @@ impl Thread {
                 x18: 0,
                 tls: 0,
                 #[cfg(target_os = "macos")]
+                tls_slot: crate::trampoline::thread_slot(),
+                #[cfg(target_os = "macos")]
                 step: None,
                 pending: None,
                 host: None,
@@ -306,7 +323,7 @@ impl Thread {
             (*self.control).epoch = epoch;
             (*self.control).interrupted = false;
             (*self.control).mappings = mappings;
-            (*self.control).tls = *tls;
+            (*self.control).set_tls(*tls);
             (*self.control).pending = Some(registers);
             core::arch::asm!("brk #0x5600");
             (*self.control).mappings = ptr::null();
@@ -721,6 +738,17 @@ unsafe extern "C" fn handle_signal(signal: i32, _: *mut libc::siginfo_t, raw: *m
         if (*control).host.is_some() {
             let control = &mut *control;
             let state = &mut context.__ss;
+            // A trampoline's address and the worker values it loads are no
+            // guest state: finish the site it stands for before anything
+            // reads or stops this thread.
+            if let Some(site) = crate::trampoline::resolve(state.__pc) {
+                match site.kind {
+                    crate::trampoline::Kind::ReadThreadPointer => {
+                        control.write_register(state, site.register, control.tls);
+                    }
+                }
+                state.__pc = site.pc + 4;
+            }
             let mut stop_esr = esr;
             let mut interrupted = signal == libc::SIGUSR1;
             if let Some(lr) = control.crossings.architectural_lr(state.__pc) {
@@ -774,7 +802,7 @@ unsafe extern "C" fn handle_signal(signal: i32, _: *mut libc::siginfo_t, raw: *m
                                 return;
                             }
                             PatchedInstruction::WriteThreadPointer { register } => {
-                                control.tls = control.read_register(state, register);
+                                control.set_tls(control.read_register(state, register));
                                 state.__pc += 4;
                                 return;
                             }

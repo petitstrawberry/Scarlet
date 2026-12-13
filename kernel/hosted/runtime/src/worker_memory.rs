@@ -66,16 +66,29 @@ mod canonical_x18;
 #[cfg(target_os = "macos")]
 use crate::platform_register::plan as plan_platform_register;
 
+#[cfg(target_os = "macos")]
+use crate::trampoline::read_thread_pointer as read_thread_pointer_trampoline;
+
+#[cfg(target_os = "linux")]
+fn read_thread_pointer_trampoline(_: usize, _: u8) -> Option<u32> {
+    // Trampolines are made for Darwin hosts only.
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn plan_platform_register(_: u32, _: &mut Vec<u32>) -> Option<crate::platform_register::Action> {
     // The Linux AArch64 ABI leaves x18 available to the guest.
     None
 }
 
+/// Patch the guest instructions the worker must handle in `bytes`. With
+/// `at_guest_address`, `bytes` is the text at its guest address, where
+/// sites may branch to trampolines instead of trapping.
 fn patch_instructions(
     bytes: &mut [u8],
     ranges: &[Range<usize>],
     steps: &mut Vec<u32>,
+    at_guest_address: bool,
 ) -> io::Result<Vec<Patch>> {
     use PatchedInstruction::*;
 
@@ -99,7 +112,14 @@ fn patch_instructions(
             let (replacement, instruction) = if let Some(immediate) = svc_immediate(original) {
                 (SYSCALL_BREAKPOINT, Syscall { immediate })
             } else if original & !31 == 0xd53b_d040 {
-                (0xd420_0000 | (0x5400 << 5), ReadThreadPointer { register })
+                let site = bytes.as_ptr().addr() + range.start + index * 4;
+                let trampoline = at_guest_address
+                    .then(|| read_thread_pointer_trampoline(site, register))
+                    .flatten();
+                (
+                    trampoline.unwrap_or(0xd420_0000 | (0x5400 << 5)),
+                    ReadThreadPointer { register },
+                )
             } else if original & !31 == 0xd51b_d040 {
                 (0xd420_0000 | (0x5500 << 5), WriteThreadPointer { register })
             } else if let Some(action) = plan_platform_register(original, steps) {
@@ -273,7 +293,9 @@ impl Mapping {
                     );
                     let bytes = std::slice::from_raw_parts_mut(mapping.base.as_ptr().cast(), len);
                     let mut words = Vec::new();
-                    mapping.patches = patch_instructions(bytes, instructions, &mut words)?;
+                    mapping.patches = patch_instructions(bytes, instructions, &mut words, true)?;
+                    #[cfg(target_os = "macos")]
+                    crate::trampoline::seal()?;
                     mapping.steps = NativeSteps::seal(&words)?;
                     mapping.native_text = instructions.into();
                     synchronize_instructions(mapping.base.as_ptr(), len);
