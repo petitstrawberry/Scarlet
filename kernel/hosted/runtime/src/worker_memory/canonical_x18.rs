@@ -75,7 +75,7 @@ mod tests {
         let words = [0x9100_0652u32, 0xf100_056b, 0x54ff_ffc1]; // add x18; subs; b.ne -8
         let promoted = |body: &[u32], ranges: &[Range<usize>]| {
             let mut bytes: Vec<_> = body.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let patches = patch_instructions(&mut bytes, ranges, &mut Vec::new()).unwrap();
+            let patches = patch_instructions(&mut bytes, ranges, &mut Vec::new(), false).unwrap();
             patches.iter().any(|p| {
                 matches!(
                     p.instruction,
