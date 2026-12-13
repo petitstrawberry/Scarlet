@@ -25,6 +25,36 @@ use crate::{
 
 pub const DEFAULT_VCPUS: usize = if cfg!(target_os = "ios") { 1 } else { 4 };
 
+/// How a hosted kernel runs guest code. It is chosen once, in [`prepare`],
+/// and holds for the life of the instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionBackend {
+    /// One worker process per address space runs the guest's rewritten text
+    /// natively; traps reach the kernel as host signals.
+    #[cfg(not(target_os = "ios"))]
+    Workers,
+    /// Guest text runs on the kernel's own carrier thread.
+    #[cfg(target_os = "ios")]
+    InProcess,
+}
+
+static EXECUTION_BACKEND: std::sync::OnceLock<ExecutionBackend> = std::sync::OnceLock::new();
+
+/// The backend [`prepare`] chose.
+pub fn execution_backend() -> ExecutionBackend {
+    *EXECUTION_BACKEND
+        .get()
+        .expect("The hosted execution backend is chosen in prepare")
+}
+
+/// The only backend this host offers today.
+fn default_execution_backend() -> ExecutionBackend {
+    #[cfg(target_os = "ios")]
+    return ExecutionBackend::InProcess;
+    #[cfg(not(target_os = "ios"))]
+    return ExecutionBackend::Workers;
+}
+
 /// The lowest guest address a hosted worker can map. A guest runs at its own
 /// addresses in a host process, and Darwin keeps the first 4 GiB of every
 /// arm64 process for `__PAGEZERO` (a process with less is killed), so an
@@ -126,6 +156,10 @@ pub fn prepare(cpu_count: usize, ram_bytes: usize) -> Result<Platform, &'static 
     #[cfg(target_os = "linux")]
     if scarlet_hosted_runtime::ram::host_page_size().ok() != Some(crate::environment::PAGE_SIZE) {
         return Err("AArch64 Linux hosted Scarlet requires a 4 KiB host page size");
+    }
+    let backend = default_execution_backend();
+    if EXECUTION_BACKEND.set(backend).is_err() && execution_backend() != backend {
+        return Err("A hosted instance cannot change its execution backend");
     }
     let bsp = cpu::CpuBinding::bind(0)?;
     let area = memory::initialize(ram_bytes)?;

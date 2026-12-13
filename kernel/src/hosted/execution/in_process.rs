@@ -206,7 +206,11 @@ impl Image {
             .unwrap();
     }
 
-    pub(super) fn run(self: &Arc<Self>, task: &Task, tf: &mut Trapframe) -> io::Result<GuestRun> {
+    pub(super) fn run_in_process(
+        self: &Arc<Self>,
+        task: &Task,
+        tf: &mut Trapframe,
+    ) -> io::Result<GuestRun> {
         let (image, permit) = {
             let _transaction = task.vm_manager.mapping_transaction();
             let image = self
