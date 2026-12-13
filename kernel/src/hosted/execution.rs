@@ -299,8 +299,19 @@ impl Image {
         }
     }
 
+    /// Run the Task's guest code until it traps, through the instance's
+    /// execution backend.
+    fn run(self: &Arc<Self>, task: &Task, tf: &mut Trapframe) -> std::io::Result<GuestRun> {
+        match super::execution_backend() {
+            #[cfg(not(target_os = "ios"))]
+            super::ExecutionBackend::Workers => self.run_in_worker(task, tf),
+            #[cfg(target_os = "ios")]
+            super::ExecutionBackend::InProcess => self.run_in_process(task, tf),
+        }
+    }
+
     #[cfg(not(target_os = "ios"))]
-    fn run(self: &Arc<Self>, task: &Task, tf: &mut Trapframe) -> io::Result<GuestRun> {
+    fn run_in_worker(self: &Arc<Self>, task: &Task, tf: &mut Trapframe) -> io::Result<GuestRun> {
         let mut endpoint = task.hosted_thread.0.lock().unwrap().take();
         let running = {
             let vm = &task.vm_manager;
@@ -426,41 +437,7 @@ impl Session {
         let cpu = crate::arch::get_cpu().get_cpuid();
         let page = crate::vm::execution_page_size();
         let desired = &mut self.desired;
-        let changed = self.admission.update(
-            image.publication_generation.load(Ordering::Acquire),
-            || {
-                vm.memmaps_iter_with(|maps| {
-                    maps.filter(|m| {
-                        Perm::User.contained_in(m.permissions) && m.permissions & 7 != 0
-                    })
-                    .cloned()
-                    .collect()
-                })
-            },
-            |m| match &m.owner {
-                Some(owner) => owner.publication_generation(),
-                None => Some(0),
-            },
-            |m| {
-                let mut extents = Vec::new();
-                image.retain_file_code(m);
-                visit_resident_extents(m, |address, pa, len, perms| {
-                    extents.push((
-                        address,
-                        Extent {
-                            origin: m.mapping_origin,
-                            vm_start: m.vm_start,
-                            pa,
-                            len,
-                            perms,
-                            parts: Vec::new(),
-                            republish: false,
-                        },
-                    ));
-                });
-                extents
-            },
-        );
+        let changed = refresh_extents(&mut self.admission, image, vm);
         if changed {
             desired.clear();
             for extents in self.admission.values() {
@@ -552,6 +529,50 @@ impl Session {
             interrupts: self.interrupts.clone(),
         })
     }
+}
+
+/// Refresh `admission` with the user-visible, resident extents of `vm`, the
+/// mappings any backend publishes to the guest. Returns whether they may have
+/// changed since the last refresh.
+#[cfg(not(target_os = "ios"))]
+fn refresh_extents(
+    admission: &mut admission_cache::Cache<crate::vm::vmem::VirtualMemoryMap, Vec<(usize, Extent)>>,
+    image: &Image,
+    vm: &crate::vm::manager::VirtualMemoryManager,
+) -> bool {
+    admission.update(
+        image.publication_generation.load(Ordering::Acquire),
+        || {
+            vm.memmaps_iter_with(|maps| {
+                maps.filter(|m| Perm::User.contained_in(m.permissions) && m.permissions & 7 != 0)
+                    .cloned()
+                    .collect()
+            })
+        },
+        |m| match &m.owner {
+            Some(owner) => owner.publication_generation(),
+            None => Some(0),
+        },
+        |m| {
+            let mut extents = Vec::new();
+            image.retain_file_code(m);
+            visit_resident_extents(m, |address, pa, len, perms| {
+                extents.push((
+                    address,
+                    Extent {
+                        origin: m.mapping_origin,
+                        vm_start: m.vm_start,
+                        pa,
+                        len,
+                        perms,
+                        parts: Vec::new(),
+                        republish: false,
+                    },
+                ));
+            });
+            extents
+        },
+    )
 }
 
 /// Translate a VMA snapshot into the resident, permission-checked backing
