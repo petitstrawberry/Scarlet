@@ -81,6 +81,7 @@ pub mod sys {
     pub const VBAR_EL1: u16 = 0xc600;
     pub const CNTKCTL_EL1: u16 = 0xc708;
     pub const TPIDR_EL0: u16 = 0xde82;
+    pub const SP_EL1: u16 = 0xe208;
 }
 
 /// Create this process's VM with the largest intermediate physical address

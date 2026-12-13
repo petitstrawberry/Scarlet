@@ -36,8 +36,8 @@ const PAGE: usize = 4096;
 const CHUNK: u64 = 16384;
 /// The EL1 page's address, in the upper half (TTBR1), away from all guest VAs.
 const EL1_VA: u64 = 0xffff_ffff_ffe0_0000;
-/// The TLB-flushing return stub within the EL1 page.
-const RESUME_STUB: u64 = EL1_VA + 0x800;
+/// Where each vCPU's frame page is, one page per hosted CPU.
+const FRAMES_VA: u64 = EL1_VA + 0x10_0000;
 /// Where shared objects (above the RAM arena's physical range) are mapped.
 const SHARED_IPA_BASE: u64 = 0x80_0000_0000;
 const SHARED_IPA_END: u64 = 0x100_0000_0000;
@@ -45,6 +45,164 @@ const SHARED_IPA_END: u64 = 0x100_0000_0000;
 const SSBS: u64 = 1 << 12;
 /// The vector a synchronous exception from EL0 (AArch64) takes.
 const LOWER_EL_SYNC: u64 = 8;
+
+// The EL1 page: its code is copied there from here. On every exception from
+// EL0 a vector saves the guest's whole register state into this vCPU's frame
+// (SP_EL1 points at it) and returns to the host with hvc. To enter the guest,
+// the host fills the frame and starts the restore routine at EL1, which
+// flushes the TLB if the frame asks, loads the state and erets.
+core::arch::global_asm!(
+    ".p2align 12",
+    ".globl _scarlet_hvf_el1_start",
+    "_scarlet_hvf_el1_start:",
+    // Sixteen vectors, 0x80 apart: save x0 and x1, note the vector, save the rest.
+    ".irp vector, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
+    "    .p2align 7",
+    "    stp x0, x1, [sp]",
+    "    mov x0, #\\vector",
+    "    b Lhvf_save",
+    ".endr",
+    "Lhvf_save:",
+    "    str x0, [sp, #296]",
+    "    stp x2, x3, [sp, #16]",
+    "    stp x4, x5, [sp, #32]",
+    "    stp x6, x7, [sp, #48]",
+    "    stp x8, x9, [sp, #64]",
+    "    stp x10, x11, [sp, #80]",
+    "    stp x12, x13, [sp, #96]",
+    "    stp x14, x15, [sp, #112]",
+    "    stp x16, x17, [sp, #128]",
+    "    stp x18, x19, [sp, #144]",
+    "    stp x20, x21, [sp, #160]",
+    "    stp x22, x23, [sp, #176]",
+    "    stp x24, x25, [sp, #192]",
+    "    stp x26, x27, [sp, #208]",
+    "    stp x28, x29, [sp, #224]",
+    "    str x30, [sp, #240]",
+    "    mrs x0, sp_el0",
+    "    str x0, [sp, #248]",
+    "    mrs x0, elr_el1",
+    "    str x0, [sp, #256]",
+    "    mrs x0, spsr_el1",
+    "    str x0, [sp, #264]",
+    "    mrs x0, esr_el1",
+    "    str x0, [sp, #272]",
+    "    mrs x0, far_el1",
+    "    str x0, [sp, #280]",
+    "    mrs x0, tpidr_el0",
+    "    str x0, [sp, #288]",
+    "    mrs x0, fpcr",
+    "    str x0, [sp, #312]",
+    "    mrs x0, fpsr",
+    "    str x0, [sp, #320]",
+    "    add x1, sp, #336",
+    "    stp q0, q1, [x1, #0]",
+    "    stp q2, q3, [x1, #32]",
+    "    stp q4, q5, [x1, #64]",
+    "    stp q6, q7, [x1, #96]",
+    "    stp q8, q9, [x1, #128]",
+    "    stp q10, q11, [x1, #160]",
+    "    stp q12, q13, [x1, #192]",
+    "    stp q14, q15, [x1, #224]",
+    "    stp q16, q17, [x1, #256]",
+    "    stp q18, q19, [x1, #288]",
+    "    stp q20, q21, [x1, #320]",
+    "    stp q22, q23, [x1, #352]",
+    "    stp q24, q25, [x1, #384]",
+    "    stp q26, q27, [x1, #416]",
+    "    stp q28, q29, [x1, #448]",
+    "    stp q30, q31, [x1, #480]",
+    "    hvc #0",
+    ".globl _scarlet_hvf_el1_restore",
+    "_scarlet_hvf_el1_restore:",
+    "    ldr x0, [sp, #304]",
+    "    cbz x0, Lhvf_flushed",
+    "    tlbi vmalle1",
+    "    dsb ish",
+    "    isb",
+    "Lhvf_flushed:",
+    "    add x1, sp, #336",
+    "    ldp q0, q1, [x1, #0]",
+    "    ldp q2, q3, [x1, #32]",
+    "    ldp q4, q5, [x1, #64]",
+    "    ldp q6, q7, [x1, #96]",
+    "    ldp q8, q9, [x1, #128]",
+    "    ldp q10, q11, [x1, #160]",
+    "    ldp q12, q13, [x1, #192]",
+    "    ldp q14, q15, [x1, #224]",
+    "    ldp q16, q17, [x1, #256]",
+    "    ldp q18, q19, [x1, #288]",
+    "    ldp q20, q21, [x1, #320]",
+    "    ldp q22, q23, [x1, #352]",
+    "    ldp q24, q25, [x1, #384]",
+    "    ldp q26, q27, [x1, #416]",
+    "    ldp q28, q29, [x1, #448]",
+    "    ldp q30, q31, [x1, #480]",
+    "    ldr x0, [sp, #312]",
+    "    msr fpcr, x0",
+    "    ldr x0, [sp, #320]",
+    "    msr fpsr, x0",
+    "    ldr x0, [sp, #248]",
+    "    msr sp_el0, x0",
+    "    ldr x0, [sp, #256]",
+    "    msr elr_el1, x0",
+    "    ldr x0, [sp, #264]",
+    "    msr spsr_el1, x0",
+    "    ldr x0, [sp, #288]",
+    "    msr tpidr_el0, x0",
+    "    ldp x2, x3, [sp, #16]",
+    "    ldp x4, x5, [sp, #32]",
+    "    ldp x6, x7, [sp, #48]",
+    "    ldp x8, x9, [sp, #64]",
+    "    ldp x10, x11, [sp, #80]",
+    "    ldp x12, x13, [sp, #96]",
+    "    ldp x14, x15, [sp, #112]",
+    "    ldp x16, x17, [sp, #128]",
+    "    ldp x18, x19, [sp, #144]",
+    "    ldp x20, x21, [sp, #160]",
+    "    ldp x22, x23, [sp, #176]",
+    "    ldp x24, x25, [sp, #192]",
+    "    ldp x26, x27, [sp, #208]",
+    "    ldp x28, x29, [sp, #224]",
+    "    ldr x30, [sp, #240]",
+    "    ldp x0, x1, [sp]",
+    "    eret",
+    ".globl _scarlet_hvf_el1_end",
+    "_scarlet_hvf_el1_end:",
+);
+
+unsafe extern "C" {
+    static scarlet_hvf_el1_start: u8;
+    static scarlet_hvf_el1_restore: u8;
+    static scarlet_hvf_el1_end: u8;
+}
+
+/// A vCPU's saved guest state, as the EL1 code lays it out.
+#[repr(C)]
+struct Frame {
+    x: [u64; 31],
+    sp: u64,
+    elr: u64,
+    spsr: u64,
+    esr: u64,
+    far: u64,
+    tpidr: u64,
+    vector: u64,
+    flush: u64,
+    fpcr: u64,
+    fpsr: u64,
+    _pad: u64,
+    q: [u128; 32],
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Frame, sp) == 248);
+    assert!(core::mem::offset_of!(Frame, vector) == 296);
+    assert!(core::mem::offset_of!(Frame, flush) == 304);
+    assert!(core::mem::offset_of!(Frame, fpcr) == 312);
+    assert!(core::mem::offset_of!(Frame, q) == 336);
+    assert!(size_of::<Frame>() <= PAGE);
+};
 
 /// Bumped whenever any stage-1 entry is removed or narrowed, or an ASID is
 /// reused: a vCPU that last flushed before must flush before running guest code.
@@ -55,7 +213,10 @@ static VCPUS: [AtomicU64; crate::environment::MAX_NUM_CPUS] =
 
 struct Machine {
     _el1: ContiguousPages,
-    kernel: Tables,
+    kernel: Mutex<Tables>,
+    kernel_root: u64,
+    /// The restore routine's address in the EL1 page.
+    restore: u64,
     shared: Mutex<SharedWindows>,
     interrupts: Arc<InterruptTarget>,
 }
@@ -86,22 +247,20 @@ pub(in crate::hosted) fn initialize() -> Result<(), &'static str> {
     unsafe { hvf::map(alias.cast(), base, len) }.map_err(|_| "Cannot map RAM into the VM")?;
 
     let el1 = ContiguousPages::new_aligned(1, PAGE).ok_or("Cannot allocate the EL1 page")?;
-    let words = el1.as_ptr().cast::<u32>();
-    // SAFETY: a fresh, private page.
-    unsafe {
-        core::ptr::write_bytes(words.cast::<u8>(), 0, PAGE);
-        for vector in 0..16u32 {
-            words
-                .add(vector as usize * 32)
-                .write(0xd400_0002 | vector << 5); // hvc #vector
+    // SAFETY: the linker places the EL1 code between its start and end
+    // symbols; the page is fresh and private.
+    let restore = unsafe {
+        let start = &raw const scarlet_hvf_el1_start;
+        let len = (&raw const scarlet_hvf_el1_end).offset_from(start) as usize;
+        if len > PAGE {
+            return Err("The EL1 code does not fit its page");
         }
-        let stub = words.add(0x800 / 4);
-        stub.write(0xd508_871f); // tlbi vmalle1
-        stub.add(1).write(0xd503_3b9f); // dsb ish
-        stub.add(2).write(0xd503_3fdf); // isb
-        stub.add(3).write(0xd69f_03e0); // eret
-        scarlet_hosted_runtime::synchronize_instructions(words.cast(), PAGE);
-    }
+        let page = el1.as_ptr().cast::<u8>();
+        core::ptr::write_bytes(page, 0, PAGE);
+        core::ptr::copy_nonoverlapping(start, page, len);
+        scarlet_hosted_runtime::synchronize_instructions(page.cast(), PAGE);
+        EL1_VA + (&raw const scarlet_hvf_el1_restore).offset_from(start) as u64
+    };
     let mut kernel = Tables::new().map_err(|_| "Cannot allocate the EL1 page table")?;
     // EL1 read and execute only; EL0 has no access.
     let descriptor = el1.as_paddr() | VALID_PAGE | ACCESS | INNER_SHAREABLE | UXN | AP_EL1_RO;
@@ -111,7 +270,9 @@ pub(in crate::hosted) fn initialize() -> Result<(), &'static str> {
     MACHINE
         .set(Machine {
             _el1: el1,
-            kernel,
+            kernel_root: kernel.root,
+            kernel: Mutex::new(kernel),
+            restore,
             shared: Mutex::new(SharedWindows {
                 by_physical: BTreeMap::new(),
                 next: SHARED_IPA_BASE,
@@ -171,6 +332,7 @@ const NOT_GLOBAL: u64 = 1 << 11;
 const AP_EL0_RW: u64 = 1 << 6;
 const AP_EL0_RO: u64 = 3 << 6;
 const AP_EL1_RO: u64 = 2 << 6;
+const AP_EL1_RW: u64 = 0;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
@@ -414,15 +576,19 @@ pub(super) fn invalidate_code(image: &Image) {
 
 struct Cpu {
     vcpu: Vcpu,
+    /// The page the EL1 code saves the guest's state to and restores it from.
+    frame: ContiguousPages,
     /// The SHOOTDOWN value this vCPU last flushed its TLB for.
     flushed: u64,
+    /// The TTBR0_EL1 value last set, to skip setting it again.
+    ttbr0: u64,
 }
 
 std::thread_local! {
     static CPU: RefCell<Option<Cpu>> = const { RefCell::new(None) };
 }
 
-fn configure(vcpu: &mut Vcpu, kernel_root: u64) -> io::Result<()> {
+fn configure(vcpu: &mut Vcpu, kernel_root: u64, frame: u64) -> io::Result<()> {
     // Normal write-back memory at index 0; Device-nGnRE at index 1.
     vcpu.set_sys_reg(sys::MAIR_EL1, 0x04ff)?;
     let tcr = 16 // T0SZ: 48-bit VAs
@@ -434,6 +600,7 @@ fn configure(vcpu: &mut Vcpu, kernel_root: u64) -> io::Result<()> {
     vcpu.set_sys_reg(sys::TCR_EL1, tcr)?;
     vcpu.set_sys_reg(sys::TTBR1_EL1, kernel_root)?;
     vcpu.set_sys_reg(sys::VBAR_EL1, EL1_VA)?;
+    vcpu.set_sys_reg(sys::SP_EL1, frame)?;
     // RES1 bits, MMU and caches on; EL0 may read CTR_EL0, use DC ZVA and IC,
     // and execute WFI/WFE (which then exit to the host as a yield).
     let sctlr =
@@ -449,11 +616,22 @@ fn with_cpu<R>(f: impl FnOnce(&mut Cpu) -> io::Result<R>) -> io::Result<R> {
         let mut cpu = cpu.borrow_mut();
         if cpu.is_none() {
             let machine = MACHINE.get().ok_or_else(|| io::Error::other("No VM"))?;
-            let mut vcpu = Vcpu::create()?;
-            configure(&mut vcpu, machine.kernel.root)?;
             let id = crate::arch::get_cpu().get_cpuid();
+            let frame = ContiguousPages::new_aligned(1, PAGE)
+                .ok_or_else(|| io::Error::other("Cannot allocate a vCPU frame"))?;
+            let frame_va = FRAMES_VA + (id * PAGE) as u64;
+            let descriptor =
+                frame.as_paddr() | VALID_PAGE | ACCESS | INNER_SHAREABLE | AP_EL1_RW | UXN | PXN;
+            machine.kernel.lock().unwrap().set(frame_va, descriptor)?;
+            let mut vcpu = Vcpu::create()?;
+            configure(&mut vcpu, machine.kernel_root, frame_va)?;
             VCPUS[id].store(vcpu.id(), Ordering::Release);
-            *cpu = Some(Cpu { vcpu, flushed: 0 });
+            *cpu = Some(Cpu {
+                vcpu,
+                frame,
+                flushed: 0,
+                ttbr0: u64::MAX,
+            });
         }
         f(cpu.as_mut().unwrap())
     })
@@ -496,107 +674,134 @@ pub(super) fn run(image: &Arc<Image>, task: &Task, tf: &mut Trapframe) -> io::Re
 }
 
 impl Cpu {
-    fn enter(&mut self, task: &Task, tf: &mut Trapframe, ttbr0: u64) -> io::Result<GuestRun> {
-        let vcpu = &mut self.vcpu;
-        for (index, value) in tf.regs.reg.iter().enumerate() {
-            vcpu.set_reg(reg::X0 + index as u32, *value as u64);
-        }
-        vcpu.set_sys_reg(sys::SP_EL0, tf.sp)?;
-        vcpu.set_sys_reg(sys::TPIDR_EL0, tf.tpidr_el0)?;
-        vcpu.set_sys_reg(sys::TTBR0_EL1, ttbr0)?;
-        {
-            let state = task.vcpu.lock();
-            for (index, [low, high]) in state.fpu.v.iter().enumerate() {
-                vcpu.set_simd(index as u32, *low as u128 | (*high as u128) << 64);
-            }
-            vcpu.set_reg(reg::FPCR, state.fpu.fpcr);
-            vcpu.set_reg(reg::FPSR, state.fpu.fpsr);
-        }
-        // NZCV, EL0t, and speculative store bypass allowed, as Linux runs
-        // user code (SSBS clear serializes stores and later loads).
-        let pstate = tf.spsr & 0xf000_0000 | SSBS;
-        let shootdown = SHOOTDOWN.load(Ordering::Acquire);
-        let flushing = shootdown != self.flushed;
-        if flushing {
-            vcpu.set_sys_reg(sys::ELR_EL1, tf.elr)?;
-            vcpu.set_sys_reg(sys::SPSR_EL1, pstate)?;
-            vcpu.set_reg(reg::PC, RESUME_STUB);
-            vcpu.set_reg(reg::CPSR, 0x3c5); // EL1h, interrupts masked
-        } else {
-            vcpu.set_reg(reg::PC, tf.elr);
-            vcpu.set_reg(reg::CPSR, pstate);
-        }
-        let exit = vcpu.run()?;
+    fn frame(&mut self) -> &mut Frame {
+        // SAFETY: this vCPU's own page, written by the guest only while the
+        // vCPU runs on this thread.
+        unsafe { &mut *self.frame.as_ptr().cast::<Frame>() }
+    }
 
+    fn enter(&mut self, task: &Task, tf: &mut Trapframe, ttbr0: u64) -> io::Result<GuestRun> {
+        let restore = MACHINE.get().expect("VM").restore;
+        let shootdown = SHOOTDOWN.load(Ordering::Acquire);
+        let flush = shootdown != self.flushed;
+        {
+            let frame = self.frame();
+            for (slot, value) in frame.x.iter_mut().zip(tf.regs.reg.iter()) {
+                *slot = *value as u64;
+            }
+            frame.sp = tf.sp;
+            frame.elr = tf.elr;
+            // NZCV, EL0t, and speculative store bypass allowed, as Linux runs
+            // user code (SSBS clear serializes stores and later loads).
+            frame.spsr = tf.spsr & 0xf000_0000 | SSBS;
+            frame.tpidr = tf.tpidr_el0;
+            frame.flush = u64::from(flush);
+            let state = task.vcpu.lock();
+            for (slot, [low, high]) in frame.q.iter_mut().zip(state.fpu.v.iter()) {
+                *slot = *low as u128 | (*high as u128) << 64;
+            }
+            frame.fpcr = state.fpu.fpcr;
+            frame.fpsr = state.fpu.fpsr;
+        }
+        if self.ttbr0 != ttbr0 {
+            self.vcpu.set_sys_reg(sys::TTBR0_EL1, ttbr0)?;
+            self.ttbr0 = ttbr0;
+        }
+        self.vcpu.set_reg(reg::PC, restore);
+        self.vcpu.set_reg(reg::CPSR, 0x3c5); // EL1h, interrupts masked
+        let mut round = 0;
+        loop {
+            round += 1;
+            let exit = self.vcpu.run().map_err(|error| {
+                io::Error::other(alloc::format!(
+                    "{error} (round {round}, pc {:#x}, cpsr {:#x}, sp_el1 frame {:#x})",
+                    self.vcpu.reg(reg::PC),
+                    self.vcpu.reg(reg::CPSR),
+                    self.frame.as_paddr()
+                ))
+            })?;
+            let pc = self.vcpu.reg(reg::PC);
+            let at_el0 = self.vcpu.reg(reg::CPSR) & 0xf == 0;
+            match exit {
+                // The EL1 code saved the guest's state.
+                Exit::Exception { syndrome, .. } if syndrome >> 26 == 0x16 => {
+                    self.flushed = shootdown;
+                    let frame = self.frame();
+                    for (value, saved) in tf.regs.reg.iter_mut().zip(frame.x.iter()) {
+                        *value = *saved as usize;
+                    }
+                    tf.sp = frame.sp;
+                    tf.elr = frame.elr;
+                    tf.spsr = frame.spsr & 0xf000_0000;
+                    tf.esr_el1 = frame.esr;
+                    tf.far_el1 = frame.far;
+                    tf.tpidr_el0 = frame.tpidr;
+                    let vector = frame.vector;
+                    let (fpcr, fpsr) = (frame.fpcr, frame.fpsr);
+                    let q = frame.q;
+                    let mut state = task.vcpu.lock();
+                    state.fpu_used = true;
+                    for (slot, value) in state.fpu.v.iter_mut().zip(q.iter()) {
+                        *slot = [*value as u64, (*value >> 64) as u64];
+                    }
+                    state.fpu.fpcr = fpcr;
+                    state.fpu.fpsr = fpsr;
+                    drop(state);
+                    return if vector == LOWER_EL_SYNC {
+                        Ok(GuestRun::Trap)
+                    } else {
+                        Err(io::Error::other(alloc::format!(
+                            "unexpected EL1 vector {vector} (ESR_EL1 {:#x}) at {:#x}",
+                            tf.esr_el1,
+                            tf.elr
+                        )))
+                    };
+                }
+                Exit::Canceled if at_el0 => {
+                    // Kicked while the guest ran: its state is in the vCPU.
+                    self.flushed = shootdown;
+                    self.read_live_state(task, tf);
+                    return Ok(GuestRun::Resume);
+                }
+                Exit::Canceled if (restore..restore + 0x200).contains(&pc) => {
+                    // Kicked before the guest ran: tf still describes it.
+                    return Ok(GuestRun::Resume);
+                }
+                // Kicked while a vector saved the state: let it finish.
+                Exit::Canceled if (EL1_VA..restore).contains(&pc) => continue,
+                // WFI and WFE trap to the host: treat them as a yield.
+                Exit::Exception { syndrome, .. } if syndrome >> 26 == 0x01 && at_el0 => {
+                    self.flushed = shootdown;
+                    self.read_live_state(task, tf);
+                    tf.elr += 4;
+                    return Ok(GuestRun::Resume);
+                }
+                other => {
+                    return Err(io::Error::other(alloc::format!(
+                        "unexpected vCPU exit {other:?} at {pc:#x}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Read the guest's state from a vCPU stopped at EL0.
+    fn read_live_state(&self, task: &Task, tf: &mut Trapframe) {
+        let vcpu = &self.vcpu;
         for (index, value) in tf.regs.reg.iter_mut().enumerate() {
             *value = vcpu.reg(reg::X0 + index as u32) as usize;
         }
         tf.sp = vcpu.sys_reg(sys::SP_EL0);
         tf.tpidr_el0 = vcpu.sys_reg(sys::TPIDR_EL0);
-        {
-            let mut state = task.vcpu.lock();
-            state.fpu_used = true;
-            for (index, slot) in state.fpu.v.iter_mut().enumerate() {
-                let value = vcpu.simd(index as u32);
-                *slot = [value as u64, (value >> 64) as u64];
-            }
-            state.fpu.fpcr = vcpu.reg(reg::FPCR);
-            state.fpu.fpsr = vcpu.reg(reg::FPSR);
+        tf.elr = vcpu.reg(reg::PC);
+        tf.spsr = vcpu.reg(reg::CPSR) & 0xf000_0000;
+        let mut state = task.vcpu.lock();
+        state.fpu_used = true;
+        for (index, slot) in state.fpu.v.iter_mut().enumerate() {
+            let value = vcpu.simd(index as u32);
+            *slot = [value as u64, (value >> 64) as u64];
         }
-        let at_el0 = vcpu.reg(reg::CPSR) & 0xf == 0;
-        let pc = vcpu.reg(reg::PC);
-        // A kick can land after the guest took an exception into EL1 but
-        // before the vector's hvc: the exception is complete, so take it.
-        let vector = match exit {
-            Exit::Exception { syndrome, .. } if syndrome >> 26 == 0x16 => Some(syndrome & 0xffff),
-            Exit::Canceled if !at_el0 && (EL1_VA..RESUME_STUB).contains(&pc) => {
-                Some((pc - EL1_VA) / 0x80)
-            }
-            _ => None,
-        };
-        if let Some(vector) = vector {
-            self.flushed = shootdown;
-            tf.elr = vcpu.sys_reg(sys::ELR_EL1);
-            tf.spsr = vcpu.sys_reg(sys::SPSR_EL1) & 0xf000_0000;
-            tf.esr_el1 = vcpu.sys_reg(sys::ESR_EL1);
-            tf.far_el1 = vcpu.sys_reg(sys::FAR_EL1);
-            return if vector == LOWER_EL_SYNC {
-                Ok(GuestRun::Trap)
-            } else {
-                Err(io::Error::other(alloc::format!(
-                    "unexpected EL1 vector {vector} (ESR_EL1 {:#x}) at {:#x}",
-                    tf.esr_el1,
-                    tf.elr
-                )))
-            };
-        }
-        match exit {
-            Exit::Canceled => {
-                if at_el0 {
-                    // The guest ran, so any flush before it is done.
-                    self.flushed = shootdown;
-                    tf.elr = pc;
-                    tf.spsr = vcpu.reg(reg::CPSR) & 0xf000_0000;
-                } else if !(flushing && (RESUME_STUB..RESUME_STUB + 16).contains(&pc)) {
-                    return Err(io::Error::other(alloc::format!(
-                        "vCPU stopped at EL1 outside the flush stub, at {pc:#x}"
-                    )));
-                }
-                // Stopped inside the flush stub: the guest has not run yet,
-                // and tf still holds where it resumes.
-                Ok(GuestRun::Resume)
-            }
-            // WFI and WFE trap to the host: treat them as a yield.
-            Exit::Exception { syndrome, .. } if syndrome >> 26 == 0x01 && at_el0 => {
-                self.flushed = shootdown;
-                tf.elr = vcpu.reg(reg::PC) + 4;
-                tf.spsr = vcpu.reg(reg::CPSR) & 0xf000_0000;
-                Ok(GuestRun::Resume)
-            }
-            other => Err(io::Error::other(alloc::format!(
-                "unexpected vCPU exit {other:?} at {:#x}",
-                vcpu.reg(reg::PC)
-            ))),
-        }
+        state.fpu.fpcr = vcpu.reg(reg::FPCR);
+        state.fpu.fpsr = vcpu.reg(reg::FPSR);
     }
 }
