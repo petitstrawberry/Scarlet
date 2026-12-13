@@ -44,6 +44,18 @@ pub enum ExecutionBackend {
 
 static EXECUTION_BACKEND: std::sync::OnceLock<ExecutionBackend> = std::sync::OnceLock::new();
 
+/// The host wrote guest code. Under Hypervisor.framework every vCPU
+/// invalidates its own instruction cache before it next runs guest code, so
+/// there is nothing to do by address: returns whether that is the case.
+#[cfg(target_os = "macos")]
+pub(crate) fn guest_code_changed() -> bool {
+    if EXECUTION_BACKEND.get() == Some(&ExecutionBackend::Hvf) {
+        execution::hvf::code_changed();
+        return true;
+    }
+    false
+}
+
 /// The backend [`prepare`] chose.
 pub fn execution_backend() -> ExecutionBackend {
     *EXECUTION_BACKEND

@@ -19,6 +19,12 @@ pub use order_host_memory as clean_invalidate_dcache_to_poc_range;
 pub use order_host_memory as invalidate_dcache_to_poc_range;
 
 pub fn sync_icache_for_execution(start_vaddr: usize, len: usize) {
+    // vCPUs invalidate their own instruction caches before running guest
+    // code again, which is far cheaper than invalidating by address here.
+    #[cfg(target_os = "macos")]
+    if crate::hosted::guest_code_changed() {
+        return;
+    }
     if len != 0 {
         // SAFETY: Callers supply the still-mapped kernel alias they just wrote.
         unsafe {
