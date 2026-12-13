@@ -276,6 +276,7 @@ impl FileSystemOperations for TmpFS {
         file_type: FileType,
         mode: u32,
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
+        let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         self.create_labeled(
             parent_node,
             name,
@@ -294,6 +295,7 @@ impl FileSystemOperations for TmpFS {
         label: Option<&crate::shield::file::CreateContext>,
         acl: Option<&[u8]>,
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
+        let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         let tmp_parent = Arc::downcast::<TmpNode>(parent_node.clone()).map_err(|_| {
             FileSystemError::new(
                 FileSystemErrorKind::NotSupported,
@@ -403,6 +405,7 @@ impl FileSystemOperations for TmpFS {
         link_name: &String,
         target_node: &Arc<dyn VfsNode>,
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
+        let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         // Check that both parent and target are TmpNodes
         let tmp_parent = link_parent
             .as_any()
@@ -475,6 +478,7 @@ impl FileSystemOperations for TmpFS {
         new_parent: &Arc<dyn VfsNode>,
         new_name: &String,
     ) -> Result<(), FileSystemError> {
+        let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         let tmp_old_parent = old_parent
             .as_any()
             .downcast_ref::<TmpNode>()
@@ -648,6 +652,7 @@ impl FileSystemOperations for TmpFS {
     }
 
     fn remove(&self, parent_node: &Arc<dyn VfsNode>, name: &String) -> Result<(), FileSystemError> {
+        let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         let tmp_parent = parent_node
             .as_any()
             .downcast_ref::<TmpNode>()

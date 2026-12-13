@@ -252,13 +252,16 @@ impl MountPoint {
         *child.parent_entry.write() = Some(entry.clone());
         let key = entry.node().id();
         self.children.write().insert(key, child);
+        crate::fs::vfs_v2::manager::namespace_changed();
         Ok(())
     }
 
     /// Remove a child mount by VfsEntry
     pub fn remove_child(&self, entry: &VfsEntryRef) -> Option<Arc<MountPoint>> {
         let key = entry.node().id();
-        self.children.write().remove(&key)
+        let removed = self.children.write().remove(&key);
+        crate::fs::vfs_v2::manager::namespace_changed();
+        removed
     }
 
     /// List all child mount IDs
