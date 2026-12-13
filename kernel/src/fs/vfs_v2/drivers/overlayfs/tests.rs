@@ -2156,3 +2156,86 @@ fn test_overlay_set_times_reaches_upper_and_copies_up_lower_files() {
         .unwrap();
     assert_ne!(original.metadata().unwrap().modified_time, 1_700_000_000);
 }
+
+#[test_case]
+fn test_overlay_hard_links_a_lower_file_through_its_upper_copy() {
+    let (upper, lower, overlay) = rename_fixture();
+    let lower_dir = lower
+        .create(
+            &lower.root_node(),
+            &"bin".into(),
+            FileType::Directory,
+            0o755,
+        )
+        .unwrap();
+    rename_file(lower.as_ref(), &lower_dir, "ld.bfd", b"linker");
+    let dir = overlay.lookup(&overlay.root_node(), &"bin".into()).unwrap();
+    let target = overlay.lookup(&dir, &"ld.bfd".into()).unwrap();
+
+    let link = overlay
+        .create_hardlink(&dir, &"ld".into(), &target)
+        .unwrap();
+    assert_eq!(rename_contents(overlay.as_ref(), &link), b"linker");
+
+    // Both names now refer to one upper inode: a write through one shows
+    // through the other, and the lower file is untouched.
+    let file = overlay.open(&link, 2).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    assert_eq!(file.write(b"LINKER").unwrap(), 6);
+    let target = overlay.lookup(&dir, &"ld.bfd".into()).unwrap();
+    assert_eq!(rename_contents(overlay.as_ref(), &target), b"LINKER");
+    let lower_target = lower.lookup(&lower_dir, &"ld.bfd".into()).unwrap();
+    assert_eq!(rename_contents(lower.as_ref(), &lower_target), b"linker");
+    let upper_dir = upper.lookup(&upper.root_node(), &"bin".into()).unwrap();
+    assert_eq!(
+        upper
+            .lookup(&upper_dir, &"ld".into())
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .file_id,
+        upper
+            .lookup(&upper_dir, &"ld.bfd".into())
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .file_id
+    );
+
+    // The overlay shows both names as one inode.
+    let ld = overlay.lookup(&dir, &"ld".into()).unwrap();
+    assert_eq!(
+        ld.metadata().unwrap().file_id,
+        target.metadata().unwrap().file_id
+    );
+
+    // A linked upper file can be renamed, as archive extraction does.
+    let staged = rename_file(overlay.as_ref(), &dir, "as.tmp", b"assembler");
+    overlay
+        .create_hardlink(&dir, &"gas.tmp".into(), &staged)
+        .unwrap();
+    overlay
+        .rename(&dir, &"as.tmp".into(), &dir, &"as".into())
+        .unwrap();
+    let moved = overlay.lookup(&dir, &"as".into()).unwrap();
+    let other = overlay.lookup(&dir, &"gas.tmp".into()).unwrap();
+    assert_eq!(rename_contents(overlay.as_ref(), &moved), b"assembler");
+    assert_eq!(
+        moved.metadata().unwrap().file_id,
+        other.metadata().unwrap().file_id
+    );
+
+    // A name taken in the merged view is refused, as are directories.
+    assert_eq!(
+        overlay
+            .create_hardlink(&dir, &"ld.bfd".into(), &target)
+            .unwrap_err()
+            .kind,
+        FileSystemErrorKind::AlreadyExists
+    );
+    assert!(
+        overlay
+            .create_hardlink(&overlay.root_node(), &"bin2".into(), &dir)
+            .is_err()
+    );
+}

@@ -51,6 +51,9 @@ const LINUX_ABI: &str = "linux-riscv64";
 
 /// Container links use 10.88.<slot>.0/24: the host end is .1, the container .2.
 const SUBNET_SLOTS: usize = 254;
+
+/// The options of a container's writable layer.
+const WRITABLE_LAYER_OPTIONS: &str = "size=2G";
 const SIGKILL: i32 = 9;
 
 /// Devices every container gets in `/dev`. The second field is the access
@@ -412,7 +415,9 @@ impl Daemon {
     /// A directory handle of a root stacked from `layers`, topmost first, over
     /// an empty writable layer in memory of the container's own.
     fn layered_root(&self, layers: &[Handle]) -> Result<Handle, String> {
-        let upper = VfsView::create("tmpfs", "")
+        // Overlay renames need a tmpfs upper. Its default limit (64 MiB) is
+        // too small to install a toolchain; memory is used only as written.
+        let upper = VfsView::create("tmpfs", WRITABLE_LAYER_OPTIONS)
             .map_err(|_| "cannot make the container's writable layer")?;
         let lowers: Vec<&Handle> = layers.iter().collect();
         let root = self
