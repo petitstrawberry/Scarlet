@@ -42,5 +42,11 @@ pub const USER_LOWER_CANONICAL_END: usize = 0x0000_8000_0000_0000;
 pub const DEFAULT_USER_MMAP_BASE: usize = 0x7b_0000_0000;
 #[cfg(feature = "hosted")]
 pub const USER_LOWER_CANONICAL_END: usize = 0x80_0000_0000;
-#[cfg(feature = "hosted")]
+// Darwin reserves the range below 0x70_0000_0000. On macOS its first 4 MiB
+// above hold the hosted runtime's trampolines for the main executable
+// (scarlet_hosted_runtime::trampoline::ZONES); position-independent
+// executables load after them.
+#[cfg(all(feature = "hosted", target_os = "macos"))]
+pub(crate) const HOSTED_PIE_BASE: u64 = 0x70_0040_0000;
+#[cfg(all(feature = "hosted", not(target_os = "macos")))]
 pub(crate) const HOSTED_PIE_BASE: u64 = 0x70_0000_0000;
