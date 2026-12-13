@@ -63,17 +63,42 @@ pub fn execution_backend() -> ExecutionBackend {
         .expect("The hosted execution backend is chosen in prepare")
 }
 
-/// The backend this host runs guests with: on macOS, Hypervisor.framework
-/// when `SCARLET_HOSTED_BACKEND=hvf` asks for it, otherwise workers.
-fn default_execution_backend() -> ExecutionBackend {
+/// Choose how guests run, once the RAM arena exists. On macOS that is
+/// Hypervisor.framework when this process may use it (it needs the
+/// `com.apple.security.hypervisor` entitlement), otherwise workers;
+/// `SCARLET_HOSTED_BACKEND=hvf` or `=workers` insists on one.
+fn choose_execution_backend() -> Result<ExecutionBackend, &'static str> {
     #[cfg(target_os = "ios")]
-    return ExecutionBackend::InProcess;
+    return Ok(ExecutionBackend::InProcess);
+    #[cfg(target_os = "linux")]
+    return Ok(ExecutionBackend::Workers);
     #[cfg(target_os = "macos")]
-    if std::env::var_os("SCARLET_HOSTED_BACKEND").is_some_and(|value| value == "hvf") {
-        return ExecutionBackend::Hvf;
+    {
+        let requested = std::env::var("SCARLET_HOSTED_BACKEND");
+        let backend = match requested.as_deref() {
+            Ok("workers") => ExecutionBackend::Workers,
+            Ok("hvf") => {
+                execution::hvf::initialize()?;
+                ExecutionBackend::Hvf
+            }
+            Ok(_) => return Err("SCARLET_HOSTED_BACKEND must be hvf or workers"),
+            Err(_) => match execution::hvf::initialize() {
+                Ok(()) => ExecutionBackend::Hvf,
+                Err(reason) => {
+                    std::eprintln!("scarlet: Hypervisor.framework is unavailable ({reason})");
+                    ExecutionBackend::Workers
+                }
+            },
+        };
+        std::eprintln!(
+            "scarlet: guests run {}",
+            match backend {
+                ExecutionBackend::Hvf => "on Hypervisor.framework vCPUs",
+                _ => "in worker processes",
+            }
+        );
+        Ok(backend)
     }
-    #[cfg(not(target_os = "ios"))]
-    return ExecutionBackend::Workers;
 }
 
 /// The lowest guest address a hosted worker can map. A guest runs at its own
@@ -178,17 +203,16 @@ pub fn prepare(cpu_count: usize, ram_bytes: usize) -> Result<Platform, &'static 
     if scarlet_hosted_runtime::ram::host_page_size().ok() != Some(crate::environment::PAGE_SIZE) {
         return Err("AArch64 Linux hosted Scarlet requires a 4 KiB host page size");
     }
-    let backend = default_execution_backend();
-    if EXECUTION_BACKEND.set(backend).is_err() && execution_backend() != backend {
-        return Err("A hosted instance cannot change its execution backend");
+    if EXECUTION_BACKEND.get().is_some() {
+        return Err("A hosted instance is prepared once");
     }
     let bsp = cpu::CpuBinding::bind(0)?;
     let area = memory::initialize(ram_bytes)?;
     crate::mem::pmm::add_region(area)?;
-    #[cfg(target_os = "macos")]
-    if backend == ExecutionBackend::Hvf {
-        execution::hvf::initialize()?;
-    }
+    let backend = choose_execution_backend()?;
+    EXECUTION_BACKEND
+        .set(backend)
+        .map_err(|_| "A hosted instance is prepared once")?;
     interrupts::initialize(cpu_count)?;
     seed_wall_clock()?;
     RandomManager::register_entropy_source(Arc::new(HostEntropy));
