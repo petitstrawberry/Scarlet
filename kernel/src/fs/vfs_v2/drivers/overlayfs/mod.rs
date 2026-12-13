@@ -615,7 +615,9 @@ impl OverlayFS {
         let renameable = |file_type: &FileType| {
             matches!(file_type, FileType::RegularFile | FileType::SymbolicLink(_))
         };
-        if !renameable(&source_metadata.file_type) || source_metadata.link_count != 1 {
+        // A hard-linked source may move: its names share one inode record
+        // (see create_hardlink), so the backing set below serves them all.
+        if !renameable(&source_metadata.file_type) {
             return Err(unsupported());
         }
         // Moving an upper override would expose its lower source. Whiteout
@@ -1301,6 +1303,16 @@ impl OverlayFS {
     }
 }
 
+/// The overlay node behind `node`, which this filesystem made.
+fn overlay_node(node: &Arc<dyn VfsNode>) -> Result<&OverlayNode, FileSystemError> {
+    node.as_any().downcast_ref::<OverlayNode>().ok_or_else(|| {
+        FileSystemError::new(
+            FileSystemErrorKind::NotSupported,
+            "Invalid node type for OverlayFS",
+        )
+    })
+}
+
 impl FileSystemOperations for OverlayFS {
     fn preserves_creation_access(&self) -> bool {
         self.upper
@@ -1543,6 +1555,87 @@ impl FileSystemOperations for OverlayFS {
             })?;
         }
         Ok(overlay_node)
+    }
+
+    fn create_hardlink(
+        &self,
+        link_parent: &Arc<dyn VfsNode>,
+        link_name: &String,
+        target_node: &Arc<dyn VfsNode>,
+    ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
+        let _namespace = self.lock_namespace()?;
+        let upper = self.get_upper_layer()?;
+        let upper_fs = Self::fs_from_mount(&upper.0)?;
+        let overlay_parent = overlay_node(link_parent)?;
+        // The node's own fields: its methods take the namespace lock held here.
+        let overlay_target = overlay_node(target_node)?;
+        let target_path = overlay_target.path.clone();
+        let parent_path = overlay_parent.path.clone();
+        self.check_directory(overlay_parent)?;
+        if link_name.starts_with(WHITEOUT_PREFIX) {
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::InvalidPath,
+                "Overlay names cannot start with .wh.",
+            ));
+        }
+        if overlay_target.file_type == FileType::Directory {
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::InvalidOperation,
+                "Directories cannot be hard linked",
+            ));
+        }
+        let link_path = if parent_path == "/" {
+            format!("/{link_name}")
+        } else {
+            format!("{parent_path}/{link_name}")
+        };
+        // As with creation, the name must be free in the merged namespace.
+        match self.stack(&link_path) {
+            Ok(_) => {
+                return Err(FileSystemError::new(
+                    FileSystemErrorKind::AlreadyExists,
+                    "Entry already exists in overlay",
+                ));
+            }
+            Err(error)
+                if matches!(
+                    error.kind,
+                    FileSystemErrorKind::NotFound | FileSystemErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        // Both names must refer to the one upper inode: a link to a lower
+        // file links its copy, which every later write goes to.
+        if !self.is_upper(&self.visible(&target_path)?) {
+            self.copy_up(&target_path)?;
+        }
+        if !self.is_upper(&self.visible(&parent_path)?) {
+            self.copy_up(&parent_path)?;
+        }
+        let upper_target = self.resolve_in_layer(&upper.0, &upper.1, &target_path)?;
+        let upper_parent = self.resolve_in_layer(&upper.0, &upper.1, &parent_path)?;
+        let whiteout = format!("{WHITEOUT_PREFIX}{link_name}");
+        let whiteouted = match upper_fs.lookup(&upper_parent, &whiteout) {
+            Ok(_) => true,
+            Err(error) if error.kind == FileSystemErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        let new_node = upper_fs.create_hardlink(&upper_parent, link_name, &upper_target)?;
+        if whiteouted {
+            let _ = upper_fs.remove(&upper_parent, &whiteout);
+        }
+        let metadata = new_node.metadata()?;
+        // One inode under two names: share its record (number and labels).
+        let inode = overlay_target.inode.clone();
+        self.inode_ids
+            .write()
+            .by_path
+            .insert(link_path.clone(), inode.clone());
+        let link = OverlayNode::new(link_name.clone(), link_path, metadata.file_type, inode);
+        if let Some(ref fs) = *overlay_parent.overlay_fs.read() {
+            link.set_overlay_fs(Arc::clone(fs));
+        }
+        Ok(link)
     }
 
     fn remove(&self, parent_node: &Arc<dyn VfsNode>, name: &String) -> Result<(), FileSystemError> {
