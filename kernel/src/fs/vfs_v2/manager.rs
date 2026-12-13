@@ -44,6 +44,53 @@ struct NamespaceGuard {
     // teardown reservation.
     _lock: MutexGuard<'static, ()>,
     _transaction: Option<crate::task::KernelTransaction>,
+    /// Whether the holder changes what paths resolve to.
+    changes: bool,
+}
+
+impl Drop for NamespaceGuard {
+    fn drop(&mut self) {
+        // Still under the lock: a resolution cached before this is stale.
+        if self.changes {
+            namespace_changed();
+        }
+    }
+}
+
+/// Advanced after every change to what a path can resolve to: entries
+/// created, removed, linked or renamed, and mounts. Caches of resolution
+/// results compare it to know they are current.
+static NAMESPACE_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// The current namespace generation; read it before resolving, and keep a
+/// result only under that generation.
+pub(crate) fn namespace_generation() -> u64 {
+    NAMESPACE_GENERATION.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Note a change to what paths resolve to.
+pub(crate) fn namespace_changed() {
+    NAMESPACE_GENERATION.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+}
+
+/// Held across a filesystem operation that may create, remove, link or rename
+/// an entry: whichever way the operation returns, it advances the namespace
+/// generation afterwards. Drivers call each other directly (an overlay on its
+/// layers), so the operations themselves, not only the VFS, must note it.
+pub(crate) struct NamespaceChange;
+
+impl Drop for NamespaceChange {
+    fn drop(&mut self) {
+        namespace_changed();
+    }
+}
+
+/// [`lock_namespace_mutations`] for an operation that creates, removes,
+/// links or renames entries.
+fn lock_namespace_changes() -> Result<NamespaceGuard, FileSystemError> {
+    let mut guard = lock_namespace_mutations()?;
+    guard.changes = true;
+    Ok(guard)
 }
 
 fn lock_namespace_mutations() -> Result<NamespaceGuard, FileSystemError> {
@@ -55,6 +102,7 @@ fn lock_namespace_mutations() -> Result<NamespaceGuard, FileSystemError> {
         return Ok(NamespaceGuard {
             _lock: lock,
             _transaction: transaction,
+            changes: false,
         });
     }
     // Some kernel callers retain an IRQ/preemption guard. They must not sleep
@@ -68,6 +116,7 @@ fn lock_namespace_mutations() -> Result<NamespaceGuard, FileSystemError> {
     Ok(NamespaceGuard {
         _lock: NAMESPACE_MUTATIONS.lock(),
         _transaction: transaction,
+        changes: false,
     })
 }
 
@@ -948,7 +997,7 @@ impl VfsManager {
     }
 
     fn create_new_and_open(&self, path: &str, flags: u32) -> Result<KernelObject, FileSystemError> {
-        let mut namespace_guard = Some(lock_namespace_mutations()?);
+        let mut namespace_guard = Some(lock_namespace_changes()?);
         if path.is_empty() || path.ends_with('/') {
             return Err(vfs_error(
                 FileSystemErrorKind::InvalidPath,
@@ -1111,7 +1160,7 @@ impl VfsManager {
         file_type: FileType,
         mode: u32,
     ) -> Result<Arc<dyn super::core::VfsNode>, FileSystemError> {
-        let _namespace_guard = lock_namespace_mutations()?;
+        let _namespace_guard = lock_namespace_changes()?;
         // Split path into parent and filename
         let (parent_path, filename) = self.split_parent_child(path)?;
 
@@ -1243,7 +1292,7 @@ impl VfsManager {
     }
 
     fn remove_impl(&self, path: &str, directory: Option<bool>) -> Result<(), FileSystemError> {
-        let _namespace_guard = lock_namespace_mutations()?;
+        let _namespace_guard = lock_namespace_changes()?;
         if directory.is_some() && path.is_empty() {
             return Err(vfs_error(
                 FileSystemErrorKind::NotFound,
@@ -1795,7 +1844,7 @@ impl VfsManager {
         target_path: &str,
         source_options: &PathResolutionOptions,
     ) -> Result<(), FileSystemError> {
-        let _namespace_guard = lock_namespace_mutations()?;
+        let _namespace_guard = lock_namespace_changes()?;
         // Resolve source file
         let (source_entry, _source_mount) =
             self.resolve_path_with_options(source_path, source_options)?;
@@ -1925,7 +1974,7 @@ impl VfsManager {
         new_path: &str,
         no_replace: bool,
     ) -> Result<(), FileSystemError> {
-        let _namespace_guard = lock_namespace_mutations()?;
+        let _namespace_guard = lock_namespace_changes()?;
         // Resolve old path (do not follow the final symlink, like POSIX rename)
         let options = PathResolutionOptions::no_follow();
         if old_path.is_empty() || new_path.is_empty() {

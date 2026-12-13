@@ -6576,6 +6576,7 @@ impl FileSystemOperations for Ext2FileSystem {
         file_type: FileType,
         mode: u32,
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
+        let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         self.create_labeled(
             parent,
             name,
@@ -6594,6 +6595,7 @@ impl FileSystemOperations for Ext2FileSystem {
         label: Option<&crate::shield::file::CreateContext>,
         acl: Option<&[u8]>,
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
+        let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         let ext2_parent = parent.as_any().downcast_ref::<Ext2Node>().ok_or_else(|| {
             FileSystemError::new(
                 FileSystemErrorKind::NotSupported,
@@ -6915,6 +6917,7 @@ impl FileSystemOperations for Ext2FileSystem {
     }
 
     fn remove(&self, parent: &Arc<dyn VfsNode>, name: &String) -> Result<(), FileSystemError> {
+        let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         // Prevent deletion of special entries
         if name == "." || name == ".." {
             return Err(FileSystemError::new(
@@ -7009,6 +7012,7 @@ impl FileSystemOperations for Ext2FileSystem {
         link_name: &String,
         target_node: &Arc<dyn VfsNode>,
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
+        let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         let parent = link_parent
             .as_any()
             .downcast_ref::<Ext2Node>()
@@ -7107,6 +7111,7 @@ impl FileSystemOperations for Ext2FileSystem {
         new_parent: &Arc<dyn VfsNode>,
         new_name: &String,
     ) -> Result<(), FileSystemError> {
+        let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         let ext2_old_parent = old_parent
             .as_any()
             .downcast_ref::<Ext2Node>()
