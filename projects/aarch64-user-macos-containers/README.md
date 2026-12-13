@@ -90,10 +90,13 @@ insists on one; the log (`scarlet.log`) says which runs.
 
 ## Page size
 
-Linux programs see 16 KiB pages, the Mac's own, as on a 16 KiB-page Linux
-kernel (Asahi Linux, Raspberry Pi 5). Most arm64 programs work with any page
-size. A few assume 4 KiB pages, for example those built with a jemalloc whose
-page size is fixed at build time; run them with `--page-size 4k`:
+On Hypervisor.framework, Linux programs see 4 KiB pages, as on most arm64
+Linux systems, since their page tables are Scarlet's own.
+
+In worker processes they see 16 KiB pages, the Mac's own, as on a 16 KiB-page
+Linux kernel (Asahi Linux, Raspberry Pi 5). Most arm64 programs work with any
+page size. A few assume 4 KiB pages, for example those built with a jemalloc
+whose page size is fixed at build time; run them with `--page-size 4k`:
 
 ```sh
 scbox --page-size 4k run IMAGE ...
@@ -186,14 +189,12 @@ filesystem.
 
 ## Not yet
 
-- **Programs linked at a fixed address below 4 GiB**: a guest runs at its own
-  addresses inside a macOS process, and arm64 macOS keeps the first 4 GiB of
-  every process for `__PAGEZERO` (it kills a program with less). Static,
-  non-PIE binaries linked there cannot run: `hello-world`, and Go programs
-  built as static executables, which Go links at `0x10000`. scbox refuses
-  them (`cannot start`; `scarlet.log` says why). Position-independent
-  programs, which most distributions build, run. A Hypervisor.framework
-  executor, with guest page tables of its own, would lift this (#684).
+- **Programs linked at a fixed address below 4 GiB, in worker processes**:
+  there a guest runs at its own addresses inside a macOS process, and arm64
+  macOS keeps the first 4 GiB of every process for `__PAGEZERO` (it kills a
+  program with less). Non-PIE binaries linked there, such as `hello-world` and
+  static Go programs (linked at `0x10000`), are refused (`scarlet.log` says
+  why). On Hypervisor.framework, the default, they run.
 
 - **Logs of detached containers**: a container started with `run -d` has
   no standard streams yet (`docker logs` has no counterpart), and cannot
