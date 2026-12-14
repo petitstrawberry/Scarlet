@@ -1313,6 +1313,17 @@ pub fn sys_rt_sigqueueinfo(abi: &mut LinuxAbi, frame: &mut Trapframe) -> usize {
     queue_process_signal(&caller, &target, signal, info).map_or_else(errno::to_result, |_| 0)
 }
 
+/// Whether a native process-control event sent to a task with this signal
+/// state delivers nothing: its signal is ignored (by default, as SIGCHLD,
+/// or with SIG_IGN) and not blocked. Linux discards such a signal when it is
+/// sent, so it neither stays pending nor interrupts a sleep.
+pub(crate) fn discards_process_control(state: &SignalState, control: ProcessControlType) -> bool {
+    process_control_to_signal(control).is_some_and(|signal| {
+        matches!(state.get_handler(signal), SignalAction::Ignore)
+            && !state.blocked.is_blocked(signal)
+    })
+}
+
 /// Convert Scarlet ProcessControlType to Linux signal
 pub fn process_control_to_signal(control_type: ProcessControlType) -> Option<LinuxSignal> {
     match control_type {

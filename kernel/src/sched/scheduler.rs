@@ -5511,7 +5511,10 @@ pub fn finalize_zombie(task_id: usize, parent_id: Option<usize>) {
                 && child.parent_exit_event.load(Ordering::Acquire)
                 && child.exit_event_parent.swap(parent_id, Ordering::AcqRel) != parent_id
             {
-                if let Ok(target) = u32::try_from(parent_id) {
+                if let Ok(target) = u32::try_from(parent_id)
+                    && !parent
+                        .discards_process_control(crate::ipc::event::ProcessControlType::ChildExit)
+                {
                     let event = crate::ipc::event::Event::immediate_process_control(
                         target,
                         crate::ipc::event::ProcessControlType::ChildExit,
