@@ -1,4 +1,6 @@
-//! Demand-backed private file views for Darwin's native page granule.
+//! Demand-backed file views for hosted executors: private views in the
+//! host's page granule, and shared views that publish the page-cache pages
+//! their faults resolve.
 use crate::{
     environment::PAGE_SIZE,
     fs::FileType,
@@ -23,6 +25,27 @@ pub(crate) fn prepare(
     request: MappingRequest,
     mapping: &mut PreparedMapping,
 ) -> Result<(), MappingError> {
+    if request.is_shared
+        && mapping.owner.is_none()
+        && mapping
+            .info
+            .is_some_and(|info| info.is_shared && info.paddr == 0)
+    {
+        // Pages of a shared file mapping are resolved one fault at a time. A
+        // native kernel writes each into the page table; a hosted executor
+        // publishes what the mapping's owner reports, so each mapping gets an
+        // owner that remembers them.
+        mapping.owner = Some(Arc::new(SharedFile {
+            file: file.clone(),
+            writable: crate::vm::vmem::VirtualMemoryPermission::Write
+                .contained_in(mapping.maximum_permissions),
+            resident: IrqRwSpinLock::new(Resident {
+                pages: BTreeMap::new(),
+                generation: 0,
+            }),
+        }));
+        return Ok(());
+    }
     if !request.private_demand || mapping.owner.is_some() || mapping.info.is_some() {
         return Ok(());
     }
@@ -238,6 +261,107 @@ impl MemoryMappingOps for PrivateFile {
             permissions
         } else {
             permissions & !2
+        }
+    }
+}
+
+struct Resident {
+    pages: BTreeMap<usize, u64>,
+    generation: u64,
+}
+
+/// A shared mapping of a file whose pages live in the page cache. The file
+/// resolves each fault (by the mapping's `vm_start`, which it recorded when
+/// mapped) and keeps the cache object while mapped; this owner remembers the
+/// pages so that the hosted executor can publish them.
+struct SharedFile {
+    file: Arc<dyn FileObject>,
+    /// Whether stores may reach the pages. An executor publishes a page
+    /// writable after any fault, so later stores do not fault: every fault of
+    /// a writable mapping is then resolved as a store, to mark it dirty.
+    writable: bool,
+    resident: IrqRwSpinLock<Resident>,
+}
+
+impl MemoryMappingOps for SharedFile {
+    fn publication_generation(&self) -> Option<u64> {
+        Some(self.resident.read().generation)
+    }
+    fn get_mapping_info(&self, _: usize, _: usize) -> Result<MemoryMappingInfo, &'static str> {
+        Err("Shared file pages are demand backed")
+    }
+    fn supports_mmap(&self) -> bool {
+        false
+    }
+    fn mmap_owner_name(&self) -> alloc::string::String {
+        self.file.mmap_owner_name()
+    }
+    fn on_unmapped(&self, vaddr: usize, length: usize) {
+        self.file.on_unmapped(vaddr, length);
+    }
+    fn on_mapping_inherited(&self, vaddr: usize, paddr: u64, length: usize, vm_start: usize) {
+        self.file
+            .on_mapping_inherited(vaddr, paddr, length, vm_start);
+    }
+    fn resolve_fault(
+        &self,
+        access: &AccessKind,
+        page: usize,
+        vm_start: usize,
+    ) -> Result<ResolveFaultResult, ResolveFaultError> {
+        let store = AccessKind {
+            op: AccessOp::Store,
+            ..*access
+        };
+        let access = if self.writable && access.op == AccessOp::Load {
+            &store
+        } else {
+            access
+        };
+        let resolved = self.file.resolve_fault(access, page, vm_start)?;
+        let mut resident = self.resident.write();
+        if resident.pages.insert(page, resolved.paddr_page_base) != Some(resolved.paddr_page_base) {
+            resident.generation += 1;
+        }
+        Ok(resolved)
+    }
+    fn release_pages(&self, start: usize, count: usize) {
+        let mut resident = self.resident.write();
+        let pages: Vec<usize> = resident
+            .pages
+            .range(start..start.saturating_add(count))
+            .map(|(&page, _)| page)
+            .collect();
+        if !pages.is_empty() {
+            for page in pages {
+                resident.pages.remove(&page);
+            }
+            resident.generation += 1;
+        }
+    }
+    fn visit_resident_extents(
+        &self,
+        start: usize,
+        count: usize,
+        visit: &mut dyn FnMut(usize, usize, u64),
+    ) {
+        let resident = self.resident.read();
+        let mut span: Option<(usize, usize, u64)> = None;
+        for (&page, &pa) in resident.pages.range(start..start.saturating_add(count)) {
+            if let Some((base, length, first)) = span.as_mut()
+                && page == *base + *length
+                && pa == *first + (*length * PAGE_SIZE) as u64
+            {
+                *length += 1;
+                continue;
+            }
+            if let Some((base, length, first)) = span {
+                visit(base, length, first);
+            }
+            span = Some((page, 1, pa));
+        }
+        if let Some((base, length, first)) = span {
+            visit(base, length, first);
         }
     }
 }

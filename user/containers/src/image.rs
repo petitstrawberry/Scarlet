@@ -455,6 +455,11 @@ pub fn runtime_config_with(
         merged.retain(|existing| existing.split('=').next() != Some(name));
         merged.push(variable.clone());
     }
+    // Docker sets HOME from the user's passwd entry when neither the image
+    // nor the run does; the user here is always root.
+    if !merged.iter().any(|variable| variable.starts_with("HOME=")) {
+        merged.push(String::from("HOME=/root"));
+    }
     process.env = merged;
     let workdir = overrides
         .workdir
@@ -668,7 +673,20 @@ mod tests {
         assert!(process.env.contains(&String::from("B=3")));
         assert!(!process.env.contains(&String::from("B=2")));
         assert!(process.env.contains(&String::from("C=4")));
+        assert!(process.env.contains(&String::from("HOME=/root")));
         assert_eq!(process.cwd, "/work");
+        let own_home = runtime_config(&image(r#"{"Cmd":["sh"],"Env":["HOME=/home"]}"#), &[])
+            .unwrap()
+            .process
+            .unwrap();
+        assert_eq!(
+            own_home
+                .env
+                .iter()
+                .filter(|v| v.starts_with("HOME="))
+                .collect::<Vec<_>>(),
+            ["HOME=/home"]
+        );
         let no_entrypoint = runtime_config_with(
             &image_with,
             &[String::from("echo"), String::from("hi")],
