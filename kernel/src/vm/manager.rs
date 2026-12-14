@@ -2895,6 +2895,39 @@ impl VirtualMemoryManager {
         Ok(address)
     }
 
+    /// Map physical pages the address space neither owns nor frees, shared
+    /// and side by side in the order given, each `(paddr, permissions)`, at an
+    /// address of the VM's choosing. Returns that address.
+    pub(crate) fn map_shared_physical_pages(
+        &self,
+        pages: &[(u64, usize)],
+    ) -> Result<usize, &'static str> {
+        let size = pages.len() * PAGE_SIZE;
+        if size == 0 {
+            return Err("No pages to map");
+        }
+        let _transaction = self.mapping_update();
+        let mut g = self.write_inner();
+        let base = Self::find_unmapped_area_in(&g, size, PAGE_SIZE)
+            .ok_or("No unmapped user address range")?;
+        for (index, &(paddr, permissions)) in pages.iter().enumerate() {
+            let address = base + index * PAGE_SIZE;
+            let mut map = VirtualMemoryMap::new(
+                PhysicalMemoryArea::new(paddr, paddr + PAGE_SIZE as u64 - 1),
+                MemoryArea::new(address, address + PAGE_SIZE - 1),
+                permissions,
+                true,
+                None,
+            );
+            map.maximum_permissions = permissions;
+            Self::validate_memory_map(&map)?;
+            self.record_inner_writer(WRITE_SITE_ADD_MAP);
+            Self::insert_memory_map(&mut g.memmap, map)?;
+        }
+        g.last_search_cache = None;
+        Ok(base)
+    }
+
     fn place_memory_map(
         &self,
         mut map: VirtualMemoryMap,

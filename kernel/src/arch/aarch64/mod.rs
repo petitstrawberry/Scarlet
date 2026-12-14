@@ -156,6 +156,15 @@ pub(crate) fn interrupts_allowed() -> bool {
 /// Returns the device memory areas for AArch64 QEMU virt platform.
 /// These areas contain memory-mapped I/O devices and should be mapped
 /// with device memory attributes (non-cacheable, no speculation).
+/// A counter user code can read, and how the kernel's monotonic clock
+/// follows from it, if user code may read one.
+pub fn user_counter() -> Option<crate::time::user_clock::UserCounter> {
+    #[cfg(feature = "hosted")]
+    return crate::hosted::user_counter();
+    #[cfg(not(feature = "hosted"))]
+    None
+}
+
 pub fn get_device_memory_areas() -> alloc::vec::Vec<MemoryArea> {
     alloc::vec![
         // QEMU virt: MMIO devices are below RAM base (0x4000_0000)

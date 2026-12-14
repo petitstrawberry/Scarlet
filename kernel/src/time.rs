@@ -7,6 +7,7 @@ use crate::sync::IrqSpinLock;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
+pub(crate) mod user_clock;
 mod wall_clock;
 use wall_clock::WallClock;
 
@@ -98,6 +99,11 @@ pub fn system_time_ns() -> Option<u64> {
     clock.read(current_time_ns())
 }
 
+/// The (Unix, monotonic) nanosecond pair the wall clock reads from, if set.
+pub(crate) fn wall_clock_anchor() -> Option<(u64, u64)> {
+    WALL_CLOCK.lock().anchor()
+}
+
 /// Apply UTC valid at a prior monotonic instant, accounting for delivery delay.
 /// This neither changes the monotonic clock nor writes any hardware RTC.
 pub fn set_system_time_at(unix_ns: u64, monotonic_ns: u64) -> Result<(), &'static str> {
@@ -108,6 +114,7 @@ pub fn set_system_time_at(unix_ns: u64, monotonic_ns: u64) -> Result<(), &'stati
         *revision = revision.checked_add(1).expect("clock revision exhausted");
         *revision
     };
+    user_clock::wall_clock_changed();
     notify_clock_changes(revision);
     Ok(())
 }
