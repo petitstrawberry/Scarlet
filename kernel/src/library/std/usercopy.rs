@@ -48,43 +48,58 @@ fn copy_from_user_inner<const DISJOINT: bool>(
     }
     check_range(user_addr, dst.len())?;
 
-    let mapping = task.vm_manager.mapping_transaction();
+    // Shared until a chunk needs a fault; then exclusive from that chunk on.
     let mut copied = 0usize;
-    while copied < dst.len() {
-        let current_vaddr = user_addr + copied;
-        let page_off = current_vaddr & (PAGE_SIZE - 1);
-        let chunk_len = core::cmp::min(dst.len() - copied, PAGE_SIZE - page_off);
-        let kaddr = mapping
-            .read_alias(current_vaddr)
-            .ok_or(UserCopyError::TranslationError)?;
-
-        if DISJOINT {
-            let source_end = kaddr
-                .checked_add(chunk_len)
-                .ok_or(UserCopyError::AddressOverflow)?;
-            if kaddr < backing.end && source_end > backing.start {
-                return Err(UserCopyError::Aliasing);
-            }
-            // SAFETY: the task translation supplies this readable chunk and the
-            // destination slice supplies writable storage. `copy` tolerates
-            // aliasing, unlike the ordinary usercopy fast path below.
-            unsafe { core::ptr::copy(kaddr as *const u8, dst[copied..].as_mut_ptr(), chunk_len) };
+    let mut shared = true;
+    'transaction: loop {
+        let mapping = if shared {
+            task.vm_manager.mapping_transaction_shared()
         } else {
-            // SAFETY: ordinary usercopy callers provide kernel-owned disjoint
-            // destination storage and a translated readable user source chunk.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    kaddr as *const u8,
-                    dst[copied..].as_mut_ptr(),
-                    chunk_len,
-                )
+            task.vm_manager.mapping_transaction()
+        };
+        while copied < dst.len() {
+            let current_vaddr = user_addr + copied;
+            let page_off = current_vaddr & (PAGE_SIZE - 1);
+            let chunk_len = core::cmp::min(dst.len() - copied, PAGE_SIZE - page_off);
+            let kaddr = match mapping.read_alias(current_vaddr) {
+                Some(kaddr) => kaddr,
+                None if mapping.needs_exclusive() => {
+                    shared = false;
+                    continue 'transaction;
+                }
+                None => return Err(UserCopyError::TranslationError),
             };
+
+            if DISJOINT {
+                let source_end = kaddr
+                    .checked_add(chunk_len)
+                    .ok_or(UserCopyError::AddressOverflow)?;
+                if kaddr < backing.end && source_end > backing.start {
+                    return Err(UserCopyError::Aliasing);
+                }
+                // SAFETY: the task translation supplies this readable chunk and the
+                // destination slice supplies writable storage. `copy` tolerates
+                // aliasing, unlike the ordinary usercopy fast path below.
+                unsafe {
+                    core::ptr::copy(kaddr as *const u8, dst[copied..].as_mut_ptr(), chunk_len)
+                };
+            } else {
+                // SAFETY: ordinary usercopy callers provide kernel-owned disjoint
+                // destination storage and a translated readable user source chunk.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        kaddr as *const u8,
+                        dst[copied..].as_mut_ptr(),
+                        chunk_len,
+                    )
+                };
+            }
+
+            copied += chunk_len;
         }
 
-        copied += chunk_len;
+        return Ok(());
     }
-
-    Ok(())
 }
 
 pub fn copy_to_user(
@@ -121,28 +136,41 @@ fn copy_to_user_inner(
     }
     check_range(user_addr, src.len()).map_err(|error| (0, error))?;
 
-    let mapping = vm.mapping_transaction();
+    // Shared until a chunk needs a fault; then exclusive from that chunk on.
     let mut copied = 0usize;
-    while copied < src.len() {
-        let current_vaddr = user_addr + copied;
-        let page_off = current_vaddr & (PAGE_SIZE - 1);
-        let chunk_len = core::cmp::min(src.len() - copied, PAGE_SIZE - page_off);
-        let kaddr = mapping
-            .write_alias(current_vaddr)
-            .ok_or((copied, UserCopyError::TranslationError))?;
+    let mut shared = true;
+    'transaction: loop {
+        let mapping = if shared {
+            vm.mapping_transaction_shared()
+        } else {
+            vm.mapping_transaction()
+        };
+        while copied < src.len() {
+            let current_vaddr = user_addr + copied;
+            let page_off = current_vaddr & (PAGE_SIZE - 1);
+            let chunk_len = core::cmp::min(src.len() - copied, PAGE_SIZE - page_off);
+            let kaddr = match mapping.write_alias(current_vaddr) {
+                Some(kaddr) => kaddr,
+                None if mapping.needs_exclusive() => {
+                    shared = false;
+                    continue 'transaction;
+                }
+                None => return Err((copied, UserCopyError::TranslationError)),
+            };
 
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                src[copied..copied + chunk_len].as_ptr(),
-                kaddr as *mut u8,
-                chunk_len,
-            );
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src[copied..copied + chunk_len].as_ptr(),
+                    kaddr as *mut u8,
+                    chunk_len,
+                );
+            }
+
+            copied += chunk_len;
         }
 
-        copied += chunk_len;
+        return Ok(copied);
     }
-
-    Ok(copied)
 }
 
 // Reject arithmetic wrap before any page is translated or copied. This checks

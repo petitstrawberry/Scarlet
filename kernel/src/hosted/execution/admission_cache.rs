@@ -206,6 +206,17 @@ impl<M: Snapshot, V: PartialEq> Cache<M, V> {
         true
     }
 
+    /// Whether every owner-backed entry's owner is still at the version its
+    /// value was built for, so that only a new generation could change the
+    /// values.
+    pub(super) fn owners_current(&self, mut version: impl FnMut(&M) -> Option<u64>) -> bool {
+        self.owner_checks.iter().all(|&index| {
+            let entry = &self.entries[index];
+            let now = version(&entry.map);
+            now.is_some() && entry.version == now && entry.value.is_some()
+        })
+    }
+
     /// The generation the cache is up to date with, if any.
     pub(super) fn generation(&self) -> Option<u64> {
         self.generation

@@ -518,6 +518,14 @@ impl Space {
         })
     }
 
+    /// Whether the tables already publish what the VM and its owners hold.
+    fn is_current(&self, image: &Image) -> bool {
+        !self.resync_code
+            && self.admission.generation()
+                == Some(image.publication_generation.load(Ordering::Acquire))
+            && self.admission.owners_current(super::map_version)
+    }
+
     fn ttbr0(&self) -> u64 {
         self.tables.root | u64::from(self.asid) << 48
     }
@@ -656,7 +664,7 @@ pub(super) fn kick_permit(permit: scarlet_hosted_runtime::run_gate::RunPermit) {
 
 /// Stop every thread of `image`'s space before its mappings change.
 pub(super) fn quiesce(image: &Image) {
-    let space = image.hvf.lock().unwrap();
+    let space = image.hvf.read().unwrap();
     let Some(space) = space.as_ref() else {
         return;
     };
@@ -676,13 +684,13 @@ pub(super) fn quiesce(image: &Image) {
 pub(super) fn try_parked(image: &Image) -> bool {
     image
         .hvf
-        .try_lock()
+        .try_read()
         .is_ok_and(|space| space.as_ref().is_none_or(|space| space.gate.try_parked()))
 }
 
 /// Code in `image` changed in place: refresh the guest's instruction view.
 pub(super) fn invalidate_code(image: &Image) {
-    if let Some(space) = image.hvf.lock().unwrap().as_mut() {
+    if let Some(space) = image.hvf.write().unwrap().as_mut() {
         space.resync_code = true;
     }
 }
@@ -759,13 +767,26 @@ fn with_cpu<R>(f: impl FnOnce(&mut Cpu) -> io::Result<R>) -> io::Result<R> {
 pub(super) fn run(image: &Arc<Image>, task: &Task, tf: &mut Trapframe) -> io::Result<GuestRun> {
     let (permit, gate, ttbr0, _irq) = {
         let vm = &task.vm_manager;
-        let _transaction = vm.mapping_transaction();
-        let mut space = image.hvf.lock().unwrap();
-        if space.is_none() {
-            *space = Some(Space::new(vm.get_asid())?);
+        // Shared: entries of other threads proceed together; a change to the
+        // mappings (exclusive) waits for them, and stops the running ones.
+        let _transaction = vm.mapping_transaction_shared();
+        // The tables change only under the write lock; entering with nothing
+        // to publish shares the read lock with the space's other threads.
+        let current = image
+            .hvf
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|space| space.is_current(image));
+        if !current {
+            let mut space = image.hvf.write().unwrap();
+            if space.is_none() {
+                *space = Some(Space::new(vm.get_asid())?);
+            }
+            space.as_mut().unwrap().publish(image, task)?;
         }
-        let space = space.as_mut().unwrap();
-        space.publish(image, task)?;
+        let space = image.hvf.read().unwrap();
+        let space = space.as_ref().unwrap();
         // A vCPU belongs to the Darwin thread that made it, and preemption
         // can resume this stack on another CPU's thread: hold it off from
         // choosing the CPU until the guest has stopped and the permit is

@@ -43,7 +43,8 @@ pub(crate) struct Image {
     #[cfg(not(target_os = "ios"))]
     session: Mutex<Option<Session>>,
     #[cfg(target_os = "macos")]
-    hvf: Mutex<Option<hvf::Space>>,
+    /// Read to enter the guest, written to change the stage-1 tables.
+    hvf: std::sync::RwLock<Option<hvf::Space>>,
     #[cfg(target_os = "ios")]
     local: Mutex<Option<Arc<in_process::LocalImage>>>,
 }
@@ -358,6 +359,20 @@ impl Image {
                 .as_ref()
                 .is_none_or(|session| session.gate.try_parked())
         })
+    }
+
+    /// Whether resolving a fault must first stop this image's running guest
+    /// threads. Workers must: the host maps their pages. Hypervisor.framework
+    /// guests need not: a fault only adds a page, or replaces one the guest
+    /// cannot write (a COW source, a read-only file page) and therefore
+    /// cannot change while it is copied, and the next publication stops the
+    /// vCPUs that may still map the old one before it removes it.
+    pub(crate) fn faults_stop_guests(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if super::execution_backend() == super::ExecutionBackend::Hvf {
+            return false;
+        }
+        true
     }
 
     /// The caller owns the VM transaction, so new guest entries cannot race
