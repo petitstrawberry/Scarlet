@@ -2070,6 +2070,17 @@ impl VirtualMemoryManager {
         #[cfg(all(feature = "hosted", target_os = "ios"))]
         self.hosted_image()
             .retire_data_aliases(page_vaddr, page_end);
+        // The replacement covered the source's last piece: this address space
+        // no longer holds its owner, whose pages may be freed with it. Other
+        // threads of a hosted guest may still map them until the next
+        // publication, so stop them first; they publish before running again.
+        #[cfg(feature = "hosted")]
+        if current.owner.is_some()
+            && current.vmarea.start >= page_vaddr
+            && current.vmarea.end <= page_end
+        {
+            self.hosted_image().quiesce();
+        }
         drop(current);
         Ok(true)
     }
