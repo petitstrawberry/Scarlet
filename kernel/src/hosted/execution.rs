@@ -366,7 +366,9 @@ impl Image {
     /// guests need not: a fault only adds a page, or replaces one the guest
     /// cannot write (a COW source, a read-only file page) and therefore
     /// cannot change while it is copied, and the next publication stops the
-    /// vCPUs that may still map the old one before it removes it.
+    /// vCPUs that may still map the old one before it removes it. A fault
+    /// that drops the source's owner, and with it possibly the old page,
+    /// stops them itself before the page can be freed.
     pub(crate) fn faults_stop_guests(&self) -> bool {
         #[cfg(target_os = "macos")]
         if super::execution_backend() == super::ExecutionBackend::Hvf {
