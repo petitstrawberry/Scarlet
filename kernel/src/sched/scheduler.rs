@@ -6276,6 +6276,17 @@ pub fn current_task_id(cpu_id: usize) -> Option<usize> {
     decode_task_id(CURRENT_TASK_IDS[cpu_id].load(Ordering::SeqCst))
 }
 
+/// Whether an idle CPU must schedule before it sleeps: a reschedule was
+/// deferred to it, or a task is queued on it. A wake raised on a CPU while it
+/// switches to idle (as when the switch's cleanup reaps an exited child and
+/// wakes its parent) queues locally and sends no IPI, so nothing else would
+/// wake the CPU for it before its next timer interrupt.
+pub fn idle_has_work(cpu_id: usize) -> bool {
+    cpu_id < MAX_NUM_CPUS
+        && (PENDING_RESCHEDULE[cpu_id].load(Ordering::Acquire)
+            || (current_task_is_idle(cpu_id) && has_ready_tasks(cpu_id)))
+}
+
 pub fn current_task_is_idle(cpu_id: usize) -> bool {
     let idle_id = IDLE_TASK_IDS[cpu_id].load(Ordering::SeqCst);
     idle_id != 0 && current_task_id(cpu_id) == Some(idle_id)

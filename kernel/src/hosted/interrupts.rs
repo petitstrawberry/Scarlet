@@ -322,8 +322,18 @@ pub fn idle() -> ! {
 
     let cpu_id = super::cpu::try_get_cpuid().expect("Idle thread needs a bound vCPU");
     loop {
-        interrupt::enable_interrupts();
-        let pending = wait(cpu_id as CpuId);
+        // Work this CPU queued for itself while switching to idle has no IPI
+        // to wake it: schedule it before sleeping.
+        let pending = if scheduler::idle_has_work(cpu_id) {
+            Pending {
+                timer: false,
+                ipi: false,
+                external: false,
+            }
+        } else {
+            interrupt::enable_interrupts();
+            wait(cpu_id as CpuId)
+        };
         let mask = interrupt::save_and_disable_interrupts();
         dispatch(cpu_id, pending);
         let mut trapframe = Trapframe::new();
