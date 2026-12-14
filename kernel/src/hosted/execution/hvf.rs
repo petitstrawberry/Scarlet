@@ -119,10 +119,10 @@ core::arch::global_asm!(
     "    ldr x0, [sp, #304]",
     "    cbz x0, Lhvf_flushed",
     "    tbz x0, #0, Lhvf_tlb_done",
-    "    tlbi vmalle1",
+    "    tlbi vmalle1is",
     "Lhvf_tlb_done:",
     "    tbz x0, #1, Lhvf_icache_done",
-    "    ic iallu",
+    "    ic ialluis",
     "Lhvf_icache_done:",
     "    dsb ish",
     "    isb",
@@ -219,8 +219,62 @@ const FLUSH_TLB: u64 = 1 << 0;
 const FLUSH_ICACHE: u64 = 1 << 1;
 
 /// Bumped whenever any stage-1 entry is removed or narrowed, or an ASID is
-/// reused: a vCPU that last flushed before must flush before running guest code.
+/// released: a vCPU that last flushed before must flush before running guest
+/// code, unless another vCPU already flushed for it.
 static SHOOTDOWN: AtomicU64 = AtomicU64::new(1);
+/// The latest SHOOTDOWN and CODE values some vCPU flushed for. TLBs and
+/// instruction caches belong to physical CPUs, which a vCPU's thread moves
+/// between, so every flush is broadcast (`tlbi vmalle1is`, `ic ialluis`) and
+/// one covers all vCPUs.
+static TLB_FLUSHED: AtomicU64 = AtomicU64::new(1);
+static CODE_FLUSHED: AtomicU64 = AtomicU64::new(1);
+
+/// Hardware ASIDs. The guest's MMU has 8-bit ASIDs (ID_AA64MMFR0_EL1.ASIDBits
+/// is 0 under Hypervisor.framework, so TCR_EL1.AS has no effect), fewer than
+/// Scarlet's address spaces: each space that runs gets one of its own, and a
+/// released one is reused only once a broadcast flush has removed its
+/// entries from every TLB.
+struct HwAsids {
+    next: u16,
+    free: Vec<u16>,
+    /// Released ASIDs and the SHOOTDOWN value a flush must reach first.
+    pending: Vec<(u16, u64)>,
+}
+
+const HW_ASID_LIMIT: u16 = 255;
+static HW_ASIDS: Mutex<HwAsids> = Mutex::new(HwAsids {
+    next: 1,
+    free: Vec::new(),
+    pending: Vec::new(),
+});
+
+fn allocate_hw_asid() -> io::Result<u16> {
+    let mut asids = HW_ASIDS.lock().unwrap();
+    let flushed = TLB_FLUSHED.load(Ordering::Acquire);
+    let HwAsids { free, pending, .. } = &mut *asids;
+    pending.retain(|&(asid, needed)| {
+        let ready = needed <= flushed;
+        if ready {
+            free.push(asid);
+        }
+        !ready
+    });
+    if let Some(asid) = asids.free.pop() {
+        return Ok(asid);
+    }
+    if asids.next <= HW_ASID_LIMIT {
+        asids.next += 1;
+        return Ok(asids.next - 1);
+    }
+    Err(io::Error::other(
+        "Every Hypervisor.framework ASID is in use by a live address space",
+    ))
+}
+
+fn release_hw_asid(asid: u16) {
+    let needed = SHOOTDOWN.fetch_add(1, Ordering::AcqRel) + 1;
+    HW_ASIDS.lock().unwrap().pending.push((asid, needed));
+}
 /// Each hosted CPU's vCPU identifier, for kicking it from other threads.
 static VCPUS: [AtomicU64; crate::environment::MAX_NUM_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; crate::environment::MAX_NUM_CPUS];
@@ -429,6 +483,7 @@ impl Tables {
 /// An address space's stage-1 table and what is installed in it.
 pub(in crate::hosted) struct Space {
     tables: Tables,
+    /// The hardware ASID tagging this space's TLB entries.
     asid: u16,
     /// What the table maps, by guest address.
     installed: BTreeMap<usize, Extent>,
@@ -440,18 +495,23 @@ pub(in crate::hosted) struct Space {
 // The tables' pages are only touched under the owning Image's lock.
 unsafe impl Send for Space {}
 
+impl Drop for Space {
+    fn drop(&mut self) {
+        release_hw_asid(self.asid);
+    }
+}
+
 impl Space {
-    fn new(asid: u16) -> io::Result<Self> {
+    fn new(scarlet_asid: u16) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        // A reused ASID may still have another space's entries in some TLB.
-        SHOOTDOWN.fetch_add(1, Ordering::AcqRel);
+        let tables = Tables::new()?;
         Ok(Self {
-            tables: Tables::new()?,
-            asid,
+            tables,
+            asid: allocate_hw_asid()?,
             installed: BTreeMap::new(),
             admission: Default::default(),
             gate: Arc::new(RunGate::new(WorkerId {
-                address_space: asid as usize,
+                address_space: scarlet_asid as usize,
                 image_generation: NEXT.fetch_add(1, Ordering::Relaxed),
             })),
             resync_code: false,
@@ -744,11 +804,16 @@ impl Cpu {
         let restore = MACHINE.get().expect("VM").restore;
         let shootdown = SHOOTDOWN.load(Ordering::Acquire);
         let code = CODE.load(Ordering::Acquire);
-        let flush = if shootdown != self.flushed {
+        let flush = if shootdown != self.flushed && TLB_FLUSHED.load(Ordering::Acquire) < shootdown
+        {
             FLUSH_TLB
         } else {
             0
-        } | if code != self.code { FLUSH_ICACHE } else { 0 };
+        } | if code != self.code && CODE_FLUSHED.load(Ordering::Acquire) < code {
+            FLUSH_ICACHE
+        } else {
+            0
+        };
         {
             let frame = self.frame();
             for (slot, value) in frame.x.iter_mut().zip(tf.regs.reg.iter()) {
@@ -790,8 +855,7 @@ impl Cpu {
             match exit {
                 // The EL1 code saved the guest's state.
                 Exit::Exception { syndrome, .. } if syndrome >> 26 == 0x16 => {
-                    self.flushed = shootdown;
-                    self.code = code;
+                    self.ran(shootdown, code, flush);
                     let frame = self.frame();
                     for (value, saved) in tf.regs.reg.iter_mut().zip(frame.x.iter()) {
                         *value = *saved as usize;
@@ -825,8 +889,7 @@ impl Cpu {
                 }
                 Exit::Canceled if at_el0 => {
                     // Kicked while the guest ran: its state is in the vCPU.
-                    self.flushed = shootdown;
-                    self.code = code;
+                    self.ran(shootdown, code, flush);
                     self.read_live_state(task, tf);
                     return Ok(GuestRun::Resume);
                 }
@@ -838,8 +901,7 @@ impl Cpu {
                 Exit::Canceled if (EL1_VA..restore).contains(&pc) => continue,
                 // WFI and WFE trap to the host: treat them as a yield.
                 Exit::Exception { syndrome, .. } if syndrome >> 26 == 0x01 && at_el0 => {
-                    self.flushed = shootdown;
-                    self.code = code;
+                    self.ran(shootdown, code, flush);
                     self.read_live_state(task, tf);
                     tf.elr += 4;
                     return Ok(GuestRun::Resume);
@@ -851,6 +913,19 @@ impl Cpu {
                 }
             }
         }
+    }
+
+    /// The guest ran, so the restore routine performed `flush`, for
+    /// `shootdown` and `code`.
+    fn ran(&mut self, shootdown: u64, code: u64, flush: u64) {
+        if flush & FLUSH_TLB != 0 {
+            TLB_FLUSHED.fetch_max(shootdown, Ordering::AcqRel);
+        }
+        if flush & FLUSH_ICACHE != 0 {
+            CODE_FLUSHED.fetch_max(code, Ordering::AcqRel);
+        }
+        self.flushed = shootdown;
+        self.code = code;
     }
 
     /// Read the guest's state from a vCPU stopped at EL0.
