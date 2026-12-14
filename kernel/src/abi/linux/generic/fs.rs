@@ -5438,9 +5438,17 @@ pub fn sys_unlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                     Err(error) => errno::to_result(errno::from_fs_error(&error)),
                 }
             } else {
-                // Remove file or directory (standard removal)
-                match vfs_mut.remove(&absolute_path) {
-                    Ok(_) => 0,
+                // Without AT_REMOVEDIR, unlink removes anything but a
+                // directory: one is EISDIR, which callers such as Go's
+                // os.RemoveAll take as the cue to empty it first.
+                match entry.node().metadata() {
+                    Ok(metadata) if metadata.file_type == FileType::Directory => {
+                        errno::to_result(errno::EISDIR)
+                    }
+                    Ok(_) => match vfs_mut.remove(&absolute_path) {
+                        Ok(_) => 0,
+                        Err(error) => errno::to_result(errno::from_fs_error(&error)),
+                    },
                     Err(error) => errno::to_result(errno::from_fs_error(&error)),
                 }
             }
