@@ -159,6 +159,11 @@ impl super::manager::VirtualMemoryManager {
         &self,
         access: AccessKind,
     ) -> Result<(), UserFaultResolutionError> {
+        // Most faults only give a private overlay a page: threads of one
+        // address space resolve those together.
+        if self.mapping_transaction_shared().fault(access).is_ok() {
+            return Ok(());
+        }
         let mapping = self.mapping_transaction();
         let violation = || {
             self.search_memory_map(access.vaddr).and_then(|map| {

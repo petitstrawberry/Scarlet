@@ -217,6 +217,12 @@ impl MappingTransaction<'_> {
     }
 
     pub(crate) fn fault(&self, access: AccessKind) -> Result<(), &'static str> {
+        // A page for a private overlay needs no exclusive transaction.
+        if self.shared
+            && let Some(result) = self.vm.fault_private_overlay_shared(access)
+        {
+            return result;
+        }
         self.prepare_fault()?;
         self.vm.lazy_map_page_with_reclaim(access, true)
     }
@@ -2231,7 +2237,9 @@ impl VirtualMemoryManager {
             && let Some(owner) = &memory_map.owner
             && owner.as_private_overlay().is_some()
         {
-            return self.fault_private_overlay(access, &memory_map, allow_reclaim);
+            return self
+                .fault_private_overlay(access, &memory_map, allow_reclaim, true)
+                .map(|_| ());
         }
 
         let page_paddr = if let Some(owner) = &memory_map.owner {
@@ -2488,12 +2496,18 @@ impl VirtualMemoryManager {
     /// holds: map the overlay's own page, or the page below it read-only, or
     /// give the overlay a page of its own (copied, or zero-filled) when the
     /// access needs one. The VMAs stay as they are.
+    ///
+    /// `exclusive` says the caller holds the mapping transaction alone. A
+    /// shared holder may only add pages: `Ok(false)` asks it to retry alone
+    /// when the fault needs more (taking a frozen overlay over, reclaiming
+    /// memory, or a VMA that changed).
     fn fault_private_overlay(
         &self,
         access: AccessKind,
         memory_map: &VirtualMemoryMap,
         allow_reclaim: bool,
-    ) -> Result<(), &'static str> {
+        exclusive: bool,
+    ) -> Result<bool, &'static str> {
         use crate::object::capability::memory_mapping::private_overlay::Backing;
         let owner = memory_map.owner.as_ref().unwrap();
         let overlay = owner.as_private_overlay().unwrap();
@@ -2508,10 +2522,17 @@ impl VirtualMemoryManager {
                 Backing::Inherited(pa) if !store => break (pa, read_only),
                 Backing::Inherited(pa) => {
                     if overlay.sole_base().is_some() {
+                        if !exclusive {
+                            return Ok(false);
+                        }
                         self.absorb_overlay_base(overlay);
                         continue;
                     }
-                    let copy = self.allocate_private_pages(1, page_vaddr, allow_reclaim)?;
+                    let Some(copy) =
+                        self.allocate_private_pages(1, page_vaddr, allow_reclaim, exclusive)?
+                    else {
+                        return Ok(false);
+                    };
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             phys_to_virt(pa) as *const u8,
@@ -2533,11 +2554,14 @@ impl VirtualMemoryManager {
                     };
                     let resolved = match bottom.resolve_fault(&load, index, memory_map.vm_start) {
                         Ok(resolved) => resolved,
+                        Err(ResolveFaultError::NoMemory) if !exclusive => return Ok(false),
                         Err(ResolveFaultError::NoMemory) if allow_reclaim => {
                             let _pressure = crate::mem::pressure::begin_reclaim();
                             crate::mem::page_cache::PageCacheManager::global()
                                 .reclaim_clean_pages(64);
-                            return self.lazy_map_page_with_reclaim(access, false);
+                            return self
+                                .lazy_map_page_with_reclaim(access, false)
+                                .map(|()| true);
                         }
                         Err(_) => return Err("Owner failed to resolve fault"),
                     };
@@ -2577,13 +2601,20 @@ impl VirtualMemoryManager {
                     } else {
                         (page_vaddr, PAGE_SIZE)
                     };
-                    let size = if zero_group && store {
+                    let size = if zero_group {
                         self.overlay_zero_span(memory_map, overlay, base, granule)
                     } else {
                         size
                     };
-                    let pages =
-                        self.allocate_private_pages(size / PAGE_SIZE, base, allow_reclaim)?;
+                    let Some(pages) = self.allocate_private_pages(
+                        size / PAGE_SIZE,
+                        base,
+                        allow_reclaim,
+                        exclusive,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
                     if !zero {
                         unsafe {
                             core::ptr::copy_nonoverlapping(
@@ -2612,7 +2643,12 @@ impl VirtualMemoryManager {
         if !Self::fault_snapshot_matches(&current, memory_map, page_vaddr) {
             drop(current);
             drop(root_pagetable);
-            return self.lazy_map_page_with_reclaim(access, allow_reclaim);
+            if !exclusive {
+                return Ok(false);
+            }
+            return self
+                .lazy_map_page_with_reclaim(access, allow_reclaim)
+                .map(|()| true);
         }
         root_pagetable.map(
             page_vaddr,
@@ -2622,17 +2658,44 @@ impl VirtualMemoryManager {
             true,
             store,
         );
-        Ok(())
+        Ok(true)
+    }
+
+    /// Resolve a fault that only gives a private overlay a page, holding the
+    /// mapping transaction shared, so that threads of one address space
+    /// fault together. `None` when the fault needs the transaction alone.
+    fn fault_private_overlay_shared(&self, access: AccessKind) -> Option<Result<(), &'static str>> {
+        let map = self.search_memory_map(access.vaddr)?;
+        let required = match access.op {
+            AccessOp::Load => VirtualMemoryPermission::Read,
+            AccessOp::Store => VirtualMemoryPermission::Write,
+            AccessOp::Instruction => VirtualMemoryPermission::Execute,
+        };
+        if map.is_shared
+            || !required.contained_in(map.permissions)
+            || map.owner.as_ref()?.as_private_overlay().is_none()
+        {
+            return None;
+        }
+        match self.fault_private_overlay(access, &map, false, false) {
+            Ok(true) => Some(Ok(())),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        }
     }
 
     /// Zeroed pages for a private run at `vaddr`, reclaiming clean page
     /// cache once if memory is short.
+    ///
+    /// `Ok(None)` when memory is short and only an exclusive caller may
+    /// reclaim.
     fn allocate_private_pages(
         &self,
         count: usize,
         vaddr: usize,
         allow_reclaim: bool,
-    ) -> Result<ContiguousPages, &'static str> {
+        exclusive: bool,
+    ) -> Result<Option<ContiguousPages>, &'static str> {
         let allocate = || {
             #[cfg(feature = "hosted")]
             {
@@ -2649,19 +2712,25 @@ impl VirtualMemoryManager {
             }
         };
         if let Some(pages) = allocate() {
-            return Ok(pages);
+            return Ok(Some(pages));
+        }
+        if !exclusive {
+            return Ok(None);
         }
         if !allow_reclaim {
             return Err("Failed to allocate a private page");
         }
         let _pressure = crate::mem::pressure::begin_reclaim();
         crate::mem::page_cache::PageCacheManager::global().reclaim_clean_pages(64);
-        allocate().ok_or("Failed to allocate a private page")
+        allocate()
+            .ok_or("Failed to allocate a private page")
+            .map(Some)
     }
 
-    /// How much zero-filled memory a store at the start of `base`'s native
+    /// How much zero-filled memory a fault at the start of `base`'s native
     /// page materializes: twice the overlay's own run just before it, up to
-    /// 128 KiB, within the VMA and short of any page an overlay holds.
+    /// 2 MiB (as a transparent huge page would), within the VMA and short of
+    /// any page an overlay holds.
     fn overlay_zero_span(
         &self,
         memory_map: &VirtualMemoryMap,
@@ -2669,7 +2738,7 @@ impl VirtualMemoryManager {
         base: usize,
         granule: usize,
     ) -> usize {
-        const LARGEST_SPAN: usize = 128 * 1024;
+        const LARGEST_SPAN: usize = 2 * 1024 * 1024;
         let first = (base - memory_map.vm_start) / PAGE_SIZE;
         let before = overlay.own_run_before(first) * PAGE_SIZE / granule;
         if before == 0 {

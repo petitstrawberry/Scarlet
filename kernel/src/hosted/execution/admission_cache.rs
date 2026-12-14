@@ -108,9 +108,10 @@ impl<M: Snapshot, V: PartialEq> Cache<M, V> {
                     changed = true;
                 }
             }
-            // Another address space may populate the same owner while we
-            // inspect it. Never tag that snapshot with a later generation.
-            entry.version = before.filter(|_| version(&entry.map) == before);
+            // Another thread may change the owner while we inspect it: tag
+            // the value with the version read before, never a later one. The
+            // next refresh then applies the changes since, again if need be.
+            entry.version = before;
         }
         changed
     }
@@ -189,7 +190,7 @@ impl<M: Snapshot, V: PartialEq> Cache<M, V> {
                         let before = version(&map);
                         let value = build(&map);
                         fresh.push(value.clone());
-                        let version = before.filter(|_| version(&map) == before);
+                        let version = before;
                         Entry {
                             map,
                             version,
@@ -225,7 +226,7 @@ impl<M: Snapshot, V: PartialEq> Cache<M, V> {
                     fresh.push(value);
                 }
             }
-            entry.version = before.filter(|_| version(&entry.map) == before);
+            entry.version = before;
         }
         self.generation = Some(generation);
         true
