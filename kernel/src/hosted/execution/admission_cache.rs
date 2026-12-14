@@ -166,13 +166,26 @@ impl<M: Snapshot, V: PartialEq> Cache<M, V> {
                 });
             }
             retired.extend(old.into_iter().filter_map(|entry| entry.value));
+            // Owner checks index entries: replace those of the range and shift
+            // the later ones, rather than rescanning every entry.
+            let replaced = high - low;
+            let added: Vec<usize> = replacement
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.map.needs_owner_check())
+                .map(|(offset, _)| low + offset)
+                .collect();
+            let first = self.owner_checks.partition_point(|&index| index < low);
+            let after = self.owner_checks.partition_point(|&index| index < high);
+            let count = replacement.len();
+            let later: Vec<usize> = self.owner_checks[after..]
+                .iter()
+                .map(|&index| index - replaced + count)
+                .collect();
+            self.owner_checks.truncate(first);
+            self.owner_checks.extend(added);
+            self.owner_checks.extend(later);
             self.entries.splice(low..low, replacement);
-        }
-        self.owner_checks.clear();
-        for (index, entry) in self.entries.iter().enumerate() {
-            if entry.map.needs_owner_check() {
-                self.owner_checks.push(index);
-            }
         }
         for &index in &self.owner_checks {
             let entry = &mut self.entries[index];
