@@ -42,7 +42,10 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{ops::Bound, sync::atomic::AtomicUsize};
 
 use crate::mem::page::{ContiguousPages, TaskPages};
-use crate::object::capability::memory_mapping::{AccessKind, AccessOp, ResolveFaultError};
+use crate::object::capability::memory_mapping::private_overlay::PrivateOverlay;
+use crate::object::capability::memory_mapping::{
+    AccessKind, AccessOp, MemoryMappingOps, ResolveFaultError,
+};
 use crate::{
     arch::vm::{free_virtual_address_space, get_root_pagetable, is_asid_used, mmu::PageTable},
     environment::PAGE_SIZE,
@@ -648,10 +651,53 @@ impl VirtualMemoryManager {
             }
         }
         allocations.extend(unclaimed.into_values());
+        // Freeze each private overlay once, however many VMAs share it:
+        // parent and child each go on with an empty overlay above it.
+        let mut frozen: BTreeMap<usize, (Arc<dyn MemoryMappingOps>, Arc<dyn MemoryMappingOps>)> =
+            BTreeMap::new();
+        let mut child_owners = BTreeMap::new();
+        let mut freed = Vec::new();
+        for map in inner.memmap.values_mut().filter(|map| !map.is_shared) {
+            let Some(owner) = map.owner.clone() else {
+                continue;
+            };
+            let Some(overlay) = owner.as_private_overlay() else {
+                continue;
+            };
+            let key = Arc::as_ptr(&owner) as *const () as usize;
+            let (parent, child) = frozen
+                .entry(key)
+                .or_insert_with(|| {
+                    // The frozen overlay below that only this one rests on
+                    // joins it first, so that chains stay as deep as the
+                    // address spaces still sharing pages.
+                    if overlay.sole_base().is_some() {
+                        freed.extend(overlay.absorb_base());
+                    }
+                    let below = if overlay.is_empty() {
+                        overlay.base()
+                    } else {
+                        Some(owner.clone())
+                    };
+                    (
+                        Arc::new(PrivateOverlay::new(below.clone())) as Arc<dyn MemoryMappingOps>,
+                        Arc::new(PrivateOverlay::new(below)) as Arc<dyn MemoryMappingOps>,
+                    )
+                })
+                .clone();
+            map.owner = Some(parent);
+            child_owners.insert(map.vmarea.start, child);
+            revoke.push(map.vmarea);
+        }
         let snapshot = inner
             .memmap
             .values()
             .map(|map| {
+                if let Some(child) = child_owners.remove(&map.vmarea.start) {
+                    let mut map = map.clone();
+                    map.owner = Some(child);
+                    return map;
+                }
                 copied
                     .remove(&map.vmarea.start)
                     .unwrap_or_else(|| map.clone())
@@ -663,6 +709,10 @@ impl VirtualMemoryManager {
                 root.unmap_range(area.start, area.end);
             }
         }
+        drop(inner);
+        // The guests of this address space are stopped, and publish before
+        // they run again.
+        drop(freed);
         Ok(snapshot)
     }
 
@@ -1456,10 +1506,11 @@ impl VirtualMemoryManager {
             permissions: first.permissions,
             is_shared: false,
             memory_attribute: MemoryAttribute::Normal,
-            owner: Some(Arc::new(
-                crate::object::capability::memory_mapping::anon_owner::AnonymousZeroPageOwner::new(
-                ),
-            )),
+            // Fresh memory: an overlay of its own, which cannot revive pages
+            // the mapping once had at these indices.
+            owner: Some(
+                crate::object::capability::memory_mapping::private_overlay::private_anonymous(),
+            ),
         };
         // No fallible operation remains. Preserve page indices for existing
         // owners, and make both old and new fault snapshots stale on a move.
@@ -2176,6 +2227,13 @@ impl VirtualMemoryManager {
         let page_idx = (page_vaddr - memory_map.vm_start) / PAGE_SIZE;
         let mut perms = memory_map.permissions;
 
+        if !memory_map.is_shared
+            && let Some(owner) = &memory_map.owner
+            && owner.as_private_overlay().is_some()
+        {
+            return self.fault_private_overlay(access, &memory_map, allow_reclaim);
+        }
+
         let page_paddr = if let Some(owner) = &memory_map.owner {
             let owner_access = if !memory_map.is_shared {
                 crate::object::capability::memory_mapping::AccessKind {
@@ -2424,6 +2482,224 @@ impl VirtualMemoryManager {
         } else {
             Err("No root page table available")
         }
+    }
+
+    /// Resolve a fault on a mapping whose private pages a [`PrivateOverlay`]
+    /// holds: map the overlay's own page, or the page below it read-only, or
+    /// give the overlay a page of its own (copied, or zero-filled) when the
+    /// access needs one. The VMAs stay as they are.
+    fn fault_private_overlay(
+        &self,
+        access: AccessKind,
+        memory_map: &VirtualMemoryMap,
+        allow_reclaim: bool,
+    ) -> Result<(), &'static str> {
+        use crate::object::capability::memory_mapping::private_overlay::Backing;
+        let owner = memory_map.owner.as_ref().unwrap();
+        let overlay = owner.as_private_overlay().unwrap();
+        let page_vaddr = access.vaddr & !(PAGE_SIZE - 1);
+        let index = (page_vaddr - memory_map.vm_start) / PAGE_SIZE;
+        let store = access.op == AccessOp::Store;
+        let writable = memory_map.permissions & memory_map.maximum_permissions;
+        let read_only = writable & !(VirtualMemoryPermission::Write as usize);
+        let (page_paddr, perms) = loop {
+            match overlay.lookup(index) {
+                Backing::Own(pa) => break (pa, writable),
+                Backing::Inherited(pa) if !store => break (pa, read_only),
+                Backing::Inherited(pa) => {
+                    if overlay.sole_base().is_some() {
+                        self.absorb_overlay_base(overlay);
+                        continue;
+                    }
+                    let copy = self.allocate_private_pages(1, page_vaddr, allow_reclaim)?;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            phys_to_virt(pa) as *const u8,
+                            phys_to_virt(copy.as_paddr()) as *mut u8,
+                            PAGE_SIZE,
+                        );
+                    }
+                    let new_paddr = copy.as_paddr();
+                    if overlay.insert(index, copy).is_err() {
+                        continue;
+                    }
+                    break (new_paddr, writable);
+                }
+                Backing::Base(bottom) => {
+                    let load = AccessKind {
+                        op: AccessOp::Load,
+                        vaddr: access.vaddr,
+                        size: access.size,
+                    };
+                    let resolved = match bottom.resolve_fault(&load, index, memory_map.vm_start) {
+                        Ok(resolved) => resolved,
+                        Err(ResolveFaultError::NoMemory) if allow_reclaim => {
+                            let _pressure = crate::mem::pressure::begin_reclaim();
+                            crate::mem::page_cache::PageCacheManager::global()
+                                .reclaim_clean_pages(64);
+                            return self.lazy_map_page_with_reclaim(access, false);
+                        }
+                        Err(_) => return Err("Owner failed to resolve fault"),
+                    };
+                    let perms = bottom.fault_page_permissions(&access, memory_map.permissions)
+                        & memory_map.maximum_permissions;
+                    if !bottom.private_fault_requires_copy(&access) {
+                        let store_access = AccessKind {
+                            op: AccessOp::Store,
+                            ..access
+                        };
+                        let perms = if bottom.private_fault_requires_copy(&store_access) {
+                            perms & !(VirtualMemoryPermission::Write as usize)
+                        } else {
+                            perms
+                        };
+                        break (resolved.paddr_page_base, perms);
+                    }
+                    // A run of the bottom's pages becomes the overlay's own:
+                    // a whole native page where the bottom has one, and a
+                    // growing run of zero pages after earlier ones, so that
+                    // sequential stores fault once per run, not per page.
+                    let granule = crate::vm::execution_page_size();
+                    let group_base = page_vaddr & !(granule - 1);
+                    let group_index = (group_base.wrapping_sub(memory_map.vm_start)) / PAGE_SIZE;
+                    let within_group = group_base >= memory_map.vmarea.start
+                        && group_base >= memory_map.vm_start
+                        && group_base + granule - 1 <= memory_map.vmarea.end
+                        && !overlay.holds_any(group_index, granule / PAGE_SIZE);
+                    let zero = bottom.has_immutable_zero_backing();
+                    let group_source = (granule > PAGE_SIZE && within_group && !zero)
+                        .then(|| bottom.stable_physical_extent(group_index, granule / PAGE_SIZE))
+                        .flatten();
+                    let zero_group =
+                        within_group && zero && (granule > PAGE_SIZE || cfg!(feature = "hosted"));
+                    let (base, size) = if zero_group || group_source.is_some() {
+                        (group_base, granule)
+                    } else {
+                        (page_vaddr, PAGE_SIZE)
+                    };
+                    let size = if zero_group && store {
+                        self.overlay_zero_span(memory_map, overlay, base, granule)
+                    } else {
+                        size
+                    };
+                    let pages =
+                        self.allocate_private_pages(size / PAGE_SIZE, base, allow_reclaim)?;
+                    if !zero {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                phys_to_virt(group_source.unwrap_or(resolved.paddr_page_base))
+                                    as *const u8,
+                                phys_to_virt(pages.as_paddr()) as *mut u8,
+                                size,
+                            );
+                        }
+                    }
+                    let first = (base - memory_map.vm_start) / PAGE_SIZE;
+                    let new_paddr = pages.as_paddr() + (page_vaddr - base) as u64;
+                    if overlay.insert(first, pages).is_err() {
+                        continue;
+                    }
+                    break (new_paddr, perms);
+                }
+                Backing::Unbacked => return Err("Private overlay has no backing"),
+            }
+        };
+        Self::sync_executable_page_for_mapping(perms, page_paddr);
+        let Some(mut root_pagetable) = self.get_root_page_table() else {
+            return Err("No root page table available");
+        };
+        let current = self.inner.read();
+        if !Self::fault_snapshot_matches(&current, memory_map, page_vaddr) {
+            drop(current);
+            drop(root_pagetable);
+            return self.lazy_map_page_with_reclaim(access, allow_reclaim);
+        }
+        root_pagetable.map(
+            page_vaddr,
+            page_paddr,
+            perms,
+            memory_map.memory_attribute,
+            true,
+            store,
+        );
+        Ok(())
+    }
+
+    /// Zeroed pages for a private run at `vaddr`, reclaiming clean page
+    /// cache once if memory is short.
+    fn allocate_private_pages(
+        &self,
+        count: usize,
+        vaddr: usize,
+        allow_reclaim: bool,
+    ) -> Result<ContiguousPages, &'static str> {
+        let allocate = || {
+            #[cfg(feature = "hosted")]
+            {
+                ContiguousPages::new_for_user_range(count, vaddr)
+            }
+            #[cfg(not(feature = "hosted"))]
+            {
+                let granule = crate::vm::execution_page_size();
+                if count * PAGE_SIZE > PAGE_SIZE && vaddr.is_multiple_of(granule) {
+                    ContiguousPages::new_aligned(count, granule)
+                } else {
+                    ContiguousPages::new(count)
+                }
+            }
+        };
+        if let Some(pages) = allocate() {
+            return Ok(pages);
+        }
+        if !allow_reclaim {
+            return Err("Failed to allocate a private page");
+        }
+        let _pressure = crate::mem::pressure::begin_reclaim();
+        crate::mem::page_cache::PageCacheManager::global().reclaim_clean_pages(64);
+        allocate().ok_or("Failed to allocate a private page")
+    }
+
+    /// How much zero-filled memory a store at the start of `base`'s native
+    /// page materializes: twice the overlay's own run just before it, up to
+    /// 128 KiB, within the VMA and short of any page an overlay holds.
+    fn overlay_zero_span(
+        &self,
+        memory_map: &VirtualMemoryMap,
+        overlay: &crate::object::capability::memory_mapping::private_overlay::PrivateOverlay,
+        base: usize,
+        granule: usize,
+    ) -> usize {
+        const LARGEST_SPAN: usize = 128 * 1024;
+        let first = (base - memory_map.vm_start) / PAGE_SIZE;
+        let before = overlay.own_run_before(first) * PAGE_SIZE / granule;
+        if before == 0 {
+            return granule;
+        }
+        let available = (memory_map.vmarea.end + 1 - base) / granule;
+        let mut granules = before
+            .saturating_mul(2)
+            .clamp(1, (LARGEST_SPAN / granule).max(1))
+            .min(available)
+            .max(1);
+        while granules > 1 && overlay.holds_any(first, granules * granule / PAGE_SIZE) {
+            granules /= 2;
+        }
+        granules * granule
+    }
+
+    /// Take over the frozen overlay below `overlay`, now that nothing else
+    /// rests on it. The pages `overlay` had replaced are freed once this
+    /// address space's threads cannot reach them through a stale mapping.
+    fn absorb_overlay_base(
+        &self,
+        overlay: &crate::object::capability::memory_mapping::private_overlay::PrivateOverlay,
+    ) {
+        let freed = overlay.absorb_base();
+        if !freed.is_empty() {
+            #[cfg(feature = "hosted")]
+            self.hosted_image().quiesce();
+        }
+        drop(freed);
     }
 
     /// Try to extend a mapping for an access that falls outside the current vmarea
@@ -2728,6 +3004,16 @@ impl VirtualMemoryManager {
             size: Some(1),
         };
         if op == AccessOp::Store && !map.is_shared && map.owner.is_some() {
+            // An overlay's own page is already this address space's to write.
+            if let Some(overlay) = map
+                .owner
+                .as_ref()
+                .and_then(|owner| owner.as_private_overlay())
+                && let crate::object::capability::memory_mapping::private_overlay::Backing::Own(pa) =
+                    overlay.lookup((vaddr - map.vm_start) / PAGE_SIZE)
+            {
+                return Some(pa + (vaddr % PAGE_SIZE) as u64);
+            }
             transaction.fault(access).ok()?;
             return self.get_root_page_table()?.translate(vaddr);
         }
@@ -2750,12 +3036,21 @@ impl VirtualMemoryManager {
     }
 
     fn raw_alias_requires_page(map: &VirtualMemoryMap, access: &AccessKind) -> bool {
-        !map.is_shared
-            && map.pmarea.start == 0
-            && map
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.private_fault_requires_copy(access))
+        use crate::object::capability::memory_mapping::private_overlay::Backing;
+        if map.is_shared || map.pmarea.start != 0 {
+            return false;
+        }
+        let Some(owner) = &map.owner else {
+            return false;
+        };
+        // An overlay's pages already exist; only its bottom's may need one.
+        if let Some(overlay) = owner.as_private_overlay() {
+            return match overlay.lookup((access.vaddr - map.vm_start) / PAGE_SIZE) {
+                Backing::Own(_) | Backing::Inherited(_) | Backing::Unbacked => false,
+                Backing::Base(bottom) => bottom.private_fault_requires_copy(access),
+            };
+        }
+        owner.private_fault_requires_copy(access)
     }
 
     fn resolve_alias(map: &VirtualMemoryMap, access: &AccessKind) -> Option<u64> {

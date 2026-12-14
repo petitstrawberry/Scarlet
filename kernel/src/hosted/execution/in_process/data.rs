@@ -85,6 +85,7 @@ impl DataWindow {
                     .and_then(|owner| owner.publication_generation())
             },
             |map| self.data_pages(map, granule),
+            |_, _, _| None,
         );
         if !changed {
             return Ok(());
