@@ -2239,3 +2239,64 @@ fn test_overlay_hard_links_a_lower_file_through_its_upper_copy() {
             .is_err()
     );
 }
+
+#[test_case]
+fn test_overlay_directory_read_survives_removing_entries_while_reading() {
+    use crate::fs::DirectoryEntry;
+
+    // `rm -rf` reads a directory and removes each entry as it goes; no entry
+    // may be skipped because earlier ones went away.
+    let lower: Arc<dyn FileSystemOperations> = TmpFS::new(0);
+    let upper: Arc<dyn FileSystemOperations> = TmpFS::new(0);
+    for i in 0..20 {
+        lower
+            .create(
+                &lower.root_node(),
+                &alloc::format!("lower{i}"),
+                FileType::RegularFile,
+                0o644,
+            )
+            .unwrap();
+        upper
+            .create(
+                &upper.root_node(),
+                &alloc::format!("upper{i}"),
+                FileType::RegularFile,
+                0o644,
+            )
+            .unwrap();
+    }
+    let (upper_mount, upper_entry) = make_mount_and_entry(upper.clone());
+    let (lower_mount, lower_entry) = make_mount_and_entry(lower.clone());
+    let overlay = OverlayFS::new(
+        Some((upper_mount, upper_entry)),
+        vec![(lower_mount, lower_entry)],
+        "test_overlay".to_string(),
+    )
+    .unwrap();
+    let root = overlay.root_node();
+    let directory = overlay.open(&root, 0).unwrap();
+    let mut removed = 0;
+    loop {
+        let mut buffer = vec![0u8; 512];
+        if directory.read(&mut buffer).unwrap() == 0 {
+            break;
+        }
+        let entry = unsafe { core::ptr::read_unaligned(buffer.as_ptr().cast::<DirectoryEntry>()) };
+        let name = core::str::from_utf8(&entry.name[..entry.name_len as usize])
+            .unwrap()
+            .to_string();
+        if name != "." && name != ".." {
+            overlay.remove(&root, &name).unwrap();
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 40);
+    assert!(
+        overlay
+            .readdir(&root)
+            .unwrap()
+            .iter()
+            .all(|e| e.name == "." || e.name == "..")
+    );
+}

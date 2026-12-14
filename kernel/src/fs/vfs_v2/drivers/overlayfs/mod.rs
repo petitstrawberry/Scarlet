@@ -1838,6 +1838,11 @@ pub struct OverlayDirectoryObject {
     overlay_fs: Arc<OverlayFS>,
     path: String, // Store path instead of node
     position: IrqRwSpinLock<u64>,
+    /// The merged listing, taken by the first read from the start, as Linux
+    /// overlayfs caches it per open directory. Positions index this
+    /// snapshot, so removing entries while reading (as `rm -rf` does) skips
+    /// none of the rest.
+    entries: IrqRwSpinLock<Option<Arc<Vec<crate::fs::DirectoryEntryInternal>>>>,
 }
 
 impl OverlayDirectoryObject {
@@ -1846,6 +1851,7 @@ impl OverlayDirectoryObject {
             overlay_fs,
             path,
             position: IrqRwSpinLock::new(0),
+            entries: IrqRwSpinLock::new(None),
         }
     }
 
@@ -1909,12 +1915,19 @@ impl StreamOps for OverlayDirectoryObject {
             .overlay_fs
             .lock_namespace()
             .map_err(StreamError::from)?;
-        // Collect all directory entries from all layers (simplified version)
-        let all_entries = self
-            .collect_directory_entries()
-            .map_err(StreamError::from)?;
-
         let position = *self.position.read() as usize;
+        let cached = self.entries.read().clone();
+        let all_entries = match cached {
+            Some(entries) if position != 0 => entries,
+            _ => {
+                let entries = Arc::new(
+                    self.collect_directory_entries()
+                        .map_err(StreamError::from)?,
+                );
+                *self.entries.write() = Some(entries.clone());
+                entries
+            }
+        };
 
         if position >= all_entries.len() {
             return Ok(0); // EOF
@@ -1927,11 +1940,12 @@ impl StreamOps for OverlayDirectoryObject {
         let mut dir_entry = crate::fs::DirectoryEntry::from_internal(fs_entry);
         if fs_entry.name != "." && fs_entry.name != ".." {
             let path = format!("{}/{}", self.path.trim_end_matches('/'), fs_entry.name);
+            // An entry removed since the listing was taken still reads, as on
+            // Linux; it has no size any more.
             dir_entry.size = self
                 .overlay_fs
                 .get_metadata_for_path(&path)
-                .map_err(StreamError::from)?
-                .size as u64;
+                .map_or(0, |metadata| metadata.size as u64);
         }
 
         // Calculate actual entry size
@@ -1994,9 +2008,17 @@ impl MemoryMappingOps for OverlayDirectoryObject {
 }
 
 impl FileObject for OverlayDirectoryObject {
-    fn seek(&self, _whence: crate::fs::SeekFrom) -> Result<u64, StreamError> {
-        // Seeking in directories not supported for now
-        Err(StreamError::NotSupported)
+    fn seek(&self, whence: crate::fs::SeekFrom) -> Result<u64, StreamError> {
+        // Back to the start (rewinddir), which takes a new listing, or to a
+        // position an earlier read reported.
+        match whence {
+            crate::fs::SeekFrom::Start(position) => {
+                *self.position.write() = position;
+                Ok(position)
+            }
+            crate::fs::SeekFrom::Current(0) => Ok(*self.position.read()),
+            _ => Err(StreamError::NotSupported),
+        }
     }
 
     fn metadata(&self) -> Result<crate::fs::FileMetadata, StreamError> {
