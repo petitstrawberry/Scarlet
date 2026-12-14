@@ -3997,6 +3997,18 @@ impl Task {
     /// (`process_pending_events_before_user_return`), so a task that spins
     /// in a kernel loop without yielding to user space would otherwise starve
     /// signal delivery indefinitely.
+    /// Whether this task's ABI would discard `control` without delivering
+    /// anything, so that a sender need neither queue it nor wake the task.
+    pub fn discards_process_control(&self, control: crate::ipc::event::ProcessControlType) -> bool {
+        self.linux_signal_state
+            .lock()
+            .as_ref()
+            .and_then(alloc::sync::Weak::upgrade)
+            .is_some_and(|state| {
+                crate::abi::linux::generic::signal::discards_process_control(&state.lock(), control)
+            })
+    }
+
     pub fn has_pending_process_control(&self) -> bool {
         self.event_queue.lock().has_pending_process_control()
     }
