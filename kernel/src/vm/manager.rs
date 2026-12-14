@@ -36,7 +36,7 @@
 //!
 
 extern crate alloc;
-use crate::sync::{IrqRwSpinLock, Mutex, MutexGuard};
+use crate::sync::{IrqRwSpinLock, Mutex, RwMutex, RwMutexReadGuard, RwMutexWriteGuard};
 use alloc::collections::btree_map::Values;
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{ops::Bound, sync::atomic::AtomicUsize};
@@ -129,20 +129,43 @@ pub struct VirtualMemoryManager {
     // A user address space uses one transaction for copies and mapping
     // publication across CLONE_VM siblings. Kernel mappings also change in
     // allocator and fault paths that cannot take a sleepable lock.
-    mapping_transaction: Option<Arc<Mutex<()>>>,
+    mapping_transaction: Option<Arc<RwMutex<()>>>,
+}
+
+/// The address space's mapping transaction, held shared or alone.
+enum TransactionGuard<'a> {
+    Shared(#[allow(dead_code)] RwMutexReadGuard<'a, ()>),
+    Exclusive(#[allow(dead_code)] RwMutexWriteGuard<'a, ()>),
 }
 
 pub(crate) struct MappingTransaction<'a> {
     vm: &'a VirtualMemoryManager,
-    _lock: Option<MutexGuard<'a, ()>>,
+    _lock: Option<TransactionGuard<'a>>,
+    /// Shared: translations may not change mappings, so a fault is refused
+    /// and noted here for the caller to retry with an exclusive transaction.
+    shared: bool,
+    needs_exclusive: core::cell::Cell<bool>,
 }
 
 impl MappingTransaction<'_> {
+    /// A translation was refused because it needs a fault, which a shared
+    /// transaction cannot take: retry it under [`VirtualMemoryManager::mapping_transaction`].
+    pub(crate) fn needs_exclusive(&self) -> bool {
+        self.needs_exclusive.get()
+    }
+
     #[inline]
     fn prepare_fault(&self) -> Result<(), &'static str> {
+        if self.shared {
+            self.needs_exclusive.set(true);
+            return Err("A shared mapping transaction cannot fault");
+        }
         #[cfg(feature = "hosted")]
         if self.vm.mapping_transaction.is_some() {
             let image = self.vm.hosted_image();
+            if !image.faults_stop_guests() {
+                return Ok(());
+            }
             if crate::sync::preemptible() {
                 image.quiesce();
             } else if !image.try_parked() {
@@ -356,14 +379,14 @@ impl VirtualMemoryManager {
     /// # Returns
     /// A new virtual memory manager with default values.
     pub fn new() -> Self {
-        Self::new_with_mapping_transaction(Some(Arc::new(Mutex::new(()))))
+        Self::new_with_mapping_transaction(Some(Arc::new(RwMutex::new(()))))
     }
 
     pub(crate) fn new_kernel() -> Self {
         Self::new_with_mapping_transaction(None)
     }
 
-    fn new_with_mapping_transaction(mapping_transaction: Option<Arc<Mutex<()>>>) -> Self {
+    fn new_with_mapping_transaction(mapping_transaction: Option<Arc<RwMutex<()>>>) -> Self {
         let inner = InnerVmm {
             #[cfg(feature = "hosted")]
             execution: Arc::default(),
@@ -443,10 +466,32 @@ impl VirtualMemoryManager {
         transaction
     }
 
+    /// Hold the address space's mapping transaction alone: mappings may
+    /// change, and no other transaction runs.
     pub(crate) fn mapping_transaction(&self) -> MappingTransaction<'_> {
         MappingTransaction {
             vm: self,
-            _lock: self.mapping_transaction.as_deref().map(Mutex::lock),
+            _lock: self
+                .mapping_transaction
+                .as_deref()
+                .map(|lock| TransactionGuard::Exclusive(lock.write())),
+            shared: false,
+            needs_exclusive: core::cell::Cell::new(false),
+        }
+    }
+
+    /// Share the mapping transaction with other readers: mappings stay as
+    /// they are while it is held, and translations that would need a fault
+    /// are refused ([`MappingTransaction::needs_exclusive`]). Not reentrant.
+    pub(crate) fn mapping_transaction_shared(&self) -> MappingTransaction<'_> {
+        MappingTransaction {
+            vm: self,
+            _lock: self
+                .mapping_transaction
+                .as_deref()
+                .map(|lock| TransactionGuard::Shared(lock.read())),
+            shared: true,
+            needs_exclusive: core::cell::Cell::new(false),
         }
     }
 
@@ -457,12 +502,14 @@ impl VirtualMemoryManager {
             return Some(self.mapping_transaction());
         }
         let lock = match self.mapping_transaction.as_deref() {
-            Some(transaction) => Some(transaction.try_lock()?),
+            Some(transaction) => Some(TransactionGuard::Exclusive(transaction.try_write()?)),
             None => None,
         };
         Some(MappingTransaction {
             vm: self,
             _lock: lock,
+            shared: false,
+            needs_exclusive: core::cell::Cell::new(false),
         })
     }
 

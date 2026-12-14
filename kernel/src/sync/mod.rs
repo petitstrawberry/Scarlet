@@ -18,6 +18,7 @@ pub mod mutex;
 pub mod once;
 pub mod preempt;
 pub mod readiness;
+pub mod rw_mutex;
 pub mod rw_spinlock;
 pub mod sequence;
 pub(crate) mod snapshot;
@@ -34,6 +35,7 @@ pub use preempt::{
     preemptible,
 };
 pub use readiness::ReadinessRegistration;
+pub use rw_mutex::{RwMutex, RwMutexReadGuard, RwMutexWriteGuard};
 pub use rw_spinlock::{
     IrqRwSpinLock, IrqRwSpinLockReadGuard, IrqRwSpinLockWriteGuard, RwSpinLock,
     RwSpinLockReadGuard, RwSpinLockWriteGuard,
