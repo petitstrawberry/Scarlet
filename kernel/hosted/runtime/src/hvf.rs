@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u16, value: *mut u64) -> i32;
     fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u16, value: u64) -> i32;
     fn hv_vcpu_get_simd_fp_reg(vcpu: u64, reg: u32, value: *mut u128) -> i32;
+    fn hv_vcpu_set_vtimer_offset(vcpu: u64, offset: u64) -> i32;
     // Takes its 128-bit value in q0; see set_simd_fp_reg.
     fn hv_vcpu_set_simd_fp_reg();
 }
@@ -82,6 +83,26 @@ pub mod sys {
     pub const CNTKCTL_EL1: u16 = 0xc708;
     pub const TPIDR_EL0: u16 = 0xde82;
     pub const SP_EL1: u16 = 0xe208;
+}
+
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+}
+
+/// The host's counter, which a vCPU whose virtual timer offset is 0 reads as
+/// CNTVCT_EL0.
+pub fn host_counter() -> u64 {
+    // SAFETY: a plain C call.
+    unsafe { mach_absolute_time() }
+}
+
+/// The counter's period as a fraction of a nanosecond: (numerator, denominator).
+pub fn host_timebase() -> (u32, u32) {
+    let mut info = [0u32; 2];
+    // SAFETY: a plain C call writing two words.
+    unsafe { mach_timebase_info(&mut info) };
+    (info[0], info[1])
 }
 
 /// Create this process's VM with the largest intermediate physical address
@@ -225,6 +246,14 @@ impl Vcpu {
         // SAFETY: this thread owns the vCPU; the register is 16 plain bytes.
         unsafe { hv_vcpu_get_simd_fp_reg(self.id, index, &mut value) };
         value
+    }
+
+    /// Make the guest's CNTVCT_EL0 read the host counter less `offset`.
+    pub fn set_vtimer_offset(&mut self, offset: u64) -> io::Result<()> {
+        // SAFETY: this thread owns the vCPU.
+        check("hv_vcpu_set_vtimer_offset", unsafe {
+            hv_vcpu_set_vtimer_offset(self.id, offset)
+        })
     }
 
     pub fn set_simd(&mut self, index: u32, value: u128) {

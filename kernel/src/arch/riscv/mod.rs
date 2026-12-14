@@ -116,6 +116,12 @@ pub fn log_user_backtrace(task: &Task, trapframe: &Trapframe) {
 ///
 /// * `start_vaddr` - Kernel virtual address used to write the executable bytes.
 /// * `len` - Number of bytes written.
+/// A counter user code can read, and how the kernel's monotonic clock
+/// follows from it, if user code may read one.
+pub fn user_counter() -> Option<crate::time::user_clock::UserCounter> {
+    None
+}
+
 pub fn sync_icache_for_execution(start_vaddr: usize, len: usize) {
     let _ = start_vaddr;
     if len == 0 {

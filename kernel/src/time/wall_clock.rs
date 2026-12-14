@@ -15,6 +15,12 @@ impl WallClock {
         Self { anchor: None }
     }
 
+    /// The (Unix, monotonic) nanosecond pair the clock reads from, if set.
+    pub fn anchor(&self) -> Option<(u64, u64)> {
+        self.anchor
+            .map(|anchor| (anchor.unix_ns, anchor.monotonic_ns))
+    }
+
     pub fn read(&self, now_ns: u64) -> Option<u64> {
         let anchor = self.anchor?;
         // u64::MAX is the Native ABI's unavailable sentinel, never a date.

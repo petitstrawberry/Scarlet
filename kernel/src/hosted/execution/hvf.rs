@@ -723,6 +723,8 @@ fn configure(vcpu: &mut Vcpu, kernel_root: u64, frame: u64) -> io::Result<()> {
     vcpu.set_sys_reg(sys::SCTLR_EL1, sctlr)?;
     vcpu.set_sys_reg(sys::CPACR_EL1, 3 << 20)?; // FP/SIMD at EL0 and EL1
     vcpu.set_sys_reg(sys::CNTKCTL_EL1, 1 << 1)?; // EL0 reads CNTVCT_EL0
+    // CNTVCT_EL0 is the host counter, which the vDSO converts as the kernel does.
+    vcpu.set_vtimer_offset(0)?;
     Ok(())
 }
 

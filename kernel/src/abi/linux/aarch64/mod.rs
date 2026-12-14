@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub mod signal;
+mod vdso;
 
 const TRACE_KVM_COMPAT_SYSCALLS: bool = false;
 
@@ -341,6 +342,17 @@ impl AbiModule for LinuxAarch64Abi {
                         advertise_host_pages(&mut auxv);
                         generic::credentials::update_auxv(task, &mut auxv);
                         generic::exec::add_clock_auxv(&mut auxv)?;
+                        if let Some(base) = vdso::map_into(&task.vm_manager)? {
+                            const AT_SYSINFO_EHDR: u64 = 33;
+                            let end = auxv
+                                .iter()
+                                .position(|entry| entry.a_type == crate::task::elf_loader::AT_NULL)
+                                .ok_or("Missing auxiliary vector terminator")?;
+                            auxv.insert(
+                                end,
+                                crate::task::elf_loader::AuxVec::new(AT_SYSINFO_EHDR, base as u64),
+                            );
+                        }
                         generic::exec::add_random_auxv(task, &mut sp, &mut auxv)?;
 
                         let auxv_size = auxv.len() * 16;

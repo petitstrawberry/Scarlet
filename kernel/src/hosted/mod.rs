@@ -106,6 +106,27 @@ fn choose_execution_backend() -> Result<ExecutionBackend, &'static str> {
     }
 }
 
+/// The counter guest user code reads, where it reads the host's: a
+/// Hypervisor.framework vCPU's CNTVCT_EL0, whose virtual timer offset is 0.
+/// The kernel's monotonic clock is the host's, so it follows the counter
+/// by the host's timebase.
+pub(crate) fn user_counter() -> Option<crate::time::user_clock::UserCounter> {
+    #[cfg(target_os = "macos")]
+    if chosen_execution_backend() == Some(ExecutionBackend::Hvf) {
+        use scarlet_hosted_runtime::hvf::{host_counter, host_timebase};
+        let (numerator, denominator) = host_timebase();
+        let before = host_counter();
+        let nanoseconds = crate::arch::timer::get_time();
+        let after = host_counter();
+        return Some(crate::time::user_clock::UserCounter {
+            counter: before + (after - before) / 2,
+            multiplier: ((u128::from(numerator) << 32) / u128::from(denominator)) as u64,
+            nanoseconds,
+        });
+    }
+    None
+}
+
 /// The lowest address a guest image can be loaded at. A worker runs a guest
 /// at its own addresses in a host process, and Darwin keeps the first 4 GiB
 /// of every arm64 process for `__PAGEZERO` (a process with less is killed),
