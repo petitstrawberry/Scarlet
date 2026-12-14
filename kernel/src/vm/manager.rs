@@ -261,6 +261,20 @@ impl VirtualMemoryManager {
         inner.execution.invalidate_publication();
         inner
     }
+    /// The maps overlapping `start..=end`, in address order.
+    #[cfg(feature = "hosted")]
+    pub(crate) fn memmaps_overlapping(&self, start: usize, end: usize) -> Vec<VirtualMemoryMap> {
+        let inner = self.inner.read();
+        let mut maps = Vec::new();
+        if let Some((_, map)) = inner.memmap.range(..start).next_back()
+            && map.vmarea.end >= start
+        {
+            maps.push(map.clone());
+        }
+        maps.extend(inner.memmap.range(start..=end).map(|(_, map)| map.clone()));
+        maps
+    }
+
     #[cfg(feature = "hosted")]
     pub(crate) fn hosted_image(&self) -> Arc<crate::hosted::execution::Image> {
         self.inner.read().execution.clone()
@@ -1930,7 +1944,9 @@ impl VirtualMemoryManager {
             return Ok(false);
         }
 
-        let mut inner = self.write_inner();
+        // Bumps the hosted publication below, with the range it changes,
+        // before the first change and under this lock.
+        let mut inner = self.inner.write();
         self.record_inner_writer(WRITE_SITE_COW_COMMIT);
         let current_key = match inner.memmap.range(..=page_vaddr).next_back() {
             Some((key, current)) if page_end <= current.vmarea.end => *key,
@@ -1956,6 +1972,14 @@ impl VirtualMemoryManager {
         };
         if !source_matches {
             return Ok(false);
+        }
+        #[cfg(feature = "hosted")]
+        {
+            // Only the source VMA changes: it splits around the replacement.
+            let area = inner.memmap[&current_key].vmarea;
+            inner
+                .execution
+                .invalidate_publication_range(area.start, area.end);
         }
 
         let current = inner

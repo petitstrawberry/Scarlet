@@ -34,6 +34,9 @@ use std::{io, os::fd::AsFd};
 #[derive(Default)]
 pub(crate) struct Image {
     publication_generation: AtomicU64,
+    /// What the latest generations changed, for a backend that republishes
+    /// only that.
+    changes: crate::sync::IrqSpinLock<ChangeLog>,
     guest_page_size: AtomicUsize,
     code: Mutex<Vec<(MappingOrigin, Range<usize>)>>,
     file_code: Mutex<BTreeMap<MappingOrigin, Arc<[Range<usize>]>>>,
@@ -66,6 +69,10 @@ struct Extent {
 impl admission_cache::Snapshot for crate::vm::vmem::VirtualMemoryMap {
     fn key(&self) -> usize {
         self.vmarea.start
+    }
+
+    fn overlaps(&self, start: usize, end: usize) -> bool {
+        self.vmarea.start <= end && start <= self.vmarea.end
     }
 
     fn needs_owner_check(&self) -> bool {
@@ -184,13 +191,60 @@ impl Running {
     }
 }
 
+/// The range each recent publication generation changed: `None` where any
+/// mapping may have.
+#[derive(Default)]
+struct ChangeLog {
+    entries: alloc::collections::VecDeque<(u64, Option<(usize, usize)>)>,
+}
+
+impl ChangeLog {
+    const LENGTH: usize = 64;
+}
+
 impl Image {
+    /// Any mapping may have changed. The caller holds the VM's metadata lock.
     pub(crate) fn invalidate_publication(&self) {
-        self.publication_generation
+        self.note_change(None);
+    }
+
+    /// Only maps overlapping `start..=end` changed. The caller holds the VM's
+    /// metadata lock.
+    pub(crate) fn invalidate_publication_range(&self, start: usize, end: usize) {
+        self.note_change(Some((start, end)));
+    }
+
+    fn note_change(&self, range: Option<(usize, usize)>) {
+        let mut log = self.changes.lock();
+        let generation = self
+            .publication_generation
             .fetch_update(Ordering::Release, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
-            .expect("Hosted publication generation exhausted");
+            .expect("Hosted publication generation exhausted")
+            + 1;
+        if log.entries.len() == ChangeLog::LENGTH {
+            log.entries.pop_front();
+        }
+        log.entries.push_back((generation, range));
+    }
+
+    /// The ranges changed after generation `since` up to `until`, or `None`
+    /// when any of those changes is unknown or no longer recorded.
+    #[cfg(target_os = "macos")]
+    fn changes_between(&self, since: u64, until: u64) -> Option<Vec<(usize, usize)>> {
+        let log = self.changes.lock();
+        let first = log.entries.front()?.0;
+        if since + 1 < first {
+            return None;
+        }
+        let mut ranges = Vec::new();
+        for &(generation, range) in &log.entries {
+            if generation > since && generation <= until {
+                ranges.push(range?);
+            }
+        }
+        Some(ranges)
     }
 
     pub(crate) fn set_guest_page_size(&self, size: usize) {
@@ -583,37 +637,80 @@ fn refresh_extents(
 ) -> bool {
     admission.update(
         image.publication_generation.load(Ordering::Acquire),
-        || {
-            vm.memmaps_iter_with(|maps| {
-                maps.filter(|m| Perm::User.contained_in(m.permissions) && m.permissions & 7 != 0)
-                    .cloned()
-                    .collect()
-            })
-        },
-        |m| match &m.owner {
-            Some(owner) => owner.publication_generation(),
-            None => Some(0),
-        },
-        |m| {
-            let mut extents = Vec::new();
-            image.retain_file_code(m);
-            visit_resident_extents(m, |address, pa, len, perms| {
-                extents.push((
-                    address,
-                    Extent {
-                        origin: m.mapping_origin,
-                        vm_start: m.vm_start,
-                        pa,
-                        len,
-                        perms,
-                        parts: Vec::new(),
-                        republish: false,
-                    },
-                ));
-            });
-            extents
-        },
+        || vm.memmaps_iter_with(|maps| maps.filter(|m| published(m)).cloned().collect()),
+        map_version,
+        |m| map_extents(image, m),
     )
+}
+
+/// Bring `admission` up to date by what changed since its generation, when
+/// that is known: `retired` gets the extents that went or changed and
+/// `fresh` those that came or changed. Returns false when only a full
+/// [`refresh_extents`] can.
+#[cfg(target_os = "macos")]
+fn refresh_changed_extents(
+    admission: &mut admission_cache::Cache<crate::vm::vmem::VirtualMemoryMap, Vec<(usize, Extent)>>,
+    image: &Image,
+    vm: &crate::vm::manager::VirtualMemoryManager,
+    retired: &mut Vec<Vec<(usize, Extent)>>,
+    fresh: &mut Vec<Vec<(usize, Extent)>>,
+) -> bool {
+    let now = image.publication_generation.load(Ordering::Acquire);
+    let Some(since) = admission.generation() else {
+        return false;
+    };
+    let Some(ranges) = image.changes_between(since, now) else {
+        return false;
+    };
+    admission.update_ranges(
+        now,
+        &ranges,
+        |start, end| {
+            let mut maps = vm.memmaps_overlapping(start, end);
+            maps.retain(published);
+            maps
+        },
+        map_version,
+        |m| map_extents(image, m),
+        retired,
+        fresh,
+    )
+}
+
+/// Whether a backend publishes `m` to the guest at all.
+#[cfg(not(target_os = "ios"))]
+fn published(m: &VirtualMemoryMap) -> bool {
+    Perm::User.contained_in(m.permissions) && m.permissions & 7 != 0
+}
+
+#[cfg(not(target_os = "ios"))]
+fn map_version(m: &VirtualMemoryMap) -> Option<u64> {
+    match &m.owner {
+        Some(owner) => owner.publication_generation(),
+        None => Some(0),
+    }
+}
+
+/// The resident extents of `m` a backend publishes.
+#[cfg(not(target_os = "ios"))]
+fn map_extents(image: &Image, m: &VirtualMemoryMap) -> Vec<(usize, Extent)> {
+    let mut extents = Vec::new();
+    image.retain_file_code(m);
+    visit_resident_extents(m, |address, pa, len, perms| {
+        extents.push((
+            address,
+            Extent {
+                origin: m.mapping_origin,
+                vm_start: m.vm_start,
+                pa,
+                len,
+                perms,
+                parts: Vec::new(),
+                republish: false,
+            },
+        ));
+    });
+    extents
 }
 
 /// Translate a VMA snapshot into the resident, permission-checked backing

@@ -344,6 +344,12 @@ unsafe impl<T: Send> Send for IrqSpinLock<T> {}
 // is live, preventing same-CPU interrupt reentrancy.
 unsafe impl<T: Send> Sync for IrqSpinLock<T> {}
 
+impl<T: Default> Default for IrqSpinLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
 impl<T> IrqSpinLock<T> {
     /// Create a new `IrqSpinLock` initialized to `value`.
     pub const fn new(value: T) -> Self {

@@ -10,7 +10,8 @@
 //! returning to EL0 after an entry was removed or narrowed.
 
 use super::{
-    Extent, GuestRun, Image, InterruptTarget, admission_cache, changed_extents, refresh_extents,
+    Extent, GuestRun, Image, InterruptTarget, admission_cache, changed_extents,
+    refresh_changed_extents, refresh_extents,
 };
 use crate::{
     arch::Trapframe,
@@ -392,6 +393,9 @@ impl Tables {
                 descriptor & ADDRESS
             } else if create {
                 let next = self.allocate()?;
+                // Other vCPUs may walk the table meanwhile: the zeroed table
+                // must be visible before the entry that links it.
+                core::sync::atomic::fence(Ordering::Release);
                 unsafe { slot.write_volatile(next | 0b11) };
                 next
             } else {
@@ -406,6 +410,8 @@ impl Tables {
 
     fn set(&mut self, va: u64, descriptor: u64) -> io::Result<()> {
         let slot = self.entry(va, true)?.expect("created");
+        // The page's contents before the entry that maps it, as above.
+        core::sync::atomic::fence(Ordering::Release);
         // SAFETY: an entry of this table.
         unsafe { slot.write_volatile(descriptor) };
         Ok(())
@@ -424,7 +430,8 @@ impl Tables {
 pub(in crate::hosted) struct Space {
     tables: Tables,
     asid: u16,
-    installed: Vec<(usize, Extent)>,
+    /// What the table maps, by guest address.
+    installed: BTreeMap<usize, Extent>,
     admission: admission_cache::Cache<VirtualMemoryMap, Vec<(usize, Extent)>>,
     gate: Arc<RunGate>,
     resync_code: bool,
@@ -441,7 +448,7 @@ impl Space {
         Ok(Self {
             tables: Tables::new()?,
             asid,
-            installed: Vec::new(),
+            installed: BTreeMap::new(),
             admission: Default::default(),
             gate: Arc::new(RunGate::new(WorkerId {
                 address_space: asid as usize,
@@ -455,41 +462,73 @@ impl Space {
         self.tables.root | u64::from(self.asid) << 48
     }
 
-    /// Bring the stage-1 table up to date with the published extents, with
-    /// every other thread of this space stopped.
+    /// Bring the stage-1 table up to date with the published extents. Other
+    /// threads of this space are stopped first unless mappings are only added.
     fn publish(&mut self, image: &Image, task: &Task) -> io::Result<()> {
-        let changed = refresh_extents(&mut self.admission, image, &task.vm_manager);
-        if !changed && !self.resync_code {
+        let (mut retired, mut fresh) = (Vec::new(), Vec::new());
+        let (removed, added) = if refresh_changed_extents(
+            &mut self.admission,
+            image,
+            &task.vm_manager,
+            &mut retired,
+            &mut fresh,
+        ) {
+            // Only what changed: the extents that went and those that came,
+            // less any that did both (a VMA split keeps its pages).
+            let mut old: Vec<(usize, Extent)> = retired.into_iter().flatten().collect();
+            let mut new: Vec<(usize, Extent)> = fresh.into_iter().flatten().collect();
+            old.sort_by_key(|(address, _)| *address);
+            new.sort_by_key(|(address, _)| *address);
+            let removed: Vec<(usize, Extent)> = changed_extents(&old, &new).cloned().collect();
+            let added: Vec<(usize, Extent)> = changed_extents(&new, &old).cloned().collect();
+            (removed, added)
+        } else {
+            if !refresh_extents(&mut self.admission, image, &task.vm_manager) && !self.resync_code {
+                return Ok(());
+            }
+            let desired: Vec<(usize, Extent)> = self
+                .admission
+                .values()
+                .flat_map(|extents| extents.iter().cloned())
+                .collect();
+            let installed: Vec<(usize, Extent)> = self
+                .installed
+                .iter()
+                .map(|(address, extent)| (*address, extent.clone()))
+                .collect();
+            let removed: Vec<(usize, Extent)> =
+                changed_extents(&installed, &desired).cloned().collect();
+            let added: Vec<(usize, Extent)> =
+                changed_extents(&desired, &installed).cloned().collect();
+            (removed, added)
+        };
+        if removed.is_empty() && added.is_empty() && !self.resync_code {
             return Ok(());
         }
-        let desired: Vec<(usize, Extent)> = self
-            .admission
-            .values()
-            .flat_map(|extents| extents.iter().cloned())
-            .collect();
-        if desired == self.installed && !self.resync_code {
-            return Ok(());
-        }
-        let barrier = self
-            .gate
-            .close_for_mapping()
-            .map_err(|_| io::Error::other("Address space unavailable"))?;
-        for permit in barrier.issued_permits() {
-            kick_cpu(permit.vcpu);
-        }
-        let parked = barrier
-            .wait()
-            .map_err(|_| io::Error::other("Address space retired"))?;
-        let removed: Vec<(usize, Extent)> = changed_extents(&self.installed, &desired)
-            .cloned()
-            .collect();
-        let added: Vec<(usize, Extent)> = changed_extents(&desired, &self.installed)
-            .cloned()
-            .collect();
-        let narrowed = !removed.is_empty();
+        // Entries that go or change may be in other vCPUs' TLBs: stop them.
+        // An entry that was invalid cannot be, so additions need no stop.
+        let parked = if removed.is_empty() && !self.resync_code {
+            None
+        } else {
+            let barrier = self
+                .gate
+                .close_for_mapping()
+                .map_err(|_| io::Error::other("Address space unavailable"))?;
+            for permit in barrier.issued_permits() {
+                kick_cpu(permit.vcpu);
+            }
+            Some(
+                barrier
+                    .wait()
+                    .map_err(|_| io::Error::other("Address space retired"))?,
+            )
+        };
         for (address, extent) in &removed {
             for offset in (0..extent.len).step_by(PAGE) {
                 self.tables.clear((address + offset) as u64)?;
+            }
+            if self.installed.get(address) == Some(extent) {
+                self.installed.remove(address);
             }
         }
         for (address, extent) in &added {
@@ -500,6 +539,7 @@ impl Space {
                     user_descriptor(ipa_of(pa)?, extent.perms),
                 )?;
             }
+            self.installed.insert(*address, extent.clone());
         }
         // Code the host wrote must reach the guest's instruction fetch.
         let resync = core::mem::take(&mut self.resync_code);
@@ -510,13 +550,14 @@ impl Space {
         {
             CODE.fetch_add(1, Ordering::AcqRel);
         }
-        if narrowed {
+        if !removed.is_empty() {
             SHOOTDOWN.fetch_add(1, Ordering::AcqRel);
         }
-        self.installed = desired;
-        parked
-            .finish_after_mapping_ack(MappingOutcome::Committed)
-            .map_err(|_| io::Error::other("Address space retired"))?;
+        if let Some(parked) = parked {
+            parked
+                .finish_after_mapping_ack(MappingOutcome::Committed)
+                .map_err(|_| io::Error::other("Address space retired"))?;
+        }
         Ok(())
     }
 }
