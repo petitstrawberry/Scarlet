@@ -182,19 +182,15 @@ impl VfsNode for Ext2Node {
             })?;
         let lock = fs.get_inode_lock(self.inode_number);
         let _guard = lock.lock();
+        let (generation, cached) = fs.cached_access_acl(self.inode_number);
         let inode = fs.read_inode(self.inode_number)?;
         let acl = if inode.get_file_acl() == 0 && fs.superblock.get_inode_size() == 128 {
             None
+        } else if let Some(acl) = cached {
+            acl
         } else {
-            match fs.get_locked_xattr(
-                self.inode_number,
-                &inode,
-                scarlet_abi::shield::FILE_ACCESS_ACL,
-            ) {
-                Ok(bytes) => Some(bytes),
-                Err(crate::fs::vfs_v2::xattr::Error::Missing) => None,
-                Err(e) => return Err(Self::label_metadata_error(e, "read access ACL")),
-            }
+            fs.load_access_acl(generation, self.inode_number, &inode)
+                .map_err(|e| Self::label_metadata_error(e, "read access ACL"))?
         };
         Ok(Some(InodeSecurity {
             access: fs.inode_access(&inode),

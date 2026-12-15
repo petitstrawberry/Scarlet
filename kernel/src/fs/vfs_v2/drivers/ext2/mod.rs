@@ -309,6 +309,9 @@ pub struct Ext2FileSystem {
     /// LRU cached inodes
     inode_cache: IrqRwSpinLock<InodeLruCache>,
     inode_labels: IrqSpinLock<BTreeMap<u32, Arc<crate::shield::file::Labels>>>,
+    /// Each inode's access ACL as its xattrs last held it, so that the path
+    /// walk's permission checks do not decode them for every component.
+    access_acls: IrqRwSpinLock<AccessAclCache>,
     /// LRU cached blocks
     block_cache: IrqRwSpinLock<BlockLruCache>,
     /// Per-inode locks serialize directory mutations and regular-file writes,
@@ -479,6 +482,64 @@ impl<K: Copy + Eq + core::hash::Hash, V> ClockCache<K, V> {
 }
 
 /// Recently used inodes, by number.
+/// Access ACLs by inode number. Every write of an inode's record or xattrs
+/// drops its entry and advances the generation; a lookup that read the xattrs
+/// stores what it found only if no write happened meanwhile, so it never puts
+/// back a value a writer has just replaced.
+struct AccessAclCache {
+    entries: ClockCache<u32, Option<Vec<u8>>>,
+    generation: u64,
+}
+
+impl AccessAclCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: ClockCache::new(capacity),
+            generation: 0,
+        }
+    }
+
+    fn get(&self, inode_number: u32) -> Option<Option<Vec<u8>>> {
+        self.entries.get(inode_number).cloned()
+    }
+
+    fn invalidate(&mut self, inode_number: u32) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.remove(inode_number);
+    }
+
+    /// Store `acl`, read while the cache was at `generation`.
+    fn insert_if_current(&mut self, generation: u64, inode_number: u32, acl: Option<Vec<u8>>) {
+        if self.generation == generation {
+            self.entries.insert(inode_number, acl);
+        }
+    }
+}
+
+/// Drops an inode's cached ACL when the write it guards ends.
+struct AccessAclInvalidation<'a> {
+    filesystem: &'a Ext2FileSystem,
+    inode_number: u32,
+}
+
+impl<'a> AccessAclInvalidation<'a> {
+    fn new(filesystem: &'a Ext2FileSystem, inode_number: u32) -> Self {
+        Self {
+            filesystem,
+            inode_number,
+        }
+    }
+}
+
+impl Drop for AccessAclInvalidation<'_> {
+    fn drop(&mut self) {
+        self.filesystem
+            .access_acls
+            .write()
+            .invalidate(self.inode_number);
+    }
+}
+
 struct InodeLruCache(ClockCache<u32, Ext2Inode>);
 
 impl InodeLruCache {
@@ -610,6 +671,7 @@ impl Ext2FileSystem {
             next_file_id: IrqSpinLock::new(2), // Start from 2, root is 1
             inode_cache: IrqRwSpinLock::new(InodeLruCache::new(8192)),
             inode_labels: IrqSpinLock::new(BTreeMap::new()),
+            access_acls: IrqRwSpinLock::new(AccessAclCache::new(8192)),
             block_cache: IrqRwSpinLock::new(BlockLruCache::new(8192)),
             inode_locks: IrqRwSpinLock::new(BTreeMap::new()),
             inode_table_block_locks: IrqRwSpinLock::new(BTreeMap::new()),
@@ -1464,6 +1526,37 @@ impl Ext2FileSystem {
         self.get_locked_xattr(inode_number, &inode, name)
     }
 
+    /// The inode's cached access ACL, and the cache generation to read it
+    /// under otherwise. Take the generation before reading the inode, so a
+    /// write that lands after either read keeps the result out of the cache.
+    fn cached_access_acl(&self, inode_number: u32) -> (u64, Option<Option<Vec<u8>>>) {
+        let cache = self.access_acls.read();
+        (cache.generation, cache.get(inode_number))
+    }
+
+    /// Read the inode's access ACL from its xattrs and cache it unless a
+    /// write happened since `generation`. The caller holds the inode's lock.
+    fn load_access_acl(
+        &self,
+        generation: u64,
+        inode_number: u32,
+        inode: &Ext2Inode,
+    ) -> Result<Option<Vec<u8>>, crate::fs::vfs_v2::xattr::Error> {
+        let acl = match self.get_locked_xattr(
+            inode_number,
+            inode,
+            scarlet_abi::shield::FILE_ACCESS_ACL,
+        ) {
+            Ok(bytes) => Some(bytes),
+            Err(crate::fs::vfs_v2::xattr::Error::Missing) => None,
+            Err(error) => return Err(error),
+        };
+        self.access_acls
+            .write()
+            .insert_if_current(generation, inode_number, acl.clone());
+        Ok(acl)
+    }
+
     fn get_locked_xattr(
         &self,
         inode_number: u32,
@@ -1536,6 +1629,8 @@ impl Ext2FileSystem {
         external_records: Vec<Ext2XattrRecord>,
     ) -> Result<(), crate::fs::vfs_v2::xattr::Error> {
         use crate::fs::vfs_v2::xattr::Error;
+        // An xattr block written in place changes the ACL without the record.
+        let _acl = AccessAclInvalidation::new(self, inode_number);
         let mut inline_index = 0;
         while inline_index < inline_records.len() {
             let inline = &inline_records[inline_index];
@@ -2941,6 +3036,9 @@ impl Ext2FileSystem {
         inode_bytes: &[u8],
     ) -> Result<(), FileSystemError> {
         profile_scope!("ext2::write_inode");
+        // The record holds the inline xattrs; drop the ACL once the write is
+        // over, however it ends.
+        let _acl = AccessAclInvalidation::new(self, inode_number);
         let configured_inode_size = self.superblock.get_inode_size() as usize;
         if inode_bytes.len() < mem::size_of::<Ext2Inode>()
             || inode_bytes.len() > configured_inode_size
