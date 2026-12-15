@@ -2516,6 +2516,9 @@ impl VirtualMemoryManager {
         let store = access.op == AccessOp::Store;
         let writable = memory_map.permissions & memory_map.maximum_permissions;
         let read_only = writable & !(VirtualMemoryPermission::Write as usize);
+        // A run of zero pages materialized for this fault: (start, physical
+        // start, length).
+        let mut zero_run: Option<(usize, u64, usize)> = None;
         let (page_paddr, perms) = loop {
             match overlay.lookup(index) {
                 Backing::Own(pa) => break (pa, writable),
@@ -2594,8 +2597,7 @@ impl VirtualMemoryManager {
                     let group_source = (granule > PAGE_SIZE && within_group && !zero)
                         .then(|| bottom.stable_physical_extent(group_index, granule / PAGE_SIZE))
                         .flatten();
-                    let zero_group =
-                        within_group && zero && (granule > PAGE_SIZE || cfg!(feature = "hosted"));
+                    let zero_group = within_group && zero;
                     let (base, size) = if zero_group || group_source.is_some() {
                         (group_base, granule)
                     } else {
@@ -2627,8 +2629,12 @@ impl VirtualMemoryManager {
                     }
                     let first = (base - memory_map.vm_start) / PAGE_SIZE;
                     let new_paddr = pages.as_paddr() + (page_vaddr - base) as u64;
+                    let run = (base, pages.as_paddr(), size);
                     if overlay.insert(first, pages).is_err() {
                         continue;
+                    }
+                    if zero && size > PAGE_SIZE {
+                        zero_run = Some(run);
                     }
                     break (new_paddr, perms);
                 }
@@ -2658,6 +2664,27 @@ impl VirtualMemoryManager {
             true,
             store,
         );
+        // Map the rest of a zero run now: a program writing through fresh
+        // memory would otherwise fault once per page for pages it already
+        // owns. They are private and never written back, so writable and
+        // dirty from the start. A hosted executor publishes the run whole.
+        #[cfg(not(feature = "hosted"))]
+        if let Some((base, paddr, size)) = zero_run {
+            for offset in (0..size).step_by(PAGE_SIZE) {
+                if base + offset != page_vaddr {
+                    root_pagetable.map(
+                        base + offset,
+                        paddr + offset as u64,
+                        perms,
+                        memory_map.memory_attribute,
+                        true,
+                        true,
+                    );
+                }
+            }
+        }
+        #[cfg(feature = "hosted")]
+        let _ = zero_run;
         Ok(true)
     }
 
