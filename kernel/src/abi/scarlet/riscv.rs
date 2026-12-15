@@ -19,7 +19,7 @@ use crate::{
     late_initcall, register_abi,
     syscall::syscall_handler,
     task::elf_loader::{
-        LoadStrategy, LoadTarget, analyze_and_load_elf_with_strategy, setup_native_exec_stack,
+        LoadStrategy, LoadTarget, analyze_and_load_mapped_elf, setup_native_exec_stack,
     },
     vm::setup_user_stack,
 };
@@ -896,7 +896,12 @@ impl AbiModule for ScarletAbi {
                 };
 
                 // Load and analyze the ELF file with Scarlet strategy
-                match analyze_and_load_elf_with_strategy(file_obj, task, &strategy) {
+                match analyze_and_load_mapped_elf(
+                    file_obj,
+                    file_object.as_memory_mappable_arc(),
+                    task,
+                    &strategy,
+                ) {
                     Ok(elf_result) => {
                         // Set the name from argv[0] or use default
                         *task.name.write() = argv
