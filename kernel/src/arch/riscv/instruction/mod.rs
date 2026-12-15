@@ -4,6 +4,12 @@ pub mod sbi;
 
 pub fn idle() -> ! {
     loop {
+        // Work this CPU queued for itself while switching to idle has no IPI
+        // to end a wait: schedule it first.
+        let cpu_id = crate::arch::get_cpu().get_cpuid();
+        if crate::sched::scheduler::idle_run_local_work(cpu_id) {
+            continue;
+        }
         crate::arch::interrupt::enable_interrupts();
         unsafe {
             asm!("wfi", options(nostack));

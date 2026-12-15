@@ -6290,6 +6290,20 @@ pub fn idle_has_work(cpu_id: usize) -> bool {
             || (current_task_is_idle(cpu_id) && has_ready_tasks(cpu_id)))
 }
 
+/// Run the work this CPU queued for itself, from its idle task, before the
+/// idle task waits for an interrupt: no IPI comes for such work, so a wait
+/// would last until the next timer tick. Returns whether it scheduled.
+#[cfg(not(feature = "hosted"))]
+pub fn idle_run_local_work(cpu_id: usize) -> bool {
+    if !PENDING_RESCHEDULE[cpu_id].load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(task) = crate::task::mytask() else {
+        return false;
+    };
+    handle_timer_reschedule(cpu_id, task.get_trapframe(), true)
+}
+
 pub fn current_task_is_idle(cpu_id: usize) -> bool {
     let idle_id = IDLE_TASK_IDS[cpu_id].load(Ordering::SeqCst);
     idle_id != 0 && current_task_id(cpu_id) == Some(idle_id)
