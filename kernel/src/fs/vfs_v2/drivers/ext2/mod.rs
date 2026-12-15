@@ -5807,9 +5807,9 @@ impl Ext2FileSystem {
         let offset = u64::from(group) * mem::size_of::<Ext2BlockGroupDescriptor>() as u64;
         let start = if self.block_size == 1024 { 2 } else { 1 };
         let block = start + offset / u64::from(self.block_size);
-        let data = self.read_blocks(&[block], false)?;
+        let data = self.read_block_cached(block)?;
         Ext2BlockGroupDescriptor::from_bytes(
-            &data[0][(offset % u64::from(self.block_size)) as usize..],
+            &data[(offset % u64::from(self.block_size)) as usize..],
         )
     }
 
@@ -5821,65 +5821,11 @@ impl Ext2FileSystem {
         let bgd_block = (group * mem::size_of::<Ext2BlockGroupDescriptor>() as u32)
             / self.block_size
             + if self.block_size == 1024 { 2 } else { 1 };
-        let bgd_block_sector = self.block_to_sector(bgd_block as u64);
-
-        let request = Box::new(crate::device::block::request::BlockIORequest {
-            request_type: crate::device::block::request::BlockIORequestType::Read,
-            sector: bgd_block_sector as usize,
-            sector_count: (self.block_size / 512) as usize,
-            head: 0,
-            cylinder: 0,
-            buffer: vec![0u8; self.block_size as usize],
-        });
-
-        let results = self.block_device.submit_requests(vec![request]);
-
-        let mut bgd_data = if let Some(result) = results.first() {
-            match &result.result {
-                Ok(_) => result.request.buffer.clone(),
-                Err(_) => {
-                    return Err(FileSystemError::new(
-                        FileSystemErrorKind::IoError,
-                        "Failed to read block group descriptor block",
-                    ));
-                }
-            }
-        } else {
-            return Err(FileSystemError::new(
-                FileSystemErrorKind::IoError,
-                "No result from block device read",
-            ));
-        };
-
+        let mut bgd_data = self.read_block_cached(u64::from(bgd_block))?;
         let bgd_offset =
             (group * mem::size_of::<Ext2BlockGroupDescriptor>() as u32) % self.block_size;
         bgd.write_to_bytes(&mut bgd_data[bgd_offset as usize..]);
-
-        let write_request = Box::new(crate::device::block::request::BlockIORequest {
-            request_type: crate::device::block::request::BlockIORequestType::Write,
-            sector: bgd_block_sector as usize,
-            sector_count: (self.block_size / 512) as usize,
-            head: 0,
-            cylinder: 0,
-            buffer: bgd_data,
-        });
-
-        let write_results = self.block_device.submit_requests(vec![write_request]);
-
-        if let Some(write_result) = write_results.first() {
-            match &write_result.result {
-                Ok(_) => Ok(()),
-                Err(_) => Err(FileSystemError::new(
-                    FileSystemErrorKind::IoError,
-                    "Failed to write updated block group descriptor",
-                )),
-            }
-        } else {
-            Err(FileSystemError::new(
-                FileSystemErrorKind::IoError,
-                "No response from BGD write",
-            ))
-        }
+        self.write_block_cached(u64::from(bgd_block), &bgd_data)
     }
 
     /// Update superblock counts (blocks, inodes, directories)
