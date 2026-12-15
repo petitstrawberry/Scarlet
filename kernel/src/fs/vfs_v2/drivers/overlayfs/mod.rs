@@ -1449,11 +1449,12 @@ impl FileSystemOperations for OverlayFS {
             return Ok(node);
         }
 
-        let metadata = self.get_metadata_for_path(&child_path)?;
+        // The node needs only the visible object's type, not its metadata.
+        let file_type = self.visible_node(&child_path)?.0.file_type()?;
         let node = OverlayNode::new(
             name.clone(),
             child_path.clone(),
-            metadata.file_type,
+            file_type,
             self.inode_record(&child_path),
         );
         if let Some(ref fs) = *overlay_parent.overlay_fs.read() {
