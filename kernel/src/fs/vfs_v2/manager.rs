@@ -57,33 +57,71 @@ impl Drop for NamespaceGuard {
     }
 }
 
+/// A 64-bit generation counter. Targets without 64-bit atomics (RV32)
+/// keep it under an IRQ-safe lock instead.
+struct Generation {
+    #[cfg(target_has_atomic = "64")]
+    value: core::sync::atomic::AtomicU64,
+    #[cfg(not(target_has_atomic = "64"))]
+    value: crate::sync::IrqSpinLock<u64>,
+}
+
+impl Generation {
+    const fn new() -> Self {
+        Self {
+            #[cfg(target_has_atomic = "64")]
+            value: core::sync::atomic::AtomicU64::new(1),
+            #[cfg(not(target_has_atomic = "64"))]
+            value: crate::sync::IrqSpinLock::new(1),
+        }
+    }
+
+    fn get(&self) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        return self.value.load(core::sync::atomic::Ordering::Acquire);
+        #[cfg(not(target_has_atomic = "64"))]
+        return *self.value.lock();
+    }
+
+    fn advance(&self) {
+        #[cfg(target_has_atomic = "64")]
+        self.value
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let mut value = self.value.lock();
+            *value = value.wrapping_add(1);
+        }
+    }
+}
+
 /// Advanced after every change to what a path can resolve to: entries
 /// created, removed, linked or renamed, and mounts. Caches of resolution
 /// results compare it to know they are current.
-static NAMESPACE_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+static NAMESPACE_GENERATION: Generation = Generation::new();
 
 /// The current namespace generation; read it before resolving, and keep a
 /// result only under that generation.
 pub(crate) fn namespace_generation() -> u64 {
-    NAMESPACE_GENERATION.load(core::sync::atomic::Ordering::Acquire)
+    NAMESPACE_GENERATION.get()
 }
 
 /// Note a change to what paths resolve to.
 pub(crate) fn namespace_changed() {
-    NAMESPACE_GENERATION.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    NAMESPACE_GENERATION.advance();
 }
 
 /// Advanced after every mount and unmount, which can change what a path
 /// resolves to in any filesystem crossing that mount point.
-static MOUNT_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+static MOUNT_GENERATION: Generation = Generation::new();
 
 pub(crate) fn mount_generation() -> u64 {
-    MOUNT_GENERATION.load(core::sync::atomic::Ordering::Acquire)
+    MOUNT_GENERATION.get()
 }
 
 /// Note a mount or unmount; also a namespace change.
 pub(crate) fn mounts_changed() {
-    MOUNT_GENERATION.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    MOUNT_GENERATION.advance();
     namespace_changed();
 }
 
