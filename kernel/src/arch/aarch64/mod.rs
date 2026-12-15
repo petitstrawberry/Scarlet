@@ -407,7 +407,14 @@ impl Aarch64 {
         );
         let ttbr_val_raw = root_pagetable.get_val_for_ttbr();
         drop(root_pagetable);
-        self.ttbr0 = ttbr_val_raw;
+        // A user space's TLB entries carry a hardware ASID of its own, so
+        // they survive traps and switches; the kernel's keep theirs.
+        self.ttbr0 = if asid == crate::vm::get_kernel_vm_manager().get_asid() {
+            ttbr_val_raw
+        } else {
+            let hardware = crate::arch::vm::hw_asid::activate(self.cpuid as usize, asid);
+            ttbr_val_raw & ((1 << 48) - 1) | (hardware as u64) << 48
+        };
         crate::breadcrumb::drop_cpu(
             self.cpuid as usize,
             crate::breadcrumb::SETAS_ROOT_DONE,

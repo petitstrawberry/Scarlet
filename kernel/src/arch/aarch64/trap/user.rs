@@ -160,9 +160,9 @@ pub extern "C" fn _user_trap_entry() {
             ldr x11, [x10, #40] // arch.kernel_ttbr0
             msr ttbr0_el1, x11 // Switch to kernel TTBR
 
-            isb
-            tlbi vmalle1
-            dsb nsh
+            // No TLB invalidation: user entries carry their address space's
+            // hardware ASID, and the kernel table maps nothing they could
+            // overlap (see vm::hw_asid).
             isb
 
             // 3. Call Handler
@@ -208,9 +208,6 @@ pub extern "C" fn _switch_to_user(_trapframe: &mut Trapframe) -> ! {
         mrs x10, tpidr_el1 // x10 = CPU struct ptr
         ldr x9, [x10, #16]  // user ttbr0
         msr ttbr0_el1, x9   // Switch to user TTBR
-        isb
-        tlbi vmalle1
-        dsb nsh
         isb
         b   3f
 
