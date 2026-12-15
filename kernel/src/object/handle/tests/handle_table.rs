@@ -748,3 +748,42 @@ fn shared_handle_close_notifies_poll_but_independent_clone_does_not() {
     table.close_all();
     assert_eq!(registration.generation(), 2);
 }
+
+#[test_case]
+fn an_exec_handle_past_the_used_slots_leaves_the_skipped_ones_free() {
+    let table = HandleTable::new();
+    let object = || KernelObject::File(Arc::new(MockFileObject::new(b"exec".to_vec())));
+    let metadata = || HandleMetadata {
+        handle_type: HandleType::Regular,
+        access_mode: AccessMode::ReadWrite,
+        special_semantics: None,
+    };
+    assert_eq!(table.insert(object()).unwrap(), 0);
+    table.insert_exec_handle(5, object(), metadata()).unwrap();
+    assert!(table.insert_exec_handle(5, object(), metadata()).is_err());
+    assert_eq!(table.open_count(), 2);
+    assert_eq!(table.free_handles_len(), HandleTable::MAX_HANDLES - 2);
+    // The slots skipped over are free, lowest first.
+    for expected in 1..5 {
+        assert_eq!(
+            table
+                .insert_lowest_with_metadata(object(), metadata())
+                .unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        table
+            .insert_lowest_with_metadata(object(), metadata())
+            .unwrap(),
+        6
+    );
+    assert!(
+        table
+            .insert_exec_handle(HandleTable::MAX_HANDLES as Handle, object(), metadata())
+            .is_err()
+    );
+    table.close_all();
+    assert_eq!(table.open_count(), 0);
+    assert_eq!(table.free_handles_len(), HandleTable::MAX_HANDLES);
+}

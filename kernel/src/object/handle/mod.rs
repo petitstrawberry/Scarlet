@@ -1,6 +1,5 @@
 use crate::sync::IrqRwSpinLock;
 use alloc::{
-    boxed::Box,
     sync::{Arc, Weak},
     vec,
     vec::Vec,
@@ -18,15 +17,94 @@ pub type Handle = u32;
 
 /// Internal structure containing the actual handle table data.
 /// This is wrapped in Arc<IrqRwSpinLock<...>> to enable sharing between tasks.
+///
+/// The slot vectors cover only the handles in use so far: creating, cloning
+/// and closing a table cost what it holds, not [`HandleTable::MAX_HANDLES`].
+/// Every empty slot below their length is either in `free_handles` or
+/// reserved; every handle from their length up to the limit is free.
 struct HandleTableInner {
-    /// Fixed-size handle table allocated on heap to avoid stack overflow
-    handles: Box<[Option<KernelObject>; HandleTable::MAX_HANDLES]>,
-    /// Metadata for each handle allocated on heap to avoid stack overflow
-    metadata: Box<[Option<HandleMetadata>; HandleTable::MAX_HANDLES]>,
-    /// Stack of available handle numbers for O(1) allocation
+    handles: Vec<Option<KernelObject>>,
+    /// Metadata for each slot of `handles`.
+    metadata: Vec<Option<HandleMetadata>>,
+    /// Stack of the empty, unreserved slots below the vectors' length.
     free_handles: Vec<Handle>,
     /// Closing/recycling a shared descriptor invalidates poll subscriptions.
     removals: Arc<crate::sync::Waker>,
+}
+
+impl HandleTableInner {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+            metadata: Vec::new(),
+            free_handles: Vec::new(),
+            removals: Arc::new(crate::sync::Waker::new_interruptible("handle-removal")),
+        }
+    }
+
+    /// The slots in use, including unpublished reservations.
+    fn used(&self) -> usize {
+        self.handles.len() - self.free_handles.len()
+    }
+
+    /// Take an empty slot out of circulation: the most recently freed one,
+    /// or the next one past the vectors.
+    fn take_free(&mut self) -> Option<Handle> {
+        if let Some(handle) = self.free_handles.pop() {
+            return Some(handle);
+        }
+        self.extend_to(self.handles.len() + 1)?;
+        Some((self.handles.len() - 1) as Handle)
+    }
+
+    /// Take the lowest empty slot out of circulation.
+    fn take_lowest(&mut self) -> Option<Handle> {
+        match self
+            .free_handles
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, handle)| **handle)
+            .map(|(index, _)| index)
+        {
+            Some(index) => Some(self.free_handles.swap_remove(index)),
+            None => self.take_free(),
+        }
+    }
+
+    /// Take `handle` out of circulation if it is an empty, unreserved slot.
+    fn take_exact(&mut self, handle: Handle) -> bool {
+        let index = handle as usize;
+        if index >= HandleTable::MAX_HANDLES {
+            return false;
+        }
+        if index >= self.handles.len() {
+            let end = self.handles.len();
+            if self.extend_to(index + 1).is_none() {
+                return false;
+            }
+            // The slots skipped over are free, and the target is taken.
+            self.free_handles
+                .extend((end..index).map(|free| free as Handle));
+            return true;
+        }
+        match self.free_handles.iter().position(|&free| free == handle) {
+            Some(position) => {
+                self.free_handles.swap_remove(position);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Grow both slot vectors to `len` empty slots, within the limit.
+    fn extend_to(&mut self, len: usize) -> Option<()> {
+        if len > HandleTable::MAX_HANDLES {
+            return None;
+        }
+        self.handles.resize_with(len, || None);
+        self.metadata.resize_with(len, || None);
+        Some(())
+    }
 }
 
 /// Handle table for managing kernel objects with support for sharing between tasks.
@@ -88,28 +166,8 @@ impl HandleTable {
 
     /// Create a new empty handle table.
     pub fn new() -> Self {
-        // Initialize free handle stack in forward order (0 will be allocated first)
-        let mut free_handles = Vec::new();
-        for handle in (0..Self::MAX_HANDLES as Handle).rev() {
-            free_handles.push(handle);
-        }
-
-        // Allocate handles and metadata as boxed slices to avoid stack overflow
-        let handles = vec![None; Self::MAX_HANDLES]
-            .try_into()
-            .unwrap_or_else(|_| panic!("Failed to create boxed slice for handles"));
-
-        let metadata = vec![None; Self::MAX_HANDLES]
-            .try_into()
-            .unwrap_or_else(|_| panic!("Failed to create boxed slice for metadata"));
-
         Self {
-            inner: Arc::new(IrqRwSpinLock::new(HandleTableInner {
-                handles,
-                metadata,
-                free_handles,
-                removals: Arc::new(crate::sync::Waker::new_interruptible("handle-removal")),
-            })),
+            inner: Arc::new(IrqRwSpinLock::new(HandleTableInner::new())),
         }
     }
 
@@ -119,45 +177,31 @@ impl HandleTable {
     /// including all handles and metadata. Use this when you need separate
     /// handle tables for parent and child tasks (non-CLONE_FILES behavior).
     pub fn deep_clone(&self) -> Self {
-        // Allocate the destination and free-slot bitmap before masking IRQs.
-        let mut handles = vec![None; Self::MAX_HANDLES];
-        let mut metadata = vec![None; Self::MAX_HANDLES];
-        let mut available = vec![false; Self::MAX_HANDLES];
-        let mut free_handles = Vec::with_capacity(Self::MAX_HANDLES);
+        let mut clone = HandleTableInner::new();
         {
+            // Logical duplication must precede a concurrent last close of the
+            // source descriptor, so retain the snapshot lock here. An Arc-only
+            // snapshot followed by cloning outside this lock could expose a
+            // spurious pipe EOF or socket disconnect.
             let inner = self.inner.read();
-            free_handles.extend_from_slice(&inner.free_handles);
-            for &handle in &free_handles {
-                available[handle as usize] = true;
+            clone.handles = inner.handles.clone();
+            clone.metadata = inner.metadata.clone();
+            clone.free_handles = inner.free_handles.clone();
+            // Reservations belong only to the source table: their slots are
+            // free in the copy. Keep the free stack's order, and find them in
+            // one pass rather than a contains() scan per slot.
+            let mut listed = vec![false; inner.handles.len()];
+            for &handle in &inner.free_handles {
+                listed[handle as usize] = true;
             }
-            for index in 0..Self::MAX_HANDLES {
-                // Logical duplication must precede a concurrent last close of
-                // the source descriptor, so retain the snapshot lock here.
-                // An Arc-only snapshot followed by cloning outside this lock
-                // could expose a spurious pipe EOF or socket disconnect.
-                handles[index] = inner.handles[index].clone();
-                metadata[index] = inner.metadata[index].clone();
-                // Reservations belong only to the source table. Preserve the
-                // existing free-stack order and reclaim its reserved slots in
-                // one linear scan, rather than a contains() scan per slot.
-                if handles[index].is_none() && !available[index] {
-                    free_handles.push(index as Handle);
+            for (index, slot) in inner.handles.iter().enumerate() {
+                if slot.is_none() && !listed[index] {
+                    clone.free_handles.push(index as Handle);
                 }
             }
         }
-        let handles_clone = handles
-            .try_into()
-            .unwrap_or_else(|_| panic!("slice with incorrect length"));
-        let metadata_clone = metadata
-            .try_into()
-            .unwrap_or_else(|_| panic!("slice with incorrect length"));
         Self {
-            inner: Arc::new(IrqRwSpinLock::new(HandleTableInner {
-                handles: handles_clone,
-                metadata: metadata_clone,
-                free_handles,
-                removals: Arc::new(crate::sync::Waker::new_interruptible("handle-removal")),
-            })),
+            inner: Arc::new(IrqRwSpinLock::new(clone)),
         }
     }
 
@@ -175,7 +219,7 @@ impl HandleTable {
     ) -> Result<Handle, &'static str> {
         obj.ensure_handle_ownership();
         let mut inner = self.inner.write();
-        if let Some(handle) = inner.free_handles.pop() {
+        if let Some(handle) = inner.take_free() {
             inner.handles[handle as usize] = Some(obj);
             inner.metadata[handle as usize] = Some(metadata);
             Ok(handle)
@@ -189,14 +233,9 @@ impl HandleTable {
     /// get/close and unavailable to all allocators until installed or dropped.
     pub fn reserve_lowest(&self) -> Result<HandleReservation<'_>, &'static str> {
         let mut inner = self.inner.write();
-        let index = inner
-            .free_handles
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, handle)| *handle)
-            .map(|(index, _)| index)
+        let handle = inner
+            .take_lowest()
             .ok_or("Too many open KernelObjects, limit reached")?;
-        let handle = inner.free_handles.swap_remove(index);
         Ok(HandleReservation {
             table: self,
             handle: Some(handle),
@@ -286,7 +325,11 @@ impl HandleTable {
             return None;
         }
         let inner = self.inner.read();
-        inner.handles[handle as usize].as_ref().map(f)
+        inner
+            .handles
+            .get(handle as usize)
+            .and_then(Option::as_ref)
+            .map(f)
     }
 
     /// O(1) access that keeps the object alive independently of the table slot.
@@ -308,8 +351,10 @@ impl HandleTable {
             return None;
         }
         let inner = self.inner.read();
-        inner.handles[handle as usize]
-            .as_ref()
+        inner
+            .handles
+            .get(handle as usize)
+            .and_then(Option::as_ref)
             .map(KernelObject::arc_clone)
     }
 
@@ -336,8 +381,10 @@ impl HandleTable {
             return None;
         }
         let inner = self.inner.read();
-        inner.handles[handle as usize]
-            .as_ref()
+        inner
+            .handles
+            .get(handle as usize)
+            .and_then(Option::as_ref)
             .map(|object| f(KernelObjectRef::new(object)))
     }
 
@@ -373,8 +420,14 @@ impl HandleTable {
             return None;
         }
         let inner = self.inner.read();
-        let object = inner.handles[handle as usize].as_ref()?;
-        let metadata = inner.metadata[handle as usize].as_ref()?;
+        let object = inner
+            .handles
+            .get(handle as usize)
+            .and_then(Option::as_ref)?;
+        let metadata = inner
+            .metadata
+            .get(handle as usize)
+            .and_then(Option::as_ref)?;
         Some((object.arc_clone(), metadata.clone()))
     }
 
@@ -397,8 +450,14 @@ impl HandleTable {
             return None;
         }
         let inner = self.inner.read();
-        let object = inner.handles[handle as usize].as_ref()?;
-        let metadata = inner.metadata[handle as usize].as_ref()?;
+        let object = inner
+            .handles
+            .get(handle as usize)
+            .and_then(Option::as_ref)?;
+        let metadata = inner
+            .metadata
+            .get(handle as usize)
+            .and_then(Option::as_ref)?;
         Some((object.clone(), metadata.clone()))
     }
 
@@ -409,7 +468,7 @@ impl HandleTable {
         }
 
         let mut inner = self.inner.write();
-        let object = inner.handles[handle as usize].take()?;
+        let object = inner.handles.get_mut(handle as usize)?.take()?;
         inner.metadata[handle as usize] = None;
         inner.free_handles.push(handle);
         let removals = Arc::clone(&inner.removals);
@@ -439,7 +498,11 @@ impl HandleTable {
         }
 
         let mut inner = self.inner.write();
-        if inner.handles[handle as usize].is_some() {
+        if inner
+            .handles
+            .get(handle as usize)
+            .is_some_and(Option::is_some)
+        {
             inner.metadata[handle as usize] = Some(new_metadata);
             Ok(())
         } else {
@@ -450,7 +513,7 @@ impl HandleTable {
     /// Get the number of occupied slots, including unpublished reservations.
     pub fn open_count(&self) -> usize {
         let inner = self.inner.read();
-        Self::MAX_HANDLES - inner.free_handles.len()
+        inner.used()
     }
 
     /// Get all active handles
@@ -498,10 +561,9 @@ impl HandleTable {
         }
         object.ensure_handle_ownership();
         let mut inner = self.inner.write();
-        if !inner.free_handles.contains(&handle) {
+        if !inner.take_exact(handle) {
             return Err("duplicate or reserved target handle");
         }
-        inner.free_handles.retain(|&free| free != handle);
         inner.handles[handle as usize] = Some(object);
         inner.metadata[handle as usize] = Some(metadata);
         Ok(())
@@ -525,12 +587,12 @@ impl HandleTable {
         // Some kernel objects perform synchronous teardown from `Drop`. Detach
         // every object while holding the table lock, then run those destructors
         // after the lock (and its IRQ/preemption guard) has been released.
-        let mut removed_objects = Vec::with_capacity(Self::MAX_HANDLES);
+        let mut removed_objects = Vec::new();
         let removals;
         {
             let mut inner = self.inner.write();
             removals = Arc::clone(&inner.removals);
-            for i in 0..Self::MAX_HANDLES {
+            for i in 0..inner.handles.len() {
                 if let Some(obj) = inner.handles[i].take() {
                     inner.metadata[i] = None; // Clear metadata too
                     inner.free_handles.push(i as Handle);
@@ -550,7 +612,10 @@ impl HandleTable {
             return false;
         }
         let inner = self.inner.read();
-        inner.handles[handle as usize].is_some()
+        inner
+            .handles
+            .get(handle as usize)
+            .is_some_and(Option::is_some)
     }
 
     /// Get metadata for a handle - returns a clone since we can't return a reference
@@ -559,7 +624,7 @@ impl HandleTable {
             return None;
         }
         let inner = self.inner.read();
-        inner.metadata[handle as usize].clone()
+        inner.metadata.get(handle as usize).cloned().flatten()
     }
 
     /// Set close-on-exec while holding the same lock that protects descriptor
@@ -569,8 +634,10 @@ impl HandleTable {
             return Err("Invalid handle");
         }
         let mut inner = self.inner.write();
-        let metadata = inner.metadata[handle as usize]
-            .as_mut()
+        let metadata = inner
+            .metadata
+            .get_mut(handle as usize)
+            .and_then(Option::as_mut)
             .ok_or("Invalid handle")?;
         if enabled {
             if metadata.special_semantics.is_some()
@@ -595,7 +662,11 @@ impl HandleTable {
             return None;
         }
         let inner = self.inner.read();
-        inner.metadata[handle as usize].as_ref().map(f)
+        inner
+            .metadata
+            .get(handle as usize)
+            .and_then(Option::as_ref)
+            .map(f)
     }
 
     /// Iterate over handles with their objects and metadata, executing a closure for each
@@ -621,8 +692,14 @@ impl HandleTable {
             return None;
         }
 
-        let kernel_obj = inner.handles[handle as usize].as_ref()?;
-        let metadata = inner.metadata[handle as usize].as_ref()?;
+        let kernel_obj = inner
+            .handles
+            .get(handle as usize)
+            .and_then(Option::as_ref)?;
+        let metadata = inner
+            .metadata
+            .get(handle as usize)
+            .and_then(Option::as_ref)?;
         let handle_role = introspection::HandleRole::from(metadata.handle_type.clone());
         let (readable, writable) = metadata.access_mode.into();
 
@@ -713,7 +790,7 @@ impl HandleTable {
     /// Get access to the free_handles vector length for testing purposes
     #[cfg(test)]
     pub fn free_handles_len(&self) -> usize {
-        self.inner.read().free_handles.len()
+        Self::MAX_HANDLES - self.inner.read().used()
     }
 }
 
