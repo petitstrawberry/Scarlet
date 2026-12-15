@@ -1281,23 +1281,19 @@ pub fn sys_uname(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    // Translate user space pointer
-    let buf_vaddr = match task.vm_manager.translate_to_kva(buf_ptr) {
-        Some(addr) => addr as *mut UtsName,
-        None => return usize::MAX, // Invalid address
-    };
-
-    if buf_vaddr.is_null() {
-        return usize::MAX; // NULL pointer
-    }
-
     // Create and copy system information
     let uts = UtsName::new();
-    unsafe {
-        *buf_vaddr = uts;
+    // SAFETY: UtsName is plain repr(C) data.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &uts as *const UtsName as *const u8,
+            core::mem::size_of::<UtsName>(),
+        )
+    };
+    match copy_to_user(&task, buf_ptr, bytes) {
+        Ok(()) => 0,
+        Err(_) => errno::to_result(errno::EFAULT),
     }
-
-    0 // Success
 }
 
 /// Linux sys_clone implementation
