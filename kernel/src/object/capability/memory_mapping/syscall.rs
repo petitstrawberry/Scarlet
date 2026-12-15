@@ -354,7 +354,7 @@ fn handle_anonymous_mapping(
     let owner: Arc<dyn crate::object::capability::memory_mapping::MemoryMappingOps> = if is_shared {
         Arc::new(AnonymousPageOwner::new())
     } else {
-        Arc::new(AnonymousZeroPageOwner::new())
+        super::private_overlay::private_anonymous()
     };
 
     let vmarea = MemoryArea::new(final_vaddr, final_vaddr + aligned_length - 1);
@@ -1102,19 +1102,21 @@ mod tests {
         assert_eq!(owner.is_page_resident(63), Some(false));
         copy_to_user(&parent, address, b"parent").unwrap();
         copy_to_user(&parent, address + 2 * PAGE_SIZE, b"third!").unwrap();
-        // All private pages copy the same immutable source, rather than retaining
-        // one extra zero allocation per page. Written pages never alias it.
+        // All private pages copy the same immutable source below the
+        // mapping's overlay, rather than retaining one extra zero allocation
+        // per page. Written pages never alias it.
         let access = AccessKind {
             op: AccessOp::Load,
             vaddr: address,
             size: None,
         };
-        let zero = owner
+        let source = owner.as_private_overlay().unwrap().bottom().unwrap();
+        let zero = source
             .resolve_fault(&access, 0, address)
             .unwrap()
             .paddr_page_base;
         assert_eq!(
-            owner
+            source
                 .resolve_fault(&access, 2, address)
                 .unwrap()
                 .paddr_page_base,

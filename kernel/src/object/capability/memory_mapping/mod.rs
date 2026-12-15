@@ -4,6 +4,7 @@
 //! memory mapping operations like mmap and munmap.
 
 pub mod anon_owner;
+pub mod private_overlay;
 pub mod syscall;
 
 use crate::vm::vmem::MemoryAttribute;
@@ -404,6 +405,17 @@ pub trait MemoryMappingOps: Send + Sync {
         None
     }
 
+    /// The page ranges, owner-relative, whose publication view changed after
+    /// `generation` (a value of [`Self::publication_generation`]), when the
+    /// owner still knows them; `None` asks for a complete rebuild.
+    #[cfg(feature = "hosted")]
+    fn publication_changes_since(
+        &self,
+        _generation: u64,
+    ) -> Option<alloc::vec::Vec<(usize, usize)>> {
+        None
+    }
+
     /// Visit nonoverlapping resident spans in ascending owner-relative page order.
     /// Sparse owners leave unpopulated spans to the ordinary fault path.
     #[cfg(feature = "hosted")]
@@ -421,6 +433,12 @@ pub trait MemoryMappingOps: Send + Sync {
     /// ELF instruction intervals relative to this mapping's original start.
     #[cfg(feature = "hosted")]
     fn instruction_ranges(&self) -> Option<Arc<[core::ops::Range<usize>]>> {
+        None
+    }
+
+    /// This owner as a private overlay, which holds an anonymous private
+    /// mapping's own pages above its base owner.
+    fn as_private_overlay(&self) -> Option<&private_overlay::PrivateOverlay> {
         None
     }
 

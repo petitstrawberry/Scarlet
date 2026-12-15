@@ -67,6 +67,9 @@ struct Extent {
     parts: Vec<boundary::Part>,
 }
 
+/// A map's published extents, by guest address.
+type Extents = alloc::collections::BTreeMap<usize, Extent>;
+
 impl admission_cache::Snapshot for crate::vm::vmem::VirtualMemoryMap {
     fn key(&self) -> usize {
         self.vmarea.start
@@ -110,7 +113,7 @@ struct Session {
     // VMAs and each owner's resident spans arrive in ascending virtual address.
     installed: Vec<(usize, Extent)>,
     desired: Vec<(usize, Extent)>,
-    admission: admission_cache::Cache<crate::vm::vmem::VirtualMemoryMap, Vec<(usize, Extent)>>,
+    admission: admission_cache::Cache<crate::vm::vmem::VirtualMemoryMap, Extents>,
 }
 
 /// Follows the Scarlet Task across vCPU migration. Exec selects a new endpoint
@@ -648,7 +651,7 @@ impl Session {
 /// changed since the last refresh.
 #[cfg(not(target_os = "ios"))]
 fn refresh_extents(
-    admission: &mut admission_cache::Cache<crate::vm::vmem::VirtualMemoryMap, Vec<(usize, Extent)>>,
+    admission: &mut admission_cache::Cache<crate::vm::vmem::VirtualMemoryMap, Extents>,
     image: &Image,
     vm: &crate::vm::manager::VirtualMemoryManager,
 ) -> bool {
@@ -657,6 +660,7 @@ fn refresh_extents(
         || vm.memmaps_iter_with(|maps| maps.filter(|m| published(m)).cloned().collect()),
         map_version,
         |m| map_extents(image, m),
+        |m, since, extents| refresh_map_extents(image, m, since, extents),
     )
 }
 
@@ -666,11 +670,11 @@ fn refresh_extents(
 /// [`refresh_extents`] can.
 #[cfg(target_os = "macos")]
 fn refresh_changed_extents(
-    admission: &mut admission_cache::Cache<crate::vm::vmem::VirtualMemoryMap, Vec<(usize, Extent)>>,
+    admission: &mut admission_cache::Cache<crate::vm::vmem::VirtualMemoryMap, Extents>,
     image: &Image,
     vm: &crate::vm::manager::VirtualMemoryManager,
-    retired: &mut Vec<Vec<(usize, Extent)>>,
-    fresh: &mut Vec<Vec<(usize, Extent)>>,
+    retired: &mut Vec<Extents>,
+    fresh: &mut Vec<Extents>,
 ) -> bool {
     let now = image.publication_generation.load(Ordering::Acquire);
     let Some(since) = admission.generation() else {
@@ -689,6 +693,7 @@ fn refresh_changed_extents(
         },
         map_version,
         |m| map_extents(image, m),
+        |m, since, extents| refresh_map_extents(image, m, since, extents),
         retired,
         fresh,
     )
@@ -710,11 +715,11 @@ fn map_version(m: &VirtualMemoryMap) -> Option<u64> {
 
 /// The resident extents of `m` a backend publishes.
 #[cfg(not(target_os = "ios"))]
-fn map_extents(image: &Image, m: &VirtualMemoryMap) -> Vec<(usize, Extent)> {
-    let mut extents = Vec::new();
+fn map_extents(image: &Image, m: &VirtualMemoryMap) -> Extents {
+    let mut extents = Extents::new();
     image.retain_file_code(m);
     visit_resident_extents(m, |address, pa, len, perms| {
-        extents.push((
+        extents.insert(
             address,
             Extent {
                 origin: m.mapping_origin,
@@ -725,9 +730,79 @@ fn map_extents(image: &Image, m: &VirtualMemoryMap) -> Vec<(usize, Extent)> {
                 parts: Vec::new(),
                 republish: false,
             },
-        ));
+        );
     });
     extents
+}
+
+/// Bring `extents`, built for `m` when its owner was at version `since`, up
+/// to date by rebuilding only the pages the owner changed since. Returns the
+/// extents taken out and those put in, or `None` when the owner cannot say
+/// what changed.
+#[cfg(not(target_os = "ios"))]
+fn refresh_map_extents(
+    image: &Image,
+    m: &VirtualMemoryMap,
+    since: u64,
+    extents: &mut Extents,
+) -> Option<(Extents, Extents)> {
+    use crate::environment::PAGE_SIZE;
+    let changes = m.owner.as_ref()?.publication_changes_since(since)?;
+    let first_page = (m.vmarea.start - m.vm_start) / PAGE_SIZE;
+    let end_page = first_page + m.vmarea.size() / PAGE_SIZE;
+    let (mut out, mut into) = (Extents::new(), Extents::new());
+    for (first, count) in changes {
+        let (low, high) = (
+            first.max(first_page),
+            first.saturating_add(count).min(end_page),
+        );
+        if low >= high {
+            continue;
+        }
+        let mut start = m.vm_start + low * PAGE_SIZE;
+        let mut end = m.vm_start + high * PAGE_SIZE - 1;
+        // Extents reaching across either end are rebuilt whole.
+        if let Some((&address, extent)) = extents.range(..start).next_back()
+            && address + extent.len > start
+        {
+            start = address;
+        }
+        if let Some((&address, extent)) = extents.range(..=end).next_back()
+            && address + extent.len - 1 > end
+        {
+            end = address + extent.len - 1;
+        }
+        let gone: Vec<usize> = extents
+            .range(start..=end)
+            .map(|(&address, _)| address)
+            .collect();
+        for address in gone {
+            let extent = extents.remove(&address).unwrap();
+            // One an earlier change put in was never published.
+            if into.get(&address) == Some(&extent) {
+                into.remove(&address);
+            } else {
+                out.entry(address).or_insert(extent);
+            }
+        }
+        let mut part = m.clone();
+        part.vmarea = crate::vm::vmem::MemoryArea::new(start, end);
+        for (address, extent) in map_extents(image, &part) {
+            into.insert(address, extent.clone());
+            extents.insert(address, extent);
+        }
+    }
+    // What was put back as it was did not change.
+    let same: Vec<usize> = out
+        .iter()
+        .filter(|(address, extent)| into.get(address) == Some(*extent))
+        .map(|(&address, _)| address)
+        .collect();
+    for address in same {
+        out.remove(&address);
+        into.remove(&address);
+    }
+    Some((out, into))
 }
 
 /// Translate a VMA snapshot into the resident, permission-checked backing
@@ -736,7 +811,27 @@ fn visit_resident_extents(m: &VirtualMemoryMap, mut visit: impl FnMut(usize, u64
     use crate::environment::PAGE_SIZE;
     use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
 
-    if let Some(owner) = &m.owner {
+    if let Some(owner) = &m.owner
+        && !m.is_shared
+        && let Some(overlay) = owner.as_private_overlay()
+    {
+        // The overlay's own pages are writable; those it inherits stay
+        // read-only until a store copies them.
+        let first = (m.vmarea.start - m.vm_start) / PAGE_SIZE;
+        let writable = m.permissions & m.maximum_permissions;
+        overlay.visit_runs(
+            first,
+            m.vmarea.size() / PAGE_SIZE,
+            &mut |page, count, pa, own| {
+                let perms = if own {
+                    writable
+                } else {
+                    writable & !(Perm::Write as usize)
+                };
+                visit(m.vm_start + page * PAGE_SIZE, pa, count * PAGE_SIZE, perms);
+            },
+        );
+    } else if let Some(owner) = &m.owner {
         let first = (m.vmarea.start - m.vm_start) / PAGE_SIZE;
         owner.visit_resident_extents(
             first,

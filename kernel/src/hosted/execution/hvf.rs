@@ -487,7 +487,7 @@ pub(in crate::hosted) struct Space {
     asid: u16,
     /// What the table maps, by guest address.
     installed: BTreeMap<usize, Extent>,
-    admission: admission_cache::Cache<VirtualMemoryMap, Vec<(usize, Extent)>>,
+    admission: admission_cache::Cache<VirtualMemoryMap, super::Extents>,
     gate: Arc<RunGate>,
     resync_code: bool,
 }
@@ -557,7 +557,11 @@ impl Space {
             let desired: Vec<(usize, Extent)> = self
                 .admission
                 .values()
-                .flat_map(|extents| extents.iter().cloned())
+                .flat_map(|extents| {
+                    extents
+                        .iter()
+                        .map(|(&address, extent)| (address, extent.clone()))
+                })
                 .collect();
             let installed: Vec<(usize, Extent)> = self
                 .installed

@@ -473,7 +473,7 @@ fn handle_anonymous_mapping(
         if is_shared {
             alloc::sync::Arc::new(AnonymousPageOwner::new())
         } else {
-            alloc::sync::Arc::new(AnonymousZeroPageOwner::new())
+            crate::object::capability::memory_mapping::private_overlay::private_anonymous()
         };
 
     let vmarea = MemoryArea::new(final_vaddr, final_vaddr + aligned_length - 1);
@@ -1471,7 +1471,7 @@ mod tests {
     }
 
     #[test_case]
-    fn linux_private_anonymous_fork_keeps_only_immutable_zero_backing() {
+    fn linux_private_anonymous_pages_stay_in_one_mapping_across_fork() {
         let task = crate::task::new_user_task("linux-sparse-private".into(), 0);
         task.vm_manager
             .set_asid(crate::arch::vm::alloc_virtual_address_space());
@@ -1488,10 +1488,16 @@ mod tests {
             .unwrap();
         for index in (0..16).step_by(2) {
             copy_to_user(&task, base + index * PAGE_SIZE, &[index as u8 + 1]).unwrap();
-            // Private resident pages belong to the VM, not a duplicate mutable
-            // source owner which would be cloned for every remaining hole.
-            assert_eq!(source.is_page_resident(index), Some(false));
+            // The mapping's overlay holds the page; its holes stay demand-zero.
+            assert_eq!(source.is_page_resident(index), Some(true));
+            assert_eq!(source.is_page_resident(index + 1), Some(false));
         }
+        // Private pages do not split the mapping.
+        let map = task.vm_manager.search_memory_map(base).unwrap();
+        assert_eq!(
+            (map.vmarea.start, map.vmarea.end),
+            (base, base + 16 * PAGE_SIZE - 1)
+        );
         let child = task.clone_task(crate::task::CloneFlags::default()).unwrap();
         let mut byte = [0];
         for index in 0..16 {
@@ -1504,6 +1510,7 @@ mod tests {
         copy_to_user(&child, base + PAGE_SIZE, &[0xdd]).unwrap();
         copy_from_user(&task, base + PAGE_SIZE, &mut byte).unwrap();
         assert_eq!(byte, [0]);
+        // The overlay the fork froze keeps neither side's later writes.
         assert_eq!(source.is_page_resident(1), Some(false));
     }
     #[test_case]
