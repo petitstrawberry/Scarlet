@@ -360,6 +360,9 @@ fn layout_text(path: &str) -> Option<String> {
     ))
 }
 fn text_content(path: &str) -> Option<String> {
+    if !in_synthetic_tree(path) {
+        return None;
+    }
     if let Some(content) = super::oom::text_content(path) {
         return Some(content);
     }
@@ -662,7 +665,19 @@ fn snapshot_content(path: &str) -> Option<alloc::vec::Vec<u8>> {
     }
 }
 
+/// Whether `path` lies where the synthetic /proc and /sys entries live: no
+/// other path needs to ask them.
+pub(super) fn in_synthetic_tree(path: &str) -> bool {
+    ["/proc", "/sys"].iter().any(|root| {
+        path.strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 pub(super) fn path_metadata(path: &str) -> Option<FileMetadata> {
+    if !in_synthetic_tree(path) {
+        return None;
+    }
     if let Some(metadata) = super::log::path_metadata(path) {
         return Some(metadata);
     }
@@ -696,6 +711,9 @@ pub(super) fn open_proc_text_file(
 ) -> Option<usize> {
     if let Some(fd) = super::log::open(abi, task, path, flags) {
         return Some(fd);
+    }
+    if !in_synthetic_tree(path) {
+        return None;
     }
     if let Some(fd) = super::oom::open(abi, task, path, flags) {
         return Some(fd);
