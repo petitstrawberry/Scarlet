@@ -113,11 +113,78 @@ pub struct OverlayFS {
     /// Resolved layer stacks by path, each valid under the namespace
     /// generation it was resolved in (see [`Self::stack`]).
     stacks: Arc<IrqRwSpinLock<StackCache>>,
+    /// Paths an operation is changing: their stacks are resolved afresh,
+    /// never cached, until it ends.
+    changing: Arc<IrqRwSpinLock<Vec<String>>>,
 }
 
 /// Resolved stacks (or why there is none) by path, with the namespace
 /// generation each was resolved in.
 type StackCache = BTreeMap<String, (u64, Result<Vec<LayerEntry>, FileSystemErrorKind>)>;
+
+/// Marks some paths, and the paths under them, as changing: until it is
+/// dropped their stacks are resolved afresh, since the operation may look at
+/// them again after changing a layer; then it forgets their cached stacks.
+/// Hold it under the namespace lock, which every stack lookup also holds.
+///
+/// Only changes made through the overlay are tracked: as on Linux, changing
+/// a layer underneath a mounted overlay is not supported.
+struct ForgetStacks<'a> {
+    overlay: &'a OverlayFS,
+    paths: Vec<String>,
+}
+
+impl<'a> ForgetStacks<'a> {
+    fn new(overlay: &'a OverlayFS) -> Self {
+        Self {
+            overlay,
+            paths: Vec::new(),
+        }
+    }
+
+    /// Also `name` in the directory `parent`, an overlay node.
+    fn child(self, parent: &Arc<dyn VfsNode>, name: &str) -> Self {
+        let Some(parent) = parent.as_any().downcast_ref::<OverlayNode>() else {
+            return self;
+        };
+        let path = if parent.path == "/" {
+            format!("/{name}")
+        } else {
+            format!("{}/{name}", parent.path)
+        };
+        self.path(&path)
+    }
+
+    fn path(mut self, path: &str) -> Self {
+        self.overlay.forget_stacks(path);
+        self.overlay.changing.write().push(path.to_string());
+        self.paths.push(path.to_string());
+        self
+    }
+}
+
+impl Drop for ForgetStacks<'_> {
+    fn drop(&mut self) {
+        let mut changing = self.overlay.changing.write();
+        for path in &self.paths {
+            if let Some(index) = changing.iter().position(|marked| marked == path) {
+                changing.swap_remove(index);
+            }
+        }
+        drop(changing);
+        for path in &self.paths {
+            self.overlay.forget_stacks(path);
+        }
+    }
+}
+
+/// Whether `path` is `ancestor` or lies under it.
+fn within(path: &str, ancestor: &str) -> bool {
+    ancestor == "/"
+        || path
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
 
 #[derive(Default)]
 struct OverlayInodeIds {
@@ -505,6 +572,7 @@ impl OverlayFS {
             })),
             namespace: Arc::new(Mutex::new(())),
             stacks: Arc::new(IrqRwSpinLock::new(BTreeMap::new())),
+            changing: Arc::new(IrqRwSpinLock::new(Vec::new())),
         });
         // The overlay holds its root node: a strong link back would keep both
         // alive, and with them the layers and all the upper layer holds.
@@ -591,6 +659,9 @@ impl OverlayFS {
     ) -> Result<(), FileSystemError> {
         let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         let _namespace = self.lock_namespace()?;
+        let _forget = ForgetStacks::new(self)
+            .child(old_parent, old_name)
+            .child(new_parent, new_name);
         let unsupported = || {
             FileSystemError::new(
                 FileSystemErrorKind::NotSupported,
@@ -898,7 +969,17 @@ impl OverlayFS {
     /// namespace changes (anywhere: layers can change through other aliases).
     fn stack(&self, path: &str) -> Result<Vec<LayerEntry>, FileSystemError> {
         const LIMIT: usize = 16384;
-        let generation = crate::fs::vfs_v2::manager::namespace_generation();
+        // Changes through the overlay forget the stacks they touch; a mount
+        // anywhere can change what a layer path resolves to.
+        let generation = crate::fs::vfs_v2::manager::mount_generation();
+        if self
+            .changing
+            .read()
+            .iter()
+            .any(|changing| within(path, changing))
+        {
+            return self.resolve_stack(path);
+        }
         if let Some((cached, result)) = self.stacks.read().get(path)
             && *cached == generation
         {
@@ -944,6 +1025,29 @@ impl OverlayFS {
             stacks.insert(path.to_string(), (generation, keep));
         }
         result
+    }
+
+    /// Drop the cached stacks of `path` and of every path under it.
+    fn forget_stacks(&self, path: &str) {
+        let mut stacks = self.stacks.write();
+        if path == "/" {
+            stacks.clear();
+            return;
+        }
+        stacks.remove(path);
+        let prefix = format!("{path}/");
+        let doomed: Vec<String> = stacks
+            .range::<str, _>((
+                core::ops::Bound::Included(prefix.as_str()),
+                core::ops::Bound::Unbounded,
+            ))
+            .map(|(key, _)| key)
+            .take_while(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in doomed {
+            stacks.remove(&key);
+        }
     }
 
     fn resolve_stack(&self, path: &str) -> Result<Vec<LayerEntry>, FileSystemError> {
@@ -1286,6 +1390,8 @@ impl OverlayFS {
         if writable {
             return Ok(());
         }
+        // The path will show the upper copy, however far this gets.
+        let _forget = ForgetStacks::new(self).path(path);
         use crate::fs::vfs_v2::xattr::Error;
         let acl = match lower.get_xattr(scarlet_abi::shield::FILE_ACCESS_ACL) {
             Ok(value) => Some(value),
@@ -1568,6 +1674,7 @@ impl FileSystemOperations for OverlayFS {
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
         let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         let _namespace = self.lock_namespace()?;
+        let _forget = ForgetStacks::new(self).child(parent_node, name);
         let upper = self.get_upper_layer()?;
         let upper_fs = Self::fs_from_mount(&upper.0)?;
         let overlay_parent = parent_node
@@ -1663,6 +1770,7 @@ impl FileSystemOperations for OverlayFS {
     ) -> Result<Arc<dyn VfsNode>, FileSystemError> {
         let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         let _namespace = self.lock_namespace()?;
+        let _forget = ForgetStacks::new(self).child(link_parent, link_name);
         let upper = self.get_upper_layer()?;
         let upper_fs = Self::fs_from_mount(&upper.0)?;
         let overlay_parent = overlay_node(link_parent)?;
@@ -1740,6 +1848,7 @@ impl FileSystemOperations for OverlayFS {
     fn remove(&self, parent_node: &Arc<dyn VfsNode>, name: &String) -> Result<(), FileSystemError> {
         let _change = crate::fs::vfs_v2::manager::NamespaceChange;
         let _namespace = self.lock_namespace()?;
+        let _forget = ForgetStacks::new(self).child(parent_node, name);
         let overlay_parent = parent_node
             .as_any()
             .downcast_ref::<OverlayNode>()

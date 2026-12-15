@@ -73,6 +73,20 @@ pub(crate) fn namespace_changed() {
     NAMESPACE_GENERATION.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
 }
 
+/// Advanced after every mount and unmount, which can change what a path
+/// resolves to in any filesystem crossing that mount point.
+static MOUNT_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn mount_generation() -> u64 {
+    MOUNT_GENERATION.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Note a mount or unmount; also a namespace change.
+pub(crate) fn mounts_changed() {
+    MOUNT_GENERATION.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    namespace_changed();
+}
+
 /// Held across a filesystem operation that may create, remove, link or rename
 /// an entry: whichever way the operation returns, it advances the namespace
 /// generation afterwards. Drivers call each other directly (an overlay on its
