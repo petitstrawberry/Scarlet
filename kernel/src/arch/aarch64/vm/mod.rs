@@ -2,6 +2,7 @@
 //!
 //! Virtual memory management for AArch64 architecture with 4-level page tables.
 
+pub(crate) mod hw_asid;
 pub mod mmu;
 
 extern crate alloc;
@@ -42,6 +43,9 @@ pub fn save_kernel_page_table() {
     }
     KERNEL_TTBR0.store(ttbr0, Ordering::Release);
     KERNEL_TTBR1.store(ttbr1, Ordering::Release);
+    // The kernel's translation regimes keep their own ASID.
+    hw_asid::exclude((ttbr0 >> 48) as u16);
+    hw_asid::exclude((ttbr1 >> 48) as u16);
     get_cpu().set_kernel_ttbr0(ttbr0);
 }
 
@@ -442,6 +446,8 @@ pub fn free_virtual_address_space(asid: u16) {
     crate::breadcrumb::drop(crate::breadcrumb::PT_TLBI_BEGIN, 0, asid as u64);
     mmu::invalidate_stage1_translations_inner_shareable();
     crate::breadcrumb::drop(crate::breadcrumb::PT_TLBI_DONE, 0, asid as u64);
+    // No CPU holds its translations any more: its hardware ASID is free.
+    hw_asid::release(asid as u16);
     // PMM frees must happen AFTER dropping PAGE_TABLES/asid_table locks:
     // holding PAGE_TABLES.write() across free_pagetable()->PMM blocks every
     // get_root_pagetable() reader (setup_task_cpu_state) when PMM is contended.
