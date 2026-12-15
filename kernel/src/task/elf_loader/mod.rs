@@ -5,11 +5,13 @@
 
 use crate::environment::PAGE_SIZE;
 use crate::fs::{FileObject, SeekFrom};
+use crate::object::capability::memory_mapping::MemoryMappingOps;
 use crate::task::Task;
 use crate::vm::execution_page_size as image_page_size;
 use crate::vm::vmem::{MemoryArea, VirtualMemoryMap, VirtualMemoryPermission};
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use core::ops::Range;
@@ -613,6 +615,18 @@ pub fn analyze_and_load_elf_with_strategy(
     task: &Task,
     strategy: &LoadStrategy,
 ) -> Result<LoadElfResult, ElfLoaderError> {
+    analyze_and_load_mapped_elf(file_obj, None, task, strategy)
+}
+
+/// [`analyze_and_load_elf_with_strategy`], with the image's file as a
+/// mapping owner: read-only segments are then mapped from its page cache,
+/// as Linux does, instead of copied in whole.
+pub fn analyze_and_load_mapped_elf(
+    file_obj: &dyn FileObject,
+    mapping_owner: Option<Arc<dyn MemoryMappingOps>>,
+    task: &Task,
+    strategy: &LoadStrategy,
+) -> Result<LoadElfResult, ElfLoaderError> {
     file_obj.check_image_execution().map_err(elf_error)?;
     let header = read_elf_header(file_obj)?;
     let interpreter = match find_interpreter_path(&header, file_obj)? {
@@ -657,7 +671,15 @@ pub fn analyze_and_load_elf_with_strategy(
     task.vm_manager
         .hosted_image()
         .set_guest_page_size(page_size);
-    load_elf_segments_with_base(&header, file_obj, task, base, role, page_size)?;
+    load_elf_segments_with_base(
+        &header,
+        file_obj,
+        mapping_owner.as_ref(),
+        task,
+        base,
+        role,
+        page_size,
+    )?;
     let entry = executable_entry(&header, file_obj, task, base)?;
     let phdr_info = ProgramHeadersInfo {
         phdr_addr: program_headers_address(&header, file_obj, task, base)?,
@@ -884,9 +906,11 @@ fn load_interpreter(interpreter_path: &str, task: &Task) -> Result<(u64, u64), E
     } else {
         0
     };
+    let interpreter_owner = Arc::clone(&file_arc) as Arc<dyn MemoryMappingOps>;
     load_elf_segments_with_base(
         &interp_header,
         file_object,
+        Some(&interpreter_owner),
         task,
         interpreter_base_add,
         ImageRole::Interpreter,
@@ -926,6 +950,7 @@ fn fixed_image_page_size(
 fn load_elf_segments_with_base(
     header: &ElfHeader,
     file_obj: &dyn FileObject,
+    mapping_owner: Option<&Arc<dyn MemoryMappingOps>>,
     task: &Task,
     base_address: u64,
     role: ImageRole,
@@ -976,6 +1001,18 @@ fn load_elf_segments_with_base(
         }
     }
 
+    // A segment can be mapped from the file only where no other segment
+    // shares one of its pages.
+    let alone: Vec<bool> = extents
+        .iter()
+        .enumerate()
+        .map(|(index, extent)| {
+            !extents.iter().enumerate().any(|(other, range)| {
+                other != index && range.start < extent.end && extent.start < range.end
+            })
+        })
+        .collect();
+    let mut alone = alone.into_iter();
     // Adjacent guest VMAs can occupy different quarters of the same backing.
     let mut edge_pages = BTreeMap::new();
     let mut extents = extents.into_iter();
@@ -985,9 +1022,11 @@ fn load_elf_segments_with_base(
             let extent = extents
                 .next()
                 .expect("PT_LOAD headers changed while loading");
+            let owner = mapping_owner.filter(|_| alone.next() == Some(true));
             load_elf_segment_at_address(
                 ph,
                 file_obj,
+                owner,
                 task,
                 segment_addr,
                 extent,
@@ -1147,6 +1186,65 @@ fn copy_to_elf_mapping(
         data = &data[chunk..];
     }
     Ok(())
+}
+
+/// Map `extent` from `owner`, the image file, at `offset`, privately and
+/// read-only; false when the file cannot be mapped so, leaving nothing
+/// mapped, and the segment is then copied in.
+#[cfg(not(feature = "hosted"))]
+fn map_elf_file_segment(
+    task: &Task,
+    owner: &Arc<dyn MemoryMappingOps>,
+    extent: Range<usize>,
+    offset: usize,
+    flags: u32,
+) -> bool {
+    use crate::object::capability::memory_mapping::MappingRequest;
+    let length = extent.end - extent.start;
+    let mut prot = 0;
+    if flags & PF_R != 0 {
+        prot |= VirtualMemoryPermission::Read as usize;
+    }
+    if flags & PF_X != 0 {
+        prot |= VirtualMemoryPermission::Execute as usize;
+    }
+    let Ok(prepared) = owner.prepare_mapping(MappingRequest {
+        offset,
+        length,
+        is_shared: false,
+        permissions: prot,
+        private_demand: true,
+        allow_shorter: false,
+    }) else {
+        return false;
+    };
+    if prepared.length != length || prepared.info.is_some() {
+        return false;
+    }
+    let mut permissions = prot;
+    if task.task_type == TaskType::User {
+        permissions |= VirtualMemoryPermission::User as usize;
+    }
+    let map = VirtualMemoryMap {
+        vmarea: MemoryArea::new(extent.start, extent.end - 1),
+        pmarea: crate::vm::vmem::PhysicalMemoryArea { start: 0, end: 0 },
+        vm_start: extent.start,
+        mapping_origin: crate::vm::vmem::MappingOrigin::new(),
+        maximum_permissions: prepared.maximum_permissions,
+        permissions,
+        is_shared: false,
+        memory_attribute: crate::vm::vmem::MemoryAttribute::Normal,
+        owner: Some(prepared.owner.clone().unwrap_or_else(|| Arc::clone(owner))),
+    };
+    if task.vm_manager.add_memory_map(map).is_err() {
+        return false;
+    }
+    prepared
+        .notification
+        .as_deref()
+        .unwrap_or(owner.as_ref())
+        .on_mapped(extent.start, 0, length, offset);
+    true
 }
 
 fn map_elf_segment(
@@ -1567,6 +1665,7 @@ fn widen_to_host_pages(extents: &mut [Range<usize>], granule: usize) {
 fn load_elf_segment_at_address(
     ph: &ProgramHeader,
     file_obj: &dyn FileObject,
+    mapping_owner: Option<&Arc<dyn MemoryMappingOps>>,
     task: &Task,
     segment_addr: u64,
     extent: Range<usize>,
@@ -1597,6 +1696,45 @@ fn load_elf_segment_at_address(
         ImageRole::DeferredMain => ph.p_flags & !PF_X,
         _ => ph.p_flags,
     };
+    // A read-only segment that is all file data, page-aligned like its file
+    // offset, maps the file's cached pages: only the pages the program
+    // touches are read, none is copied.
+    #[cfg(not(feature = "hosted"))]
+    if let Some(owner) = mapping_owner
+        && !matches!(role, ImageRole::DeferredMain)
+        && ph.p_flags & PF_W == 0
+        && file_size == size
+        && mapping_start % PAGE_SIZE == 0
+        && mapping_end % PAGE_SIZE == 0
+        && image_page_size() == PAGE_SIZE
+        && (segment - mapping_start) as u64 <= ph.p_offset
+        && segment % PAGE_SIZE == (ph.p_offset % PAGE_SIZE as u64) as usize
+        && map_elf_file_segment(
+            task,
+            owner,
+            mapping_start..mapping_end,
+            (ph.p_offset - (segment - mapping_start) as u64) as usize,
+            flags,
+        )
+    {
+        let old_brk = task.brk.load(Ordering::Relaxed);
+        if !matches!(role, ImageRole::Interpreter)
+            && (old_brk == usize::MAX || old_brk < mapping_end)
+        {
+            task.brk.store(
+                mapping_end.next_multiple_of(image_page_size()),
+                Ordering::Relaxed,
+            );
+        }
+        if ph.p_flags & PF_X != 0 {
+            task.text_size.fetch_add(aligned_size, Ordering::SeqCst);
+        } else {
+            task.data_size.fetch_add(aligned_size, Ordering::SeqCst);
+        }
+        return Ok(());
+    }
+    #[cfg(feature = "hosted")]
+    let _ = mapping_owner;
     map_elf_segment(task, mapping_start, aligned_size, align, flags, edge_pages).map_err(|e| {
         ElfLoaderError {
             message: format!("Failed to map ELF segment at {:#x}: {:?}", mapping_start, e),
