@@ -5345,19 +5345,20 @@ pub fn sys_unlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     };
 
     let dirfd = trapframe.get_arg(0) as i32;
-    let path_ptr = match task.vm_manager.translate_to_kva(trapframe.get_arg(1)) {
-        Some(ptr) => ptr as *const u8,
-        None => return usize::MAX,
-    };
     let flags = trapframe.get_arg(2) as i32;
 
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    // Parse path from user space
-    let path_str = match cstring_to_string(path_ptr, MAX_PATH_LENGTH) {
-        Ok((path, _)) => path,
-        Err(_) => return usize::MAX, // Invalid UTF-8
+    // Copy the path page by page: it can cross into a page the task has
+    // not touched yet, or one not contiguous with the first.
+    let path_str = match parse_c_string_from_userspace(&task, trapframe.get_arg(1), MAX_PATH_LENGTH)
+    {
+        Ok(path) => path,
+        Err(crate::library::std::string::StringConversionError::ExceedsMaxLength) => {
+            return errno::to_result(errno::ENAMETOOLONG);
+        }
+        Err(_) => return errno::to_result(errno::EFAULT),
     };
 
     let path_str = remap_shm_path(&path_str);
