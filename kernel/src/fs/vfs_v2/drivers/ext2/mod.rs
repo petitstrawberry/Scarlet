@@ -5170,8 +5170,13 @@ impl Ext2FileSystem {
             ));
         }
 
-        // Invalidate cached BGD block
-        self.block_cache.write().remove(bgd_block);
+        // Invalidate cached BGD block, and the freed block itself: a later
+        // owner may write it without going through the cache.
+        {
+            let mut cache = self.block_cache.write();
+            cache.remove(bgd_block);
+            cache.remove(u64::from(block_number));
+        }
 
         Ok(())
     }
@@ -6604,6 +6609,8 @@ impl FileSystemOperations for Ext2FileSystem {
                 });
 
                 let write_results = self.block_device.submit_requests(vec![write_request]);
+                // The block may still be cached from its previous use.
+                self.block_cache.write().remove(u64::from(block_number));
 
                 if let Some(write_result) = write_results.first() {
                     match &write_result.result {
