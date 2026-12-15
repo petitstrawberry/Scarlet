@@ -1797,7 +1797,11 @@ fn wait4_for_task(
                             if nohang {
                                 return 0;
                             }
-                            // Child not exited yet, wait for it
+                            // Child not exited yet, wait for it. A sleeping
+                            // thread's stack is discarded, not unwound, when
+                            // its process exits: hold no task across the wait.
+                            drop(child);
+                            drop(owner);
                             use crate::task::get_waitpid_waker;
                             let child_waker = get_waitpid_waker(child_pid);
                             if child_waker.wait_result_until_owned(task.get_id(), trapframe, || {
@@ -1991,6 +1995,10 @@ pub fn sys_waitid(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                     return 0;
                 }
 
+                // A sleeping thread's stack is discarded, not unwound, when
+                // its process exits: hold no task across the wait.
+                drop(child_task);
+                drop(owner);
                 if get_waitpid_waker(child_pid).wait_result_until_owned(
                     task.get_id(),
                     trapframe,
