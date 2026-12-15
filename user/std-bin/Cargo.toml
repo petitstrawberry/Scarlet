@@ -120,6 +120,10 @@ name = "rm"
 path = "src/rm.rs"
 
 [[bin]]
+name = "mkdir"
+path = "src/mkdir.rs"
+
+[[bin]]
 name = "watch"
 path = "src/watch.rs"
 
