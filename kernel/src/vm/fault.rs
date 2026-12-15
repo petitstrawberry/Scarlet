@@ -100,6 +100,80 @@ mod tests {
         }
     }
 
+    /// Shares its page with private readers, as a file's page cache does.
+    struct SharedOnRead {
+        page: crate::mem::page::ContiguousPages,
+    }
+    impl MemoryMappingOps for SharedOnRead {
+        fn get_mapping_info(&self, _: usize, _: usize) -> Result<MemoryMappingInfo, &'static str> {
+            Err("fault-backed test mapping")
+        }
+        fn supports_mmap(&self) -> bool {
+            true
+        }
+        fn resolve_fault(
+            &self,
+            _: &AccessKind,
+            _: usize,
+            _: usize,
+        ) -> Result<
+            crate::object::capability::memory_mapping::ResolveFaultResult,
+            crate::object::capability::memory_mapping::ResolveFaultError,
+        > {
+            Ok(
+                crate::object::capability::memory_mapping::ResolveFaultResult {
+                    paddr_page_base: self.page.as_paddr(),
+                    is_tail: false,
+                },
+            )
+        }
+        fn private_fault_requires_copy(&self, access: &AccessKind) -> bool {
+            access.op == AccessOp::Store
+        }
+    }
+
+    #[test_case]
+    fn user_copy_into_a_private_mapping_never_writes_the_owners_page() {
+        let vm = VirtualMemoryManager::new();
+        vm.set_asid(crate::arch::vm::alloc_virtual_address_space());
+        let owner = Arc::new(SharedOnRead {
+            page: crate::mem::page::ContiguousPages::new(1).unwrap(),
+        });
+        let owner_page = crate::vm::addr::phys_to_virt(owner.page.as_paddr()) as *mut u8;
+        // SAFETY: the test's own page.
+        unsafe { core::ptr::write_bytes(owner_page, 0x5a, 4096) };
+        let vaddr = 0x4000_0000;
+        vm.add_memory_map(VirtualMemoryMap::new(
+            PhysicalMemoryArea::new(0, 0),
+            MemoryArea::new(vaddr, vaddr + 4095),
+            0xb,
+            false,
+            Some(owner.clone()),
+        ))
+        .unwrap();
+        // A read shares the owner's page, as a file's page cache.
+        vm.lazy_map_page_with(AccessKind {
+            op: AccessOp::Load,
+            vaddr,
+            size: None,
+        })
+        .unwrap();
+        assert_eq!(vm.translate_to_phys(vaddr), Some(owner.page.as_paddr()));
+        // A kernel copy out to user memory writes the mapping's own copy.
+        let written =
+            crate::library::std::usercopy::copy_to_user_prefix(&vm, vaddr + 8, &[1, 2, 3]);
+        assert_eq!(written, 3);
+        // SAFETY: the test's own page.
+        assert_eq!(unsafe { *owner_page.add(8) }, 0x5a);
+        let copy = vm.translate_to_phys(vaddr + 8).unwrap();
+        assert_ne!(copy & !0xfff, owner.page.as_paddr());
+        // SAFETY: the copy is a live page of this address space.
+        assert_eq!(
+            unsafe { *(crate::vm::addr::phys_to_virt(copy) as *const u8) },
+            1
+        );
+    }
+
     #[test_case]
     fn memory_shortage_retries_once_and_keeps_exhaustion_an_internal_fault() {
         use core::sync::atomic::{AtomicUsize, Ordering};

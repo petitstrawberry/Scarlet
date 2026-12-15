@@ -732,10 +732,20 @@ pub fn sys_sigaltstack(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let old_stack_ptr = trapframe.get_arg(1);
     trapframe.increment_pc_next(&task);
 
-    if old_stack_ptr != 0 {
-        let Some(kva) = task.vm_manager.translate_to_kva(old_stack_ptr) else {
+    // Read the new stack before reporting the old one: the two may overlap.
+    let new_stack = if new_stack_ptr != 0 {
+        let mut bytes = [0u8; core::mem::size_of::<SigAltStack>()];
+        if crate::library::std::usercopy::copy_from_user(&task, new_stack_ptr, &mut bytes).is_err()
+        {
             return errno::to_result(errno::EFAULT);
-        };
+        }
+        // SAFETY: SigAltStack is plain repr(C) data; any bytes are a value.
+        Some(unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const SigAltStack) })
+    } else {
+        None
+    };
+
+    if old_stack_ptr != 0 {
         let state = abi.thread_state();
         let flags = if state.sigaltstack_size == 0 {
             SS_DISABLE
@@ -748,19 +758,19 @@ pub fn sys_sigaltstack(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             _pad: 0,
             ss_size: state.sigaltstack_size,
         };
-        // SAFETY: old_stack_ptr was translated from the current task address space.
-        unsafe {
-            core::ptr::write(kva as *mut SigAltStack, old_stack);
+        // SAFETY: SigAltStack is plain repr(C) data.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                &old_stack as *const SigAltStack as *const u8,
+                core::mem::size_of::<SigAltStack>(),
+            )
+        };
+        if crate::library::std::usercopy::copy_to_user(&task, old_stack_ptr, bytes).is_err() {
+            return errno::to_result(errno::EFAULT);
         }
     }
 
-    if new_stack_ptr != 0 {
-        let Some(kva) = task.vm_manager.translate_to_kva(new_stack_ptr) else {
-            return errno::to_result(errno::EFAULT);
-        };
-        // SAFETY: new_stack_ptr was translated from the current task address space.
-        let new_stack = unsafe { core::ptr::read(kva as *const SigAltStack) };
-
+    if let Some(new_stack) = new_stack {
         if new_stack.ss_flags & !(SS_DISABLE | SS_AUTODISARM) != 0
             || new_stack.ss_flags & SS_ONSTACK != 0
         {

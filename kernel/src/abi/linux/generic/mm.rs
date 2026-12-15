@@ -798,18 +798,11 @@ pub fn sys_mincore(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     }
 
     let pages = (length + PAGE_SIZE - 1) / PAGE_SIZE;
-    for i in 0..pages {
-        let Some(byte_ptr) = task.vm_manager.translate_to_kva(vec_ptr + i) else {
-            return to_result(errno::EFAULT);
-        };
-        unsafe {
-            // SAFETY: `byte_ptr` is the kernel mapping for one writable user byte
-            // obtained through the current task's VM manager.
-            *(byte_ptr as *mut u8) = 1;
-        }
+    let resident = alloc::vec![1u8; pages];
+    match crate::library::std::usercopy::copy_to_user(&task, vec_ptr, &resident) {
+        Ok(()) => 0,
+        Err(_) => to_result(errno::EFAULT),
     }
-
-    0
 }
 
 /// Linux `mlock2` implementation.
