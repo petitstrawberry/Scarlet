@@ -1578,7 +1578,8 @@ pub fn sys_openat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         (dirfd, path_str)
     };
 
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs, dirfd, &path_str) {
+    let absolute = path_at_to_absolute(abi, &task, &vfs, dirfd, &path_str).ok();
+    if let Some(absolute) = absolute.clone() {
         if let Some(fd) = abi.extensions.open(abi, &task, &absolute, flags) {
             return fd;
         }
@@ -1598,8 +1599,16 @@ pub fn sys_openat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             return super::proc_fd::open_self_fd_directory(abi, &task, flags);
         }
         // `/dev/stdout`, `/proc/self/fd/1` and links to them (images link
-        // their logs to `/dev/stdout`) open what the descriptor has.
-        if let Some(fd) = own_descriptor(&vfs, &absolute) {
+        // their logs to `/dev/stdout`) open what the descriptor has. Those
+        // names are not files, so a link to one fails to open as a file:
+        // follow links only then, after the open below, except where the
+        // open would create the link's target.
+        if let Some(fd) = named_descriptor(&absolute) {
+            return reopen_descriptor(abi, &task, fd, flags);
+        }
+        if flags & O_CREAT != 0
+            && let Some(fd) = own_descriptor(&vfs, &absolute)
+        {
             return reopen_descriptor(abi, &task, fd, flags);
         }
         if let Some(fd) = super::mount_namespace::open(abi, &task, &absolute, flags) {
@@ -1699,7 +1708,17 @@ pub fn sys_openat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     };
     let kernel_obj = match result {
         Ok(object) => object,
-        Err(error) => return errno::to_result(errno::from_fs_error(&error)),
+        Err(error) => {
+            if flags & O_CREAT == 0
+                && error.kind == crate::fs::FileSystemErrorKind::NotFound
+                && let Some(fd) = absolute
+                    .as_deref()
+                    .and_then(|absolute| own_descriptor(&vfs, absolute))
+            {
+                return reopen_descriptor(abi, &task, fd, flags);
+            }
+            return errno::to_result(errno::from_fs_error(&error));
+        }
     };
 
     if path_str == "/dev/tty"
@@ -1788,19 +1807,23 @@ pub fn sys_openat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 /// The descriptor a path names when it is one of the process's own:
 /// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N` and
 /// `/proc/self/fd/N`, or a symbolic link that leads to one.
+/// The descriptor a path names itself (`/dev/stdout`, `/proc/self/fd/1`).
+fn named_descriptor(path: &str) -> Option<usize> {
+    match path {
+        "/dev/stdin" => return Some(0),
+        "/dev/stdout" => return Some(1),
+        "/dev/stderr" => return Some(2),
+        _ => {}
+    }
+    ["/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/"]
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+        .and_then(|number| number.parse().ok())
+}
+
+/// The descriptor a path names, itself or through symbolic links.
 fn own_descriptor(vfs: &crate::fs::VfsManager, absolute: &str) -> Option<usize> {
-    let named = |path: &str| -> Option<usize> {
-        match path {
-            "/dev/stdin" => return Some(0),
-            "/dev/stdout" => return Some(1),
-            "/dev/stderr" => return Some(2),
-            _ => {}
-        }
-        ["/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/"]
-            .iter()
-            .find_map(|prefix| path.strip_prefix(prefix))
-            .and_then(|number| number.parse().ok())
-    };
+    let named = named_descriptor;
     let mut path = String::from(absolute);
     let options = crate::fs::vfs_v2::manager::PathResolutionOptions { no_follow: true };
     // As many links as path resolution follows.
