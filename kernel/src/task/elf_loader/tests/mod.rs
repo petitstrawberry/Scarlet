@@ -210,6 +210,7 @@ fn relocated_elf_preserves_header_addresses_and_main_program_break() {
             load_elf_segments_with_base(
                 &header,
                 file,
+                None,
                 &interpreter_task,
                 0x20001,
                 ImageRole::Interpreter,
@@ -220,6 +221,7 @@ fn relocated_elf_preserves_header_addresses_and_main_program_break() {
         load_elf_segments_with_base(
             &header,
             file,
+            None,
             &interpreter_task,
             0x20000,
             ImageRole::Interpreter,
