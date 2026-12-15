@@ -1027,6 +1027,11 @@ pub fn interface_ioctl(task: &crate::task::Task, request: usize, address: usize)
 
 /// `/proc/net/dev` and `/proc/net/route` of the caller's network domain.
 pub(crate) fn proc_net_text(path: &str) -> Option<String> {
+    // Every stat and open of a synthetic path asks: answer the others
+    // before gathering the links.
+    if !path.starts_with("/proc/net/") {
+        return None;
+    }
     use core::fmt::Write;
     let network = NetworkManager::current()?;
     let links = links(&network);

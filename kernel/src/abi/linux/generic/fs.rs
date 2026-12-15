@@ -2939,7 +2939,11 @@ pub fn sys_newfstatat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         (dirfd, path_str)
     };
 
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs_for_proc, dirfd, &path_str)
+    // Synthetic /proc and /sys entries answer only paths there.
+    let synthetic = path_at_to_absolute(abi, &task, &vfs_for_proc, dirfd, &path_str)
+        .ok()
+        .filter(|path| super::proc_text::in_synthetic_tree(path));
+    if let Some(absolute) = synthetic.as_deref()
         && let Some(stat) =
             super::mount_namespace::path_stat(&task, &absolute, flags & AT_SYMLINK_NOFOLLOW != 0)
     {
@@ -2947,7 +2951,7 @@ pub fn sys_newfstatat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             .map(|_| 0)
             .unwrap_or_else(errno::to_result);
     }
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs_for_proc, dirfd, &path_str)
+    if let Some(absolute) = synthetic.as_deref()
         && let Some(metadata) = super::proc_fd::task_path_metadata(&task, &absolute)
     {
         let Some(metadata) = metadata else {
@@ -2960,14 +2964,14 @@ pub fn sys_newfstatat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         };
     }
 
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs_for_proc, dirfd, &path_str)
+    if let Some(absolute) = synthetic.as_deref()
         && let Some(metadata) = super::quota::path_metadata(&absolute)
     {
         return write_linux_stat(&task, stat_ptr, &LinuxStat::from_metadata(&metadata))
             .map(|_| 0)
             .unwrap_or_else(errno::to_result);
     }
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs_for_proc, dirfd, &path_str)
+    if let Some(absolute) = synthetic.as_deref()
         && let Some(metadata) = super::proc_text::path_metadata(&absolute)
     {
         return write_linux_stat(&task, stat_ptr, &LinuxStat::from_metadata(&metadata))
@@ -2977,7 +2981,7 @@ pub fn sys_newfstatat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     // Bionic's linker stats /proc/self/exe before loading the main image.
     // lstat still describes the synthetic link itself.
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs_for_proc, dirfd, &path_str)
+    if let Some(absolute) = synthetic.as_deref()
         && let Some(selector) = proc_exe_selector(&absolute)
     {
         let (statistics, _) =
@@ -3128,7 +3132,11 @@ pub fn sys_statx(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         (dirfd, path_str)
     };
 
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs, dirfd, &path_str)
+    // Synthetic /proc and /sys entries answer only paths there.
+    let synthetic = path_at_to_absolute(abi, &task, &vfs, dirfd, &path_str)
+        .ok()
+        .filter(|path| super::proc_text::in_synthetic_tree(path));
+    if let Some(absolute) = synthetic.as_deref()
         && let Some(stat) =
             super::mount_namespace::path_stat(&task, &absolute, flags & AT_SYMLINK_NOFOLLOW != 0)
     {
@@ -3138,7 +3146,7 @@ pub fn sys_statx(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             .map(|_| 0)
             .unwrap_or_else(errno::to_result);
     }
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs, dirfd, &path_str)
+    if let Some(absolute) = synthetic.as_deref()
         && let Some(metadata) = super::proc_fd::task_path_metadata(&task, &absolute)
     {
         let Some(metadata) = metadata else {
@@ -3150,7 +3158,7 @@ pub fn sys_statx(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             .map(|_| 0)
             .unwrap_or_else(errno::to_result);
     }
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs, dirfd, &path_str)
+    if let Some(absolute) = synthetic.as_deref()
         && let Some(metadata) = super::quota::path_metadata(&absolute)
     {
         let mut statx = unsafe { core::mem::zeroed::<LinuxStatx>() };
@@ -3159,7 +3167,7 @@ pub fn sys_statx(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             .map(|_| 0)
             .unwrap_or_else(errno::to_result);
     }
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs, dirfd, &path_str)
+    if let Some(absolute) = synthetic.as_deref()
         && let Some(metadata) = super::proc_text::path_metadata(&absolute)
     {
         let mut statx = unsafe { core::mem::zeroed::<LinuxStatx>() };
@@ -3169,7 +3177,7 @@ pub fn sys_statx(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             .unwrap_or_else(errno::to_result);
     }
 
-    if let Ok(absolute) = path_at_to_absolute(abi, &task, &vfs, dirfd, &path_str)
+    if let Some(absolute) = synthetic.as_deref()
         && let Some(selector) = proc_exe_selector(&absolute)
     {
         let (stat, birthtime) =
