@@ -162,7 +162,7 @@ pub fn user_counter() -> Option<crate::time::user_clock::UserCounter> {
     #[cfg(feature = "hosted")]
     return crate::hosted::user_counter();
     #[cfg(not(feature = "hosted"))]
-    None
+    timer::user_counter()
 }
 
 pub fn get_device_memory_areas() -> alloc::vec::Vec<MemoryArea> {
