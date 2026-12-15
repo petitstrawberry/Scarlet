@@ -1066,7 +1066,11 @@ fn wait_child(trapframe: &mut Trapframe, format: StatusFormat) -> usize {
                             return 0; // Return 0 to indicate child has not exited
                         }
 
-                        // Block until child exits
+                        // Block until child exits. A sleeping thread's stack
+                        // is discarded, not unwound, when its process exits:
+                        // hold no task across the wait.
+                        drop(child);
+                        drop(wait_owner);
                         let child_waker = get_waitpid_waker(target_global);
                         if child_waker.wait_result_owned(task.get_id(), trapframe)
                             == crate::sync::waker::WaitResult::Interrupted
