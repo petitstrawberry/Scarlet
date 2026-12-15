@@ -7,9 +7,7 @@ use crate::{
     arch::{self, IntRegisters},
     fs::SeekFrom,
     late_initcall, register_abi,
-    task::elf_loader::{
-        ExecutionMode, LoadStrategy, LoadTarget, analyze_and_load_elf_with_strategy,
-    },
+    task::elf_loader::{ExecutionMode, LoadStrategy, LoadTarget, analyze_and_load_mapped_elf},
 };
 
 pub mod signal;
@@ -240,8 +238,9 @@ impl AbiModule for LinuxRiscv64Abi {
                 task.brk
                     .store(usize::MAX, core::sync::atomic::Ordering::SeqCst);
 
-                match analyze_and_load_elf_with_strategy(
+                match analyze_and_load_mapped_elf(
                     file_obj,
+                    file_object.as_memory_mappable_arc(),
                     task,
                     &LoadStrategy {
                         choose_base_address: |target, needs_relocation| match (
