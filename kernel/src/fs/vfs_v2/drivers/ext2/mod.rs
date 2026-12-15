@@ -23,7 +23,6 @@
 
 use crate::shield::access::InodeAccess;
 
-use crate::sync::counter::SaturatingCounter;
 use crate::sync::{IrqRwSpinLock, IrqSpinLock, Mutex};
 use alloc::{
     boxed::Box,
@@ -387,239 +386,165 @@ impl Ext2XattrRecord {
     }
 }
 
-/// Node in doubly-linked list for O(1) LRU operations for inodes
-#[derive(Debug)]
-struct InodeLruNode {
-    inode_num: u32,
-    inode: Ext2Inode,
-    access_count: SaturatingCounter,
+/// A bounded cache that keeps what was used recently (CLOCK, or second
+/// chance): a hit marks its entry, and eviction sweeps a hand over the
+/// entries, sparing each marked one once. Lookups only set an atomic flag,
+/// so they run under a shared lock; insertion and eviction cost O(1)
+/// amortized.
+struct ClockCache<K, V> {
+    map: HashMap<K, usize>,
+    slots: Vec<Option<ClockSlot<K, V>>>,
+    free: Vec<usize>,
+    hand: usize,
+    capacity: usize,
 }
 
-/// O(1) LRU cache implementation for inodes using HashMap + doubly-linked list
-struct InodeLruCache {
-    /// Map from inode number to node ID
-    map: HashMap<u32, NodeId>,
-    /// Storage for all nodes
-    nodes: HashMap<NodeId, InodeLruNode>,
-    /// Next available node ID
-    next_id: NodeId,
-    /// Maximum cache size
-    max_size: usize,
+struct ClockSlot<K, V> {
+    key: K,
+    value: V,
+    referenced: core::sync::atomic::AtomicBool,
 }
+
+impl<K: Copy + Eq + core::hash::Hash, V> ClockCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            hand: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn get(&self, key: K) -> Option<&V> {
+        let slot = self.slots[*self.map.get(&key)?].as_ref()?;
+        slot.referenced
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+        Some(&slot.value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let slot = ClockSlot {
+            key,
+            value,
+            referenced: core::sync::atomic::AtomicBool::new(true),
+        };
+        if let Some(&index) = self.map.get(&key) {
+            self.slots[index] = Some(slot);
+            return;
+        }
+        let index = if let Some(index) = self.free.pop() {
+            index
+        } else if self.slots.len() < self.capacity {
+            self.slots.push(None);
+            self.slots.len() - 1
+        } else {
+            self.evict()
+        };
+        self.slots[index] = Some(slot);
+        self.map.insert(key, index);
+    }
+
+    /// Free the slot the hand reaches first that was not used since its
+    /// last pass, and return it.
+    fn evict(&mut self) -> usize {
+        loop {
+            let index = self.hand;
+            self.hand = (self.hand + 1) % self.slots.len();
+            match &self.slots[index] {
+                Some(slot)
+                    if slot
+                        .referenced
+                        .swap(false, core::sync::atomic::Ordering::Relaxed) => {}
+                Some(slot) => {
+                    self.map.remove(&slot.key);
+                    self.slots[index] = None;
+                    return index;
+                }
+                None => return index,
+            }
+        }
+    }
+
+    fn remove(&mut self, key: K) {
+        if let Some(index) = self.map.remove(&key) {
+            self.slots[index] = None;
+            self.free.push(index);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// Recently used inodes, by number.
+struct InodeLruCache(ClockCache<u32, Ext2Inode>);
 
 impl InodeLruCache {
     fn new(max_size: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            nodes: HashMap::new(),
-            next_id: 0,
-            max_size,
-        }
+        Self(ClockCache::new(max_size))
     }
 
-    /// O(1) get operation with LRU update
-    /// O(1) lookup with a synchronized frequency update (no list mutation).
-    /// Safe to call through a shared (`&self`) reference.
     fn get(&self, inode_num: u32) -> Option<Ext2Inode> {
-        if let Some(&node_id) = self.map.get(&inode_num) {
-            if let Some(node) = self.nodes.get(&node_id) {
-                node.access_count.add(1);
-                return Some(node.inode.clone());
-            }
-            None
-        } else {
-            None
-        }
+        self.0.get(inode_num).cloned()
     }
 
-    /// O(n) eviction of the node with the lowest access count.
-    /// Called only on insert when the cache is full.
-    fn evict_lru(&mut self) {
-        if let Some((&lru_id, _)) = self
-            .nodes
-            .iter()
-            .min_by_key(|(_, node)| node.access_count.snapshot())
-        {
-            if let Some(node) = self.nodes.remove(&lru_id) {
-                self.map.remove(&node.inode_num);
-            }
-        }
-    }
-
-    /// Remove and insert with access-count-based eviction.
     fn remove(&mut self, inode_num: u32) {
-        if let Some(&node_id) = self.map.get(&inode_num) {
-            self.nodes.remove(&node_id);
-            // Return copy of inode
-            self.map.remove(&inode_num);
-        }
+        self.0.remove(inode_num);
     }
 
-    /// O(1) insert operation with LRU eviction
     fn insert(&mut self, inode_num: u32, inode: Ext2Inode) {
-        // If already exists, update and move to head - O(1)
-        if let Some(&node_id) = self.map.get(&inode_num) {
-            if let Some(node) = self.nodes.get_mut(&node_id) {
-                node.inode = inode;
-                node.access_count.add(1);
-            }
-            return;
-        }
-
-        // If cache is full, remove LRU (tail) item - O(1)
-        if self.nodes.len() >= self.max_size {
-            self.evict_lru();
-        }
-
-        // Create new node and add to head - O(1)
-        let new_node_id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-
-        let new_node = InodeLruNode {
-            inode_num,
-            inode,
-            access_count: SaturatingCounter::new(1),
-        };
-
-        self.nodes.insert(new_node_id, new_node);
-        self.map.insert(inode_num, new_node_id);
+        self.0.insert(inode_num, inode);
     }
 
     fn len(&self) -> usize {
-        self.nodes.len()
+        self.0.len()
     }
 
     /// Get cache statistics for debugging and performance analysis
     fn get_stats(&self) -> (u64, u64, usize) {
-        (0, 0, self.nodes.len())
+        (0, 0, self.0.len())
     }
 
     /// Print cache statistics
     fn print_stats(&self, cache_name: &str) {
-        crate::println!(
-            "[ext2] {} Cache Stats: size={}",
-            cache_name,
-            self.nodes.len(),
-        );
+        crate::println!("[ext2] {} Cache Stats: size={}", cache_name, self.0.len());
     }
 }
 
-/// Node ID type for the LRU cache
-type NodeId = u32;
-
-/// Node in doubly-linked list for O(1) LRU operations
-#[derive(Debug)]
-struct LruNode {
-    block_num: u64,
-    data: Vec<u8>,
-    access_count: SaturatingCounter,
-}
-
-/// O(1) LRU cache implementation using HashMap + doubly-linked list
-/// This implementation uses indices instead of raw pointers to be thread-safe
-struct BlockLruCache {
-    /// Map from block number to node ID
-    map: HashMap<u64, NodeId>,
-    /// Storage for all nodes
-    nodes: HashMap<NodeId, LruNode>,
-    /// Next available node ID
-    next_id: NodeId,
-    /// Maximum cache size
-    max_size: usize,
-}
+/// Recently used filesystem blocks, by number.
+struct BlockLruCache(ClockCache<u64, Vec<u8>>);
 
 impl BlockLruCache {
     fn new(max_size: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            nodes: HashMap::new(),
-            next_id: 0,
-            max_size,
-        }
+        Self(ClockCache::new(max_size))
     }
 
-    /// O(1) lookup with a synchronized frequency update (no list mutation).
-    /// Safe to call through a shared (`&self`) reference.
     fn get(&self, block_num: u64) -> Option<Vec<u8>> {
-        if let Some(&node_id) = self.map.get(&block_num) {
-            if let Some(node) = self.nodes.get(&node_id) {
-                node.access_count.add(1);
-                return Some(node.data.clone());
-            }
-            None
-        } else {
-            None
-        }
-    }
-
-    /// O(n) eviction of the node with the lowest access count.
-    /// Called only on insert when the cache is full.
-    fn evict_lru(&mut self) {
-        if let Some((&lru_id, _)) = self
-            .nodes
-            .iter()
-            .min_by_key(|(_, node)| node.access_count.snapshot())
-        {
-            if let Some(node) = self.nodes.remove(&lru_id) {
-                self.map.remove(&node.block_num);
-            }
-        }
+        self.0.get(block_num).cloned()
     }
 
     fn remove(&mut self, block_num: u64) {
-        if let Some(&node_id) = self.map.get(&block_num) {
-            self.nodes.remove(&node_id);
-            // Return cloned data
-            self.map.remove(&block_num);
-        }
+        self.0.remove(block_num);
     }
 
     fn insert(&mut self, block_num: u64, block_data: Vec<u8>) {
-        // If already exists, update and move to head
-        if let Some(&existing_id) = self.map.get(&block_num) {
-            if let Some(existing_node) = self.nodes.get_mut(&existing_id) {
-                existing_node.data = block_data;
-                existing_node.access_count.add(1);
-            }
-            return;
-        }
-
-        // If cache is full, remove LRU (tail) item
-        if self.nodes.len() >= self.max_size {
-            self.evict_lru();
-        }
-
-        // Create new node
-        let node_id = self.next_id;
-        self.next_id += 1;
-
-        let new_node = LruNode {
-            block_num,
-            data: block_data,
-            access_count: SaturatingCounter::new(1),
-        };
-
-        // Insert into data structures
-        self.nodes.insert(node_id, new_node);
-        self.map.insert(block_num, node_id);
+        self.0.insert(block_num, block_data);
     }
 
     fn len(&self) -> usize {
-        self.nodes.len()
+        self.0.len()
     }
 
     /// Get cache statistics for debugging and performance analysis
     fn get_stats(&self) -> (u64, u64, usize) {
-        (0, 0, self.nodes.len())
+        (0, 0, self.0.len())
     }
 
     /// Print cache statistics
     fn print_stats(&self, cache_name: &str) {
-        crate::println!(
-            "[ext2] {} Cache Stats: size={}",
-            cache_name,
-            self.nodes.len(),
-        );
+        crate::println!("[ext2] {} Cache Stats: size={}", cache_name, self.0.len());
     }
 }
 
@@ -5245,8 +5170,13 @@ impl Ext2FileSystem {
             ));
         }
 
-        // Invalidate cached BGD block
-        self.block_cache.write().remove(bgd_block);
+        // Invalidate cached BGD block, and the freed block itself: a later
+        // owner may write it without going through the cache.
+        {
+            let mut cache = self.block_cache.write();
+            cache.remove(bgd_block);
+            cache.remove(u64::from(block_number));
+        }
 
         Ok(())
     }
@@ -5807,9 +5737,11 @@ impl Ext2FileSystem {
         let offset = u64::from(group) * mem::size_of::<Ext2BlockGroupDescriptor>() as u64;
         let start = if self.block_size == 1024 { 2 } else { 1 };
         let block = start + offset / u64::from(self.block_size);
-        let data = self.read_blocks(&[block], false)?;
+        // Every inode read needs its group's descriptor: keep the block in
+        // the cache, which update_group_descriptor writes through.
+        let data = self.read_block_cached(block)?;
         Ext2BlockGroupDescriptor::from_bytes(
-            &data[0][(offset % u64::from(self.block_size)) as usize..],
+            &data[(offset % u64::from(self.block_size)) as usize..],
         )
     }
 
@@ -5821,65 +5753,12 @@ impl Ext2FileSystem {
         let bgd_block = (group * mem::size_of::<Ext2BlockGroupDescriptor>() as u32)
             / self.block_size
             + if self.block_size == 1024 { 2 } else { 1 };
-        let bgd_block_sector = self.block_to_sector(bgd_block as u64);
-
-        let request = Box::new(crate::device::block::request::BlockIORequest {
-            request_type: crate::device::block::request::BlockIORequestType::Read,
-            sector: bgd_block_sector as usize,
-            sector_count: (self.block_size / 512) as usize,
-            head: 0,
-            cylinder: 0,
-            buffer: vec![0u8; self.block_size as usize],
-        });
-
-        let results = self.block_device.submit_requests(vec![request]);
-
-        let mut bgd_data = if let Some(result) = results.first() {
-            match &result.result {
-                Ok(_) => result.request.buffer.clone(),
-                Err(_) => {
-                    return Err(FileSystemError::new(
-                        FileSystemErrorKind::IoError,
-                        "Failed to read block group descriptor block",
-                    ));
-                }
-            }
-        } else {
-            return Err(FileSystemError::new(
-                FileSystemErrorKind::IoError,
-                "No result from block device read",
-            ));
-        };
-
+        // Through the block cache, which read_group_descriptor reads.
+        let mut bgd_data = self.read_block_cached(u64::from(bgd_block))?;
         let bgd_offset =
             (group * mem::size_of::<Ext2BlockGroupDescriptor>() as u32) % self.block_size;
         bgd.write_to_bytes(&mut bgd_data[bgd_offset as usize..]);
-
-        let write_request = Box::new(crate::device::block::request::BlockIORequest {
-            request_type: crate::device::block::request::BlockIORequestType::Write,
-            sector: bgd_block_sector as usize,
-            sector_count: (self.block_size / 512) as usize,
-            head: 0,
-            cylinder: 0,
-            buffer: bgd_data,
-        });
-
-        let write_results = self.block_device.submit_requests(vec![write_request]);
-
-        if let Some(write_result) = write_results.first() {
-            match &write_result.result {
-                Ok(_) => Ok(()),
-                Err(_) => Err(FileSystemError::new(
-                    FileSystemErrorKind::IoError,
-                    "Failed to write updated block group descriptor",
-                )),
-            }
-        } else {
-            Err(FileSystemError::new(
-                FileSystemErrorKind::IoError,
-                "No response from BGD write",
-            ))
-        }
+        self.write_block_cached(u64::from(bgd_block), &bgd_data)
     }
 
     /// Update superblock counts (blocks, inodes, directories)
@@ -6730,6 +6609,8 @@ impl FileSystemOperations for Ext2FileSystem {
                 });
 
                 let write_results = self.block_device.submit_requests(vec![write_request]);
+                // The block may still be cached from its previous use.
+                self.block_cache.write().remove(u64::from(block_number));
 
                 if let Some(write_result) = write_results.first() {
                     match &write_result.result {
