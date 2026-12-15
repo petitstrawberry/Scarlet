@@ -763,6 +763,13 @@ pub(crate) struct TaskCpuHogSnapshot {
     pub syscall_active: bool,
 }
 
+/// CPU time a process gathered from tasks that ended, in nanoseconds.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct ProcessUsage {
+    pub exited_threads_ns: u64,
+    pub reaped_children_ns: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Lock-free task execution state used by the task-debug syscall.
 pub(crate) struct TaskExecutionDebugSnapshot {
@@ -937,6 +944,10 @@ pub struct Task {
     pub bootstrap_environment: AtomicBool,
     /// ABI-neutral identity, inherited across clone/spawn/exec; assignment requires authority.
     pub(crate) process_scope: IrqRwSpinLock<Option<Arc<process_scope::ProcessScope>>>,
+    /// CPU time this process inherited from what ended: its exited threads
+    /// (on the thread-group leader) and the children it reaped. Kept under
+    /// a lock, as RV32 has no 64-bit atomics.
+    usage: IrqSpinLock<ProcessUsage>,
     pub(crate) resource_membership: resource_group::Membership,
     pub(crate) socket_creation_label: IrqRwSpinLock<Option<crate::shield::socket::CreationLabel>>,
     pub(crate) creation_label: IrqRwSpinLock<Option<crate::shield::file::CreationLabel>>,
@@ -1214,6 +1225,7 @@ impl Task {
             execution_environment: IrqRwSpinLock::new(None),
             bootstrap_environment: AtomicBool::new(false),
             process_scope: IrqRwSpinLock::new(None),
+            usage: IrqSpinLock::new(ProcessUsage::default()),
             resource_membership: resource_group::Membership::initial(task_type == TaskType::User),
             socket_creation_label: IrqRwSpinLock::new(None),
             creation_label: IrqRwSpinLock::new(None),
@@ -1651,6 +1663,42 @@ impl Task {
     /// Cumulative CPU time, including the current running interval if any.
     pub fn cpu_time_snapshot_ns(&self, now_ns: u64) -> u64 {
         self.cpu_accounting.total_ns(now_ns)
+    }
+
+    /// CPU time of this process once all its threads have ended, including
+    /// the children it reaped: what its parent's rusage counts for it.
+    pub(crate) fn ended_process_cpu_ns(&self) -> u64 {
+        let usage = *self.usage.lock();
+        self.cpu_time_snapshot_ns(crate::timer::get_time_ns())
+            .saturating_add(usage.exited_threads_ns)
+            .saturating_add(usage.reaped_children_ns)
+    }
+
+    /// This process's own CPU time: every live thread's, and the exited
+    /// threads' its leader kept. Call it on any thread of the process.
+    pub(crate) fn process_cpu_ns(&self) -> u64 {
+        let now = crate::timer::get_time_ns();
+        let group = self.thread_group_id;
+        let exited =
+            get_task_by_id(group).map_or(0, |leader| leader.usage.lock().exited_threads_ns);
+        crate::sched::scheduler::get_all_task_ids()
+            .into_iter()
+            .filter_map(get_task_by_id)
+            .filter(|task| task.thread_group_id == group)
+            .fold(exited, |total, task| {
+                total.saturating_add(task.cpu_time_snapshot_ns(now))
+            })
+    }
+
+    /// CPU time of the children this process has reaped.
+    pub(crate) fn reaped_children_cpu_ns(&self) -> u64 {
+        let leader = get_task_by_id(self.thread_group_id);
+        leader
+            .as_deref()
+            .unwrap_or(self)
+            .usage
+            .lock()
+            .reaped_children_ns
     }
 
     /// Record the most recent instruction address observed for this task.
@@ -2459,9 +2507,18 @@ impl Task {
     }
 
     fn begin_exit(&self) {
-        {
+        let first = {
             let _children = self.children.write();
-            self.exiting.store(true, Ordering::Release);
+            !self.exiting.swap(true, Ordering::AcqRel)
+        };
+        // A thread's CPU time stays with its process once the thread ends.
+        if first
+            && self.id != self.thread_group_id
+            && let Some(leader) = get_task_by_id(self.thread_group_id)
+        {
+            let spent = self.cpu_time_snapshot_ns(crate::timer::get_time_ns());
+            let mut usage = leader.usage.lock();
+            usage.exited_threads_ns = usage.exited_threads_ns.saturating_add(spent);
         }
         self.cancel_software_timers();
         crate::sync::futex::remove_task_waiter(self.id, self.thread_group_id);
@@ -3660,6 +3717,17 @@ impl Task {
                 child_task.set_state(TaskState::Terminated);
                 children.remove(child_index);
                 drop(children);
+                // The reaped process's time, and its children's, now count
+                // as this process's children's.
+                let spent = child_task.ended_process_cpu_ns();
+                let process = if self.id == self.thread_group_id {
+                    None
+                } else {
+                    get_task_by_id(self.thread_group_id)
+                };
+                let mut usage = process.as_deref().unwrap_or(self).usage.lock();
+                usage.reaped_children_ns = usage.reaped_children_ns.saturating_add(spent);
+                drop(usage);
                 crate::sched::scheduler::cleanup_zombie(child_id);
                 Ok(status)
             } else {

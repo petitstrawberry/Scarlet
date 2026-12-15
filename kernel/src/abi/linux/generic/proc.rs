@@ -1589,11 +1589,62 @@ pub fn sys_wait4(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let pid = trapframe.get_arg(0) as u32 as i32 as isize;
     let wstatus = trapframe.get_arg(1) as *mut i32;
     let options = trapframe.get_arg(2);
-    let _rusage = trapframe.get_arg(3); // TODO: Implement resource usage tracking
+    let rusage = trapframe.get_arg(3);
 
+    let before = task.reaped_children_cpu_ns();
     let result = wait4_for_task(&task, trapframe, pid, wstatus, options);
     trapframe.increment_pc_next(&task);
+    // The reaped child's time, counted when it was reaped.
+    if (result as isize) >= 0 {
+        let reaped = task.reaped_children_cpu_ns().saturating_sub(before);
+        if write_linux_rusage(&task, rusage, reaped).is_err() {
+            return errno::to_result(errno::EFAULT);
+        }
+    }
     result
+}
+
+/// Write a Linux `struct rusage` holding `cpu_ns` as user time: Scarlet
+/// does not yet split user from system time, nor count the other fields.
+fn write_linux_rusage(task: &crate::task::Task, address: usize, cpu_ns: u64) -> Result<(), ()> {
+    if address == 0 {
+        return Ok(());
+    }
+    // Two timevals (seconds, microseconds) and fourteen longs, all words.
+    let word = core::mem::size_of::<usize>();
+    let mut bytes = alloc::vec![0u8; word * (4 + 14)];
+    let seconds = (cpu_ns / 1_000_000_000) as usize;
+    let microseconds = (cpu_ns % 1_000_000_000 / 1_000) as usize;
+    bytes[..word].copy_from_slice(&seconds.to_ne_bytes());
+    bytes[word..2 * word].copy_from_slice(&microseconds.to_ne_bytes());
+    copy_to_user(task, address, &bytes).map_err(|_| ())
+}
+
+/// Linux getrusage: CPU time of the calling process, its reaped children,
+/// or the calling thread.
+pub fn sys_getrusage(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+    const RUSAGE_SELF: isize = 0;
+    const RUSAGE_CHILDREN: isize = -1;
+    const RUSAGE_THREAD: isize = 1;
+    let Some(task) = mytask() else {
+        return errno::to_result(errno::EPERM);
+    };
+    let who = trapframe.get_arg(0) as u32 as i32 as isize;
+    let address = trapframe.get_arg(1);
+    trapframe.increment_pc_next(&task);
+    let cpu_ns = match who {
+        RUSAGE_SELF => task.process_cpu_ns(),
+        RUSAGE_CHILDREN => task.reaped_children_cpu_ns(),
+        RUSAGE_THREAD => task.cpu_time_snapshot_ns(crate::timer::get_time_ns()),
+        _ => return errno::to_result(errno::EINVAL),
+    };
+    if address == 0 {
+        return errno::to_result(errno::EFAULT);
+    }
+    match write_linux_rusage(&task, address, cpu_ns) {
+        Ok(()) => 0,
+        Err(()) => errno::to_result(errno::EFAULT),
+    }
 }
 
 /// Linux wait4's packed status is not Scarlet's shell-style exit status.
@@ -1856,7 +1907,23 @@ fn clear_waitid_siginfo(task: &crate::task::Task, infop: usize) -> Result<(), us
 /// This covers the process-waiting subset used by Go's os/exec path. It
 /// supports P_ALL and P_PID with WEXITED/WNOHANG/WNOWAIT. Other id types are
 /// left unsupported until Scarlet has pidfd/process-group objects.
-pub fn sys_waitid(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+pub fn sys_waitid(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+    let rusage = trapframe.get_arg(4);
+    let Some(task) = mytask() else {
+        return waitid_inner(abi, trapframe);
+    };
+    let before = task.reaped_children_cpu_ns();
+    let result = waitid_inner(abi, trapframe);
+    if result == 0 {
+        let reaped = task.reaped_children_cpu_ns().saturating_sub(before);
+        if write_linux_rusage(&task, rusage, reaped).is_err() {
+            return errno::to_result(errno::EFAULT);
+        }
+    }
+    result
+}
+
+fn waitid_inner(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     use crate::task::{TaskState, get_parent_waitpid_waker, get_waitpid_waker};
 
     const P_ALL: usize = 0;
@@ -1874,7 +1941,6 @@ pub fn sys_waitid(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let id = trapframe.get_arg(1);
     let infop = trapframe.get_arg(2);
     let options = trapframe.get_arg(3);
-    let _rusage = trapframe.get_arg(4);
 
     if options & WEXITED == 0 {
         trapframe.increment_pc_next(&task);
