@@ -139,6 +139,31 @@ pub fn get_time() -> u64 {
     read_counter()
 }
 
+/// The counter EL0 reads (CNTVCT, which the kernel lets it read), tied to the
+/// kernel's monotonic clock: at `counter` the clock reads exactly what
+/// [`get_time_ns`]-style conversion gives, counter × 10^9 / frequency.
+///
+/// None under VHE, where the kernel reads the physical counter and EL0 the
+/// virtual one, which can differ by CNTVOFF.
+#[cfg(not(feature = "hosted"))]
+pub fn user_counter() -> Option<crate::time::user_clock::UserCounter> {
+    if crate::arch::aarch64::is_vhe_enabled() {
+        return None;
+    }
+    let frequency = read_counter_frequency_hz();
+    if frequency == 0 {
+        return None;
+    }
+    let counter = read_counter();
+    Some(crate::time::user_clock::UserCounter {
+        counter,
+        multiplier: u64::try_from((1_000_000_000u128 << 32) / u128::from(frequency)).ok()?,
+        nanoseconds: saturating_u128_to_u64(
+            u128::from(counter) * 1_000_000_000 / u128::from(frequency),
+        ),
+    })
+}
+
 pub fn set_timer(time: u64) {
     // SAFETY: The selected comparator is CPU-local. Scarlet uses the physical
     // host timer while running as a VHE host and the virtual timer at EL1.
