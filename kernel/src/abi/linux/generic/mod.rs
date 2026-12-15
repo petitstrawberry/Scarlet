@@ -760,6 +760,7 @@ syscall_table! {
     SetSid = 157 => proc::sys_setsid,
     Uname = 160 => proc::sys_uname,
     Getrlimit = 163 => proc::sys_getrlimit,
+    Getrusage = 165 => proc::sys_getrusage,
     Umask = 166 => fs::sys_umask,
     GetGroups = 158 => credentials::sys_getgroups,
     SetGroups = 159 => credentials::sys_setgroups,
