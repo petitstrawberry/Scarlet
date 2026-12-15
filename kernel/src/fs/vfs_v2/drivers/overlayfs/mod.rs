@@ -867,7 +867,7 @@ impl OverlayFS {
     /// resolves the same paths many times, so results are kept until the
     /// namespace changes (anywhere: layers can change through other aliases).
     fn stack(&self, path: &str) -> Result<Vec<LayerEntry>, FileSystemError> {
-        const LIMIT: usize = 4096;
+        const LIMIT: usize = 16384;
         let generation = crate::fs::vfs_v2::manager::namespace_generation();
         if let Some((cached, result)) = self.stacks.read().get(path)
             && *cached == generation
@@ -892,7 +892,24 @@ impl OverlayFS {
         if let Some(keep) = keep {
             let mut stacks = self.stacks.write();
             if stacks.len() >= LIMIT {
-                stacks.clear();
+                // Results of an older generation are dead weight; past them,
+                // drop an eighth of the rest after this path rather than all,
+                // so that a walk over more paths than fit keeps most of them.
+                stacks.retain(|_, (cached, _)| *cached == generation);
+                if stacks.len() >= LIMIT {
+                    let doomed: Vec<String> = stacks
+                        .range::<str, _>((
+                            core::ops::Bound::Excluded(path),
+                            core::ops::Bound::Unbounded,
+                        ))
+                        .chain(stacks.iter())
+                        .map(|(key, _)| key.clone())
+                        .take(LIMIT / 8)
+                        .collect();
+                    for key in doomed {
+                        stacks.remove(&key);
+                    }
+                }
             }
             stacks.insert(path.to_string(), (generation, keep));
         }
