@@ -386,6 +386,14 @@ impl VfsNode for OverlayNode {
             .map(|fs| Arc::downgrade(fs) as alloc::sync::Weak<dyn FileSystemOperations>)
     }
 
+    /// The type the node was resolved with. A path can come to show an
+    /// object of another type, but that takes a new lookup and so a new
+    /// node, as a Linux inode keeps its type; this answers the path walk's
+    /// is_directory/is_symlink without computing the full metadata.
+    fn file_type(&self) -> Result<FileType, FileSystemError> {
+        Ok(self.file_type.clone())
+    }
+
     fn metadata(&self) -> Result<FileMetadata, FileSystemError> {
         let fs = self.overlay_fs.read().clone();
         if let Some(fs) = fs {
