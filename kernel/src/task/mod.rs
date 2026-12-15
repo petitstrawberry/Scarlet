@@ -3144,6 +3144,18 @@ impl Task {
             }
         }
 
+        // The parent's live FP/SIMD registers can be newer than its saved
+        // context, which a context switch alone writes back: save them first,
+        // or the child starts with the values of the last switch. Only the
+        // task this CPU is running owns its registers.
+        #[cfg(not(feature = "hosted"))]
+        {
+            let cpu_id = crate::arch::get_cpu().get_cpuid();
+            if crate::sched::scheduler::current_task_id(cpu_id) == Some(self.id) {
+                crate::arch::task_context::save_kernel_context(cpu_id, self.get_id(), self);
+            }
+        }
+
         // Copy register states (architecture-specific VCPU state)
         self.vcpu.lock().clone_to(&mut child.vcpu.lock());
 
