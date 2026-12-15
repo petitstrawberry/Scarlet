@@ -209,6 +209,23 @@ impl PageCacheManager {
     ///
     /// Returns Some(paddr) if the page is already cached, None otherwise.
     /// If successful, increments pin_count.
+    /// The physical addresses of `count` pages from `first` that are cached,
+    /// in order, `None` for the others; one lookup under one lock, loading
+    /// nothing. Like a pin dropped at once, this keeps no page from eviction.
+    pub fn resident_range(
+        &self,
+        id: CacheId,
+        first: PageIndex,
+        count: usize,
+    ) -> alloc::vec::Vec<Option<PhysicalAddress>> {
+        let mut pages = alloc::vec![None; count];
+        let end = first.saturating_add(count as PageIndex);
+        for (&(_, index), entry) in self.entries.read().range((id, first)..(id, end)) {
+            pages[(index - first) as usize] = Some(entry.paddr());
+        }
+        pages
+    }
+
     pub fn try_get_pinned(&self, id: CacheId, index: PageIndex) -> Option<PhysicalAddress> {
         let key = (id, index);
         self.entries.read().get(&key).map(|entry| {

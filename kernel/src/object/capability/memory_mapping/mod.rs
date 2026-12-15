@@ -331,6 +331,20 @@ pub trait MemoryMappingOps: Send + Sync {
         None
     }
 
+    /// For each of `count` pages from `vaddr`, the page a load there would
+    /// map, only if it is already in memory: no I/O, no allocation, no change
+    /// to the object. Fault-around maps such pages read-only next to a
+    /// faulting one. `vm_start` is as in `resolve_fault`. Empty when the
+    /// owner cannot say cheaply.
+    fn resident_pages(
+        &self,
+        _vm_start: usize,
+        _vaddr: usize,
+        _count: usize,
+    ) -> alloc::vec::Vec<Option<u64>> {
+        alloc::vec::Vec::new()
+    }
+
     /// Resolve the physical backing page for a fault on an owner-backed mapping.
     ///
     /// # Arguments

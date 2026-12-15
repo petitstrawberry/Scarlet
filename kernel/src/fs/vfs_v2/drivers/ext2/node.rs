@@ -464,6 +464,10 @@ pub struct Ext2FileObject {
     mmap_backing_len: IrqSpinLock<usize>,
     /// Active mmap ranges keyed by starting virtual address
     mmap_ranges: IrqRwSpinLock<BTreeMap<usize, MmapRange>>,
+    /// Mappings made of this file: each keeps its page cache from reclaim,
+    /// which cannot see the page tables, until the file object goes, which no
+    /// mapping outlives.
+    mappings: core::sync::atomic::AtomicUsize,
 }
 
 impl Ext2FileObject {
@@ -490,6 +494,7 @@ impl Ext2FileObject {
             mmap_backing: IrqRwSpinLock::new(None),
             mmap_backing_len: IrqSpinLock::new(0),
             mmap_ranges: IrqRwSpinLock::new(BTreeMap::new()),
+            mappings: core::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -901,6 +906,46 @@ impl StreamOps for Ext2FileObject {
 impl ControlOps for Ext2FileObject {}
 
 impl MemoryMappingOps for Ext2FileObject {
+    fn resident_pages(&self, vm_start: usize, vaddr: usize, count: usize) -> Vec<Option<u64>> {
+        let Some(range) = self.mmap_ranges.read().get(&vm_start).copied() else {
+            return Vec::new();
+        };
+        let last = vaddr.saturating_add(count * PAGE_SIZE - 1);
+        if vaddr < range.vaddr_start || last > range.vaddr_end || vaddr % PAGE_SIZE != 0 {
+            return Vec::new();
+        }
+        let file_offset = range.offset + (vaddr - range.vaddr_start);
+        if file_offset % PAGE_SIZE != 0 {
+            return Vec::new();
+        }
+        let Some(filesystem) = self
+            .filesystem
+            .read()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+        else {
+            return Vec::new();
+        };
+        let Some(ext2_fs) = filesystem.as_any().downcast_ref::<Ext2FileSystem>() else {
+            return Vec::new();
+        };
+        let Ok(inode) = ext2_fs.read_inode(self.inode_number) else {
+            return Vec::new();
+        };
+        // Only whole pages of file data: resolve_fault zero-fills the last
+        // page's tail and pages past the end, which this must not.
+        let whole = self.effective_size(inode.size as usize) / PAGE_SIZE;
+        let first = file_offset / PAGE_SIZE;
+        let mut pages =
+            PageCacheManager::global().resident_range(self.cache_id(), first as u64, count);
+        for (i, page) in pages.iter_mut().enumerate() {
+            if first + i >= whole {
+                *page = None;
+            }
+        }
+        pages
+    }
+
     fn get_mapping_info(
         &self,
         offset: usize,
@@ -996,6 +1041,17 @@ impl MemoryMappingOps for Ext2FileObject {
             offset: _offset,
         };
         self.mmap_ranges.write().insert(_vaddr, range);
+        PageCacheManager::global().set_object_locked(self.cache_id(), true);
+        self.mappings
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Reads share the cached page, read-only; only a store copies it.
+    fn private_fault_requires_copy(
+        &self,
+        access: &crate::object::capability::memory_mapping::AccessKind,
+    ) -> bool {
+        access.op == crate::object::capability::memory_mapping::AccessOp::Store
     }
 
     fn on_unmapped(&self, vaddr: usize, _length: usize) {
@@ -1513,6 +1569,9 @@ impl crate::object::capability::selectable::Selectable for Ext2FileObject {
 
 impl Drop for Ext2FileObject {
     fn drop(&mut self) {
+        for _ in 0..*self.mappings.get_mut() {
+            PageCacheManager::global().set_object_locked(self.cache_id(), false);
+        }
         if let Err(e) = self.sync_to_disk() {
             crate::println!(
                 "[ext2] Drop: sync_to_disk failed for inode {}: {:?}",
