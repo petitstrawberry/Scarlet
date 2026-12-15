@@ -6708,6 +6708,7 @@ pub fn setup_task_execution(cpu: &mut Arch, task: &Task) {
     }
 
     task_context::configure_cpu(cpu, task);
+    task_context::restore_user_fpu(task);
     let task_mode = task.vcpu.lock().get_mode();
     let trapframe = task.get_trapframe();
     task.vcpu.lock().switch(trapframe);

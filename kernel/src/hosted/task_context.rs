@@ -24,5 +24,6 @@ pub(crate) fn configure_cpu(cpu: &mut Arch, task: &Task) {
 // save the host ABI registers in context::switch_to.
 pub(crate) fn save_kernel_context(_: usize, _: usize, _: &Task) {}
 pub(crate) fn restore_kernel_context(_: usize, _: usize, _: &Task) {}
+pub(crate) fn restore_user_fpu(_: &Task) {}
 
 pub(crate) fn prepare_task_entry(_: Mode) {}

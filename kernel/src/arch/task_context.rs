@@ -61,6 +61,13 @@ pub(crate) fn restore_kernel_context(_cpu_id: usize, _task_id: usize, _task: &Ta
     }
 }
 
+/// Load a task's saved user FP/SIMD state before it first runs: a fork child
+/// starts from its parent's, which no switch-in has restored yet.
+pub(crate) fn restore_user_fpu(_task: &Task) {
+    #[cfg(feature = "user-fpu")]
+    crate::arch::fpu::kernel_switch_in_user_fpu(&mut *_task.vcpu.lock());
+}
+
 pub(crate) fn prepare_task_entry(mode: Mode) {
     crate::arch::set_next_mode(mode);
     crate::arch::set_trapvector(crate::vm::get_trampoline_trap_vector());
