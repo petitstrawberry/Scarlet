@@ -2427,6 +2427,11 @@ impl VirtualMemoryManager {
                         );
                         return Ok(());
                     }
+                    // A private mapping that shares the owner's page must not
+                    // write it: a store faults again and copies the page.
+                    if !memory_map.is_shared {
+                        perms &= !(VirtualMemoryPermission::Write as usize);
+                    }
 
                     res.paddr_page_base
                 }
@@ -2486,9 +2491,71 @@ impl VirtualMemoryManager {
                 page_vaddr as u64,
                 page_paddr as u64,
             );
+            if access.op != AccessOp::Store
+                && let Some(owner) = &memory_map.owner
+            {
+                Self::fault_around(
+                    &current,
+                    &mut root_pagetable,
+                    &memory_map,
+                    owner.as_ref(),
+                    page_vaddr,
+                    perms,
+                );
+            }
             Ok(())
         } else {
             Err("No root page table available")
+        }
+    }
+
+    /// Map, read-only, the pages around a read fault that the owner already
+    /// has in memory, as Linux's fault-around does: a program reading through
+    /// a file mapping (an executable's text, an archive it maps) would
+    /// otherwise fault once per page. A later store faults as before, and
+    /// pages the table already maps, private copies among them, stay.
+    fn fault_around(
+        current: &InnerVmm,
+        root_pagetable: &mut crate::arch::vm::RootPageTableGuard,
+        memory_map: &VirtualMemoryMap,
+        owner: &dyn MemoryMappingOps,
+        page_vaddr: usize,
+        perms: usize,
+    ) {
+        const WINDOW: usize = 16 * PAGE_SIZE;
+        // The faulting page's VMA, which the caller checked is still the one
+        // it resolved against: stay within what it covers now.
+        let Some((_, vma)) = current.memmap.range(..=page_vaddr).next_back() else {
+            return;
+        };
+        let start = (page_vaddr & !(WINDOW - 1))
+            .max(memory_map.vmarea.start)
+            .max(vma.vmarea.start);
+        let end = (page_vaddr & !(WINDOW - 1))
+            .saturating_add(WINDOW - 1)
+            .min(memory_map.vmarea.end)
+            .min(vma.vmarea.end);
+        if end <= start {
+            return;
+        }
+        let count = (end + 1 - start) / PAGE_SIZE;
+        let pages = owner.resident_pages(memory_map.vm_start, start, count);
+        let read_only = perms & !(VirtualMemoryPermission::Write as usize);
+        for (i, paddr) in pages.into_iter().enumerate() {
+            let vaddr = start + i * PAGE_SIZE;
+            let Some(paddr) = paddr else { continue };
+            if vaddr == page_vaddr || root_pagetable.translate(vaddr).is_some() {
+                continue;
+            }
+            Self::sync_executable_page_for_mapping(read_only, paddr);
+            root_pagetable.map(
+                vaddr,
+                paddr,
+                read_only,
+                memory_map.memory_attribute,
+                true,
+                false,
+            );
         }
     }
 

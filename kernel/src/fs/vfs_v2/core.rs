@@ -787,6 +787,17 @@ impl MemoryMappingOps for VfsFileObject {
         self.inner.on_unmapped(vaddr, length);
     }
 
+    fn resident_pages(&self, vm_start: usize, vaddr: usize, count: usize) -> Vec<Option<u64>> {
+        self.inner.resident_pages(vm_start, vaddr, count)
+    }
+
+    fn private_fault_requires_copy(
+        &self,
+        access: &crate::object::capability::memory_mapping::AccessKind,
+    ) -> bool {
+        self.inner.private_fault_requires_copy(access)
+    }
+
     fn supports_mmap(&self) -> bool {
         self.readable() && self.inner.supports_mmap()
     }
