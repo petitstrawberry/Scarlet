@@ -2300,3 +2300,19 @@ fn test_overlay_directory_read_survives_removing_entries_while_reading() {
             .all(|e| e.name == "." || e.name == "..")
     );
 }
+
+#[test_case]
+fn test_overlay_and_its_upper_layer_are_freed_with_the_last_reference() {
+    let (upper, lower, overlay) = rename_fixture();
+    let upper_weak = Arc::downgrade(&upper);
+    drop(upper);
+    drop(lower);
+    // Use the root as a mount would, then let every reference go.
+    let root = overlay.root_node();
+    assert!(root.filesystem().and_then(|fs| fs.upgrade()).is_some());
+    drop(root);
+    let weak = Arc::downgrade(&overlay);
+    drop(overlay);
+    assert!(weak.upgrade().is_none());
+    assert!(upper_weak.upgrade().is_none());
+}

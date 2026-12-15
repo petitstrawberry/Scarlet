@@ -180,11 +180,28 @@ impl OverlayInode {
 /// Regular files involved in rename share a retained backing-inode record, so
 /// their original path cannot redirect an old node to replacement content.
 /// Directories remain path-based and cannot be renamed by this driver.
+/// A node's link to its overlay. Nodes the overlay hands out keep it alive;
+/// its own root node, which it holds, must not.
+#[derive(Clone)]
+enum FsLink {
+    Strong(Arc<OverlayFS>),
+    Weak(alloc::sync::Weak<OverlayFS>),
+}
+
+impl FsLink {
+    fn get(&self) -> Option<Arc<OverlayFS>> {
+        match self {
+            FsLink::Strong(fs) => Some(fs.clone()),
+            FsLink::Weak(fs) => fs.upgrade(),
+        }
+    }
+}
+
 pub struct OverlayNode {
     /// Node name
     name: String,
     /// Reference to overlay filesystem
-    overlay_fs: IrqRwSpinLock<Option<Arc<OverlayFS>>>,
+    overlay_fs: IrqRwSpinLock<Option<FsLink>>,
     /// Path in the overlay
     path: String,
     /// File type (resolved from layers)
@@ -205,7 +222,12 @@ impl OverlayNode {
     }
 
     pub fn set_overlay_fs(&self, fs: Arc<OverlayFS>) {
-        *self.overlay_fs.write() = Some(fs);
+        *self.overlay_fs.write() = Some(FsLink::Strong(fs));
+    }
+
+    /// The overlay this node belongs to, while it exists.
+    fn fs(&self) -> Option<Arc<OverlayFS>> {
+        self.overlay_fs.read().as_ref().and_then(FsLink::get)
     }
 }
 
@@ -220,9 +242,7 @@ impl Clone for OverlayNode {
         };
 
         // Copy the overlay_fs reference if it exists
-        if let Some(fs) = self.overlay_fs.read().as_ref() {
-            *cloned.overlay_fs.write() = Some(Arc::clone(fs));
-        }
+        *cloned.overlay_fs.write() = self.overlay_fs.read().clone();
 
         cloned
     }
@@ -232,7 +252,7 @@ impl VfsNode for OverlayNode {
     fn inode_security(
         &self,
     ) -> Result<Option<crate::shield::access::InodeSecurity>, FileSystemError> {
-        let fs = self.overlay_fs.read().clone().ok_or_else(|| {
+        let fs = self.fs().ok_or_else(|| {
             FileSystemError::new(FileSystemErrorKind::IoError, "Overlay unavailable")
         })?;
         let _namespace = fs.lock_namespace()?;
@@ -249,7 +269,7 @@ impl VfsNode for OverlayNode {
         if name != scarlet_abi::shield::FILE_ACCESS_ACL {
             return Err(Error::Unsupported);
         }
-        let fs = self.overlay_fs.read().clone().ok_or(Error::Io)?;
+        let fs = self.fs().ok_or(Error::Io)?;
         let _namespace = fs.lock_namespace().map_err(|_| Error::Io)?;
         let backing = self.inode.backing.read().clone();
         let node = match backing {
@@ -277,7 +297,7 @@ impl VfsNode for OverlayNode {
     }
     fn set_mode(&self, mode: u32) -> Result<(), FileSystemError> {
         crate::shield::access::check_domain(self, scarlet_abi::shield::VFS_CHANGE_ATTRIBUTES)?;
-        let fs = self.overlay_fs.read().clone().ok_or_else(|| {
+        let fs = self.fs().ok_or_else(|| {
             FileSystemError::new(FileSystemErrorKind::IoError, "Overlay unavailable")
         })?;
         let _guard = fs.lock_namespace()?;
@@ -307,7 +327,7 @@ impl VfsNode for OverlayNode {
     /// Timestamps change on the upper copy; a lower file is copied up first.
     fn set_times(&self, times: crate::fs::FileTimeUpdate) -> Result<(), FileSystemError> {
         crate::shield::access::check_domain(self, scarlet_abi::shield::VFS_CHANGE_ATTRIBUTES)?;
-        let fs = self.overlay_fs.read().clone().ok_or_else(|| {
+        let fs = self.fs().ok_or_else(|| {
             FileSystemError::new(FileSystemErrorKind::IoError, "Overlay unavailable")
         })?;
         let _guard = fs.lock_namespace()?;
@@ -334,7 +354,7 @@ impl VfsNode for OverlayNode {
         group: Option<crate::shield::identity::Group>,
     ) -> Result<(), FileSystemError> {
         crate::shield::access::check_domain(self, scarlet_abi::shield::VFS_CHANGE_ATTRIBUTES)?;
-        let fs = self.overlay_fs.read().clone().ok_or_else(|| {
+        let fs = self.fs().ok_or_else(|| {
             FileSystemError::new(FileSystemErrorKind::IoError, "Overlay unavailable")
         })?;
         let _guard = fs.lock_namespace()?;
@@ -380,10 +400,10 @@ impl VfsNode for OverlayNode {
     }
 
     fn filesystem(&self) -> Option<alloc::sync::Weak<dyn FileSystemOperations>> {
-        self.overlay_fs
-            .read()
-            .as_ref()
-            .map(|fs| Arc::downgrade(fs) as alloc::sync::Weak<dyn FileSystemOperations>)
+        self.overlay_fs.read().as_ref().map(|link| match link {
+            FsLink::Strong(fs) => Arc::downgrade(fs) as alloc::sync::Weak<dyn FileSystemOperations>,
+            FsLink::Weak(fs) => fs.clone() as alloc::sync::Weak<dyn FileSystemOperations>,
+        })
     }
 
     /// The type the node was resolved with. A path can come to show an
@@ -395,7 +415,7 @@ impl VfsNode for OverlayNode {
     }
 
     fn metadata(&self) -> Result<FileMetadata, FileSystemError> {
-        let fs = self.overlay_fs.read().clone();
+        let fs = self.fs();
         if let Some(fs) = fs {
             let _namespace = fs.lock_namespace()?;
             let backing = self.inode.backing.read().clone();
@@ -415,7 +435,7 @@ impl VfsNode for OverlayNode {
     }
 
     fn read_link(&self) -> Result<String, FileSystemError> {
-        let fs = self.overlay_fs.read().clone();
+        let fs = self.fs();
         if let Some(fs) = fs {
             let _namespace = fs.lock_namespace()?;
             let backing = self.inode.backing.read().clone();
@@ -486,7 +506,9 @@ impl OverlayFS {
             namespace: Arc::new(Mutex::new(())),
             stacks: Arc::new(IrqRwSpinLock::new(BTreeMap::new())),
         });
-        root_node.set_overlay_fs(overlay.clone());
+        // The overlay holds its root node: a strong link back would keep both
+        // alive, and with them the layers and all the upper layer holds.
+        *root_node.overlay_fs.write() = Some(FsLink::Weak(Arc::downgrade(&overlay)));
         Ok(overlay)
     }
 
@@ -541,7 +563,7 @@ impl OverlayFS {
                 "Overlay parent is not a directory",
             ));
         }
-        if node.overlay_fs.read().as_ref().map(|fs| fs.fs_id) != Some(self.fs_id) {
+        if node.fs().map(|fs| fs.fs_id) != Some(self.fs_id) {
             return Err(FileSystemError::new(
                 FileSystemErrorKind::CrossDevice,
                 "Overlay parent belongs to another filesystem",
@@ -1443,7 +1465,7 @@ impl FileSystemOperations for OverlayFS {
                 FileType::Directory,
                 parent_inode,
             );
-            if let Some(ref fs) = *overlay_parent.overlay_fs.read() {
+            if let Some(ref fs) = overlay_parent.fs() {
                 node.set_overlay_fs(Arc::clone(fs));
             }
             return Ok(node);
@@ -1457,7 +1479,7 @@ impl FileSystemOperations for OverlayFS {
             file_type,
             self.inode_record(&child_path),
         );
-        if let Some(ref fs) = *overlay_parent.overlay_fs.read() {
+        if let Some(ref fs) = overlay_parent.fs() {
             node.set_overlay_fs(Arc::clone(fs));
         }
         Ok(node)
@@ -1622,7 +1644,7 @@ impl FileSystemOperations for OverlayFS {
         let metadata = new_node.metadata()?;
         let inode = self.inode_record(&child_path);
         let overlay_node = OverlayNode::new(name.clone(), child_path, metadata.file_type, inode);
-        if let Some(ref fs) = *overlay_parent.overlay_fs.read() {
+        if let Some(ref fs) = overlay_parent.fs() {
             overlay_node.set_overlay_fs(Arc::clone(fs));
         }
         if let Some(label) = label {
@@ -1709,7 +1731,7 @@ impl FileSystemOperations for OverlayFS {
             .by_path
             .insert(link_path.clone(), inode.clone());
         let link = OverlayNode::new(link_name.clone(), link_path, metadata.file_type, inode);
-        if let Some(ref fs) = *overlay_parent.overlay_fs.read() {
+        if let Some(ref fs) = overlay_parent.fs() {
             link.set_overlay_fs(Arc::clone(fs));
         }
         Ok(link)
