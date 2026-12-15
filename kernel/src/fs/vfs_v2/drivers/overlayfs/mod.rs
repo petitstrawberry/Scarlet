@@ -1050,18 +1050,25 @@ impl OverlayFS {
         }
     }
 
+    /// Resolve `path`'s stack from its parent's, itself cached: a lookup
+    /// under a known directory (each entry of a listing, each file of a
+    /// tree) resolves one component, not all of them again.
     fn resolve_stack(&self, path: &str) -> Result<Vec<LayerEntry>, FileSystemError> {
-        let mut stack = self.root_stack()?;
-        for name in path.split('/').filter(|part| !part.is_empty()) {
-            if stack[0].node.file_type()? != FileType::Directory {
-                return Err(FileSystemError::new(
-                    FileSystemErrorKind::NotADirectory,
-                    "Overlay path component is not a directory",
-                ));
-            }
-            stack = self.child_stack(&stack, name)?;
+        let trimmed = path.trim_end_matches('/');
+        let Some((parent, name)) = trimmed.rsplit_once('/') else {
+            return self.root_stack();
+        };
+        if name.is_empty() {
+            return self.root_stack();
         }
-        Ok(stack)
+        let parent = self.stack(if parent.is_empty() { "/" } else { parent })?;
+        if parent[0].node.file_type()? != FileType::Directory {
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::NotADirectory,
+                "Overlay path component is not a directory",
+            ));
+        }
+        self.child_stack(&parent, name)
     }
 
     /// The entries for `name` in the directories of `parents`, a stack.
