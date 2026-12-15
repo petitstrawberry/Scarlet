@@ -3646,3 +3646,47 @@ fn ext2_dac_native_and_linux_open_survive_remount() {
     }
     clear_mock_current_task();
 }
+
+#[test_case]
+fn clock_cache_keeps_a_used_entry_over_unused_ones() {
+    let mut cache = super::ClockCache::new(4);
+    for key in 0..4u64 {
+        cache.insert(key, key);
+    }
+    // Full: the first eviction sweeps every new entry once, then takes 0.
+    cache.insert(4, 4);
+    assert_eq!(cache.get(0), None);
+    // 2 is used; the next two insertions take the unused 1 and 3 instead.
+    assert_eq!(cache.get(2), Some(&2));
+    cache.insert(5, 5);
+    cache.insert(6, 6);
+    assert_eq!(cache.get(1), None);
+    assert_eq!(cache.get(3), None);
+    assert_eq!(cache.get(2), Some(&2));
+    assert_eq!(cache.len(), 4);
+}
+
+#[test_case]
+fn clock_cache_keeps_entries_inserted_after_it_filled() {
+    let mut cache = super::ClockCache::new(8);
+    for key in 0..64u64 {
+        cache.insert(key, key);
+        assert_eq!(cache.get(key), Some(&key));
+        assert!(cache.len() <= 8);
+    }
+    assert_eq!(cache.len(), 8);
+}
+
+#[test_case]
+fn clock_cache_reuses_a_removed_slot() {
+    let mut cache = super::ClockCache::new(2);
+    cache.insert(1u64, 1u32);
+    cache.insert(2, 2);
+    cache.remove(1);
+    assert_eq!(cache.len(), 1);
+    // The freed slot takes the new entry; nothing is evicted.
+    cache.insert(3, 3);
+    assert_eq!(cache.get(2), Some(&2));
+    assert_eq!(cache.get(3), Some(&3));
+    assert_eq!(cache.len(), 2);
+}
