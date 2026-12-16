@@ -27,4 +27,12 @@ fn main() {
     if !feature("UNIKERNEL") || feature("UNIKERNEL_TERMINAL") {
         println!("cargo:rustc-cfg=terminal");
     }
+
+    // `procfs`: `open` synthesizes the files of `/proc` and `/sys` that
+    // describe processes, mounts and resource pressure. A unikernel is one
+    // program, so its file component leaves them out unless the image asks.
+    println!("cargo::rustc-check-cfg=cfg(procfs)");
+    if !feature("UNIKERNEL") || feature("UNIKERNEL_PROCFS") {
+        println!("cargo:rustc-cfg=procfs");
+    }
 }

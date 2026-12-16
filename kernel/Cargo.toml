@@ -73,6 +73,10 @@ unikernel-terminal = ["unikernel-scheduler"]
 # Without it they fail with ENOSYS. `cargo scarlet` selects it for an
 # application that opens a file.
 unikernel-fs = ["unikernel"]
+# Unikernel component: the synthesized files of `/proc` and `/sys` (process
+# directories, mounts, memory and pressure reports) for a program that reads
+# them. Without it those paths are ordinary names in the file system.
+unikernel-procfs = ["unikernel-fs"]
 # Unikernel component: the network stack and the socket calls. Without it they
 # fail with ENOSYS. `cargo scarlet` selects it for an application that creates
 # a socket. The BSP names the network device drivers.
