@@ -21,6 +21,7 @@ target. The tracked reference projects are:
 | [aarch64-limine-microvm](../../projects/aarch64-limine-microvm/scarlet.toml) | `aarch64-unknown-none-elf.json` | AArch64 microvm configuration with hypervisor and `microvm-init` |
 | [riscv64-qemu-virt-unikernel-hello](../../projects/riscv64-qemu-virt-unikernel-hello/README.md) | `riscv64gc-unknown-none-elf-linux-boot.json` | RISC-V QEMU unikernel: a C program linked with the kernel |
 | [aarch64-qemu-virt-unikernel-hello](../../projects/aarch64-qemu-virt-unikernel-hello/README.md) | `aarch64-unknown-none-elf-linux-boot.json` | AArch64 QEMU unikernel: a C program linked with the kernel |
+| [aarch64-qemu-virt-unikernel-sqlite](../../projects/aarch64-qemu-virt-unikernel-sqlite/README.md) | `aarch64-unknown-none-elf-linux-boot.json` | AArch64 QEMU unikernel: SQLite on musl, with a database in memory |
 | [riscv64-qemu-virt-unikernel-hello-nolibc](../../projects/riscv64-qemu-virt-unikernel-hello-nolibc/README.md) | `riscv64gc-unknown-none-elf-linux-boot.json` | RISC-V QEMU unikernel: a C program without a C library |
 | [aarch64-qemu-virt-unikernel-hello-nolibc](../../projects/aarch64-qemu-virt-unikernel-hello-nolibc/README.md) | `aarch64-unknown-none-elf-linux-boot.json` | AArch64 QEMU unikernel: a C program without a C library |
 
