@@ -87,6 +87,73 @@ long scarlet_unikernel_linux_capget(usize hdrp, usize datap);
 long scarlet_unikernel_linux_capset(usize hdrp, usize datap);
 
 /*
+ * Files: the kernel's unikernel-fs component. Without it these return -ENOSYS.
+ * cargo scarlet selects the component for an image that links openat.
+ */
+long scarlet_unikernel_linux_openat(usize dirfd, usize pathname, usize flags, usize mode);
+long scarlet_unikernel_linux_mkdirat(usize dirfd, usize pathname, usize mode);
+long scarlet_unikernel_linux_mknodat(usize dirfd, usize pathname, usize mode, usize dev);
+long scarlet_unikernel_linux_unlinkat(usize dirfd, usize pathname, usize flags);
+long scarlet_unikernel_linux_symlinkat(usize target, usize newdirfd, usize linkpath);
+long scarlet_unikernel_linux_linkat(usize olddirfd, usize oldpath, usize newdirfd, usize newpath, usize flags);
+long scarlet_unikernel_linux_renameat(usize olddirfd, usize oldpath, usize newdirfd, usize newpath);
+long scarlet_unikernel_linux_renameat2(usize olddirfd, usize oldpath, usize newdirfd, usize newpath, usize flags);
+long scarlet_unikernel_linux_statfs(usize pathname, usize buf);
+long scarlet_unikernel_linux_fstatfs(usize fd, usize buf);
+long scarlet_unikernel_linux_ftruncate(usize fd, usize length);
+long scarlet_unikernel_linux_fallocate(usize fd, usize mode, usize offset, usize length);
+long scarlet_unikernel_linux_faccessat(usize dirfd, usize pathname, usize mode);
+long scarlet_unikernel_linux_faccessat2(usize dirfd, usize pathname, usize mode, usize flags);
+long scarlet_unikernel_linux_chdir(usize pathname);
+long scarlet_unikernel_linux_fchdir(usize fd);
+long scarlet_unikernel_linux_fchmod(usize fd, usize mode);
+long scarlet_unikernel_linux_fchmodat(usize dirfd, usize pathname, usize mode);
+long scarlet_unikernel_linux_fchownat(usize dirfd, usize pathname, usize owner, usize group, usize flags);
+long scarlet_unikernel_linux_fchown(usize fd, usize owner, usize group);
+long scarlet_unikernel_linux_getdents64(usize fd, usize dirp, usize count);
+long scarlet_unikernel_linux_pread64(usize fd, usize buffer, usize count, usize offset);
+long scarlet_unikernel_linux_pwrite64(usize fd, usize buffer, usize count, usize offset);
+long scarlet_unikernel_linux_preadv(usize fd, usize iov, usize iovcnt, usize offset_low, usize offset_high);
+long scarlet_unikernel_linux_pwritev(usize fd, usize iov, usize iovcnt, usize offset_low, usize offset_high);
+long scarlet_unikernel_linux_sendfile(usize out_fd, usize in_fd, usize offset, usize count);
+long scarlet_unikernel_linux_fsync(usize fd);
+long scarlet_unikernel_linux_fdatasync(usize fd);
+long scarlet_unikernel_linux_utimensat(usize dirfd, usize pathname, usize times, usize flags);
+long scarlet_unikernel_linux_umask(usize mask);
+long scarlet_unikernel_linux_mount(usize source, usize target, usize filesystemtype, usize mountflags, usize data);
+long scarlet_unikernel_linux_umount2(usize target, usize flags);
+long scarlet_unikernel_linux_flock(usize fd, usize operation);
+long scarlet_unikernel_linux_fadvise64(usize fd, usize offset, usize length, usize advice);
+
+/*
+ * Sockets: the kernel's unikernel-network component. Without it these return
+ * -ENOSYS. cargo scarlet selects the component for an image that links socket.
+ */
+long scarlet_unikernel_linux_socket(usize domain, usize kind, usize protocol);
+long scarlet_unikernel_linux_socketpair(usize domain, usize kind, usize protocol, usize sv);
+long scarlet_unikernel_linux_bind(usize sockfd, usize addr, usize addrlen);
+long scarlet_unikernel_linux_listen(usize sockfd, usize backlog);
+long scarlet_unikernel_linux_accept(usize sockfd, usize addr, usize addrlen);
+long scarlet_unikernel_linux_accept4(usize sockfd, usize addr, usize addrlen, usize flags);
+long scarlet_unikernel_linux_connect(usize sockfd, usize addr, usize addrlen);
+long scarlet_unikernel_linux_getsockname(usize sockfd, usize addr, usize addrlen);
+long scarlet_unikernel_linux_getpeername(usize sockfd, usize addr, usize addrlen);
+long scarlet_unikernel_linux_sendto(usize sockfd, usize buffer, usize length, usize flags, usize dest_addr, usize addrlen);
+long scarlet_unikernel_linux_recvfrom(usize sockfd, usize buffer, usize length, usize flags, usize src_addr, usize addrlen);
+long scarlet_unikernel_linux_setsockopt(usize sockfd, usize level, usize optname, usize optval, usize optlen);
+long scarlet_unikernel_linux_getsockopt(usize sockfd, usize level, usize optname, usize optval, usize optlen);
+long scarlet_unikernel_linux_shutdown(usize sockfd, usize how);
+long scarlet_unikernel_linux_sendmsg(usize sockfd, usize msg, usize flags);
+long scarlet_unikernel_linux_recvmsg(usize sockfd, usize msg, usize flags);
+long scarlet_unikernel_linux_sendmmsg(usize sockfd, usize msgvec, usize vlen, usize flags);
+
+/*
+ * The boot command line (kernel/src/unikernel.rs). Copies at most size - 1
+ * bytes and a terminating zero to buffer; returns the whole length.
+ */
+usize scarlet_unikernel_cmdline(char *buffer, usize size);
+
+/*
  * Threads (kernel/src/abi/linux/generic/direct_thread.rs). These are not
  * system calls: clone returns twice, which a function call cannot do.
  */

@@ -18,6 +18,12 @@ int check_entries(void);
 #ifdef HELLO_THREADS
 int check_threads(void);
 #endif
+#ifdef HELLO_FILES
+int check_files(void);
+#endif
+#ifdef HELLO_SOCKETS
+int check_sockets(void);
+#endif
 
 static int failures;
 static int constructed;
@@ -121,7 +127,9 @@ static void *finish(void *argument) {
 
 int main(int argc, char **argv) {
     printf("Hello from musl on Scarlet (%s)\n", argv[0]);
-    check("arguments", argc == 1 && argv[1] == 0);
+    /* The boot command line "HELLO_ARGUMENTS=2 -- a b" checks itself. */
+    const char *expected = getenv("HELLO_ARGUMENTS");
+    check("arguments", argc == (expected ? atoi(expected) + 1 : 1) && argv[argc] == 0);
     check("constructor ran", constructed);
     check("thread-local template", tls_data == 42 && tls_zero == 0);
     check_memory();
@@ -130,6 +138,12 @@ int main(int argc, char **argv) {
     check_system();
 #ifdef HELLO_THREADS
     failures += check_threads();
+#endif
+#ifdef HELLO_FILES
+    failures += check_files();
+#endif
+#ifdef HELLO_SOCKETS
+    failures += check_sockets();
 #endif
     atexit(at_exit);
 #ifdef HELLO_THREADS

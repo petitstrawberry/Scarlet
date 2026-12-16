@@ -1123,6 +1123,212 @@ impl VirtioDevice for VirtioDeviceCommon {
     }
 }
 
+/// What a virtio-mmio device driver is given to set its device up.
+pub struct VirtioMmioDevice<'a> {
+    /// The platform device the transport was found as.
+    pub platform: &'a PlatformDeviceInfo,
+    /// Physical address of the register window.
+    pub paddr: u64,
+    /// Kernel virtual address the register window is mapped at.
+    pub base_addr: usize,
+}
+
+impl VirtioMmioDevice<'_> {
+    fn irq(&self) -> Option<&crate::device::platform::resource::PlatformDeviceResource> {
+        self.platform
+            .get_resources()
+            .iter()
+            .find(|r| r.res_type == PlatformDeviceResourceType::IRQ)
+    }
+}
+
+/// A driver for one virtio device type behind the virtio-mmio transport.
+///
+/// The transport driver only knows the drivers it was registered with, so an
+/// image that names its drivers ([`register_mmio_driver_with`]) links no
+/// others.
+#[derive(Clone, Copy)]
+pub struct VirtioMmioDriver {
+    /// Virtio device ID (`VirtioDeviceType as u32`).
+    pub device_id: u32,
+    /// Set up the device found at the given transport.
+    pub probe: fn(&VirtioMmioDevice<'_>) -> Result<(), &'static str>,
+}
+
+/// Block devices, registered as `vblkN`.
+pub const VIRTIO_MMIO_BLOCK: VirtioMmioDriver = VirtioMmioDriver {
+    device_id: VirtioDeviceType::Block as u32,
+    probe: probe_block,
+};
+/// Network devices, registered as the interfaces `vethN`. Without the
+/// `network` feature it refuses the device, so that a BSP can name it whether
+/// or not its application turns out to use the network.
+pub const VIRTIO_MMIO_NET: VirtioMmioDriver = VirtioMmioDriver {
+    device_id: VirtioDeviceType::Net as u32,
+    probe: probe_net,
+};
+/// GPUs.
+pub const VIRTIO_MMIO_GPU: VirtioMmioDriver = VirtioMmioDriver {
+    device_id: VirtioDeviceType::GPU as u32,
+    probe: probe_gpu,
+};
+/// Input devices.
+pub const VIRTIO_MMIO_INPUT: VirtioMmioDriver = VirtioMmioDriver {
+    device_id: VirtioDeviceType::Input as u32,
+    probe: probe_input,
+};
+/// Entropy devices, registered as entropy sources.
+pub const VIRTIO_MMIO_RNG: VirtioMmioDriver = VirtioMmioDriver {
+    device_id: VirtioDeviceType::Rng as u32,
+    probe: probe_rng,
+};
+/// Sound devices.
+pub const VIRTIO_MMIO_SOUND: VirtioMmioDriver = VirtioMmioDriver {
+    device_id: VirtioDeviceType::Sound as u32,
+    probe: probe_sound,
+};
+
+/// The device drivers the virtio-mmio transport driver dispatches to.
+static MMIO_DRIVERS: crate::sync::Once<alloc::vec::Vec<VirtioMmioDriver>> =
+    crate::sync::Once::new();
+
+fn probe_block(device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
+    let base_addr = device.base_addr;
+    let name = next_block_device_name();
+    crate::println!(
+        "[Virtio] Detected Virtio Block Device at {:#x}, registering as {}",
+        base_addr,
+        name
+    );
+    let dev: Arc<dyn Device> = Arc::new(VirtioBlockDevice::new(base_addr));
+    DeviceManager::get_manager().register_device_with_name(name, dev);
+    Ok(())
+}
+
+#[cfg(not(feature = "network"))]
+fn probe_net(_device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
+    Err("Net device support requires the network feature")
+}
+
+#[cfg(feature = "network")]
+fn probe_net(device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
+    let base_addr = device.base_addr;
+    let name = crate::drivers::virtio::next_net_device_name();
+    crate::println!(
+        "[Virtio] Detected Virtio Network Device at {:#x}, registering as {}",
+        base_addr,
+        name
+    );
+    let dev = Arc::new(VirtioNetDevice::new(base_addr));
+    dev.register_interface(&name);
+
+    // Register interrupt handler if IRQ resource is available
+    if let Some(irq_resource) = device.irq() {
+        let interrupt_id = crate::interrupt::register_and_enable_platform_irq_device(
+            irq_resource,
+            dev.clone(),
+            crate::arch::get_cpu().get_cpuid() as u32,
+        )
+        .map_err(|_| "Failed to register net interrupt")?;
+        crate::println!("[Virtio] Net device interrupt ID: {}", interrupt_id);
+
+        if let Err(e) = dev.enable_interrupts(interrupt_id) {
+            crate::println!("[Virtio] Failed to enable net interrupts: {}", e);
+        } else {
+            crate::println!("[Virtio] Net interrupt device registered");
+        }
+    } else {
+        crate::println!("[Virtio] No interrupt resource found for net device");
+    }
+
+    DeviceManager::get_manager().register_device_with_name(name, dev);
+    Ok(())
+}
+
+fn probe_gpu(device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
+    let base_addr = device.base_addr;
+    let dev = Arc::new(
+        VirtioGpuDevice::new(base_addr)
+            .with_display_identity(alloc::format!("virtio-mmio:{:x}", device.paddr)),
+    );
+    if let Some(irq_resource) = device.irq() {
+        match crate::interrupt::register_and_enable_platform_irq_device(
+            irq_resource,
+            dev.clone(),
+            crate::arch::get_cpu().get_cpuid() as u32,
+        ) {
+            Ok(interrupt_id) => dev.enable_interrupts(interrupt_id),
+            Err(_) => {
+                crate::println!("[Virtio] GPU IRQ unavailable; using timed completion progress")
+            }
+        }
+    }
+    let graphics_dev: Arc<dyn Device> = dev.clone();
+    DeviceManager::get_manager().register_device(graphics_dev);
+
+    let gpu_backend: Arc<dyn GpuBackend> =
+        Arc::new(crate::drivers::graphics::virtio_gpu::VirtioGpuBackend::from_device(&dev));
+    let (_, gpu_name) = register_gpu_control_device(gpu_backend)?;
+    crate::println!(
+        "[Virtio] Detected Virtio GPU Device at {:#x}, registered as {}",
+        base_addr,
+        gpu_name
+    );
+    Ok(())
+}
+
+fn probe_input(device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
+    let base_addr = device.base_addr;
+    crate::println!("[Virtio] Detected Virtio Input Device at {:#x}", base_addr);
+    // Create VirtIO Input device
+    let dev = Arc::new(VirtioInputDevice::new(base_addr));
+
+    // Register interrupt handler if IRQ resource is available
+    if let Some(irq_resource) = device.irq() {
+        let interrupt_id = crate::interrupt::register_and_enable_platform_irq_device(
+            irq_resource,
+            dev.clone(),
+            crate::arch::get_cpu().get_cpuid() as u32,
+        )
+        .map_err(|_| "Failed to register input interrupt")?;
+        crate::println!("[Virtio] Input device interrupt ID: {}", interrupt_id);
+
+        // Enable interrupts
+        if let Err(e) = dev.enable_interrupts(interrupt_id) {
+            crate::println!("[Virtio] Failed to enable input interrupts: {}", e);
+        } else {
+            crate::println!("[Virtio] Input interrupts enabled (ID: {})", interrupt_id);
+
+            crate::println!("[Virtio] Input interrupt device registered");
+        }
+    } else {
+        crate::println!("[Virtio] No interrupt resource found for input device");
+    }
+
+    // Keep device alive by registering with DeviceManager
+    DeviceManager::get_manager().register_device(dev);
+    Ok(())
+}
+
+fn probe_rng(device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
+    let base_addr = device.base_addr;
+    crate::println!("[Virtio] Detected Virtio RNG Device at {:#x}", base_addr);
+
+    // Create and register the VirtIO RNG device as an entropy source
+    let rng_device = Arc::new(VirtioRngDevice::new(base_addr));
+    crate::random::RandomManager::register_entropy_source(rng_device);
+    Ok(())
+}
+
+fn probe_sound(device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
+    let base_addr = device.base_addr;
+    crate::println!("[Virtio] Detected Virtio Sound Device at {:#x}", base_addr);
+    let backend = Arc::new(VirtioSndDevice::new(base_addr));
+    let name = register_audio_device(backend);
+    crate::println!("[Virtio] Registered sound device {}", name);
+    Ok(())
+}
+
 fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     let res = device.get_resources();
     if res.is_empty() {
@@ -1147,158 +1353,48 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     // Create a new Virtio device
     let virtio_device = VirtioDeviceCommon::new(base_addr);
     // Check device type
-    let device_type = VirtioDeviceType::from_u32(virtio_device.get_device_info().0);
-
-    match device_type {
-        VirtioDeviceType::Block => {
-            let name = next_block_device_name();
-            crate::println!(
-                "[Virtio] Detected Virtio Block Device at {:#x}, registering as {}",
-                base_addr,
-                name
-            );
-            let dev: Arc<dyn Device> = Arc::new(VirtioBlockDevice::new(base_addr));
-            DeviceManager::get_manager().register_device_with_name(name, dev);
-        }
-        VirtioDeviceType::Net => {
-            #[cfg(feature = "network")]
-            {
-                let name = crate::drivers::virtio::next_net_device_name();
-                crate::println!(
-                    "[Virtio] Detected Virtio Network Device at {:#x}, registering as {}",
-                    base_addr,
-                    name
-                );
-                let dev = Arc::new(VirtioNetDevice::new(base_addr));
-                dev.register_interface(&name);
-
-                // Register interrupt handler if IRQ resource is available
-                if let Some(irq_resource) = device
-                    .get_resources()
-                    .iter()
-                    .find(|r| r.res_type == PlatformDeviceResourceType::IRQ)
-                {
-                    let interrupt_id = crate::interrupt::register_and_enable_platform_irq_device(
-                        irq_resource,
-                        dev.clone(),
-                        crate::arch::get_cpu().get_cpuid() as u32,
-                    )
-                    .map_err(|_| "Failed to register net interrupt")?;
-                    crate::println!("[Virtio] Net device interrupt ID: {}", interrupt_id);
-
-                    if let Err(e) = dev.enable_interrupts(interrupt_id) {
-                        crate::println!("[Virtio] Failed to enable net interrupts: {}", e);
-                    } else {
-                        crate::println!("[Virtio] Net interrupt device registered");
-                    }
-                } else {
-                    crate::println!("[Virtio] No interrupt resource found for net device");
-                }
-
-                DeviceManager::get_manager().register_device_with_name(name, dev);
-            }
-            #[cfg(not(feature = "network"))]
-            {
-                crate::println!("[Virtio] Net device support requires the network feature");
-            }
-        }
-        VirtioDeviceType::GPU => {
-            let dev = Arc::new(
-                VirtioGpuDevice::new(base_addr)
-                    .with_display_identity(alloc::format!("virtio-mmio:{:x}", paddr)),
-            );
-            if let Some(irq_resource) = device
-                .get_resources()
-                .iter()
-                .find(|resource| resource.res_type == PlatformDeviceResourceType::IRQ)
-            {
-                match crate::interrupt::register_and_enable_platform_irq_device(
-                    irq_resource,
-                    dev.clone(),
-                    crate::arch::get_cpu().get_cpuid() as u32,
-                ) {
-                    Ok(interrupt_id) => dev.enable_interrupts(interrupt_id),
-                    Err(_) => crate::println!(
-                        "[Virtio] GPU IRQ unavailable; using timed completion progress"
-                    ),
-                }
-            }
-            let graphics_dev: Arc<dyn Device> = dev.clone();
-            DeviceManager::get_manager().register_device(graphics_dev);
-
-            let gpu_backend: Arc<dyn GpuBackend> =
-                Arc::new(crate::drivers::graphics::virtio_gpu::VirtioGpuBackend::from_device(&dev));
-            let (_, gpu_name) = register_gpu_control_device(gpu_backend)?;
-            crate::println!(
-                "[Virtio] Detected Virtio GPU Device at {:#x}, registered as {}",
-                base_addr,
-                gpu_name
-            );
-        }
-        VirtioDeviceType::Input => {
-            crate::println!("[Virtio] Detected Virtio Input Device at {:#x}", base_addr);
-            // Create VirtIO Input device
-            let dev = Arc::new(VirtioInputDevice::new(base_addr));
-
-            // Register interrupt handler if IRQ resource is available
-            if let Some(irq_resource) = device
-                .get_resources()
-                .iter()
-                .find(|r| r.res_type == PlatformDeviceResourceType::IRQ)
-            {
-                let interrupt_id = crate::interrupt::register_and_enable_platform_irq_device(
-                    irq_resource,
-                    dev.clone(),
-                    crate::arch::get_cpu().get_cpuid() as u32,
-                )
-                .map_err(|_| "Failed to register input interrupt")?;
-                crate::println!("[Virtio] Input device interrupt ID: {}", interrupt_id);
-
-                // Enable interrupts
-                if let Err(e) = dev.enable_interrupts(interrupt_id) {
-                    crate::println!("[Virtio] Failed to enable input interrupts: {}", e);
-                } else {
-                    crate::println!("[Virtio] Input interrupts enabled (ID: {})", interrupt_id);
-
-                    crate::println!("[Virtio] Input interrupt device registered");
-                }
-            } else {
-                crate::println!("[Virtio] No interrupt resource found for input device");
-            }
-
-            // Keep device alive by registering with DeviceManager
-            DeviceManager::get_manager().register_device(dev);
-        }
-        VirtioDeviceType::Rng => {
-            crate::println!("[Virtio] Detected Virtio RNG Device at {:#x}", base_addr);
-
-            // Create and register the VirtIO RNG device as an entropy source
-            let rng_device = Arc::new(VirtioRngDevice::new(base_addr));
-            crate::random::RandomManager::register_entropy_source(rng_device);
-        }
-        VirtioDeviceType::Sound => {
-            crate::println!("[Virtio] Detected Virtio Sound Device at {:#x}", base_addr);
-            let backend = Arc::new(VirtioSndDevice::new(base_addr));
-            let name = register_audio_device(backend);
-            crate::println!("[Virtio] Registered sound device {}", name);
-        }
-        _ => {
-            // Unsupported device type
-            return Err("Unsupported device type");
-        }
-    }
-
-    Ok(())
+    let device_id = virtio_device.get_device_info().0;
+    let driver = MMIO_DRIVERS
+        .get()
+        .and_then(|drivers| drivers.iter().find(|driver| driver.device_id == device_id))
+        .ok_or("Unsupported device type")?;
+    (driver.probe)(&VirtioMmioDevice {
+        platform: device,
+        paddr,
+        base_addr,
+    })
 }
 
 fn remove_fn(_device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) fn register_driver() {
+/// Register the virtio-mmio transport driver with the device drivers
+/// `drivers` and no others. The first registration decides the set.
+pub fn register_mmio_driver_with(drivers: &[VirtioMmioDriver]) {
+    let mut registered = false;
+    MMIO_DRIVERS.call_once(|| {
+        registered = true;
+        drivers.to_vec()
+    });
+    if !registered {
+        return;
+    }
     let driver = PlatformDeviceDriver::new("virtio-mmio", probe_fn, remove_fn, vec!["virtio,mmio"]);
     // Register the driver with the kernel
     DeviceManager::get_manager().register_driver(Box::new(driver), DriverPriority::Standard)
+}
+
+/// Register the virtio-mmio transport driver with every device driver.
+pub(crate) fn register_driver() {
+    register_mmio_driver_with(&[
+        VIRTIO_MMIO_BLOCK,
+        VIRTIO_MMIO_NET,
+        VIRTIO_MMIO_GPU,
+        VIRTIO_MMIO_INPUT,
+        VIRTIO_MMIO_RNG,
+        VIRTIO_MMIO_SOUND,
+    ]);
 }
 
 driver_initcall!(register_driver);

@@ -27,6 +27,8 @@ scarlet-hosted-runtime = { path = "hosted/runtime", optional = true }
 # of the feature's symbols, so an application selects components by what it calls.
 [package.metadata.scarlet.link-features]
 unikernel-scheduler = ["scarlet_unikernel_linux_clone_thread"]
+unikernel-fs = ["scarlet_unikernel_linux_openat"]
+unikernel-network = ["scarlet_unikernel_linux_socket"]
 
 [features]
 default = [
@@ -66,3 +68,12 @@ unikernel-scheduler = ["unikernel"]
 # and job control, which signals other tasks, so it needs the scheduler.
 # Without it terminal requests fail with ENOTTY.
 unikernel-terminal = ["unikernel-scheduler"]
+# Unikernel component: files. A file system in memory is the root, filled from
+# the boot initramfs when there is one, and the calls that take a path work.
+# Without it they fail with ENOSYS. `cargo scarlet` selects it for an
+# application that opens a file.
+unikernel-fs = ["unikernel"]
+# Unikernel component: the network stack and the socket calls. Without it they
+# fail with ENOSYS. `cargo scarlet` selects it for an application that creates
+# a socket. The BSP names the network device drivers.
+unikernel-network = ["unikernel", "network"]

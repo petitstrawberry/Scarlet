@@ -21,7 +21,7 @@ fn reg_write(base: usize, offset: usize, value: u32) {
     unsafe { crate::arch::mmio::write32(base + offset, value) }
 }
 
-pub(crate) fn register_pl031_rtc() {
+pub fn register_pl031_rtc() {
     // Match only "arm,pl031", never the generic "arm,primecell": PL061/PL011
     // are also PrimeCell and would be falsely bound to this RTC driver.
     let driver = Box::new(PlatformDeviceDriver::new(

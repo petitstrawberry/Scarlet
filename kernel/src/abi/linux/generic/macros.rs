@@ -138,7 +138,7 @@ macro_rules! syscall_table {
                 #[inline]
                 pub fn $s_rust_name($($s_arg_name: $s_arg_ty),*) -> $s_ret {
                     $( let _ = $s_arg_name; )*
-                    crate::abi::linux::generic::direct::enosys()
+                    crate::abi::linux::generic::direct::missing_component($s_variant)
                 }
 
                 /// C-ABI direct-link symbol generated from the same handler.

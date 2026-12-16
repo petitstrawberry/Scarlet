@@ -38,11 +38,20 @@ pub fn ensure_rx_worker_started() {
         return;
     }
 
-    let mut task = crate::task::new_kernel_task(String::from("net-rx"), 1, rx_worker_entry);
-    task.init();
-    crate::sched::scheduler::add_task(task, crate::arch::get_cpu().get_cpuid());
+    #[cfg(scheduler)]
+    {
+        let mut task = crate::task::new_kernel_task(String::from("net-rx"), 1, rx_worker_entry);
+        task.init();
+        crate::sched::scheduler::add_task(task, crate::arch::get_cpu().get_cpuid());
+    }
+    // The only execution context delivers what its interrupt service queued.
+    #[cfg(not(scheduler))]
+    crate::sync::park::use_deferred_work(|| {
+        while drain_queued_rx_packets(RX_WORKER_BUDGET) == RX_WORKER_BUDGET {}
+    });
 }
 
+#[cfg(scheduler)]
 fn rx_worker_entry() {
     loop {
         let processed = drain_queued_rx_packets(RX_WORKER_BUDGET);
