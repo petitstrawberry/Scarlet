@@ -1,9 +1,7 @@
 #[cfg(feature = "limine")]
 pub mod limine;
-#[cfg(all(target_arch = "riscv32", feature = "linux-boot"))]
+#[cfg(feature = "linux-boot")]
 pub mod linux;
-#[cfg(all(target_arch = "riscv64", not(feature = "hosted")))]
-pub mod qemu_virt;
 #[cfg(test)]
 pub mod test;
 

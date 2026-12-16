@@ -13,15 +13,12 @@
   "llvm-target": "riscv64",
   "max-atomic-width": 64,
   "metadata": {
-    "description": "Bare RISC-V QEMU virt physical identity layout",
+    "description": "Bare RISC-V (RV64IMACH ISA); the BSP passes its linker script",
     "host_tools": false,
     "std": false,
     "tier": 2
   },
   "panic-strategy": "abort",
-  "pre-link-args": {
-      "ld.lld": ["-T", "lds/riscv64_qemu_virt.ld"]
-    },
   "relocation-model": "static",
   "supported-sanitizers": [
     "shadow-call-stack",

@@ -846,8 +846,6 @@ fn prepare_bare_metal_memory(boot_info: &BootInfo) -> PhysicalMemoryArea {
         boot_info.initramfs_paddr,
         heap_paddr,
     );
-    #[cfg(target_arch = "riscv64")]
-    crate::arch::riscv::earlycon::relocate_direct_map(runtime_direct_map);
     #[cfg(target_arch = "aarch64")]
     if crate::arch::aarch64::earlycon::activate_after_boot_page_table_switch(runtime_direct_map) {
         println!("[earlycon] Qualcomm GENI UART active after page-table handoff");
