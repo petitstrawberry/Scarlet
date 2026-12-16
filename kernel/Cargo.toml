@@ -23,6 +23,11 @@ limine = { version = "0.6", optional = true }
 font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
 scarlet-hosted-runtime = { path = "hosted/runtime", optional = true }
 
+# `cargo scarlet` builds an image again with a feature when the image links one
+# of the feature's symbols, so an application selects components by what it calls.
+[package.metadata.scarlet.link-features]
+unikernel-scheduler = ["scarlet_unikernel_linux_clone_thread"]
+
 [features]
 default = [
     "network",
@@ -54,7 +59,8 @@ hosted = ["dep:scarlet-hosted-runtime"]
 unikernel = []
 # Unikernel component: more than one task. The application runs as a scheduled
 # task, and what only exists between tasks (resource groups, cgroups) comes
-# with it. Waiting (sleep, poll, timers) works without it.
+# with it. Waiting (sleep, poll, timers) works without it. `cargo scarlet`
+# selects it for an application that starts a thread (`link-features` above).
 unikernel-scheduler = ["unikernel"]
 # Unikernel component: terminals. Linux terminal ioctls, controlling terminals
 # and job control, which signals other tasks, so it needs the scheduler.
