@@ -10,8 +10,8 @@
 //!
 //! The scheduler is a component (`unikernel-scheduler`):
 //!
-//! - Without it the application is the only execution context. It runs on
-//!   the boot stack with interrupts masked. A call that waits stops the CPU
+//! - Without it the application is the only execution context. It runs with
+//!   interrupts masked. A call that waits stops the CPU
 //!   until an interrupt is pending and services it, so interrupt handling is
 //!   linked only into an image that waits.
 //! - With it the timer and scheduler start, and the application runs as a
@@ -23,6 +23,15 @@
 //! The BSP defines `scarlet_unikernel_platform_init`, which registers and
 //! initializes the interrupt and timer controllers before the application
 //! (and, with the scheduler, before the scheduler) starts.
+//!
+//! # Application stack
+//!
+//! The application's initial thread runs on a stack of its own, not on the
+//! boot stack or a task's kernel stack, which are sized for the kernel. The
+//! BSP's linker script reserves it between `__APPLICATION_STACK_START` and
+//! `__APPLICATION_STACK_END`, so each image chooses the size its program
+//! needs. The kernel's handlers run on it too, so it is at least as large as a
+//! task's kernel stack. Nothing guards it.
 //!
 //! # Application entry
 //!
@@ -43,7 +52,7 @@ use core::fmt;
 use alloc::string::ToString;
 
 use crate::BootInfo;
-use crate::environment::USER_LOWER_CANONICAL_END;
+use crate::environment::{TASK_KERNEL_STACK_SIZE, USER_LOWER_CANONICAL_END};
 use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
 use crate::sync::Once;
 use crate::task::new_kernel_task;
@@ -57,6 +66,9 @@ unsafe extern "C" {
     pub fn scarlet_unikernel_main() -> !;
     /// Interrupt and timer controller setup supplied by the BSP.
     fn scarlet_unikernel_platform_init();
+    /// Bounds of the application stack, from the BSP's linker script.
+    static __APPLICATION_STACK_START: u8;
+    static __APPLICATION_STACK_END: u8;
 }
 
 /// Immutable boot context published before the application entry runs.
@@ -136,7 +148,7 @@ pub(crate) fn is_application_group(thread_group_id: usize) -> bool {
     APPLICATION_TASK.get() == Some(&thread_group_id)
 }
 
-/// Call the application on the boot stack as the only task.
+/// Call the application as the only task.
 #[cfg(not(scheduler))]
 fn run(mut application: crate::task::Task, cpu_id: usize) -> ! {
     // The CPU the application runs on is the one online CPU.
@@ -161,8 +173,22 @@ fn run(mut application: crate::task::Task, cpu_id: usize) -> ! {
 
 fn application_entry() {
     crate::println!("[unikernel] entering linked application");
+    // The boot stack and a task's kernel stack are sized for the kernel. The
+    // application runs on the stack its image reserves.
+    let start = core::ptr::addr_of!(__APPLICATION_STACK_START) as usize;
+    let top = core::ptr::addr_of!(__APPLICATION_STACK_END) as usize;
+    assert!(
+        top % 16 == 0 && top.saturating_sub(start) >= TASK_KERNEL_STACK_SIZE,
+        "the application stack must be 16-byte aligned and hold a kernel stack"
+    );
+    // SAFETY: The image reserves this range for the stack and nothing else
+    // uses it, and `on_application_stack` does not return.
+    unsafe { crate::arch::app_thread::leave(0, 0, top, on_application_stack) }
+}
+
+extern "C" fn on_application_stack(_: usize, _: usize) -> ! {
     // SAFETY: Unikernel mode requires the linked app/BSP to provide this
-    // symbol. This task owns a kernel stack and never returns from the entry.
+    // symbol.
     unsafe { scarlet_unikernel_main() }
 }
 

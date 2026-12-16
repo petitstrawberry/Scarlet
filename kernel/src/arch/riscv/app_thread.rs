@@ -1,8 +1,9 @@
-//! Threads of a linked unikernel application.
+//! Stacks and threads of a linked unikernel application.
 
 use core::arch::{asm, naked_asm};
 
 /// The application's thread pointer. The kernel itself never uses `tp`.
+#[cfg(scheduler)]
 #[inline(always)]
 pub(crate) fn thread_pointer() -> usize {
     let value: usize;
@@ -12,6 +13,7 @@ pub(crate) fn thread_pointer() -> usize {
 }
 
 /// Set the application's thread pointer.
+#[cfg(scheduler)]
 #[inline(always)]
 pub(crate) fn set_thread_pointer(value: usize) {
     // SAFETY: Only application code uses `tp`.
@@ -24,6 +26,7 @@ pub(crate) fn set_thread_pointer(value: usize) {
 ///
 /// `stack` must be the 16-byte aligned top of a mapped stack that nothing else
 /// uses, and `finish` must not return.
+#[cfg(scheduler)]
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn enter(
     function: usize,

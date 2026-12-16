@@ -20,7 +20,7 @@ use crate::task::Task;
 
 #[macro_use]
 pub mod registers;
-#[cfg(all(feature = "unikernel", scheduler))]
+#[cfg(feature = "unikernel")]
 pub(crate) mod app_thread;
 pub mod boot;
 pub mod context;

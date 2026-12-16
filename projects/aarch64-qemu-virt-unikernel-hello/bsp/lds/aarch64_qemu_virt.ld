@@ -91,6 +91,14 @@ SECTIONS {
         . += 2M;
         __FDT_RESERVED_END = .;
     } :data
+    /* The stack of the program's initial thread. The kernel's handlers run on
+     * it too, so it is no smaller than a task's kernel stack (64 KiB). */
+    .application_stack (NOLOAD) : {
+        . = ALIGN(0x1000);
+        __APPLICATION_STACK_START = .;
+        . += 128K;
+        __APPLICATION_STACK_END = .;
+    } :data
     __KERNEL_SPACE_END = .;
     __KERNEL_IMAGE_SIZE = __KERNEL_SPACE_END - __KERNEL_SPACE_START;
     ASSERT(_head == 0x40200000, "Image header must be first")
