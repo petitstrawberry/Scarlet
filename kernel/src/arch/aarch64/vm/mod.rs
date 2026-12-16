@@ -87,8 +87,18 @@ static ASID_BITMAP_TABLES: Once<IrqRwSpinLock<Box<[u64]>>> = Once::new();
 static PAGE_TABLE_LOCKS: [IrqSpinLock<()>; NUM_OF_ASID] =
     [const { IrqSpinLock::new(()) }; NUM_OF_ASID];
 const NO_LOCK_OWNER: u64 = u64::MAX;
+// Slots hold the owner biased by one, so "no owner" is zero and the table
+// occupies .bss instead of 512 KiB of the image.
 static PAGE_TABLE_LOCK_OWNERS: [AtomicU64; NUM_OF_ASID] =
-    [const { AtomicU64::new(NO_LOCK_OWNER) }; NUM_OF_ASID];
+    [const { AtomicU64::new(lock_owner_slot(NO_LOCK_OWNER)) }; NUM_OF_ASID];
+
+const fn lock_owner_slot(owner: u64) -> u64 {
+    owner.wrapping_add(1)
+}
+
+const fn lock_owner_from_slot(slot: u64) -> u64 {
+    slot.wrapping_sub(1)
+}
 
 struct PageTableLockGuard {
     asid: u16,
@@ -99,13 +109,13 @@ struct PageTableLockGuard {
 impl Drop for PageTableLockGuard {
     fn drop(&mut self) {
         let owner_after_release = match PAGE_TABLE_LOCK_OWNERS[self.asid as usize].compare_exchange(
-            self.owner_cpu,
-            NO_LOCK_OWNER,
+            lock_owner_slot(self.owner_cpu),
+            lock_owner_slot(NO_LOCK_OWNER),
             Ordering::SeqCst,
             Ordering::SeqCst,
         ) {
             Ok(_) => NO_LOCK_OWNER,
-            Err(owner) => owner,
+            Err(slot) => lock_owner_from_slot(slot),
         };
         drop(self.guard.take());
         crate::breadcrumb::drop(
@@ -118,7 +128,7 @@ impl Drop for PageTableLockGuard {
 
 #[inline(always)]
 fn page_table_lock_owner(asid: u16) -> u64 {
-    PAGE_TABLE_LOCK_OWNERS[asid as usize].load(Ordering::SeqCst)
+    lock_owner_from_slot(PAGE_TABLE_LOCK_OWNERS[asid as usize].load(Ordering::SeqCst))
 }
 
 #[inline(always)]
@@ -136,7 +146,7 @@ fn lock_page_table(asid: u16) -> PageTableLockGuard {
             lock.lock()
         }
     };
-    PAGE_TABLE_LOCK_OWNERS[asid as usize].store(owner_cpu, Ordering::SeqCst);
+    PAGE_TABLE_LOCK_OWNERS[asid as usize].store(lock_owner_slot(owner_cpu), Ordering::SeqCst);
     crate::breadcrumb::drop(crate::breadcrumb::PT_LOCK_DONE, asid as u64, owner_cpu);
     PageTableLockGuard {
         asid,
