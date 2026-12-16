@@ -199,6 +199,12 @@ impl Gic {
                 return Ok(mask);
             }
         }
+        // A uniprocessor GIC (GICD_TYPER.CPUNumber == 0) implements ITARGETSR
+        // as RAZ/WI and forwards every interrupt to its one CPU interface.
+        let typer = unsafe { mmio::read32(self.dist_reg_addr(GICD_TYPER)) };
+        if (typer >> 5) & 0x7 == 0 {
+            return Ok(1);
+        }
         Err(InterruptError::HardwareError)
     }
 
