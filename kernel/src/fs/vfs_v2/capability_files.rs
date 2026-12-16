@@ -539,6 +539,7 @@ mod tests {
     use crate::fs::vfs_v2::manager::VfsManager;
     use crate::object::KernelObject;
     use alloc::vec;
+    #[cfg(feature = "abi-linux")]
     #[test_case]
     fn published_capabilities_are_view_scoped_and_cannot_gain_write_access() {
         let first = VfsManager::new();

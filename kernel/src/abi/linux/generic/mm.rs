@@ -396,6 +396,81 @@ fn handle_anonymous_mapping(
     let is_map_fixed = (flags & MAP_FIXED) != 0;
     let is_map_fixed_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
 
+    // The direct-call unikernel task runs in the kernel address space without
+    // a per-task hardware page table, so VMA-backed demand faults never run.
+    // Back anonymous mappings with eagerly allocated physical pages mapped
+    // into the kernel page table at a normal user-range virtual address.
+    #[cfg(feature = "unikernel")]
+    if task.uses_direct_kernel_buffers() {
+        if is_map_fixed || is_map_fixed_noreplace {
+            return to_result(errno::ENOMEM);
+        }
+        let pages = aligned_length / PAGE_SIZE;
+        let Some(paddr) = crate::mem::pmm::alloc_contiguous_pages(pages) else {
+            return to_result(errno::ENOMEM);
+        };
+        let allocated_pages = pages.next_power_of_two();
+        let vaddr = match task
+            .vm_manager
+            .find_unmapped_area(aligned_length, crate::vm::execution_page_size())
+        {
+            Some(addr) => addr,
+            None => {
+                crate::mem::pmm::free_contiguous_pages(paddr, allocated_pages);
+                return to_result(errno::ENOMEM);
+            }
+        };
+        // SAFETY: the newly allocated physical pages are reachable through the
+        // kernel direct map; clear them before exposing the mapping.
+        unsafe {
+            core::ptr::write_bytes(
+                crate::vm::addr::phys_to_virt(paddr) as *mut u8,
+                0,
+                aligned_length,
+            );
+        }
+        let permissions = prot & (PROT_READ | PROT_WRITE | PROT_EXEC);
+        let map = VirtualMemoryMap {
+            pmarea: crate::vm::vmem::PhysicalMemoryArea::new(
+                paddr,
+                paddr + aligned_length as u64 - 1,
+            ),
+            vmarea: MemoryArea::new(vaddr, vaddr + aligned_length - 1),
+            vm_start: vaddr,
+            mapping_origin: crate::vm::vmem::MappingOrigin::new_anonymous(),
+            maximum_permissions: usize::MAX,
+            permissions,
+            is_shared: true,
+            memory_attribute: crate::vm::vmem::MemoryAttribute::Normal,
+            owner: None,
+        };
+        let kernel_vm = crate::vm::get_kernel_vm_manager();
+        if kernel_vm.add_memory_map(map.clone()).is_err() {
+            crate::mem::pmm::free_contiguous_pages(paddr, allocated_pages);
+            return to_result(errno::ENOMEM);
+        }
+        let mapped = match kernel_vm.get_root_page_table() {
+            Some(mut root) => root.map_memory_area(map.clone(), true, true),
+            None => Err("kernel root page table unavailable"),
+        };
+        if mapped.is_err() {
+            kernel_vm.remove_memory_map_by_addr(vaddr);
+            crate::mem::pmm::free_contiguous_pages(paddr, allocated_pages);
+            return to_result(errno::ENOMEM);
+        }
+        // Record the mapping in the task VM as well so later mmap calls do not
+        // reuse the address range.
+        if task.vm_manager.add_memory_map(map).is_err() {
+            if let Some(mut root) = kernel_vm.get_root_page_table() {
+                root.unmap_range(vaddr, vaddr + aligned_length - 1);
+            }
+            kernel_vm.remove_memory_map_by_addr(vaddr);
+            crate::mem::pmm::free_contiguous_pages(paddr, allocated_pages);
+            return to_result(errno::ENOMEM);
+        }
+        return vaddr;
+    }
+
     // Determine the final address. MAP_FIXED is authoritative; otherwise a
     // null address asks the kernel to choose a free range.
     let alignment = crate::vm::execution_page_size();

@@ -46,6 +46,21 @@ fn copy_from_user_inner<const DISJOINT: bool>(
     if user_addr == 0 {
         return Err(UserCopyError::NullPointer);
     }
+    #[cfg(feature = "unikernel")]
+    if task.uses_direct_kernel_buffers() {
+        let end = user_addr
+            .checked_add(dst.len())
+            .ok_or(UserCopyError::AddressOverflow)?;
+        if DISJOINT && user_addr < backing.end && end > backing.start {
+            return Err(UserCopyError::Aliasing);
+        }
+        // SAFETY: In direct-call unikernel mode the application shares the
+        // kernel address space, so the byte range is addressed directly.
+        unsafe {
+            core::ptr::copy(user_addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        return Ok(());
+    }
     check_range(user_addr, dst.len())?;
 
     // Shared until a chunk needs a fault; then exclusive from that chunk on.
@@ -107,6 +122,24 @@ pub fn copy_to_user(
     user_addr: usize,
     src: &[u8],
 ) -> Result<(), UserCopyError> {
+    #[cfg(feature = "unikernel")]
+    if task.uses_direct_kernel_buffers() {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if user_addr == 0 {
+            return Err(UserCopyError::NullPointer);
+        }
+        user_addr
+            .checked_add(src.len())
+            .ok_or(UserCopyError::AddressOverflow)?;
+        // SAFETY: In direct-call unikernel mode the application shares the
+        // kernel address space, so the byte range is addressed directly.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), user_addr as *mut u8, src.len());
+        }
+        return Ok(());
+    }
     copy_to_user_inner(&task.vm_manager, user_addr, src)
         .map(|_| ())
         .map_err(|(_, error)| error)

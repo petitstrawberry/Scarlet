@@ -594,6 +594,12 @@ impl Trapframe {
     /// This is typically used after handling a trap or syscall to continue execution.
     ///
     pub fn increment_pc_next(&mut self, task: &Task) {
+        #[cfg(feature = "unikernel")]
+        if task.uses_direct_kernel_buffers() {
+            // Direct-call unikernel syscalls do not execute a trapping
+            // instruction and have no saved user PC to advance.
+            return;
+        }
         let instruction =
             Instruction::fetch(task.vm_manager.translate_to_kva(self.epc as usize).unwrap());
         let len = instruction.len();

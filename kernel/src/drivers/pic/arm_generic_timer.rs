@@ -224,7 +224,7 @@ mod tests {
 }
 
 #[cfg(not(feature = "hosted"))]
-fn register_arm_generic_timer() {
+pub(crate) fn register_arm_generic_timer() {
     // Register for all CPUs that Scarlet is configured to support.
     let controller = alloc::boxed::Box::new(ArmGenericTimer::new());
     let _ = crate::interrupt::InterruptManager::global()

@@ -134,7 +134,7 @@ fn write_stimecmp(time: u64) {
     crate::arch::interrupt::restore_interrupts(saved);
 }
 
-fn register_driver() {
+pub(crate) fn register_driver() {
     if !crate::arch::riscv::fdt::all_cpus_have_isa_extension_from_fdt("sstc").unwrap_or(false) {
         return;
     }

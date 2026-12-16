@@ -564,7 +564,7 @@ description = "Run RV32IMA kernel tests through the Linux-compatible entry"
 cwd = "kernel"
 env = { "CARGO_TARGET_RISCV32IMA_UNKNOWN_NONE_ELF_RUNNER" = "tools/test.sh --arch riscv32", "CARGO_TARGET_RISCV32IMA_UNKNOWN_NONE_ELF_RUSTFLAGS" = "-C link-arg=-Tlds/riscv32_sbi.ld" }
 command = "cargo"
-args = ["test", "--locked", "--target", "targets/riscv32ima-unknown-none-elf.json", "--no-default-features", "--features", "linux-boot,network,sync-debug"]
+args = ["test", "--locked", "--target", "targets/riscv32ima-unknown-none-elf.json", "--no-default-features", "--features", "linux-boot,network,sync-debug,abi-linux,abi-android,abi-xv6"]
 
 [tasks.test-kernel-riscv64]
 description = "Run kernel tests (RISC-V)"

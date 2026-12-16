@@ -1371,6 +1371,7 @@ mod tests {
     }
 
     /// Test socket file creation and integration with VFS
+    #[cfg(feature = "network")]
     #[test_case]
     fn test_socket_file_creation() {
         use crate::fs::SocketFileInfo;

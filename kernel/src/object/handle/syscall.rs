@@ -286,7 +286,7 @@ fn sys_handle_control_for_capabilities(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "network"))]
 mod tests {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

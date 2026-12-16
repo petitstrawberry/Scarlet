@@ -303,7 +303,7 @@ impl Selectable for Pl011Uart {
     }
 }
 
-fn register_pl011() {
+pub(crate) fn register_pl011() {
     use alloc::vec;
 
     let driver = Box::new(PlatformDeviceDriver::new(

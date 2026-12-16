@@ -79,12 +79,22 @@ pub fn sys_set_tid_address(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usi
     task.get_namespace_id()
 }
 
+/// Record a thread exit request for the normal scheduler/trap path.
+pub(crate) fn request_exit(task: &Task, status: i32) {
+    task.request_deferred_exit(status);
+}
+
+/// Record a thread-group exit request for the normal scheduler/trap path.
+pub(crate) fn request_exit_group(task: &Task, status: i32) {
+    task.request_deferred_exit_group(status);
+}
+
 pub fn sys_exit(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = mytask().unwrap();
     task.vcpu.lock().store(trapframe);
     let exit_code = trapframe.get_arg(0) as i32;
 
-    task.request_deferred_exit(exit_code);
+    request_exit(&task, exit_code);
     usize::MAX
 }
 
@@ -92,7 +102,7 @@ pub fn sys_exit_group(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = mytask().unwrap();
     task.vcpu.lock().store(trapframe);
     let exit_code = trapframe.get_arg(0) as i32;
-    task.request_deferred_exit_group(exit_code);
+    request_exit_group(&task, exit_code);
     usize::MAX
 }
 
@@ -128,15 +138,24 @@ pub(crate) fn unshare(task: &Task, flags: usize) -> Result<(), usize> {
     const CLONE_NEWNET: usize = 0x4000_0000;
     let filesystem = flags & !CLONE_NEWNET;
     if flags & CLONE_NEWNET != 0 {
-        validate_filesystem_unshare(task, filesystem)?;
-        if !crate::shield::authorization::permits_management(
-            task,
-            crate::shield::authorization::Management::Network,
-        ) {
-            return Err(errno::EPERM);
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = (task, filesystem);
+            return Err(errno::EOPNOTSUPP);
+        }
+        #[cfg(feature = "network")]
+        {
+            validate_filesystem_unshare(task, filesystem)?;
+            if !crate::shield::authorization::permits_management(
+                task,
+                crate::shield::authorization::Management::Network,
+            ) {
+                return Err(errno::EPERM);
+            }
         }
     }
     unshare_filesystem(task, filesystem)?;
+    #[cfg(feature = "network")]
     if flags & CLONE_NEWNET != 0 {
         task.set_network(crate::network::NetworkManager::new_domain());
     }
@@ -1331,14 +1350,22 @@ pub fn sys_clone(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     }
     // A child in a new network domain needs the same authority as unshare.
     const CLONE_NEWNET: usize = 0x4000_0000;
-    if flags & CLONE_NEWNET != 0
-        && !crate::shield::authorization::permits_management(
-            &parent_task,
-            crate::shield::authorization::Management::Network,
-        )
-    {
-        trapframe.increment_pc_next(&parent_task);
-        return errno::to_result(errno::EPERM);
+    if flags & CLONE_NEWNET != 0 {
+        #[cfg(not(feature = "network"))]
+        {
+            trapframe.increment_pc_next(&parent_task);
+            return errno::to_result(errno::EOPNOTSUPP);
+        }
+        #[cfg(feature = "network")]
+        {
+            if !crate::shield::authorization::permits_management(
+                &parent_task,
+                crate::shield::authorization::Management::Network,
+            ) {
+                trapframe.increment_pc_next(&parent_task);
+                return errno::to_result(errno::EPERM);
+            }
+        }
     }
 
     let parent_tid_opt = (!parent_tid_ptr.is_null()).then_some(parent_tid_ptr as usize);
@@ -1406,6 +1433,7 @@ pub fn sys_clone(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     let ret = match parent_task.clone_task(cflags) {
         Ok(mut child_task) => {
+            #[cfg(feature = "network")]
             if flags & CLONE_NEWNET != 0 {
                 child_task.set_network(crate::network::NetworkManager::new_domain());
             }

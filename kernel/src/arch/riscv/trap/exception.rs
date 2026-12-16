@@ -1,6 +1,7 @@
 use core::arch::asm;
 use core::panic;
 
+#[cfg(not(feature = "unikernel"))]
 use crate::abi::syscall_dispatcher;
 use crate::arch::trap::{PRIV_U_MODE, prev_mode, print_traplog};
 use crate::arch::{Trapframe, get_cpu};
@@ -290,6 +291,7 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, cause: usize) {
             panic!("Unhandled breakpoint: epc={:#x}", trapframe.epc);
         }
         /* Environment call from U-mode */
+        #[cfg(not(feature = "unikernel"))]
         ECALL_FROM_U_MODE => {
             /* Execute SystemCall */
             match syscall_dispatcher(trapframe) {
@@ -305,6 +307,12 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, cause: usize) {
                     crate::sched::scheduler::process_pending_events_before_user_return(trapframe);
                 }
             }
+        }
+        #[cfg(feature = "unikernel")]
+        ECALL_FROM_U_MODE => {
+            panic!(
+                "trap syscall path is disabled in unikernel mode; call the linked entry points instead"
+            );
         }
         /* Instruction page fault */
         INSTRUCTION_PAGE_FAULT => {

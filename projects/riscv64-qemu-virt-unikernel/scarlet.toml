@@ -1,0 +1,17 @@
+schema_version = 2
+
+[project]
+name = "scarlet-riscv64-qemu-virt-unikernel"
+
+[bsp]
+path = "bsp"
+package = "scarlet-riscv64-qemu-virt-bsp"
+
+[bsp.kernel]
+source = { path = "../../kernel" }
+features = ["user-fpu", "user-vector", "unikernel", "abi-linux"]
+
+[modules]
+
+[runner]
+command = "tools/run.sh"

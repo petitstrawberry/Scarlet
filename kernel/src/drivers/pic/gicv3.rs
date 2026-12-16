@@ -894,7 +894,7 @@ fn remove_fn(_device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn register_driver() {
+pub(crate) fn register_driver() {
     let driver = PlatformDeviceDriver::new(
         "arm,gic-v3",
         probe_fn,

@@ -11,7 +11,7 @@ use crate::{
     },
     object::capability::StreamError,
     sched::scheduler::{get_task_by_id, schedule},
-    task::mytask,
+    task::{Task, mytask},
 };
 use alloc::{
     string::{String, ToString},
@@ -51,7 +51,7 @@ fn read_linux_timespec_timeout_ns(
     userspace_address: usize,
 ) -> Result<u64, usize> {
     let mut bytes = [0u8; core::mem::size_of::<LinuxTimespec>()];
-    if copy_from_user_pagewise(&mut bytes, userspace_address, &task.vm_manager) != bytes.len() {
+    if copy_from_user_pagewise(&mut bytes, userspace_address, task) != bytes.len() {
         return Err(errno::EFAULT);
     }
     let timespec = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const LinuxTimespec) };
@@ -273,7 +273,7 @@ fn read_linux_epoll_event(task: &crate::task::Task, event_ptr: usize) -> Option<
         return None;
     }
     let mut buf = [0u8; EPOLL_EVENT_SIZE];
-    if copy_from_user_pagewise(&mut buf, event_ptr, &task.vm_manager) != EPOLL_EVENT_SIZE {
+    if copy_from_user_pagewise(&mut buf, event_ptr, task) != EPOLL_EVENT_SIZE {
         return None;
     }
     let events = u32::from_ne_bytes(buf[0..4].try_into().ok()?);
@@ -431,12 +431,25 @@ fn epoll_ready_events(abi: &LinuxAbi, task: &crate::task::Task, interest: &Epoll
 fn copy_to_user_pagewise(
     dst_user_vaddr: usize,
     src: &[u8],
-    vm_manager: &crate::vm::manager::VirtualMemoryManager,
+    task: &crate::task::Task,
 ) -> usize {
     let src_len = src.len();
     if src_len == 0 {
         return 0;
     }
+    #[cfg(feature = "unikernel")]
+    if task.uses_direct_kernel_buffers() {
+        if dst_user_vaddr == 0 || dst_user_vaddr.checked_add(src_len).is_none() {
+            return 0;
+        }
+        // SAFETY: In direct-call unikernel mode the application shares the
+        // kernel address space; callers provide a valid destination range.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst_user_vaddr as *mut u8, src_len);
+        }
+        return src_len;
+    }
+    let vm_manager = &task.vm_manager;
     let mut copied = 0usize;
     let mut cur_user = dst_user_vaddr;
     while copied < src_len {
@@ -465,12 +478,29 @@ fn copy_to_user_pagewise(
 fn copy_from_user_pagewise(
     dst: &mut [u8],
     src_user_vaddr: usize,
-    vm_manager: &crate::vm::manager::VirtualMemoryManager,
+    task: &crate::task::Task,
 ) -> usize {
     let dst_len = dst.len();
     if dst_len == 0 {
         return 0;
     }
+    #[cfg(feature = "unikernel")]
+    if task.uses_direct_kernel_buffers() {
+        if src_user_vaddr == 0 || src_user_vaddr.checked_add(dst_len).is_none() {
+            return 0;
+        }
+        // SAFETY: In direct-call unikernel mode the application shares the
+        // kernel address space; callers provide a valid source range.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src_user_vaddr as *const u8,
+                dst.as_mut_ptr(),
+                dst_len,
+            );
+        }
+        return dst_len;
+    }
+    let vm_manager = &task.vm_manager;
     let mut copied = 0usize;
     let mut cur_user = src_user_vaddr;
     while copied < dst_len {
@@ -1084,7 +1114,7 @@ fn write_linux_stat(
             core::mem::size_of::<LinuxStat>(),
         )
     };
-    if copy_to_user_pagewise(userspace_address, bytes, &task.vm_manager) == bytes.len() {
+    if copy_to_user_pagewise(userspace_address, bytes, &task) == bytes.len() {
         Ok(())
     } else {
         Err(errno::EFAULT)
@@ -1105,7 +1135,7 @@ fn write_linux_statx(
             core::mem::size_of::<LinuxStatx>(),
         )
     };
-    if copy_to_user_pagewise(userspace_address, bytes, &task.vm_manager) == bytes.len() {
+    if copy_to_user_pagewise(userspace_address, bytes, &task) == bytes.len() {
         Ok(())
     } else {
         Err(errno::EFAULT)
@@ -2039,14 +2069,21 @@ fn read_stream_to_user(
         return Err(errno::EFAULT);
     }
     address.checked_add(length - 1).ok_or(errno::EFAULT)?;
-    let mut offset = 0;
-    while offset < length {
-        let cursor = address + offset;
-        task.vm_manager
-            .translate_to_phys_with_access(cursor, AccessOp::Store)
-            .ok_or(errno::EFAULT)?;
-        offset += (crate::environment::PAGE_SIZE - (cursor & (crate::environment::PAGE_SIZE - 1)))
-            .min(length - offset);
+    #[cfg(feature = "unikernel")]
+    let direct_buffers = task.uses_direct_kernel_buffers();
+    #[cfg(not(feature = "unikernel"))]
+    let direct_buffers = false;
+    if !direct_buffers {
+        let mut offset = 0;
+        while offset < length {
+            let cursor = address + offset;
+            task.vm_manager
+                .translate_to_phys_with_access(cursor, AccessOp::Store)
+                .ok_or(errno::EFAULT)?;
+            offset +=
+                (crate::environment::PAGE_SIZE - (cursor & (crate::environment::PAGE_SIZE - 1)))
+                    .min(length - offset);
+        }
     }
     let mut buffer = Vec::new();
     buffer
@@ -2058,11 +2095,17 @@ fn read_stream_to_user(
         Err(StreamError::EndOfStream) => return Ok(0),
         Err(error) => return Err(stream_error_to_errno(error)),
     };
-    let copied = crate::library::std::usercopy::copy_to_user_prefix(
-        &task.vm_manager,
-        address,
-        &buffer[..amount],
-    );
+    let copied = if direct_buffers {
+        crate::library::std::usercopy::copy_to_user(task, address, &buffer[..amount])
+            .map(|_| amount)
+            .unwrap_or(0)
+    } else {
+        crate::library::std::usercopy::copy_to_user_prefix(
+            &task.vm_manager,
+            address,
+            &buffer[..amount],
+        )
+    };
     if amount != 0 && copied == 0 {
         Err(errno::EFAULT)
     } else {
@@ -2129,23 +2172,36 @@ fn read_stream_retry(
     }
 }
 
-pub fn sys_read(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+/// Trapframe-free core of Linux `read(2)`.
+///
+/// `waiting_frame` supplies the saved register context required by a blocking
+/// readiness wait. The direct-call unikernel path passes `None`, because it has
+/// no scheduler or saved trap frame; an operation that would block then fails
+/// with `EAGAIN` instead of waiting.
+pub(crate) fn read_args(
+    abi: &mut LinuxAbi,
+    task: &Task,
+    fd: usize,
+    user_buf: usize,
+    count: usize,
+    mut waiting_frame: Option<&mut Trapframe>,
+) -> usize {
     use crate::object::capability::selectable::{ReadyInterest, SelectWaitOutcome};
-    let task = mytask().unwrap();
-    let fd = trapframe.get_arg(0);
-    let user_buf = trapframe.get_arg(1);
-    let count = trapframe.get_arg(2);
-    trapframe.increment_pc_next(&task);
 
-    let handle = match io_handle(abi, &task, fd, false) {
+    let handle = match io_handle(abi, task, fd, false) {
         Ok(handle) => handle,
         Err(error) => return errno::to_result(error),
     };
     let Some(object) = task.handle_table.get(handle) else {
         return errno::to_result(errno::EBADF);
     };
-    if let Some(result) = super::log::read_to_user(&object, &task, trapframe, user_buf, count) {
-        return result;
+    if super::log::is_log_file(&object) {
+        let Some(frame) = waiting_frame.as_deref_mut() else {
+            return errno::to_result(errno::ENOSYS);
+        };
+        if let Some(result) = super::log::read_to_user(&object, task, frame, user_buf, count) {
+            return result;
+        }
     }
     if object
         .as_file()
@@ -2163,7 +2219,7 @@ pub fn sys_read(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let selectable = object.as_selectable();
     // The open description may also be shared through an inherited/duplicated
     // handle or SCM_RIGHTS. Its nonblocking state can outlive the local fd flags.
-    let nonblocking = current_file_status_flags(abi, &task, fd)
+    let nonblocking = current_file_status_flags(abi, task, fd)
         .is_some_and(|flags| flags as i32 & O_NONBLOCK != 0)
         || selectable.is_some_and(|selectable| selectable.is_nonblocking());
     let read = |buffer: &mut [u8]| {
@@ -2171,30 +2227,45 @@ pub fn sys_read(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             let Some(selectable) = selectable else {
                 return Err(StreamError::WouldBlock);
             };
-            if linux_poll_interrupted(abi, &task) {
+            if linux_poll_interrupted(abi, task) {
                 return Err(StreamError::Interrupted);
             }
-            if selectable.wait_until_ready(ReadyInterest::read(), trapframe, None, 0)
+            let Some(frame) = waiting_frame.as_deref_mut() else {
+                return Err(StreamError::WouldBlock);
+            };
+            if selectable.wait_until_ready(ReadyInterest::read(), frame, None, 0)
                 == SelectWaitOutcome::Interrupted
-                || linux_poll_interrupted(abi, &task)
+                || linux_poll_interrupted(abi, task)
             {
                 return Err(StreamError::Interrupted);
             }
             Ok(())
         })
     };
-    read_stream_to_user(read, &task, user_buf, count).unwrap_or_else(errno::to_result)
+    read_stream_to_user(read, task, user_buf, count).unwrap_or_else(errno::to_result)
 }
 
-pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+pub fn sys_read(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = mytask().unwrap();
-    let fd = trapframe.get_arg(0) as usize;
+    let fd = trapframe.get_arg(0);
     let user_buf = trapframe.get_arg(1);
-    let count = trapframe.get_arg(2) as usize;
-
+    let count = trapframe.get_arg(2);
     trapframe.increment_pc_next(&task);
+    read_args(abi, &task, fd, user_buf, count, Some(trapframe))
+}
 
-    let handle = match io_handle(abi, &task, fd, true) {
+/// Trapframe-free core of Linux `write(2)`.
+///
+/// See [`read_args`] for the `waiting_frame` contract.
+pub(crate) fn write_args(
+    abi: &mut LinuxAbi,
+    task: &Task,
+    fd: usize,
+    user_buf: usize,
+    count: usize,
+    waiting_frame: Option<&mut Trapframe>,
+) -> usize {
+    let handle = match io_handle(abi, task, fd, true) {
         Ok(h) => h,
         Err(error) => return errno::to_result(error),
     };
@@ -2203,7 +2274,7 @@ pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         Some(obj) => obj,
         None => return usize::MAX,
     };
-    if let Some(result) = super::log::write_from_user(&kernel_obj, &task, user_buf, count) {
+    if let Some(result) = super::log::write_from_user(&kernel_obj, task, user_buf, count) {
         return result;
     }
 
@@ -2221,10 +2292,10 @@ pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             return errno::to_result(errno::ENOMEM);
         }
         bytes.resize(count, 0);
-        if crate::library::std::usercopy::copy_from_user(&task, user_buf, &mut bytes).is_err() {
+        if crate::library::std::usercopy::copy_from_user(task, user_buf, &mut bytes).is_err() {
             return errno::to_result(errno::EFAULT);
         }
-        let nonblocking = current_file_status_flags(abi, &task, fd)
+        let nonblocking = current_file_status_flags(abi, task, fd)
             .is_some_and(|flags| flags as i32 & O_NONBLOCK != 0);
         return local
             .send_datagram(
@@ -2252,7 +2323,7 @@ pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             .write_empty()
             .unwrap_or_else(|error| errno::to_result(stream_error_to_errno(error)));
     }
-    let nonblocking = current_file_status_flags(abi, &task, fd)
+    let nonblocking = current_file_status_flags(abi, task, fd)
         .map(|f| ((f as i32) & O_NONBLOCK) != 0)
         .unwrap_or(false)
         || kernel_obj
@@ -2271,7 +2342,7 @@ pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         return errno::to_result(errno::ENOMEM);
     }
     buffer.resize(length, 0);
-    if crate::library::std::usercopy::copy_from_user(&task, user_buf, &mut buffer).is_err() {
+    if crate::library::std::usercopy::copy_from_user(task, user_buf, &mut buffer).is_err() {
         return errno::to_result(errno::EFAULT);
     }
 
@@ -2287,12 +2358,27 @@ pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         Err(StreamError::WouldBlock)
             if !nonblocking && count <= crate::environment::PAGE_SIZE - page_offset =>
         {
-            schedule(trapframe);
-            usize::MAX
+            match waiting_frame {
+                Some(frame) => {
+                    schedule(frame);
+                    usize::MAX
+                }
+                None => errno::to_result(errno::EAGAIN),
+            }
         }
         Err(error) => errno::to_result(stream_error_to_errno(error)),
     }
 }
+
+pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+    let task = mytask().unwrap();
+    let fd = trapframe.get_arg(0) as usize;
+    let user_buf = trapframe.get_arg(1);
+    let count = trapframe.get_arg(2) as usize;
+    trapframe.increment_pc_next(&task);
+    write_args(abi, &task, fd, user_buf, count, Some(trapframe))
+}
+
 
 /// sendfile(out_fd, in_fd, offset, count): copy from a file to any writable
 /// descriptor, through a kernel buffer. With `offset`, the file is read there
@@ -2671,7 +2757,7 @@ pub fn sys_pwrite64(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         return errno::to_result(errno::ENOMEM);
     }
     buffer.resize(transfer, 0);
-    if copy_from_user_pagewise(&mut buffer, buf_addr, &task.vm_manager) != transfer {
+    if copy_from_user_pagewise(&mut buffer, buf_addr, &task) != transfer {
         trapframe.increment_pc_next(&task);
         return errno::to_result(errno::EFAULT);
     }
@@ -3620,6 +3706,7 @@ fn ioctl_for_task(
     }
 
     // Interface queries are answered on any socket, as on Linux.
+    #[cfg(feature = "network")]
     if (kernel_object.as_socket().is_some()
         || super::socket::netlink::from_object(&kernel_object).is_some())
         && let Some(result) = super::socket::netlink::interface_ioctl(task, request as usize, arg)
@@ -3627,9 +3714,15 @@ fn ioctl_for_task(
         return result;
     }
 
+    #[cfg(feature = "network")]
+    let is_socket = kernel_object.as_socket().is_some();
+    #[cfg(not(feature = "network"))]
+    let is_socket = false;
+
     // Signal-driven I/O is recorded but SIGIO is not sent, as with F_SETOWN.
     // nginx sets it on its worker channels, which it reads through epoll.
-    if request == FIOASYNC && kernel_object.as_socket().is_some() {
+    #[cfg(feature = "network")]
+    if request == FIOASYNC && is_socket {
         let mut bytes = [0u8; 4];
         if crate::library::std::usercopy::copy_from_user(task, arg, &mut bytes).is_err() {
             return errno::to_result(errno::EFAULT);
@@ -3648,7 +3741,7 @@ fn ioctl_for_task(
 
     // FIONBIO is F_SETFL's O_NONBLOCK for any file: nginx sets it on an
     // eventfd.
-    if request == FIONBIO && kernel_object.as_socket().is_none() {
+    if request == FIONBIO && !is_socket {
         let mut bytes = [0u8; 4];
         if crate::library::std::usercopy::copy_from_user(task, arg, &mut bytes).is_err() {
             return errno::to_result(errno::EFAULT);
@@ -3669,6 +3762,7 @@ fn ioctl_for_task(
         return 0;
     }
 
+    #[cfg(feature = "network")]
     if request == FIONBIO {
         if let Some(socket) = kernel_object.as_socket() {
             let mut bytes = [0u8; 4];
@@ -4351,7 +4445,7 @@ fn encode_linux_dirent64(
 
 fn read_linux_dirents_to_user(
     stream: &dyn crate::object::capability::stream::StreamOps,
-    vm: &crate::vm::manager::VirtualMemoryManager,
+    task: &crate::task::Task,
     user_address: usize,
     buffer_size: usize,
 ) -> Result<usize, usize> {
@@ -4371,7 +4465,7 @@ fn read_linux_dirents_to_user(
                 let (bytes, length) = encode_linux_dirent64(&entry, next_offset);
                 // A libc DIR buffer can span unrelated physical pages. Never
                 // advance a kernel alias obtained from only its first page.
-                if copy_to_user_pagewise(user_address + written, &bytes[..length], vm) != length {
+                if copy_to_user_pagewise(user_address + written, &bytes[..length], task) != length {
                     return if written == 0 {
                         Err(errno::EFAULT)
                     } else {
@@ -4422,7 +4516,7 @@ pub fn sys_getdents64(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         Ok(_) => return errno::to_result(errno::ENOTDIR),
         Err(error) => return errno::to_result(stream_error_to_errno(error)),
     }
-    read_linux_dirents_to_user(file, &task.vm_manager, buf_ptr, buf_size)
+    read_linux_dirents_to_user(file, &task, buf_ptr, buf_size)
         .unwrap_or_else(errno::to_result)
 }
 
@@ -4490,7 +4584,7 @@ fn sys_vectored_io(abi: &mut LinuxAbi, trapframe: &mut Trapframe, reading: bool)
             return errno::to_result(errno::EFAULT);
         };
         let mut bytes = [0u8; 16];
-        if copy_from_user_pagewise(&mut bytes, element, &task.vm_manager) != bytes.len() {
+        if copy_from_user_pagewise(&mut bytes, element, &task) != bytes.len() {
             return errno::to_result(errno::EFAULT);
         }
         let base = usize::from_ne_bytes(bytes[..8].try_into().unwrap());
@@ -4536,25 +4630,31 @@ fn sys_vectored_io(abi: &mut LinuxAbi, trapframe: &mut Trapframe, reading: bool)
     } else {
         AccessOp::Load
     };
-    for &(base, vector_length) in &vectors {
-        let mut offset = 0;
-        let limit = vector_length.min(remaining);
-        while offset < limit {
-            let cursor = base + offset;
-            if task
-                .vm_manager
-                .translate_to_phys_with_access(cursor, access)
-                .is_none()
-            {
-                return errno::to_result(errno::EFAULT);
+    #[cfg(feature = "unikernel")]
+    let direct_buffers = task.uses_direct_kernel_buffers();
+    #[cfg(not(feature = "unikernel"))]
+    let direct_buffers = false;
+    if !direct_buffers {
+        for &(base, vector_length) in &vectors {
+            let mut offset = 0;
+            let limit = vector_length.min(remaining);
+            while offset < limit {
+                let cursor = base + offset;
+                if task
+                    .vm_manager
+                    .translate_to_phys_with_access(cursor, access)
+                    .is_none()
+                {
+                    return errno::to_result(errno::EFAULT);
+                }
+                offset += (crate::environment::PAGE_SIZE
+                    - (cursor & (crate::environment::PAGE_SIZE - 1)))
+                    .min(limit - offset);
             }
-            offset += (crate::environment::PAGE_SIZE
-                - (cursor & (crate::environment::PAGE_SIZE - 1)))
-                .min(limit - offset);
-        }
-        remaining -= limit;
-        if remaining == 0 {
-            break;
+            remaining -= limit;
+            if remaining == 0 {
+                break;
+            }
         }
     }
     let mut buffer = Vec::new();
@@ -4566,7 +4666,7 @@ fn sys_vectored_io(abi: &mut LinuxAbi, trapframe: &mut Trapframe, reading: bool)
         let mut offset = 0;
         for &(base, vector_length) in &vectors {
             let part = vector_length.min(length - offset);
-            if copy_from_user_pagewise(&mut buffer[offset..offset + part], base, &task.vm_manager)
+            if copy_from_user_pagewise(&mut buffer[offset..offset + part], base, &task)
                 != part
             {
                 return errno::to_result(errno::EFAULT);
@@ -4615,6 +4715,12 @@ fn sys_vectored_io(abi: &mut LinuxAbi, trapframe: &mut Trapframe, reading: bool)
             Ok(amount) => break amount.min(length),
             Err(StreamError::EndOfStream) if reading => return 0,
             Err(StreamError::WouldBlock) if !nonblocking => {
+                #[cfg(feature = "unikernel")]
+                if task.uses_direct_kernel_buffers() {
+                    // The synthetic trapframe has no saved user context to
+                    // resume, so do not hand it to the scheduler.
+                    return errno::to_result(errno::EAGAIN);
+                }
                 let Some(selectable) = object.as_selectable() else {
                     return errno::to_result(errno::EAGAIN);
                 };
@@ -4643,7 +4749,7 @@ fn sys_vectored_io(abi: &mut LinuxAbi, trapframe: &mut Trapframe, reading: bool)
         for &(base, vector_length) in &vectors {
             let part = vector_length.min(transferred - offset);
             let copied =
-                copy_to_user_pagewise(base, &buffer[offset..offset + part], &task.vm_manager);
+                copy_to_user_pagewise(base, &buffer[offset..offset + part], &task);
             offset += copied;
             if copied != part {
                 return if offset == 0 {
@@ -5203,7 +5309,7 @@ fn write_linux_statfs(
             core::mem::size_of::<LinuxStatFs>(),
         )
     };
-    if copy_to_user_pagewise(userspace_address, bytes, &task.vm_manager) == bytes.len() {
+    if copy_to_user_pagewise(userspace_address, bytes, &task) == bytes.len() {
         Ok(())
     } else {
         Err(errno::EFAULT)
@@ -5967,21 +6073,21 @@ fn pselect6_for_task(
     let mut in_except: u64 = 0;
     if readfds_ptr != 0 {
         let mut bytes = [0u8; 8];
-        if copy_from_user_pagewise(&mut bytes, readfds_ptr, &task.vm_manager) != bytes.len() {
+        if copy_from_user_pagewise(&mut bytes, readfds_ptr, &task) != bytes.len() {
             return errno::to_result(errno::EFAULT);
         }
         in_read = u64::from_ne_bytes(bytes);
     }
     if writefds_ptr != 0 {
         let mut bytes = [0u8; 8];
-        if copy_from_user_pagewise(&mut bytes, writefds_ptr, &task.vm_manager) != bytes.len() {
+        if copy_from_user_pagewise(&mut bytes, writefds_ptr, &task) != bytes.len() {
             return errno::to_result(errno::EFAULT);
         }
         in_write = u64::from_ne_bytes(bytes);
     }
     if exceptfds_ptr != 0 {
         let mut bytes = [0u8; 8];
-        if copy_from_user_pagewise(&mut bytes, exceptfds_ptr, &task.vm_manager) != bytes.len() {
+        if copy_from_user_pagewise(&mut bytes, exceptfds_ptr, &task) != bytes.len() {
             return errno::to_result(errno::EFAULT);
         }
         in_except = u64::from_ne_bytes(bytes);
@@ -6237,17 +6343,17 @@ fn pselect6_for_task(
 
     // Write back fd_sets with results
     if readfds_ptr != 0 {
-        if copy_to_user_pagewise(readfds_ptr, &out_read.to_ne_bytes(), &task.vm_manager) != 8 {
+        if copy_to_user_pagewise(readfds_ptr, &out_read.to_ne_bytes(), &task) != 8 {
             return errno::to_result(errno::EFAULT);
         }
     }
     if writefds_ptr != 0 {
-        if copy_to_user_pagewise(writefds_ptr, &out_write.to_ne_bytes(), &task.vm_manager) != 8 {
+        if copy_to_user_pagewise(writefds_ptr, &out_write.to_ne_bytes(), &task) != 8 {
             return errno::to_result(errno::EFAULT);
         }
     }
     if exceptfds_ptr != 0 {
-        if copy_to_user_pagewise(exceptfds_ptr, &out_except.to_ne_bytes(), &task.vm_manager) != 8 {
+        if copy_to_user_pagewise(exceptfds_ptr, &out_except.to_ne_bytes(), &task) != 8 {
             return errno::to_result(errno::EFAULT);
         }
     }
@@ -6375,7 +6481,7 @@ fn ppoll_for_task(
             return errno::to_result(errno::EFAULT);
         };
         let mut bytes = [0u8; core::mem::size_of::<PollFd>()];
-        if copy_from_user_pagewise(&mut bytes, ptr, &task.vm_manager) != bytes.len() {
+        if copy_from_user_pagewise(&mut bytes, ptr, &task) != bytes.len() {
             return errno::to_result(errno::EFAULT);
         }
         fds.push(PollFd {
@@ -6652,7 +6758,7 @@ fn ppoll_for_task(
         else {
             return errno::to_result(errno::EFAULT);
         };
-        if copy_to_user_pagewise(ptr, &pfd.revents.to_ne_bytes(), &task.vm_manager) != 2 {
+        if copy_to_user_pagewise(ptr, &pfd.revents.to_ne_bytes(), &task) != 2 {
             return errno::to_result(errno::EFAULT);
         }
     }
@@ -6847,7 +6953,7 @@ pub fn sys_readlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         }
         let target_bytes = identity.path.as_bytes();
         let copy_len = core::cmp::min(target_bytes.len(), bufsiz);
-        if copy_to_user_pagewise(buf_ptr, &target_bytes[..copy_len], &task.vm_manager) != copy_len {
+        if copy_to_user_pagewise(buf_ptr, &target_bytes[..copy_len], &task) != copy_len {
             return errno::to_result(errno::EFAULT);
         }
         return copy_len;
@@ -6855,7 +6961,7 @@ pub fn sys_readlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     if let Some(target) = super::mount_namespace::link(&task, &path_str) {
         let size = target.len().min(bufsiz);
-        return if copy_to_user_pagewise(buf_ptr, &target.as_bytes()[..size], &task.vm_manager)
+        return if copy_to_user_pagewise(buf_ptr, &target.as_bytes()[..size], &task)
             == size
         {
             size
@@ -6869,7 +6975,7 @@ pub fn sys_readlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             Err(error) => return errno::to_result(error),
         };
         let copy_len = target.len().min(bufsiz);
-        if copy_to_user_pagewise(buf_ptr, &target.as_bytes()[..copy_len], &task.vm_manager)
+        if copy_to_user_pagewise(buf_ptr, &target.as_bytes()[..copy_len], &task)
             != copy_len
         {
             return errno::to_result(errno::EFAULT);
@@ -6943,7 +7049,7 @@ pub fn sys_readlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let target_bytes = target.as_bytes();
     let copy_len = core::cmp::min(target_bytes.len(), bufsiz);
 
-    if copy_to_user_pagewise(buf_ptr, &target_bytes[..copy_len], &task.vm_manager) != copy_len {
+    if copy_to_user_pagewise(buf_ptr, &target_bytes[..copy_len], &task) != copy_len {
         return errno::to_result(errno::EFAULT);
     }
 
@@ -7092,7 +7198,7 @@ pub fn sys_getrandom(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 total
             };
         };
-        if copy_to_user_pagewise(dst, &buffer[..bytes_read], &task.vm_manager) != bytes_read {
+        if copy_to_user_pagewise(dst, &buffer[..bytes_read], &task) != bytes_read {
             return if total == 0 {
                 errno::to_result(errno::EFAULT)
             } else {
@@ -7144,8 +7250,8 @@ pub fn sys_getcwd(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let Some(terminator) = buf_ptr.checked_add(cwd_bytes.len()) else {
         return errno::to_result(errno::EFAULT);
     };
-    if copy_to_user_pagewise(buf_ptr, cwd_bytes, &task.vm_manager) != cwd_bytes.len()
-        || copy_to_user_pagewise(terminator, &[0], &task.vm_manager) != 1
+    if copy_to_user_pagewise(buf_ptr, cwd_bytes, &task) != cwd_bytes.len()
+        || copy_to_user_pagewise(terminator, &[0], &task) != 1
     {
         return errno::to_result(errno::EFAULT);
     }
@@ -8131,6 +8237,7 @@ mod tests {
         assert_ne!(identities[0], identities[1]);
     }
 
+    #[cfg(feature = "network")]
     #[test_case]
     fn socket_fionbio_updates_linux_status_flags_and_validates_user_pointer() {
         use crate::abi::linux::generic::LinuxAbi;
@@ -8258,7 +8365,7 @@ mod tests {
         assert_eq!(
             read_linux_dirents_to_user(
                 directory.as_stream().unwrap(),
-                &task.vm_manager,
+                &task,
                 address,
                 1024
             ),
@@ -8266,7 +8373,7 @@ mod tests {
         );
         let mut entry = [0; 32];
         assert_eq!(
-            copy_from_user_pagewise(&mut entry, address, &task.vm_manager),
+            copy_from_user_pagewise(&mut entry, address, &task),
             32
         );
         assert_eq!(&entry[19..26], b"event0\0");
@@ -8368,11 +8475,11 @@ mod tests {
         let address = base + PAGE_SIZE - 17;
         let entries = Entries(AtomicUsize::new(0));
         let size =
-            super::read_linux_dirents_to_user(&entries, &task.vm_manager, address, 1024).unwrap();
+            super::read_linux_dirents_to_user(&entries, &task, address, 1024).unwrap();
         let mut bytes = [0u8; 96];
         assert_eq!(size, bytes.len());
         assert_eq!(
-            super::copy_from_user_pagewise(&mut bytes, address, &task.vm_manager),
+            super::copy_from_user_pagewise(&mut bytes, address, &task),
             size
         );
         for (index, record) in bytes.chunks_exact(32).enumerate() {
@@ -8391,12 +8498,12 @@ mod tests {
         };
         assert!(gap.iter().all(|byte| *byte == 0));
         assert_eq!(
-            super::read_linux_dirents_to_user(&entries, &task.vm_manager, address, 1024),
+            super::read_linux_dirents_to_user(&entries, &task, address, 1024),
             Ok(0)
         );
         let entries = Entries(AtomicUsize::new(0));
         assert_eq!(
-            super::read_linux_dirents_to_user(&entries, &task.vm_manager, 0, 1024),
+            super::read_linux_dirents_to_user(&entries, &task, 0, 1024),
             Err(errno::EFAULT)
         );
     }

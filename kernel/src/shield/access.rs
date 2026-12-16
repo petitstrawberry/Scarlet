@@ -339,6 +339,7 @@ mod tests {
         task::{Task, TaskType, clear_mock_current_task, set_mock_current_task},
     };
     use alloc::{sync::Arc, vec};
+    #[cfg(feature = "abi-linux")]
     #[test_case]
     fn physical_seat_open_requires_authority_across_filesystems() {
         use crate::device::{
@@ -483,10 +484,7 @@ mod tests {
         );
         assert!(fs.metadata("/new").is_err());
         let (received, metadata) = {
-            use crate::{
-                abi::linux::generic::test_support, network::local::LocalSocket,
-                object::KernelObject,
-            };
+            use crate::{network::local::LocalSocket, object::KernelObject};
             let (sender, receiver) =
                 LocalSocket::create_connected_pair("broker".into(), "viewer".into());
             sender
@@ -496,7 +494,7 @@ mod tests {
                 .handle_table
                 .insert(KernelObject::from_socket_object(receiver))
                 .unwrap();
-            let mut tf = test_support::syscall_frame(&task);
+            let mut tf = crate::test::syscall_frame(&task);
             tf.set_arg(0, socket as usize);
             let handle =
                 u32::try_from(crate::ipc::syscall::sys_socket_recv_handle(&mut tf)).unwrap();

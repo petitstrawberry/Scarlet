@@ -9,7 +9,7 @@ package = "scarlet"
 
 [bsp.kernel]
 source = { path = "../../kernel" }
-features = ["linux-boot", "network", "user-fpu"]
+features = ["linux-boot", "network", "user-fpu", "abi-linux", "abi-android", "abi-xv6"]
 
 [modules]
 "scarlet-module-prototype" = { path = "../../modules/scarlet-module-prototype", enabled = true }

@@ -9,4 +9,4 @@ name = "bluetooth-qa-kernel"
 path = "main.rs"
 
 [dependencies]
-scarlet = { path = "../../../kernel", default-features = false, features = ["linux-boot", "network", "user-fpu", "user-vector"] }
+scarlet = { path = "../../../kernel", default-features = false, features = ["linux-boot", "network", "user-fpu", "user-vector", "abi-linux", "abi-android", "abi-xv6"] }

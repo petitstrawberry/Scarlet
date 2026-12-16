@@ -18,10 +18,19 @@ use crate::timer::get_time_us;
 /// This function returns the current system time in microseconds since boot.
 /// For filesystem operations, this provides a monotonic timestamp.
 pub fn current_time() -> u64 {
+    // Unikernel mode bypasses KernelTimer and the interrupt controller, which
+    // are not initialized there, and reads the architecture counter directly.
+    #[cfg(feature = "unikernel")]
+    {
+        crate::arch::timer::read_time_ns() / 1000
+    }
     // Use the current CPU's architected timer. The boot CPU is not guaranteed
     // to be CPU 0, and the supported SMP platforms expose synchronized
     // per-CPU timer counters.
-    get_time_us()
+    #[cfg(not(feature = "unikernel"))]
+    {
+        get_time_us()
+    }
 }
 
 /// Get the current time in milliseconds
@@ -39,7 +48,14 @@ pub fn current_time_s() -> u64 {
 /// This function returns the current system time in nanoseconds since boot.
 /// Useful for high-resolution timestamps in input events and profiling.
 pub fn current_time_ns() -> u64 {
-    current_time() * 1000
+    #[cfg(feature = "unikernel")]
+    {
+        crate::arch::timer::read_time_ns()
+    }
+    #[cfg(not(feature = "unikernel"))]
+    {
+        current_time() * 1000
+    }
 }
 
 pub fn udelay(us: u64) {

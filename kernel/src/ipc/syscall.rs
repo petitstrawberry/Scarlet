@@ -22,7 +22,9 @@ use alloc::{string::ToString, sync::Arc, vec};
 const NATIVE_EINTR: usize = (-(4isize)) as usize;
 const NATIVE_EAGAIN: usize = (-(11isize)) as usize;
 const NATIVE_EMSGSIZE: usize = (-(90isize)) as usize;
+const NATIVE_ENOSYS: usize = (-(38isize)) as usize;
 
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn socket_ipc_error_result(error: crate::ipc::IpcError) -> usize {
     match error {
         crate::ipc::IpcError::ChannelEmpty | crate::ipc::IpcError::ChannelFull => NATIVE_EAGAIN,
@@ -645,6 +647,15 @@ pub fn sys_socket_send_handle(trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
+    #[cfg(not(feature = "network"))]
+    {
+        let _ = (&task, trapframe);
+        return NATIVE_ENOSYS;
+    }
+
+    #[cfg(feature = "network")]
+    {
+
     // Get the socket object (LocalSocket-only)
     let socket_obj = match task
         .handle_table
@@ -673,6 +684,7 @@ pub fn sys_socket_send_handle(trapframe: &mut Trapframe) -> usize {
         .send_handle(object, metadata)
         .map(|()| 0)
         .unwrap_or_else(socket_ipc_error_result)
+    }
 }
 
 /// sys_socket_recv_handle - Receive a kernel object handle from a socket
@@ -698,6 +710,15 @@ pub fn sys_socket_recv_handle(trapframe: &mut Trapframe) -> usize {
 
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
+
+    #[cfg(not(feature = "network"))]
+    {
+        let _ = (&task, trapframe);
+        return NATIVE_ENOSYS;
+    }
+
+    #[cfg(feature = "network")]
+    {
 
     // Get the socket object (LocalSocket-only)
     let socket_obj = match task
@@ -736,6 +757,7 @@ pub fn sys_socket_recv_handle(trapframe: &mut Trapframe) -> usize {
         Ok(handle) => handle as usize,
         Err(_) => usize::MAX, // Too many open handles
     }
+    }
 }
 
 /// sys_socket_send_handle_and_data - Send a kernel object handle and data atomically
@@ -768,6 +790,15 @@ pub fn sys_socket_send_handle_and_data(trapframe: &mut Trapframe) -> usize {
 
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
+
+    #[cfg(not(feature = "network"))]
+    {
+        let _ = (&task, trapframe);
+        return NATIVE_ENOSYS;
+    }
+
+    #[cfg(feature = "network")]
+    {
 
     // Get the socket object (LocalSocket-only)
     let socket_obj = match task
@@ -804,6 +835,7 @@ pub fn sys_socket_send_handle_and_data(trapframe: &mut Trapframe) -> usize {
         .send_handle_and_data(object, metadata, &data)
         .map(|()| 0)
         .unwrap_or_else(socket_ipc_error_result)
+    }
 }
 
 /// sys_socket_recv_handle_and_data - Receive a kernel object handle and data atomically
@@ -837,6 +869,15 @@ pub fn sys_socket_recv_handle_and_data(trapframe: &mut Trapframe) -> usize {
 
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
+
+    #[cfg(not(feature = "network"))]
+    {
+        let _ = (&task, trapframe);
+        return NATIVE_ENOSYS;
+    }
+
+    #[cfg(feature = "network")]
+    {
 
     // Get the socket object (LocalSocket-only)
     let socket_obj = match task
@@ -911,6 +952,7 @@ pub fn sys_socket_recv_handle_and_data(trapframe: &mut Trapframe) -> usize {
     }
 
     data.len()
+    }
 }
 
 // === Scarlet Native Event Handling System Calls ===

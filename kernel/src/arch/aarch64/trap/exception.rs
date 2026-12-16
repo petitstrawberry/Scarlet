@@ -6,6 +6,7 @@
 use core::arch::asm;
 use core::panic;
 
+#[cfg(not(feature = "unikernel"))]
 use crate::abi::syscall_dispatcher;
 use crate::arch::{Trapframe, get_cpu};
 use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
@@ -224,6 +225,7 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, trap_kind: usize) {
         }
 
         // SVC from AArch64 user mode (syscall)
+        #[cfg(not(feature = "unikernel"))]
         ExceptionClass::SvcAarch64 => match syscall_dispatcher(trapframe) {
             Ok(ret) => {
                 trapframe.set_return_value(ret);
@@ -235,6 +237,12 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, trap_kind: usize) {
                 trapframe.increment_pc_next(&mytask().unwrap());
                 crate::sched::scheduler::process_pending_events_before_user_return(trapframe);
             }
+        },
+        #[cfg(feature = "unikernel")]
+        ExceptionClass::SvcAarch64 => {
+            panic!(
+                "trap syscall path is disabled in unikernel mode; call the linked entry points instead"
+            );
         },
 
         // Instruction abort from lower EL

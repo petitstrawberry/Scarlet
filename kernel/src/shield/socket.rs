@@ -86,9 +86,13 @@ pub fn current_label() -> Result<Option<Subject>, &'static str> {
 mod tests {
     use super::*;
     use crate::{
-        network::{SocketProtocol, SocketType, local::LocalSocket},
         shield::{Policy, Rule},
-        task::{Task, TaskType, clear_mock_current_task, set_mock_current_task},
+        task::{Task, TaskType},
+    };
+    #[cfg(feature = "network")]
+    use crate::{
+        network::{SocketProtocol, SocketType, local::LocalSocket},
+        task::{clear_mock_current_task, set_mock_current_task},
     };
     use alloc::{sync::Arc, vec};
     fn make_policy() -> Arc<Policy> {
@@ -107,6 +111,7 @@ mod tests {
         )
         .unwrap()
     }
+    #[cfg(feature = "network")]
     #[test_case]
     fn endpoint_labels_are_immutable_and_do_not_replace_process_credentials() {
         let policy = make_policy();

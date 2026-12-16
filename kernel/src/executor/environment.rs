@@ -12,6 +12,7 @@ struct EnvironmentState {
     roots: BTreeMap<String, Arc<VfsView>>,
     /// Network domain processes enter with this Environment. `None` leaves
     /// each process in the network it already acts in.
+    #[cfg(feature = "network")]
     network: Option<Arc<crate::network::NetworkManager>>,
     /// User session processes are placed in when they are spawned or
     /// explicitly exec'd into this Environment. `None` keeps the caller's
@@ -41,6 +42,7 @@ impl Environment {
             state: IrqRwSpinLock::new(EnvironmentState {
                 sealed: false,
                 roots: BTreeMap::new(),
+                #[cfg(feature = "network")]
                 network: None,
                 identity: None,
             }),
@@ -72,6 +74,7 @@ impl Environment {
     }
 
     /// Give processes entering this Environment `network`.
+    #[cfg(feature = "network")]
     pub fn set_network(
         &self,
         network: Arc<crate::network::NetworkManager>,
@@ -88,6 +91,7 @@ impl Environment {
     }
 
     /// The network domain processes enter with this Environment, if any.
+    #[cfg(feature = "network")]
     pub fn network(&self) -> Option<Arc<crate::network::NetworkManager>> {
         self.state.read().network.clone()
     }
