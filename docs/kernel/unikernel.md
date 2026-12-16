@@ -1,0 +1,92 @@
+# Unikernel components
+
+A unikernel image is the kernel linked with one application. The application
+calls the Linux handlers by name (`scarlet_unikernel_linux_<name>`), and the
+linker drops every handler nothing calls. What a handler needs behind it, such
+as a file system or the network stack, is a component: a kernel feature that is
+off unless the image selects it.
+
+## Components
+
+| Feature | Provides | Selected when the image links |
+| --- | --- | --- |
+| `unikernel-scheduler` | More than one task, preemption, blocking by switching tasks | `clone_thread` (`pthread_create`) |
+| `unikernel-terminal` | Terminal ioctls, controlling terminals, job control; turns the scheduler on | by name only |
+| `unikernel-fs` | A root file system in memory, the boot initramfs, and the calls that take a path | `openat` (`open`, `fopen`) |
+| `unikernel-procfs` | The synthesized files of `/proc` and `/sys`; turns the file component on | by name only |
+| `unikernel-network` | The network stack and the socket calls | `socket` |
+
+`cargo scarlet` builds an image, looks for the symbols in the third column and
+builds it again with the features they name
+(`[package.metadata.scarlet.link-features]` in
+[kernel/Cargo.toml](../../kernel/Cargo.toml)). A project can also name a feature,
+or turn one off, in `scarlet.toml` or `scarlet.local.toml`:
+
+```toml
+[bsp.kernel.features]
+unikernel-procfs = true
+```
+
+A call whose component is off returns `-ENOSYS`.
+
+Without the scheduler the application is the only execution context. Interrupts
+stay masked and are serviced when a call waits and at each system call; the
+network stack's receive work runs there too, so sockets work in both modes.
+
+## Devices
+
+The kernel discovers no devices in a unikernel. The BSP's
+`scarlet_unikernel_platform_init` registers the interrupt and timer controllers
+and the drivers it wants, then asks the kernel to match them against the FDT:
+
+```rust
+use scarlet::drivers::virtio::device::{
+    VIRTIO_MMIO_NET, VIRTIO_MMIO_RNG, register_mmio_driver_with,
+};
+
+register_mmio_driver_with(&[VIRTIO_MMIO_NET, VIRTIO_MMIO_RNG]);
+scarlet::drivers::rtc::pl031::register_pl031_rtc();
+scarlet::unikernel::probe_devices();
+```
+
+Only the drivers named there are linked. `VIRTIO_MMIO_BLOCK`, `_NET`, `_GPU`,
+`_INPUT`, `_RNG` and `_SOUND` exist; `_NET` does nothing without the network
+component. A virtio-rng device becomes the source of `getrandom`, and an RTC
+sets the wall clock.
+
+## Boot command line
+
+The bootloader's command line (`-append` in QEMU) is split at spaces, with no
+quoting:
+
+- `ip=<address> mask=<mask> gw=<gateway>` configure the first network
+  interface. There is no DHCP client.
+- With musl, `NAME=value` words before `--` become the environment and the words
+  after `--` become `argv[1..]`.
+- `scarlet_unikernel_cmdline(buffer, size)` copies the whole line for a program
+  without a C library.
+
+## Files
+
+With the file component the root is a tmpfs. An initramfs the bootloader passes
+(`-initrd`, a `newc` cpio archive) is unpacked into it before the application
+starts; device nodes in the archive are skipped. `mount` can add further tmpfs
+mounts. `scarlet::unikernel::fs::unpack_cpio` unpacks an archive the BSP
+embedded itself.
+
+Standard input, output and error are the boot console. Reading returns a line
+at a time.
+
+## Compared with other unikernels
+
+An image can do what a typical library operating system such as Unikraft offers
+a C program built from source: libc, threads, a RAM file system filled from an
+initrd, TCP/IP sockets over virtio-net, entropy, a wall clock, arguments and
+environment from the command line. Not available:
+
+- More than one CPU. The application runs on the boot CPU.
+- File systems on a block device or shared with the host (9p, virtiofs). The
+  virtio-blk driver can be registered, but nothing mounts from it yet.
+- DHCP and IPv6 sockets.
+- Sending signals (`kill`, `raise`, `abort`), `fork`, `exec` and loading programs at run
+  time. Running unmodified binaries is what the full kernel is for.

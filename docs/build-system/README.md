@@ -68,7 +68,9 @@ The tracked reference projects are
 unikernel projects link one application with the kernel on QEMU virt:
 [RISC-V](../../projects/riscv64-qemu-virt-unikernel-hello/README.md) and
 [AArch64](../../projects/aarch64-qemu-virt-unikernel-hello/README.md).
-Their BSP is the application. The hosted
+Their BSP is the application, and
+[unikernel components](../kernel/unikernel.md) lists what such an image can
+select. The hosted
 projects ([Linux](../../projects/aarch64-user-linux-minimum/README.md),
 [macOS](../../projects/aarch64-user-macos-full/README.md),
 [iOS minimum](../../projects/aarch64-user-ios-minimum/README.md) and
