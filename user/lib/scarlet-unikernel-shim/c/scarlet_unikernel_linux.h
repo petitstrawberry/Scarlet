@@ -44,6 +44,12 @@ long scarlet_unikernel_linux_set_robust_list(usize head, usize len);
 long scarlet_unikernel_linux_sigaltstack(usize ss, usize old_ss);
 long scarlet_unikernel_linux_rt_sigaction(usize signum, usize act, usize oldact, usize sigsetsize);
 long scarlet_unikernel_linux_rt_sigprocmask(usize how, usize set, usize oldset, usize sigsetsize);
+/* A signal the calling thread sends itself is acted on before the call
+ * returns, or when rt_sigprocmask unblocks it: the handler is called as a
+ * function, or the default action ends the application. */
+long scarlet_unikernel_linux_kill(int pid, int signal);
+long scarlet_unikernel_linux_tkill(int tid, int signal);
+long scarlet_unikernel_linux_tgkill(int tgid, int tid, int signal);
 long scarlet_unikernel_linux_ioctl(usize fd, usize request, usize arg);
 long scarlet_unikernel_linux_writev(usize fd, usize iov, usize iovcnt);
 long scarlet_unikernel_linux_readv(usize fd, usize iov, usize iovcnt);

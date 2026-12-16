@@ -7,6 +7,8 @@ pub mod credentials;
 mod device_tree;
 #[cfg(feature = "unikernel")]
 pub mod direct;
+#[cfg(feature = "unikernel")]
+mod direct_signal;
 #[cfg(all(feature = "unikernel", scheduler))]
 pub(crate) mod direct_thread;
 #[cfg(all(feature = "unikernel", not(scheduler)))]
@@ -866,6 +868,29 @@ syscall_table! {
             crate::abi::linux::generic::time::clock_gettime_args(task, clock_id, timespec)
         });
 
+        RtSigprocmask => rt_sigprocmask = scarlet_unikernel_linux_rt_sigprocmask {
+            how: usize = 0,
+            set: usize = 1,
+            oldset: usize = 2,
+            sigsetsize: usize = 3,
+        } -> isize = crate::abi::linux::generic::direct_signal::rt_sigprocmask(how, set, oldset, sigsetsize);
+
+        Kill => kill = scarlet_unikernel_linux_kill {
+            pid: i32 = 0,
+            signal: i32 = 1,
+        } -> isize = crate::abi::linux::generic::direct_signal::kill(pid, signal);
+
+        Tkill => tkill = scarlet_unikernel_linux_tkill {
+            tid: i32 = 0,
+            signal: i32 = 1,
+        } -> isize = crate::abi::linux::generic::direct_signal::tkill(tid, signal);
+
+        Tgkill => tgkill = scarlet_unikernel_linux_tgkill {
+            tgid: i32 = 0,
+            tid: i32 = 1,
+            signal: i32 = 2,
+        } -> isize = crate::abi::linux::generic::direct_signal::tgkill(tgid, tid, signal);
+
         Exit => exit = scarlet_unikernel_linux_exit {
             status: i32 = 0,
         } -> ! = crate::abi::linux::generic::direct::exit_with(status);
@@ -1064,13 +1089,6 @@ syscall_table! {
             oldact: usize = 2,
             sigsetsize: usize = 3,
         } -> isize = crate::abi::linux::generic::signal::sys_rt_sigaction;
-
-        RtSigprocmask => rt_sigprocmask = scarlet_unikernel_linux_rt_sigprocmask {
-            how: usize = 0,
-            set: usize = 1,
-            oldset: usize = 2,
-            sigsetsize: usize = 3,
-        } -> isize = crate::abi::linux::generic::signal::sys_rt_sigprocmask;
 
         Ioctl => ioctl = scarlet_unikernel_linux_ioctl {
             fd: usize = 0,
