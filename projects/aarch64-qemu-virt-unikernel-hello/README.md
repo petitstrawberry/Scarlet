@@ -11,8 +11,8 @@ header). This project owns the board:
 
 - `bsp/lds/aarch64_qemu_virt.ld` links the image at `0x40200000`, the RAM base
   plus the Image header's `text_offset`.
-- `scarlet_unikernel_platform_init` registers the generic timer and the GICv2
-  at `0x0800_0000`/`0x0801_0000` (`-machine virt,gic-version=2`).
+- `scarlet_unikernel_platform_init` registers the generic timer and the GICv3
+  at `0x0800_0000`/`0x080a_0000` (`-machine virt,gic-version=3`).
 - The console is the PL011 the kernel finds in the FDT.
 
 The C program and musl call the kernel's Linux entries by name, so only the
@@ -57,6 +57,12 @@ QEMU passes the FDT in `x0` only to a Linux Image, so `tools/run.sh` converts
 the ELF to a flat Image first, leaving out the `.ksym` symbol table that
 `cargo scarlet` attaches. It boots the image and exits with the application's
 status, read from the console.
+
+It uses HVF on an Apple Silicon Mac and KVM on an AArch64 Linux host that gives
+access to `/dev/kvm`, and TCG elsewhere. `SCARLET_QEMU_ACCEL` (`hvf`, `kvm` or
+`tcg`) overrides the choice; an accelerator that fails is not retried with
+another. The board's GICv3 rules out KVM on a host whose interrupt controller is
+a GICv2, such as a Raspberry Pi 4: set `SCARLET_QEMU_ACCEL=tcg` there.
 
 No entropy source is selected, so `getrandom` returns values that are not
 suitable for cryptography.

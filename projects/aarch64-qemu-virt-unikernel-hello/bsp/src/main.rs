@@ -15,24 +15,28 @@ use alloc::boxed::Box;
 
 use scarlet_modules::scarlet;
 
-/// QEMU `virt` GICv2 (`gic-version=2`) distributor and CPU interface.
+/// QEMU `virt` GICv3 (`gic-version=3`) distributor, and the redistributor of
+/// the boot CPU, the only one that runs. Both TCG and hardware virtualization
+/// provide this version; HVF has no GICv2.
 const GICD_BASE: u64 = 0x0800_0000;
-const GICC_BASE: u64 = 0x0801_0000;
-const GIC_WINDOW: usize = 0x1_0000;
-/// Interrupt lines the GIC driver manages: SGIs, PPIs and the SPIs in use.
-const GIC_LINES: u32 = 256;
+const GICD_SIZE: usize = 0x1_0000;
+const GICR_BASE: u64 = 0x080a_0000;
+const GICR_SIZE: usize = 0x2_0000;
+const GIC_CPUS: u32 = 1;
+/// Highest interrupt ID on the board: 32 SGIs and PPIs, then 256 SPIs.
+const GIC_MAX_INTERRUPT: u32 = 287;
 
 unsafe extern "C" {
     fn scarlet_unikernel_start_musl() -> !;
 }
 
 /// Register and initialize the board's controllers: the generic timer and the
-/// GICv2. Called once the heap is ready, before any interrupt is enabled.
+/// GICv3. Called once the heap is ready, before any interrupt is enabled.
 #[unsafe(no_mangle)]
 extern "C" fn scarlet_unikernel_platform_init() {
     use scarlet::arch::aarch64::interrupt::{TimerInterruptRoute, configure_timer_interrupt_route};
     use scarlet::drivers::pic::arm_generic_timer::{ArmGenericTimer, timer_ppi_irq};
-    use scarlet::drivers::pic::gic::Gic;
+    use scarlet::drivers::pic::gicv3::GicV3;
     use scarlet::environment::MAX_NUM_CPUS;
     use scarlet::interrupt::{CpuId, InterruptManager};
 
@@ -43,14 +47,14 @@ extern "C" fn scarlet_unikernel_platform_init() {
             0..MAX_NUM_CPUS as CpuId,
         )
         .expect("register generic timer");
-    let distributor = scarlet::vm::ioremap(GICD_BASE, GIC_WINDOW).expect("map GIC distributor");
-    let cpu_interface = scarlet::vm::ioremap(GICC_BASE, GIC_WINDOW).expect("map GIC CPU interface");
+    let distributor = scarlet::vm::ioremap(GICD_BASE, GICD_SIZE).expect("map GIC distributor");
+    let redistributor = scarlet::vm::ioremap(GICR_BASE, GICR_SIZE).expect("map GIC redistributor");
     InterruptManager::global()
-        .register_external_controller(Box::new(Gic::new(
+        .register_external_controller(Box::new(GicV3::new(
             distributor,
-            cpu_interface,
-            GIC_LINES,
-            MAX_NUM_CPUS as u32,
+            redistributor,
+            GIC_MAX_INTERRUPT,
+            GIC_CPUS,
         )))
         .expect("register GIC");
     // The timer interrupt arrives as a GIC private peripheral interrupt.
