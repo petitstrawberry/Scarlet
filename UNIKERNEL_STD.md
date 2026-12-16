@@ -1,5 +1,7 @@
 # Scarlet unikernel: Linux互換ABIの直接リンク・直接呼び出し
 
+> **第11章が最新。** 第3〜10章のうち「スケジューラなしの単一タスク」「合成フレームでは待機できない」「待機は `EAGAIN`」「`SELECTED_DRIVERS`」「QEMU未実施」に関する記述と、第9・10章のサイズ表は、第11章で置き換えられた過去の記録である。
+
 対象: ブランチ `work/unikernel-review` の作業ツリー（コミット・push はしていない）。第1段階の調査は `UNIKERNEL_REVIEW.md`、第2〜4段階および第5段階の経過は `UNIKERNEL_PHASE2.md` を参照。本書は 2026-12-16 の開発者方針に沿った Linux互換ABI 直接呼び出しの調査・設計・実装・測定・検証の記録である。事実と推測・提案を明記する。パスはリポジトリルート相対。
 
 ## 1. 方針と対象範囲
@@ -635,3 +637,340 @@ default構成（`scarlet` の default features 全有効、`unikernel` なし）
 - 未対応synthetic候補の追加優先度（例: `openat`、`fsync`、`getdents64`、`poll` の非ブロッキング版）。追加する場合は待機・フレーム副作用の監査を各ハンドラで行う必要がある。
 - `read`/`write`/`clock_gettime` 等のC ABI型と、shimの `exit` が `exit_group` を呼ぶ契約の正式仕様化（第9.7章から継続）。
 - 最小例外/フォールトハンドラと `Task` 構造分離による `.text` 削減（第9.7章から継続）。
+
+## 11. QEMUでの初回実行と実行モデルの変更（2026-12-16）
+
+第10章まではリンク確認のみだった。macOS + Nix dev shell の QEMU 11.1.0（`virt`、OpenSBI）で初めて実行し、見つかった不具合に合わせて実行モデルを変更した。
+
+### 11.1 見つかった不具合
+
+`mmap` と `brk` の原因はコードを読んで特定したもので、修正前の戻り値は直接確認していない。初回実行で観測したのは `malloc` の失敗である。ほかの行は実行時に観測した。
+
+| 症状 | 原因 | 対処 |
+| --- | --- | --- |
+| `mmap` が常に `ENOMEM` | `kernel_vm_init` を飛ばしており、カーネルVMにルートページテーブルが無い | unikernelでも `kernel_vm_init` を実行する |
+| `munmap`/`mprotect` がマッピングに届かない構造 | ページをカーネルVMへ、VMAをタスクVMへ二重登録していた | タスクVMをカーネルのページテーブルに結び付け、`mmap` の専用経路を削除 |
+| `brk(0)` が 0 を返す | 開始番地が未設定 | `direct::BRK_BASE` を設定。開始番地より下への縮小は拒否 |
+| トランポリンのマップでpanic | `> RAM` を付けたセクションには `. = ALIGN()` が効かず、境界がずれていた | リンカスクリプトから `MEMORY` 領域指定を除去 |
+| 0以外の `exit_group` で停止しない | SBI SRSTの理由コードに0/1以外を渡し、拒否されて無限ループ | 失敗は常に1を渡す。実際の値はコンソールに出る |
+
+### 11.2 実行モデルの変更
+
+- **誤っていた前提**: 「合成Trapframeでは再開位置を保存できないので待機系は対象外」としていたが、`schedule()` は待機中の状態を Trapframe ではなくタスクのカーネルスタックに保存する。合成フレームは引数の受け渡しにしか使われない。
+- **変更後**: アプリは通常のカーネルタスク（PID 1）としてスケジューラ上で動く（第13章でスケジューラは任意の部品になり、この形は `unikernel-scheduler` を選んだ場合に限る）。11.3で実行した待機系ハンドラは変更なしで動作した。trap経路と同じく、ハンドラの実行中は割り込みを禁止する。`EAGAIN` への読み替え、全syscallを直列化していた `STATE` ロック、`mytask()` の差し替えは削除した。`LinuxAbi` はタスクローカルに置く。
+- **メモリ**: 匿名マッピングは通常と同じデマンドフォルトで、カーネル側のトラップハンドラが `unikernel::resolve_application_fault` で解決する。VMAの論理的な `User` ビットは残し、ページテーブルには反映しない（`needs_unprivileged_entry`）。カーネルの領域に重なる `munmap`/`MAP_FIXED`/`mremap` は拒否する。
+- **BSPとの契約**: BSPは `scarlet_unikernel_platform_init` を定義し、割り込み・タイマーのコントローラを登録する。スケジューラ開始前にカーネルが呼ぶため、アプリからの `init_platform()` 呼び出しは不要になった。
+- **直接入口の追加**: `nanosleep`, `clock_nanosleep`, `futex`, `sched_yield`, `ppoll`, `pselect6`, `eventfd2`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`。
+
+### 11.3 検証
+
+当時は `projects/riscv64-qemu-virt-unikernel/tools/test.sh`（13.10で既存のプロジェクトの形に置き換えた）がビルド・起動・判定を行った。`c-hello` の52項目が成功した。内訳は、メモリ操作、sleep・futex・ppoll・pselect6・epoll・timerfdの待機とタイムアウト、eventfd、非ブロッキングのパイプ、未使用ページをバッファに渡した場合のデマンドフォルトなどである。`PROT_NONE` ページへのアクセスは例外になることを別途確認した。11.2で追加した入口はすべて一度は実行した。別タスクからの `FUTEX_WAKE` で起きる経路は、アプリのタスクが1つなので未確認である。通常構成のRISC-Vカーネルテストは2183件すべて成功した。
+
+サイズ（`c-hello`、opt-level 3、バイト）:
+
+| | .text | .rodata | .data | .bss |
+| --- | ---: | ---: | ---: | ---: |
+| 第10章（スケジューラなし） | 579,558 | 86,944 | 7,016 | 9,072,640 |
+| 今回 | 770,728 | 126,744 | 72,604 | 9,068,544 |
+
+`.text` は約191 KB増えた。スケジューラ・タイマー・タスクVMと追加したsyscallに加え、`hello.c` 自体も大きくなっているので、増分すべてが設計変更によるものではない。
+
+### 11.4 制約
+
+- **`getrandom` は暗号用途に使えない**: エントロピー源を登録していないため、既存の非暗号フォールバックの値を返す。TLSや鍵生成の前に、virtio-rng等の選択が必須である。
+- カーネルタスクなので、計算だけを続けるアプリは横取りされない。待機するか `sched_yield` を呼ぶまで他のタスクは動かない。
+- アプリのスタックは、スケジューラありではタスクのカーネルスタック（64 KiB）、なしではBSPのブートスタック（64 KiB）である。
+- panic時は停止せずに止まったままになる。テストは時間制限で検出する。
+- `clone`/`execve`/`sigreturn` は未対応。`openat` 等のVFS系は入口もファイルシステムの初期化も無い。
+- AArch64は `cargo check` のみで、実行していない。
+- `write`/`pwrite64`/`pread64`/`preadv2` 系には、`WouldBlock` のとき `schedule()` 後に `usize::MAX` を返し、trapによるsyscallの再実行を期待する分岐がある。直接呼び出しでは再実行されず、`-1` がそのまま返る。現在作れる対象（パイプ、eventfd）は内部で待つため到達しないが、TTYやソケットを加える前に直す必要がある。
+- アプリのタスクVMはカーネルのASIDを共有するので、このタスクを破棄してはならない。現在は `exit` でイメージごと停止する。
+- アプリのビルドは専用スクリプトで行い、`scarlet.toml` のプロジェクトビルドには統合していない。
+
+### 11.5 libcのつなぎ方
+
+対象はソースのあるアプリに限る（2026-12-16 決定）。無改造バイナリの互換は別機能とし、ここでは扱わない。
+
+- **libcのsyscall入口を差し替える。** muslの `syscall_arch.h` 相当を、`scarlet_unikernel_linux_*` の直接呼び出しに置き換える。番号が定数の呼び出しは関数呼び出しに畳まれ、未使用のハンドラはリンク時に除去される。`__syscall_cp` も静的な呼び出しにする（キャンセルは非対応）。muslはアーキテクチャごとに `syscall_arch.h` を持つため、AArch64とRISC-Vの両方に同じ形で適用できる。
+- 番号を実行時に受け取る入口は持たない（13.9）。muslの公開関数 `syscall()` のように番号が実行時に決まる呼び出しは扱わない。
+
+ソフトフロートでのビルドと、起動時の引数・TLSの用意は13.11で実装した。
+
+## 12. 先行研究の調査（2026-12-16）
+
+論文と公式資料・ソースを読んで整理した。ページ番号は各論文PDFのもの。
+
+### 12.1 比較
+
+| | アプリとの接続 | 未使用部分の除去 | プロセスの概念 | スケジューラ |
+| --- | --- | --- | --- | --- |
+| Unikraft | musl/newlibを移植。syscall shimで関数呼び出しにする | micro-library単位のKconfig選択＋DCE/LTO | なし（`posix-process` は任意。3段階） | 任意（`uksched`、協調/横取り） |
+| HermiTux | 無改造ELFのsyscall命令をトラップ、または書き換え。muslの差し替えも可 | バイナリの静的解析で必要なsyscallを選びリンク | なし（fork非対応、`clone(CLONE_VM)` のスレッドのみ） | 記載なし |
+| OSv | カーネル内の動的リンカがglibc ABIのシンボルをカーネル関数に解決 | なし（モノリシック） | 単一プロセス（fork/exec非対応） | 横取り（tickless、CPUごとのキュー） |
+| Lupine Linux | KML（全プロセスを特権モードで実行）。muslの `syscall` 命令を `call` に置換 | Kconfigのみ。リンク時の除去なし | Linuxのプロセスを維持 | Linux |
+| UKL | glibcの `INLINE_SYSCALL` 等をLinuxの関数呼び出しに置換し、カーネルと静的リンク | Kconfigのみ（LTOは将来課題） | Linuxのプロセスを維持 | Linux |
+
+二つの流れがある。Unikraft・HermiTux・OSvは「プロセスを持たない（または任意の部品にする）」側、Lupine・UKLは「Linuxの互換性を保つためプロセスを残す」側である。リンク時に使わない部分を落とすことを中心に据えているのはUnikraftとHermiTuxで、Scarletの目的に近いのはこちらである。
+
+### 12.2 Unikraftのsyscall接続とリンク時の除去
+
+- muslのパッチで `__syscall(...)` と `__syscall_cp(...)` をどちらも `uk_syscall_r_static(...)` に置き換える（lib-musl `patches/0005`）。番号はプリプロセッサで関数名に連結され、定数番号はハンドラの直接呼び出しになる。スレッドのキャンセルはsyscall中では非対応とし、`_cp` も同じ静的な呼び出しにしている。
+- 番号が実行時に決まる経路（`uk_syscall_r()`、`__syscall_cp_c` の一部）は、生成された `switch` を通る。この `switch` には「提供されるsyscall」だけが並び、その一覧はKconfigで有効にしたライブラリが `UK_PROVIDED_SYSCALLS` に登録したものから作られる。実行時経路をリンクすると一覧の全ハンドラが残るが、一覧そのものを構成で絞っている。
+- 提供しないsyscallは番号ごとに `-ENOSYS` のスタブになる。アプリが呼ぶsyscallの42〜60%はスタブか偽の応答で足りるという測定がある（Unikraft ;login: 記事 pp.5–6）。
+- DCE+LTOで、hello 256.7 KB→192.7 KB、nginx 1.6 MB→832.8 KB（論文 Fig. 8, p.10）。
+- syscall 1回のコスト: Linux 222サイクル、Unikraftの実行時変換付き84サイクル、関数呼び出し4サイクル（論文 Table 1, p.6）。
+- TLSはmuslの `__set_thread_area` をCで置き換え、アーキテクチャ別の `uk_lcpu_tlsp_set` を呼ぶ。
+- 2025年に `posix-process` が3段階（単一スレッドの最小限、単一プロセス＋スレッド、複数プロセス）になった。forkは提供せず、`vfork`/`posix_spawn` と `execve` を使う。シグナルも任意の部品である。
+
+### 12.3 HermiTuxの命令書き換え
+
+- `syscall`（2バイト）と後続の命令を `jmp`（5バイト）で上書きし、飛び先で番号に対応するカーネル関数を直接呼んでから、上書きした命令を実行して戻る（p.7）。
+- 番号が静的に分かる箇所しか書き換えられない（Dyninstで `%rax` を逆方向に解析、p.8）。シンボルが残った静的バイナリに限る。
+- muslの差し替えでは、syscallマクロを番号で引く関数ポインタ表の呼び出しに書き換える（Coccinelleで80行未満、呼び出し箇所の97.5%をカバー、p.8）。
+- 速さはトラップ処理に対し、書き換えが2.3倍、muslの差し替えが5.7倍（Fig. 10, p.12）。
+
+### 12.4 Scarletへの示唆
+
+- **プロセスは必須にしない。** Unikraftでは、プロセス・fdテーブル・スケジューラ・シグナルはいずれも任意の部品で、使う構成のときだけ入る。第11章の実装は、待機系を動かすためにTask・スケジューラ・タイマー・タスクVMを常にリンクしており（`.text` 約+191 KB）、この方向と逆である。
+- **ScarletのLinuxハンドラはTaskに強く依存している。**`mytask()`、handle table、`vm_manager`、シグナルを前提にしている。プロセスを任意にするには、ハンドラが必要とする文脈（fd表、アドレス空間、待機）を部品として分ける必要がある。
+- **実行時番号の経路は「提供するsyscall」を構成で絞る。**`syscall_table!` の直接入口一覧はUnikraftの提供一覧に当たる。今は固定の一覧なので、アプリごとに選べるようにすれば、`syscall()` 等を使っても残るハンドラを制限できる。
+- **libcは定数番号を直接呼び出しに畳む。** `__syscall_cp` も静的な呼び出しにする（キャンセル非対応）点はUnikraftと同じ方針でよい。
+- **バイナリ互換は副次的な経路。** UnikraftもHermiTuxも持つが、コストと制約（x86のみ、非stripped限定など）がある。
+
+### 12.5 出典
+
+- Unikraft: Kuenzer et al., "Unikraft: Fast, Specialized Unikernels the Easy Way", EuroSys 2021（arXiv 2104.12721）。Jung et al., "Unikraft and the Coming of Age of Unikernels", USENIX ;login: 2021。<https://unikraft.org/docs/internals/syscall-shim>、<https://unikraft.org/docs/concepts/compatibility>、<https://unikraft.org/blog/2025-05-15-multiprocess>。ソース: `unikraft/lib/syscall_shim/include/uk/syscall.h`、`uk_syscall_r.awk`、`syscall_stubs.awk`、`lib-musl/patches/0005,0007,0008`、`lib-musl/__set_thread_area.c`（いずれも staging ブランチ）。
+- HermiTux: Olivier et al., "A Binary-Compatible Unikernel", VEE 2019。
+- OSv: Kivity et al., "OSv—Optimizing the Operating System for Virtual Machines", USENIX ATC 2014。
+- Lupine: Kuo et al., "A Linux in Unikernel Clothing", EuroSys 2020。
+- UKL: Raza et al., "Unikernel Linux (UKL)", EuroSys 2023（arXiv 2206.00789）。
+
+## 13. 部品への分解（2026-12-16 続き）
+
+スケジューラを含む各機能を、使う構成のときだけリンクされる部品に分ける。判定は実行ではなくリンク結果で行う（`lld --why-live` で参照元をたどる）。
+
+### 13.1 スケジューラを任意にした
+
+- cfg `scheduler` を `kernel/build.rs` が出す。`unikernel` のときは `unikernel-scheduler` を選んだ場合だけ立ち、通常のカーネルでは常に立つ。意味は「タスクが複数ありうる」で、待機・割り込み・リソースグループなど、タスクが複数あって初めて意味を持つものをまとめてこの部品に属させる（2026-12-16 決定）。複数タスクに属するものは機能ごとに分けた feature にはしない（端末は複数タスクとは別の部品として13.8で分けた）。単一文脈でも意味のあるシグナル（`raise`、`SIGALRM`、`SIGSEGV` のハンドラ）は、必要になれば独立した部品にする。
+- **待機の部品 `sync/park.rs`**: `Mutex`・`RwMutex`・`Waker` がスケジューラを呼ぶ箇所をここに集めた。呼び出し元の特定、タスクの検索、ブロック、起床の各操作を、スケジューラありとなしで実装する。なしの場合、実行文脈は1つしかないので、待つことは部品の不足でありpanicする。起こす相手はいない。
+- **スケジューラなしの起動**: アプリのTaskを1つだけ作り（id・スレッドグループ・名前空間は1）、BSPのブートスタック（64 KiB）の上で直接呼ぶ。割り込みが禁止されていることは呼ぶ前に `assert!` で確かめる。`Task::init()` は呼ばない。ただし `Task::new` は今もカーネル文脈（カーネルスタック）を確保しており、使われないまま残る。Taskそのものも暫定で、最小限の文脈に置き換えるかは未決（13.9）。
+- **待つsyscallはスケジューラの部品に属する**: `syscall_table!` の合成入口に `#[cfg(scheduler)]` を付けると、なしの構成ではハンドラを参照しない `-ENOSYS` の入口になる。対象は `nanosleep`, `clock_nanosleep`, `futex`, `sched_yield`, `ppoll`, `pselect6`, `eventfd2`, `epoll_*`, `timerfd_*`, `pipe2`（読み手が待つオブジェクトを作るもの）。
+- **割り込みの入口**: 割り込みはスケジューラを動かすことと待ち手を起こすことにしか使っていない。スケジューラなしでは割り込みを許可しないので、RISC-VとAArch64の入口を `interrupt_disabled.rs` に差し替え、受けたらpanicする。既存の `socket_disabled.rs` と同じ形である。
+  - これは暫定である。「スケジューラなし」が「割り込みなし」と結び付くため、この構成では割り込みで動くドライバを作れない。割り込みの部品を分けるときは、入口全体ではなく、ハンドラの中のスケジューラ呼び出しを部品の境界にする。
+
+### 13.2 検証
+
+| 対象 | 結果 |
+| --- | --- |
+| `c-hello`（スケジューラあり、既定） | 53項目成功 |
+| `c-hello --no-default-features`（なし） | 24項目成功。待つsyscallが、型付きの入口でも `syscall()` の番号経由でも `-ENOSYS` になること、`read(0)` が待たずに `-EIO` になることを含む |
+| `write-exit`（`write` と `exit_group` だけのアプリ） | 成功 |
+| 通常構成のRISC-Vカーネルテスト | 2183件すべて成功 |
+| `cargo check`（RISC-V・AArch64 × 通常／`unikernel`／`unikernel,abi-linux`／`unikernel-scheduler,abi-linux`） | すべてエラーなし |
+
+AArch64は `cargo check` だけで、実行していない。スケジューラなしの像に、待つsyscallのハンドラ（`sys_nanosleep`, `sys_futex`, `sys_pipe2`, `sys_ppoll`, `sys_epoll_*` など）と `schedule` が無いことを `llvm-nm` で確認した。`Waker` の待機処理は端末やログの読み出しから参照されて残るが、呼ばれると `park` がpanicする。
+
+### 13.3 サイズ（opt-level 3、`.text`、バイト）
+
+| 構成 | `.text` |
+| --- | ---: |
+| `write-exit`、第11章の設計 | 582,390 |
+| `write-exit`、第10章時点のスケジューラなし試作 | 528,516 |
+| `write-exit`、スケジューラを任意にした後 | 391,988 |
+| `write-exit`、端末の判定とTaskの破棄の後 | 279,346 |
+| `write-exit`、リソースグループの後 | 267,082 |
+| `c-hello`、スケジューラなし（`syscall()` の確認を足す前） | 491,150 |
+| `c-hello`、スケジューラなし（`syscall()` の確認あり） | 651,476 |
+| `c-hello`、スケジューラあり | 771,698 |
+
+- 今回の減少の大半は割り込みの入口によるもので、`schedule` を参照していた最後の経路だった（548,840 → 391,988）。第10章の試作もスケジューラのコードを約90 KB含んでいた。
+- 番号を実行時に渡す `syscall()` を1回使うだけで約160 KB増えた。表のハンドラがすべて残るためで、13.9でこの入口自体を消した。
+
+### 13.4 端末の判定からTTYを外した
+
+コンソールはもともと端末ではない単純なストリーム（`direct.rs` の `DirectConsoleFile`）だった。それでも `write` は、`O_NONBLOCK` の扱いを決めるために「端末かどうか」を調べる。その判定関数が、判定のついでに端末のデバイスを `Arc<dyn Device>` として取り出していたため、`TtyDevice` のvtable全体と、そこから参照される `EventManager` がリンクされていた。
+
+判定はオブジェクトの種類だけを見るように直した（`abi/linux/device/tty.rs` の `is_tty_kernel_object`・`is_tty_or_pty_kernel_object`）。結果は変わらない。`write-exit` の `.text` は 391,988 → 296,570、`ipc::event` は約32 KB → ほぼ0になった。
+
+### 13.5 残っている参照
+
+さらに次の2つをスケジューラ側に寄せ、`write-exit` からスケジューラのコードは無くなった（残る418バイトは、ほかの関数と同じ機械語を共有した別名だけ）。`.text` は 279,346。
+
+- **Taskの破棄**: スケジューラの記録の解放と親からの切り離しを `Task::leave_scheduler` にまとめ、`cfg(scheduler)` にした。スケジューラなしではタスクは1つで、親も記録も無い。
+- **メモリ逼迫の通知**: 回収の開始と終了をスケジューラに伝える処理を `mem/pressure.rs` の `scheduler_state_change` にまとめた。スケジューラなしでは何もしない型を返す。
+
+`start_kernel` から参照されるスケジューラの静的変数（データ）は残る。
+
+### 13.6 リソースグループを複数タスクの部品にした
+
+- `task/resource_group_disabled.rs` と `abi/linux/generic/cgroup_disabled.rs` を、`socket_disabled.rs` と同じ形で差し替える。
+- タスクはどのグループにも属さず、すべてのCPUで動ける。affinityは記録するが、実行中のCPUを含まないマスクは拒否する（移せる先がない）。2つ目のタスクを作るための `fork_with_affinity`・`thread_with_affinity` は失敗する。
+- `ResourceGroup` は値を持たない型にした。ハンドル表の `KernelObject::ResourceGroup(_)` の分岐はそのまま型検査を通り、到達しない。
+- ネイティブのグループ用syscallは、グループが無いときと同じ失敗値（`usize::MAX`）を返す。cgroupのマウントは `ENODEV`（cgroupを持たないLinuxと同じ）。
+- `write-exit` の `.text` は 279,346 → 267,082。
+
+### 13.7 アプリをpidで指せるようにした
+
+アプリは `Kernel` 型のタスクとして作られるが、Linuxハンドラなどは「`User` 型か」で「アプリ（プロセス）か」を判定していた。そのため `sched_getaffinity(0, …)` のように、pidで自分を指す呼び出しが両構成で `ESRCH` になっていた。
+
+- **アプリかどうかを型から分けた**: `Task::is_application()` を追加した。`User` 型のタスクと、unikernelのリンク済みアプリ（`unikernel::is_application_task`、タスクidで識別）が該当する。`TaskType` は特権の種類だけを表す。pidの解決、シグナルの宛先、プロセススコープ、マウント名前空間、cgroupの9か所を置き換えた。
+- **タスクの検索をタスクの部品へ移した**: `get_task_by_id` の本体を `task` モジュールに置き、スケジューラありではタスクプール、なしでは唯一のタスクを返す。約360の呼び出し元は `sched::scheduler::get_task_by_id` の再エクスポートを通るので変更していない。
+- **CPUのオンライン化を分けた**: 「CPUがオンラインである」ことはスケジューラの事情ではないので、ビットを立てるだけの `mark_cpu_online` を切り出した。スケジューラなしの起動はこれで自分のCPUをオンラインにする。スケジューラの `register_online_cpu` はこれにメモリ逼迫の記録を加えたもの。
+- `c-hello` に `sched_getaffinity(0, …)` の確認を足した（スケジューラありで54項目、なしで25項目）。`write-exit` は 267,488。
+- **見送り**: `Task::new` は使われないカーネルスタック（64 KiB、コードは約1.5 KB）を今も確保する。確保を遅らせるには3つの `context.rs` と、`init()` を通らないcloneの経路を変える必要があり、効果に見合わないので記録だけにした。
+
+ほかに大きいもの（コード、バイト）: `vm::manager` 約24,000、`fs::vfs_v2` 約15,000、`task` 約12,000、`sync::waker` 約9,700。
+
+### 13.8 端末を部品にした
+
+予定していた「グループ終了・シグナル・イベント購読を複数タスクの部品に寄せる」は、先に量を測ってやめた。
+
+| 像 | シグナル | イベント | グループ終了 | 端末 |
+|---|---:|---:|---:|---:|
+| write-exit | 約5 KB | 約2 KB | 216 B | — |
+| c-hello（スケジューラなし） | 11.7 KB | 32.8 KB | 216 B | 28.8 KB |
+
+- 寄せても write-exit で減るのは約7 KB。シグナルの入口（`rt_sigaction` など）は1タスクでも意味がある（`raise`、`SIGALRM`、`SIGSEGV` のハンドラ）ので、複数タスクの部品にすると使えなくなる。
+- c-hello のイベント配送と端末の大半は、`ioctl` → Linuxの端末ioctl → `TtyDevice` への型変換 → 入力処理 → ジョブ制御（フォアグラウンドへの通知） → イベント配送、という経路で入っていた。像は端末を一つも作らないのに、`ioctl` を提供するだけでこれがリンクされる。`ioctl` は musl の `isatty` も使うので外せない。
+
+そこで端末を部品にした。
+
+- **cfg `terminal`**: 「オブジェクトが端末でありうる」。unikernelでは機能 `unikernel-terminal` で選ぶ。端末を読むと入力を待つので、`unikernel-scheduler` を含む。通常のカーネルでは常に有効。
+- **`abi/linux/device/tty_disabled.rs`**: 部品なしの双子。端末のioctlは `ENOTTY`、制御端末はなし、openの端末検査は通す。
+- **BSPの機能 `terminal`**、c-hello の機能 `terminal`。c-hello に `ioctl(1, TIOCGWINSZ)` が `-ENOTTY` になる確認（`isatty` が偽）を足した。コンソールは端末ではないので、部品ありでも同じ結果になる。
+
+| 像 | 前 | 後 |
+|---|---:|---:|
+| c-hello（スケジューラなし） | 634,452 | 537,196 |
+| c-hello（スケジューラあり） | 771,924 | 717,074 |
+| c-hello（端末あり） | — | 772,000 |
+| write-exit | 267,488 | 265,936 |
+
+（後の値は `isatty` の確認を足した後に測った。）端末ありの像は以前のスケジューラありとほぼ同じ大きさで、差の約55 KBが端末の部品にあたる。
+
+- `isatty` の確認は、部品の有無で結果が変わらない（コンソールは端末ではない）。部品そのものを試す確認ではなく、部品なしで `ioctl` が正しく `ENOTTY` を返すことの確認である。部品なしの双子 `tty_disabled.rs` を実行で通るのはこの確認だけで、カーネルのテスト（通常構成）は双子を通らない。
+- 今の作りは手動の切り替え（feature）と双子である。端末を作る像で部品を選び忘れると、リンク時には分からず、実行時に `ENOTTY` と制御端末なしになる。逆に端末を作らない像で部品を選ぶと、動かないコードが約55 KB入る。代わりに、`ioctl` が型変換ではなくオブジェクト自身に端末かを尋ねる作りにすれば、端末を作る像にだけ端末のコードが入る。この違いを踏まえ、切り替えと双子のままにすると決めた（2026-12-16）。
+
+### 13.9 番号で引く入口を消した
+
+アプリやlibcは、syscallを型付きの入口の名前で呼ぶ。番号を実行時に受け取って表を引く入口があると、1回使うだけで表のハンドラがすべてリンクされる（端末を部品にした後の測定で、write-exit に1回足すと 265,936 → 531,554）。名前で呼ぶ形だけにすれば、像にはアプリが呼ぶハンドラだけが入る。
+
+- 消したもの: Linuxの `syscall()`（`syscall_table!` の生成物）、`scarlet_unikernel_linux_syscall`、`unikernel::linux::syscall`、旧来のネイティブABI向けの `scarlet_unikernel_syscall` / `scarlet_unikernel_syscall_u64` と、その番号表（呼び出し元はなかった）。
+- 残したもの: `syscall_const::<N>`。番号はconstジェネリックで、単相化の時点で型付きの呼び出しに畳まれる。実行時の表は作らない。
+- syscall例外（RISC-Vの `ecall`、AArch64の `svc`）は、以前から両アーキでpanicし、ディスパッチャはリンクされない。
+- `hello.c` から番号経由で `-ENOSYS` を確かめていた1項目を外した（スケジューラなしで25項目）。
+
+| 像 | 前 | 後 |
+|---|---:|---:|
+| c-hello（スケジューラなし） | 537,196 | 362,954 |
+| c-hello（スケジューラあり） | 717,074 | 716,946 |
+| c-hello（端末あり） | 772,000 | 771,188 |
+| write-exit | 265,936 | 265,980 |
+
+スケジューラなしの c-hello が大きく減ったのは、番号経由の確認が表全体をリンクしていたため。スケジューラありの c-hello は待つ確認で多くのハンドラを使うので、ほとんど変わらない。
+
+### 13.10 プロジェクトを既存の形に揃え、AArch64を起動した
+
+WIPコミット 3ac649f7e はボード固有部分をカーネルに置いていた（`kernel/src/arch/riscv/boot/qemu_virt.rs` のPLIC・UARTのアドレスと `qemu_virt_entry`）。また、BSPをライブラリにし、アプリを `projects/<board>/apps/` に別crateとして置いていた。これは既存のプロジェクトの形（BSPが `scarlet` バイナリ、`cargo scarlet build/run`、カーネルの選択は `scarlet.toml`）に反するので、次のように直した。
+
+- カーネルには起動プロトコルだけを残した。RISC-VのLinux起動は `arch/riscv/boot/linux/` にまとめ、プロトコルとしてXLENに依らない部分（FDTの検査と複写、メモリの読み取り、`BootInfo` の公開）を `linux/mod.rs` に、XLENで違う部分を `linux/rv32/`（Sv32で仮想ベースに載せ、副ハートをSBI HSMで起こす。既存）と `linux/rv64.rs`（物理アドレスにリンクし、恒等の直接写像で入る。自前のブートスタックを持ち、ボード固有の定数は持たない）に分けた。AArch64は既存の `arch/aarch64/boot/linux.rs`（`_head`）をそのまま使う。
+- ターゲット仕様はボードを名乗らない。リンカスクリプトを持たない `riscv64gc-unknown-none-elf-linux-boot.json` と `aarch64-unknown-none-elf-linux-boot.json` を使い、各BSPの `build.rs` が自分の `lds/` を `-T` で渡す（RV32 SBIプロジェクトと同じ形）。
+- ボード（リンカスクリプト、割り込み・タイマー制御器の登録、MMIOアドレス）とアプリは各プロジェクトのBSPに置いた。プロジェクトはアプリ×ボードごとに1つ。
+  - `projects/riscv64-qemu-virt-unikernel-hello`、`projects/aarch64-qemu-virt-unikernel-hello`: Cのチェック（`hello.c`）。
+  - `projects/riscv64-qemu-virt-unikernel-minimal`、`projects/aarch64-qemu-virt-unikernel-minimal`: `write` と `exit_group` だけ。
+- 部品は `scarlet.toml` のfeature表で選ぶ。切り替えは `scarlet.local.toml` の `[bsp.kernel.features]` で上書きする。
+- `hello.c` はスケジューラ部品の有無をビルド時の定義ではなく実行時に判定する（`nanosleep` が `-ENOSYS` を返すか）。
+- `kernel/lds/riscv64_qemu_virt.ld` はWIP前の内容に戻した。実際に使うスクリプトは各BSPの `lds/` にある。
+- WIPが入れたRISC-Vの早期コンソールのNS16550切り替えは使う側がなくなったので戻した。`direct.rs` のsyscall番号の定数も使う側がテストだけだったので消した。
+
+AArch64で見つかって直したもの:
+
+- GICv2ドライバ: CPUが1つのGIC（`-smp 1`、`GICD_TYPER.CPUNumber` が0）では `ITARGETSR` がRAZなので、初期化がエラーになりGICが有効にならなかった（タイマー割り込みが保留のまま `nanosleep` が戻らない）。単一CPUのGICではCPUインターフェイスは1つなので、そのマスクを1とした。既存のAArch64のQEMU実行はすべてGICv3（`gic-version=3`）なので、GICv2のこの場合は通っていなかった。
+- `cargo scarlet` が付けるシンボル表 `.ksym` はアドレス0の割り当て済みセクションなので、平坦なImageにするときは除く（そうしないとImageが1 GBになる）。
+- QEMUのFDTは256 KiBを超えるので、`.fdt_reserved` を2 MiBにした。
+- DTBは平坦なImageなら `x0` で届く（確認済み）。
+
+結果（release、`.text`、バイト）:
+
+| プロジェクト | 構成 | チェック | `.text` |
+|---|---|---|---|
+| RISC-V hello | スケジューラあり | 55 ok | 672,860 |
+| RISC-V hello | スケジューラなし | 25 ok | 338,626 |
+| RISC-V hello | 端末あり | 55 ok | 732,728 |
+| RISC-V minimal | 部品なし | ok | 235,612 |
+| AArch64 hello | スケジューラあり | 55 ok | 820,432 |
+| AArch64 hello | スケジューラなし | 25 ok | 434,756 |
+| AArch64 hello | 端末あり | 55 ok | 875,352 |
+| AArch64 minimal | 部品なし | ok | 303,428 |
+
+これまでの数値（13.9まで）はdevプロファイルでdebug assertionsを切ったものなので、この表とは比べられない。devプロファイルのdebug assertionsは約190 KB足す（RISC-V hello 897,404）。
+
+AArch64でもスケジューラ部品なしならスケジューラは入らない。初めはminimalに約106 KB残っていた（570,048）。`lld --why-live` で確かめると、入口はどれもAArch64のアーキ依存コードが「タスクは複数ある」前提で書かれていたことだった。
+
+- Linux起動の入口が副CPUの起動フックを登録していた（`_linux_image_entry_ap` → `start_ap`）。
+- `trap_init` がEL0からのトラップの処理関数を無条件に登録していた（RISC-Vはユーザータスクへ切り替えるときに登録する）。
+- 電源断に失敗したときの `idle` がスケジューラを回す。
+- カーネルとユーザーの例外を同じ `arch_exception_handler` で扱い、EL0の分岐（タスクを終了して `schedule`）がいつも残る。
+
+スケジューラ部品なしは実行文脈が1つでEL0のタスクもないので、副CPUの起動、EL0のトラップ処理、下位ELからのアボートの処理を `cfg(scheduler)` にし、`trap_from_user` を部品の有無と結びつけた。部品なしの `idle` は `wfi` で止まるだけにした（両アーキ）。通常のカーネルは常にスケジューラありなので動きは変わらない。AArch64 minimalは303,428になった。
+
+RISC-Vとの残りの差は部品ではない。共通コードは同じ関数がリンクされ、283 KB対242 KB（RISC-Vの圧縮命令の分）。アーキのページテーブル操作が22.8 KB対10.2 KB、Linux起動の入口が12.7 KB対1.6 KB（AArch64はEL2から降りてページテーブルを自分で組む）、早期コンソールの候補（フレームバッファとQualcommのUARTをFDTから探す）が6 KB。
+
+### 13.11 実物のmuslをつないだ
+
+musl 1.2.5をソースからビルドし、各syscallを `scarlet_unikernel_linux_<名前>` の呼び出しにした（`user/lib/scarlet-unikernel-shim/musl`）。プロジェクトは `projects/{riscv64,aarch64}-qemu-virt-unikernel-musl-hello`。
+
+- 番号はmuslをコンパイルする間だけ存在する。`SYS_write` が展開された番号をマクロで関数名に貼り付け、名前の付いた入口を呼ぶ。定数でない番号はコンパイルできない。該当したのは `syscall()`、取り消し点、`setuid` 系だけで、ソースごと外した。
+- カーネルに入口がないsyscallはリンクエラーになり、足りない名前がそのまま出る。
+- 浮動小数点は両アーキともソフトフロート。AArch64のmuslはソフトフロートを想定していないので、FP/NEONのアセンブリを外して汎用のC版を使う。ハードフロート化のためのカーネル変更は要らなかった。
+- 引数・補助ベクタ・TLSのひな形は `start.c` が用意する。`errno` とスレッドローカル変数は待ちをまたいでも保たれる。
+- `.got` はリンカスクリプトで明示する。ないと `__KERNEL_SPACE_END` の後ろに置かれてマップされず、`puts` だけのプログラムが起動時に落ちた。
+- 見つかった既存のバグ: `close` が無効なfdに `-1`（EPERM）を返していた。`EBADF` に直した（通常のカーネルにも効く）。
+
+| プログラム | 構成 | RISC-V `.text` | AArch64 `.text` |
+|---|---|---|---|
+| musl hello | スケジューラあり（20 ok） | 627,440 | 764,592 |
+| musl hello | スケジューラなし（18 ok） | 366,134 | 468,024 |
+| `puts("hello")` だけ | スケジューラなし | 311,348 | 403,904 |
+
+### 13.12 代用の実行環境を外した
+
+muslで動くようになったので、代用品だった `c/minicrt.c`、Rustの簡易libc（`scarlet-unikernel-shim` クレート）、`write` と `exit_group` だけの `*-unikernel-minimal` プロジェクトを削除した。13.10までの数値と記述はそれらを使った当時のもの。入口を直接調べる `c/hello.c` はmusl上で動かす。
+
+| hello（入口チェック） | RISC-V `.text` | AArch64 `.text` |
+|---|---|---|
+| スケジューラあり（55 ok） | 684,642 | 832,644 |
+| スケジューラなし（25 ok） | 350,408 | 448,804 |
+| 端末あり（55 ok） | 744,618 | 887,788 |
+
+### 13.13 待ちをスケジューラから分けた
+
+「待つ」ことと「タスクが複数ある」ことは別なので分けた。スケジューラなしでも `nanosleep`・`futex`・`ppoll`・`epoll`・`timerfd`・`pipe2` などが使える。以下は13.1の「待つsyscallはスケジューラの部品に属する」「割り込みを許可しない」を置き換える。
+
+- **待ち方**: `sync/park.rs` の `block_current` が、起こされるまで `wfi` と割り込みの処理を繰り返す。割り込みはマスクしたままで、`wfi` は保留中の割り込みがあれば戻る。処理はトラップの入口を通さない普通の関数呼び出し（`arch/*/trap/interrupt_polled.rs`）。入口は参照されないので、割り込みの処理は待つプログラムにだけリンクされる。
+- **待たないプログラム**: タイマを登録するかデバイスの割り込みを登録した時点から、syscallのたびに保留中の割り込みを処理する。`O_NONBLOCK` の `timerfd` を読み続けるだけでも期限切れが見える。syscallを呼ばずに計算している間は処理されない。
+- **ロック**: 持ち主は自分しかいないので、ロックの待ちはこれまでどおりpanicになる。
+- **起こす相手がいない待ち**: 期限のない `futex` や、自分だけが書き手のパイプの読み出しは、Linuxと同じく戻らない。
+- `futex`・POSIXタイマ・`sched_yield`・カウンタ・タイマのオブジェクトはスケジューラを直接呼んでいたので、`park` を通すようにした。
+- 唯一のタスクにもカーネルのメモリマップ（イメージ、直接マップ、ヒープ）を記録する。なかったため、静的変数への `futex` が `EFAULT` になっていた。
+
+`unikernel-scheduler` の意味は「タスクが複数ある」だけになり、helloの既定は「なし」にした。`musl-hello` プロジェクトは `hello` に統合した。1つのプログラムがlibcの確認（`musl/hello.c`）と入口の確認（`c/entries.c`）を続けて行う。
+
+| プログラム | RISC-V `.text` | AArch64 `.text` |
+|---|---|---|
+| hello（スケジューラなし、76 ok） | 518,906 | 622,604 |
+| hello（スケジューラあり、76 ok） | 712,724 | 866,832 |
+| hello（端末あり、76 ok） | 772,108 | 925,368 |
+| `puts` だけ（スケジューラなし） | 362,730 | 450,248 |
+
+`puts` だけのプログラムは約5万バイト増えた。muslのstdioのロックが `futex` を参照し、`futex` が待ちと割り込みの処理を引き込むため。以前の `futex` は `-ENOSYS` の入口だった。
+
+### 13.14 次の手順
+
+- 取りやめ: 「グループ終了・シグナル・イベント購読を複数タスクの部品に寄せる」（13.8）。
+- 取りやめ: 「syscallを部品ごとに持たせ、番号で引く入口を提供する分に絞る」。番号で引く入口自体を消したので不要になった（13.9）。
+- 保留: AArch64とRISC-Vの残りの差（早期コンソールの候補など、13.10）。削るにはドライバの細分化が要るので、いったんこのままにする。
+- 未決: Taskを単一文脈向けの最小限の文脈に置き換えるか。寄せる対象が小さいと分かったので、置き換えの効果も小さい見込み。
+
+1. muslのプログラムが使えない呼び出しのうち、カーネルに実装があるものを入口の表に足す（`openat` など。VFSの部品化と合わせて決める）。
+2. `clone` を入口の表に足すときに、スケジューラの有無を導く。先にアプリをリンクし、`clone` の入口が未解決で残ればスケジューラを有効にする。`cargo scarlet` で行い、`scarlet.toml` の指定は不要にする。

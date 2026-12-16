@@ -64,7 +64,11 @@ The tracked reference projects are
 [RISC-V full](../../projects/riscv64-limine-full/README.md),
 [AArch64 microvm](../../projects/aarch64-limine-microvm/README.md),
 [AArch64 crosvm](../../projects/aarch64-limine-crosvm/README.md), and
-[RV32GC SBI desktop](../../projects/riscv32-sbi-desktop/README.md). The hosted
+[RV32GC SBI desktop](../../projects/riscv32-sbi-desktop/README.md). The
+unikernel projects link one application with the kernel on QEMU virt:
+[RISC-V](../../projects/riscv64-qemu-virt-unikernel-hello/README.md) and
+[AArch64](../../projects/aarch64-qemu-virt-unikernel-hello/README.md).
+Their BSP is the application. The hosted
 projects ([Linux](../../projects/aarch64-user-linux-minimum/README.md),
 [macOS](../../projects/aarch64-user-macos-full/README.md),
 [iOS minimum](../../projects/aarch64-user-ios-minimum/README.md) and

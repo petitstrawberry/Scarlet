@@ -1,0 +1,20 @@
+schema_version = 2
+
+[project]
+name = "scarlet-riscv64-qemu-virt-unikernel-hello"
+
+[bsp]
+path = "bsp"
+package = "scarlet"
+
+# The kernel is linked with the application. Components are kernel features:
+# `unikernel-scheduler` allows more than one task, `unikernel-terminal` adds
+# terminals and needs the scheduler. Turn one on in scarlet.local.toml.
+[bsp.kernel]
+source = { path = "../../kernel" }
+features = { linux-boot = true, unikernel = true, abi-linux = true }
+
+[modules]
+
+[runner]
+command = "tools/run.sh"

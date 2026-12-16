@@ -1,5 +1,7 @@
 # Scarlet unikernel mode 第2段階 作業記録
 
+> 過去の記録。現在の実行モデルと検証結果は [UNIKERNEL_STD.md](UNIKERNEL_STD.md) 第11章を参照。
+
 対象: ブランチ `work/unikernel-review`、作業ツリー。第1段階の結論と「最初の一手」は `UNIKERNEL_REVIEW.md` を参照。コミット・push はしていない。
 
 ## 1. 実施した増分
