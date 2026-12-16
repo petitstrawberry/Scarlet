@@ -24,7 +24,7 @@ const PLIC_SOURCES: u32 = 95;
 const TIMEBASE_HZ: u64 = 10_000_000;
 
 unsafe extern "C" {
-    fn scarlet_unikernel_start_musl() -> !;
+    fn scarlet_unikernel_start_c() -> !;
 }
 
 /// Register and initialize the board's controllers: SBI timer and software
@@ -67,5 +67,5 @@ extern "C" fn scarlet_unikernel_platform_init() {
 #[unsafe(no_mangle)]
 extern "C" fn scarlet_unikernel_main() -> ! {
     // SAFETY: The C runtime is linked into this image and entered once.
-    unsafe { scarlet_unikernel_start_musl() }
+    unsafe { scarlet_unikernel_start_c() }
 }

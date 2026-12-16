@@ -20,7 +20,7 @@ extern int __libc_start_main(int (*)(), int, char **, void (*)(void),
 extern char __TLS_START[], __TLS_DATA_END[], __TLS_END[];
 #define TLS_ALIGN 16 /* asserted by the linker script */
 
-_Noreturn void scarlet_unikernel_start_musl(void) {
+_Noreturn void scarlet_unikernel_start_c(void) {
     static unsigned char random[16];
     static Elf64_Phdr tls;
     static char name[] = "app";

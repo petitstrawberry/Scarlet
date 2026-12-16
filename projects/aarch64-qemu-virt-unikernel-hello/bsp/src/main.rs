@@ -27,7 +27,7 @@ const GIC_CPUS: u32 = 1;
 const GIC_MAX_INTERRUPT: u32 = 287;
 
 unsafe extern "C" {
-    fn scarlet_unikernel_start_musl() -> !;
+    fn scarlet_unikernel_start_c() -> !;
 }
 
 /// Register and initialize the board's controllers: the generic timer and the
@@ -70,5 +70,5 @@ extern "C" fn scarlet_unikernel_platform_init() {
 #[unsafe(no_mangle)]
 extern "C" fn scarlet_unikernel_main() -> ! {
     // SAFETY: The C runtime is linked into this image and entered once.
-    unsafe { scarlet_unikernel_start_musl() }
+    unsafe { scarlet_unikernel_start_c() }
 }
