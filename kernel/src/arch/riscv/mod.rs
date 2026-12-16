@@ -881,8 +881,9 @@ pub fn shutdown() -> ! {
 }
 
 pub fn shutdown_with_code(exit_code: u32) -> ! {
-    // Use reset_reason as exit code for test environments
-    sbi_system_reset(0, exit_code);
+    // SBI defines only "no reason" (0) and "system failure" (1) here, and
+    // firmware refuses other values and returns. Report just the failure.
+    sbi_system_reset(0, u32::from(exit_code != 0));
 }
 
 pub fn reboot() -> ! {
