@@ -1,8 +1,9 @@
 //! The file system component of a unikernel (`unikernel-fs`).
 //!
-//! The root is a file system in memory. Nothing is mounted from a device: an
-//! image brings its files as a cpio archive, either the initramfs the boot
-//! loader passes or one the BSP links in and hands to [`unpack_cpio`].
+//! The root is a file system in memory. An image brings its files as a cpio
+//! archive, either the initramfs the boot loader passes or one the BSP links in
+//! and hands to [`unpack_cpio`], or on a block device the BSP mounts with
+//! [`mount_block_device`](super::mount_block_device).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -35,6 +36,38 @@ pub(super) fn init(application: &Task, initramfs: Option<MemoryArea>) {
             Err(error) => crate::println!("[unikernel] initramfs: {}", error),
         }
     }
+}
+
+/// Mount the file system `driver` finds on the `index`th block device.
+pub(super) fn mount_block_device(
+    driver: &dyn crate::fs::FileSystemDriver,
+    index: usize,
+    target: &str,
+) -> Result<(), crate::fs::FileSystemError> {
+    use crate::device::DeviceType;
+    use crate::fs::FileSystemError;
+
+    let manager = crate::fs::vfs_v2::manager::get_global_vfs_manager_safe().ok_or_else(|| {
+        FileSystemError::new(
+            FileSystemErrorKind::NotSupported,
+            "the file system component has not started",
+        )
+    })?;
+    let device = crate::device::manager::DeviceManager::get_manager()
+        .get_devices_with_ids()
+        .into_iter()
+        .map(|(_, device)| device)
+        .filter(|device| device.device_type() == DeviceType::Block)
+        .nth(index)
+        .and_then(|device| device.into_block_device())
+        .ok_or_else(|| FileSystemError::new(FileSystemErrorKind::DeviceError, "no such block device"))?;
+    let filesystem = driver.create_from_block(device, 512)?;
+    match manager.create_dir(target) {
+        Ok(()) => {}
+        Err(error) if error.kind == FileSystemErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    manager.mount(filesystem, target, 0)
 }
 
 /// Unpack a cpio archive ("newc" format) into the root file system.

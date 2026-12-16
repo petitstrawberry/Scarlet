@@ -118,6 +118,33 @@ pub fn probe_devices() {
         .populate_devices_from_source(&context().device_source, None);
 }
 
+/// Mount the file system on a block device at `target`.
+///
+/// The BSP calls this after [`probe_devices`], naming the driver so that only
+/// that file system is linked, for example
+/// [`Ext2Driver`](crate::fs::vfs_v2::drivers::ext2::Ext2Driver). `index`
+/// counts the block devices in the order they were found. `target` is created
+/// if it does not exist.
+///
+/// Fails without the file component (`unikernel-fs`), which a project whose
+/// BSP mounts a device names in its `scarlet.toml`.
+pub fn mount_block_device(
+    driver: &dyn crate::fs::FileSystemDriver,
+    index: usize,
+    target: &str,
+) -> Result<(), crate::fs::FileSystemError> {
+    #[cfg(feature = "unikernel-fs")]
+    return fs::mount_block_device(driver, index, target);
+    #[cfg(not(feature = "unikernel-fs"))]
+    {
+        let _ = (driver, index, target);
+        Err(crate::fs::FileSystemError::new(
+            crate::fs::FileSystemErrorKind::NotSupported,
+            "the file component is off",
+        ))
+    }
+}
+
 /// The boot command line as a C string, for the application's start code.
 ///
 /// Copies at most `size - 1` bytes to `buffer`, ends them with a zero byte and

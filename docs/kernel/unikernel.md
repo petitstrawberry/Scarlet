@@ -74,6 +74,19 @@ starts; device nodes in the archive are skipped. `mount` can add further tmpfs
 mounts. `scarlet::unikernel::fs::unpack_cpio` unpacks an archive the BSP
 embedded itself.
 
+The BSP mounts a file system from a block device after `probe_devices`, naming
+the driver so that only that file system is linked:
+
+```rust
+use scarlet::fs::vfs_v2::drivers::ext2::Ext2Driver;
+
+scarlet::unikernel::mount_block_device(&Ext2Driver, 0, "/data")?;
+```
+
+`Ext2Driver` and `Fat32Driver` exist. A project whose BSP mounts a device names
+`unikernel-fs` in its `scarlet.toml`, because the call does not make the image
+link `openat`.
+
 Standard input, output and error are the boot console. Reading returns a line
 at a time.
 
@@ -81,12 +94,11 @@ at a time.
 
 An image can do what a typical library operating system such as Unikraft offers
 a C program built from source: libc, threads, a RAM file system filled from an
-initrd, TCP/IP sockets over virtio-net, entropy, a wall clock, arguments and
+initrd, ext2 on virtio-blk, TCP/IP sockets over virtio-net, entropy, a wall clock, arguments and
 environment from the command line. Not available:
 
 - More than one CPU. The application runs on the boot CPU.
-- File systems on a block device or shared with the host (9p, virtiofs). The
-  virtio-blk driver can be registered, but nothing mounts from it yet.
+- File systems shared with the host (9p, virtiofs).
 - DHCP and IPv6 sockets.
 - Sending signals (`kill`, `raise`, `abort`), `fork`, `exec` and loading programs at run
   time. Running unmodified binaries is what the full kernel is for.

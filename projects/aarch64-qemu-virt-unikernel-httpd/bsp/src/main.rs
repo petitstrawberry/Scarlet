@@ -66,14 +66,21 @@ extern "C" fn scarlet_unikernel_platform_init() {
     InterruptManager::global().init_controllers();
     InterruptManager::global().init_controllers_for_cpu(0);
 
-    // The drivers of this image: the network and entropy devices on the
-    // virtio-mmio transports, and the clock that holds the date.
+    // The drivers of this image: the network, entropy and block devices on
+    // the virtio-mmio transports, and the clock that holds the date.
     use scarlet::drivers::virtio::device::{
-        VIRTIO_MMIO_NET, VIRTIO_MMIO_RNG, register_mmio_driver_with,
+        VIRTIO_MMIO_BLOCK, VIRTIO_MMIO_NET, VIRTIO_MMIO_RNG, register_mmio_driver_with,
     };
-    register_mmio_driver_with(&[VIRTIO_MMIO_NET, VIRTIO_MMIO_RNG]);
+    register_mmio_driver_with(&[VIRTIO_MMIO_BLOCK, VIRTIO_MMIO_NET, VIRTIO_MMIO_RNG]);
     scarlet::drivers::rtc::pl031::register_pl031_rtc();
     scarlet::unikernel::probe_devices();
+
+    // The disk is an ext2 file system the server reads and keeps its log on.
+    use scarlet::fs::vfs_v2::drivers::ext2::Ext2Driver;
+    match scarlet::unikernel::mount_block_device(&Ext2Driver, 0, "/www/disk") {
+        Ok(()) => scarlet::println!("[httpd] mounted the disk at /www/disk"),
+        Err(error) => scarlet::println!("[httpd] no disk: {}", error.message),
+    }
 }
 
 #[unsafe(no_mangle)]

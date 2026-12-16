@@ -2,10 +2,10 @@
  * A small HTTP server for a Scarlet unikernel: files from the root file
  * system over TCP.
  *
- *   httpd [port] [directory]        defaults: 80, /www
+ *   httpd [port] [directory] [log]  defaults: 80, /www, /log
  *
  * GET /path sends the file at <directory>/path, and "/" sends index.html.
- * Each request is appended to /log, which GET /log sends back, so a client
+ * Each request is appended to the log, which GET /log sends back, so a client
  * sees a file the server wrote. GET /quit stops the server with status 0.
  * One connection is served at a time.
  */
@@ -68,6 +68,7 @@ static void send_file(int fd, const char *path) {
 int main(int argc, char **argv) {
     int port = argc > 1 ? atoi(argv[1]) : 80;
     const char *root = argc > 2 ? argv[2] : "/www";
+    const char *log_path = argc > 3 ? argv[3] : "/log";
 
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) {
@@ -115,7 +116,7 @@ int main(int argc, char **argv) {
         char method[8] = "", target[256] = "";
         sscanf(request, "%7s %255s", method, target);
 
-        FILE *log = fopen("/log", "a");
+        FILE *log = fopen(log_path, "a");
         if (log) {
             fprintf(log, "%lu %s %s %s\n", count, inet_ntoa(peer.sin_addr),
                     method, target);
@@ -131,7 +132,7 @@ int main(int argc, char **argv) {
         } else if (strstr(target, "..")) {
             respond(client, 403, "Forbidden", "text/plain", "forbidden\n", 10);
         } else if (!strcmp(target, "/log")) {
-            send_file(client, "/log");
+            send_file(client, log_path);
         } else {
             char path[512];
             snprintf(path, sizeof(path), "%s%s", root,

@@ -13,7 +13,8 @@ package = "scarlet"
 # scarlet.local.toml.
 [bsp.kernel]
 source = { path = "../../kernel" }
-features = { linux-boot = true, unikernel = true, abi-linux = true }
+# The BSP mounts a disk, so it names the file component itself.
+features = { linux-boot = true, unikernel = true, abi-linux = true, unikernel-fs = true }
 
 [modules]
 
