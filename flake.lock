@@ -675,17 +675,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1796785547,
-        "narHash": "sha256-YMN0UjZSjnhLK1XuuVLMl4VRUHOvI2u2u+eDp24LqLw=",
+        "lastModified": 1797430143,
+        "narHash": "sha256-BfMeAjVgdPAlXlwkn6Scij6O9tfTyWtCRYkgMgnsKps=",
         "owner": "petitstrawberry",
         "repo": "scarlet-sdk",
-        "rev": "8e6177714623e2829560376e94134414f28e0bf0",
+        "rev": "2e7f5dca608443d95810825d0c6a64252e705f8d",
         "type": "github"
       },
       "original": {
         "owner": "petitstrawberry",
         "repo": "scarlet-sdk",
-        "rev": "8e6177714623e2829560376e94134414f28e0bf0",
+        "rev": "2e7f5dca608443d95810825d0c6a64252e705f8d",
         "type": "github"
       }
     },
