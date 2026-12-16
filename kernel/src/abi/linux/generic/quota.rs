@@ -182,8 +182,8 @@ pub(super) fn open_proc_quota_file(
     }
     #[cfg(feature = "network")]
     {
-        let Some(meter) =
-            crate::network::NetworkManager::current().and_then(|network| network.traffic_meter(name))
+        let Some(meter) = crate::network::NetworkManager::current()
+            .and_then(|network| network.traffic_meter(name))
         else {
             return Some(errno::to_result(errno::ENOENT));
         };

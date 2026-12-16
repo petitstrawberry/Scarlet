@@ -52,10 +52,10 @@ use core::fmt;
 
 use scarlet_abi::Syscall;
 
+use crate::BootInfo;
 use crate::environment::PAGE_SIZE;
 use crate::sync::Once;
 use crate::vm::vmem::PhysicalMemoryArea;
-use crate::BootInfo;
 
 /// Type of a statically linked unikernel application entry point.
 pub type AppEntry = extern "C" fn() -> !;
@@ -84,9 +84,7 @@ static CONTEXT: Once<UnikernelContext> = Once::new();
 
 /// Return the boot context published by [`unikernel_entry`].
 pub fn context() -> &'static UnikernelContext {
-    CONTEXT
-        .get()
-        .expect("unikernel context is not initialized")
+    CONTEXT.get().expect("unikernel context is not initialized")
 }
 
 /// Enter unikernel mode after shared bare-metal memory preparation.

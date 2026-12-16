@@ -243,7 +243,7 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, trap_kind: usize) {
             panic!(
                 "trap syscall path is disabled in unikernel mode; call the linked entry points instead"
             );
-        },
+        }
 
         // Instruction abort from lower EL
         ExceptionClass::InstructionAbortLowerEl => {

@@ -85,14 +85,14 @@ pub fn current_label() -> Result<Option<Subject>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        shield::{Policy, Rule},
-        task::{Task, TaskType},
-    };
     #[cfg(feature = "network")]
     use crate::{
         network::{SocketProtocol, SocketType, local::LocalSocket},
         task::{clear_mock_current_task, set_mock_current_task},
+    };
+    use crate::{
+        shield::{Policy, Rule},
+        task::{Task, TaskType},
     };
     use alloc::{sync::Arc, vec};
     fn make_policy() -> Arc<Policy> {

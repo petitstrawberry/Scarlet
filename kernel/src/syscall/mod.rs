@@ -80,6 +80,16 @@
 //! `syscall_table!` macro for type safety and consistency.
 //!
 
+#[cfg(not(feature = "network"))]
+use self::network_stubs::{
+    sys_network_clear_ipv4, sys_network_configure_ipv4, sys_network_forwarding_configure_v1,
+    sys_network_list_interfaces, sys_network_list_interfaces_v2, sys_network_list_links_v1,
+    sys_network_read_link_statistics_v1, sys_network_set_gateway, sys_network_set_ipv4,
+    sys_network_set_netmask, sys_network_traffic_configure_v1, sys_network_update_ipv4_v1,
+    sys_socket_accept, sys_socket_bind, sys_socket_bind_interface, sys_socket_connect,
+    sys_socket_create, sys_socket_get_local_address, sys_socket_get_peer_address,
+    sys_socket_listen, sys_socket_recvfrom, sys_socket_sendto, sys_socket_shutdown, sys_socketpair,
+};
 use crate::arch::Trapframe;
 use crate::fs::vfs_v2::syscall::{
     sys_fs_mount, sys_fs_pivot_root, sys_fs_umount, sys_vfs_change_directory,
@@ -105,16 +115,6 @@ use crate::network::syscall::{
 };
 #[cfg(feature = "network")]
 use crate::network::syscall::{
-    sys_socket_accept, sys_socket_bind, sys_socket_bind_interface, sys_socket_connect,
-    sys_socket_create, sys_socket_get_local_address, sys_socket_get_peer_address,
-    sys_socket_listen, sys_socket_recvfrom, sys_socket_sendto, sys_socket_shutdown, sys_socketpair,
-};
-#[cfg(not(feature = "network"))]
-use self::network_stubs::{
-    sys_network_clear_ipv4, sys_network_configure_ipv4, sys_network_forwarding_configure_v1,
-    sys_network_list_interfaces, sys_network_list_interfaces_v2, sys_network_list_links_v1,
-    sys_network_read_link_statistics_v1, sys_network_set_gateway, sys_network_set_ipv4,
-    sys_network_set_netmask, sys_network_traffic_configure_v1, sys_network_update_ipv4_v1,
     sys_socket_accept, sys_socket_bind, sys_socket_bind_interface, sys_socket_connect,
     sys_socket_create, sys_socket_get_local_address, sys_socket_get_peer_address,
     sys_socket_listen, sys_socket_recvfrom, sys_socket_sendto, sys_socket_shutdown, sys_socketpair,

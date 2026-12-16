@@ -3,10 +3,10 @@
 //! This module contains implementations of various interrupt controllers
 //! used in different platforms and architectures.
 
-#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
-pub mod clint;
 #[cfg(target_arch = "aarch64")]
 pub mod arm_generic_timer;
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+pub mod clint;
 #[cfg(target_arch = "aarch64")]
 pub mod gic;
 #[cfg(target_arch = "aarch64")]

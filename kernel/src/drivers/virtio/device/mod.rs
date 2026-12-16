@@ -19,8 +19,8 @@ use crate::{
     drivers::{
         block::virtio_blk::VirtioBlockDevice,
         graphics::virtio_gpu::VirtioGpuDevice,
-        virtio::pci::VirtioPciTransport,
         virtio::next_block_device_name,
+        virtio::pci::VirtioPciTransport,
         virtio_input::VirtioInputDevice,
         virtio_rng::VirtioRngDevice,
         virtio_snd::{VirtioSndDevice, register_audio_device},

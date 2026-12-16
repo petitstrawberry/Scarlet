@@ -67,7 +67,7 @@ use crate::{
         KernelObject,
         capability::{
             ControlOps, FileObject, MemoryMappingInfo, MemoryMappingOps, ReadyInterest,
-            Selectable, StreamError, StreamOps, SelectWaitOutcome,
+            SelectWaitOutcome, Selectable, StreamError, StreamOps,
         },
         handle::{AccessMode, HandleMetadata, HandleType, StandardInputOutput},
     },
@@ -324,10 +324,7 @@ mod tests {
     #[test_case]
     fn unsupported_syscalls_return_enosys() {
         assert_eq!(syscall(9999, [0; 6]), enosys());
-        assert_eq!(
-            super::syscall_const::<{ 9999 }>([0; 6]),
-            enosys()
-        );
+        assert_eq!(super::syscall_const::<{ 9999 }>([0; 6]), enosys());
     }
 
     #[test_case]

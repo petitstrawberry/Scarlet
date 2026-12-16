@@ -42,10 +42,7 @@ const UART_LSR_THRE: u8 = 0x20;
 /// This is the default and remains available when no MMIO UART is described
 /// by the BSP.
 pub fn select_sbi_debug_console() {
-    BACKEND.store(
-        EarlyBackend::SbiDebugConsole as usize,
-        Ordering::Release,
-    );
+    BACKEND.store(EarlyBackend::SbiDebugConsole as usize, Ordering::Release);
 }
 
 /// Select an NS16550-compatible MMIO UART as the early console backend.

@@ -68,8 +68,8 @@ pub(crate) mod netlink {
 
 pub(crate) mod uevent {
     use crate::device::lifecycle::Endpoint;
-    use alloc::format;
     use crate::fs::{FileType, vfs_v2::VfsManager};
+    use alloc::format;
 
     /// Same view filtering as the network-enabled uevent adapter. Device
     /// discovery uses this predicate for `/dev` visibility, not for sockets.

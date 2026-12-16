@@ -148,9 +148,7 @@ pub fn read_time_ns() -> u64 {
     if frequency == 0 {
         return 0;
     }
-    saturating_u128_to_u64(
-        u128::from(read_counter()) * 1_000_000_000 / u128::from(frequency),
-    )
+    saturating_u128_to_u64(u128::from(read_counter()) * 1_000_000_000 / u128::from(frequency))
 }
 
 /// The counter EL0 reads (CNTVCT, which the kernel lets it read), tied to the
