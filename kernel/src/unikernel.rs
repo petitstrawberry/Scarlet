@@ -106,6 +106,9 @@ pub struct UnikernelContext {
 #[cfg(feature = "unikernel-fs")]
 pub mod fs;
 
+#[cfg(feature = "network")]
+mod dhcp;
+
 /// Find the board's devices and give each to a driver registered for it.
 ///
 /// The BSP calls this from `scarlet_unikernel_platform_init`, after it has
@@ -279,6 +282,18 @@ fn application_entry() {
 }
 
 extern "C" fn on_application_stack(_: usize, _: usize) -> ! {
+    // `ip=dhcp` on the command line: the application task can wait for the
+    // replies, which nothing before it can.
+    #[cfg(feature = "network")]
+    if context()
+        .cmdline
+        .split_whitespace()
+        .any(|word| word == "ip=dhcp" || word == "net.ip=dhcp")
+    {
+        let interrupts = crate::arch::interrupt::save_and_disable_interrupts();
+        dhcp::configure(crate::network::NetworkManager::root());
+        crate::arch::interrupt::restore_interrupts(interrupts);
+    }
     // SAFETY: Unikernel mode requires the linked app/BSP to provide this
     // symbol.
     unsafe { scarlet_unikernel_main() }

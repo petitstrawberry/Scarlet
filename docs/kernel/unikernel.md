@@ -60,7 +60,8 @@ The bootloader's command line (`-append` in QEMU) is split at spaces, with no
 quoting:
 
 - `ip=<address> mask=<mask> gw=<gateway>` configure the first network
-  interface. There is no DHCP client.
+  interface. `ip=dhcp` asks a DHCP server for them once, before the
+  application starts; the lease is not renewed.
 - With musl, `NAME=value` words before `--` become the environment and the words
   after `--` become `argv[1..]`.
 - `scarlet_unikernel_cmdline(buffer, size)` copies the whole line for a program
@@ -90,15 +91,26 @@ link `openat`.
 Standard input, output and error are the boot console. Reading returns a line
 at a time.
 
+## Signals
+
+Nothing returns to user mode, so the kernel never builds a signal frame. A
+signal a thread sends itself (`raise`, `abort`, `kill(getpid(), ...)`) is acted
+on before the call returns: its handler is called as a function, with a null
+context argument, or the default action ends the application with status
+128 plus the signal number. A blocked signal waits until the mask unblocks it.
+A signal for another thread fails with `ENOSYS`, and a timer's signal stays
+pending.
+
 ## Compared with other unikernels
 
 An image can do what a typical library operating system such as Unikraft offers
 a C program built from source: libc, threads, a RAM file system filled from an
-initrd, ext2 on virtio-blk, TCP/IP sockets over virtio-net, entropy, a wall clock, arguments and
+initrd, ext2 on virtio-blk, TCP/IP sockets over virtio-net with DHCP, entropy, a wall clock, arguments and
 environment from the command line. Not available:
 
 - More than one CPU. The application runs on the boot CPU.
 - File systems shared with the host (9p, virtiofs).
-- DHCP and IPv6 sockets.
-- Sending signals (`kill`, `raise`, `abort`), `fork`, `exec` and loading programs at run
-  time. Running unmodified binaries is what the full kernel is for.
+- IPv6 sockets.
+- Signals that interrupt a thread: one from a timer, or for another thread.
+- `fork`, `exec` and loading programs at run time. Running unmodified binaries
+  is what the full kernel is for.

@@ -46,4 +46,6 @@ status, or 1 if a check failed. It needs `cpio`, `curl` and e2fsprogs
 (`mke2fs`, `debugfs`) on the host.
 
 - `SCARLET_HTTPD_PORT` chooses another host port.
+- `SCARLET_HTTPD_DHCP=1` boots with `ip=dhcp`, and the kernel asks QEMU's DHCP
+  server for the address.
 - `SCARLET_HTTPD_SERVE=1` leaves the server running for a browser instead.

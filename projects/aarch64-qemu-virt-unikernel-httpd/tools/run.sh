@@ -7,6 +7,8 @@
 #
 # SCARLET_QEMU_ACCEL overrides the accelerator: hvf, kvm or tcg.
 # SCARLET_HTTPD_PORT is the host port forwarded to the server (default 8080).
+# SCARLET_HTTPD_DHCP=1 asks QEMU's DHCP server for the address instead of
+# passing a fixed one.
 # SCARLET_HTTPD_SERVE=1 leaves the server running instead of testing it.
 set -eu
 PROJECT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -41,6 +43,9 @@ esac
 echo "running with $ACCEL" >&2
 
 # QEMU's user network: the guest is 10.0.2.15 behind the gateway 10.0.2.2.
+# Its DHCP server hands out the same address.
+ADDRESS="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2"
+[ "${SCARLET_HTTPD_DHCP:-0}" = 1 ] && ADDRESS="ip=dhcp"
 qemu() {
   qemu-system-aarch64 \
     -machine virt,gic-version=3 -accel "$ACCEL" -cpu "$CPU" -m 1G -smp 1 -nographic \
@@ -50,7 +55,7 @@ qemu() {
     -drive "file=$WORK/disk.img,format=raw,if=none,id=disk0" \
     -device virtio-blk-device,drive=disk0 \
     -kernel "$WORK/Image" -initrd "$WORK/initramfs" \
-    -append "ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 -- 80 /www /www/disk/requests.log" "$@"
+    -append "$ADDRESS -- 80 /www /www/disk/requests.log" "$@"
 }
 if [ "${SCARLET_HTTPD_SERVE:-0}" = 1 ]; then
   echo "serving on http://127.0.0.1:$PORT/ (Ctrl-A X stops QEMU)" >&2

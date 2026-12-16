@@ -32,15 +32,17 @@ These fail to link:
 - `syscall()`, `pthread_cancel()` and the `setuid()` family, which pass the
   number at run time. Their sources are removed.
 - Any function that needs a call the kernel has no entry for. The undefined
-  symbol `scarlet_unikernel_linux_<name>` says which; `raise`, for example,
-  needs `tkill`. Adding the entry to the kernel's table and to
+  symbol `scarlet_unikernel_linux_<name>` says which; `alarm`, for example,
+  needs `setitimer`. Adding the entry to the kernel's table and to
   `scarlet_unikernel_linux.h` is enough to provide it.
 
 - `clone()`, `posix_spawn()` and what uses them. Their `__clone` returns twice,
   which a function call cannot do, so the build removes it.
 
 musl's `vfork` and signal return are assembly with a trapping instruction. A
-system call exception panics.
+system call exception panics. Signal handlers do not use the signal return:
+the kernel calls the handler of a signal the program sends itself as a
+function (see [Signals](../../../../docs/kernel/unikernel.md#signals)).
 
 ## Files and sockets
 
