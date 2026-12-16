@@ -19,6 +19,8 @@ pub const fn is_hv_available() -> bool {
 pub const fn is_vhe_enabled() -> bool {
     false
 }
+#[cfg(all(feature = "unikernel", scheduler))]
+pub(crate) mod app_thread;
 #[cfg_attr(feature = "hosted", path = "../../hosted/cache.rs")]
 mod cache;
 #[cfg(not(feature = "hosted"))]

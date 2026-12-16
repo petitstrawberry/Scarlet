@@ -25,7 +25,7 @@
 //! kernel stack and never resumes through the synthetic frame.
 //! `increment_pc_next` has no effect for the application. Handlers that create
 //! or rewrite a register context (clone, execve, sigreturn) are absent from the
-//! table.
+//! table. Threads have their own entries in `direct_thread.rs`.
 //!
 //! # Only the calls an application makes are linked
 //!
@@ -184,6 +184,20 @@ pub(super) const fn enosys() -> isize {
     -(errno::ENOSYS as isize)
 }
 
+/// Mask interrupts and find the calling task, for every entry.
+///
+/// Syscall handlers run with interrupts masked when entered by a trap, and may
+/// share locks with interrupt handlers on that basis. Masking first also keeps
+/// the calling thread on this CPU while its task is looked up.
+#[inline(never)]
+fn enter() -> (crate::task::CurrentTaskRef, usize) {
+    let interrupts = crate::arch::interrupt::save_and_disable_interrupts();
+    let task = crate::task::mytask().expect("the application runs as a task");
+    #[cfg(not(scheduler))]
+    crate::sync::park::poll_interrupts();
+    (task, interrupts)
+}
+
 /// Run one Linux ABI handler on the calling application task.
 ///
 /// `handler` is monomorphized so the call is direct; it is not a function
@@ -192,19 +206,12 @@ pub(super) const fn enosys() -> isize {
 /// stack and resumes here, so no lock may be held across the call.
 #[inline(always)]
 pub(super) fn invoke(handler: impl FnOnce(&mut LinuxAbi, &Task) -> usize) -> isize {
-    let Some(task) = crate::task::mytask() else {
-        return enosys();
-    };
+    let (task, interrupts) = enter();
     // SAFETY: The state is task-local and the calling task is its owner.
     // Handlers never reenter these entry points.
-    let Some(abi) = (unsafe { task.direct_linux_abi.get_mut() }) else {
-        return enosys();
-    };
-    // Syscall handlers run with interrupts masked when entered by a trap, and
-    // may share locks with interrupt handlers on that basis.
-    let interrupts = crate::arch::interrupt::save_and_disable_interrupts();
-    #[cfg(not(scheduler))]
-    crate::sync::park::poll_interrupts();
+    let abi = unsafe { task.direct_linux_abi.get_mut() }
+        .as_mut()
+        .expect("only a linked application calls the direct entries");
     let result = handler(abi, &task) as isize;
     crate::arch::interrupt::restore_interrupts(interrupts);
     result
@@ -230,7 +237,7 @@ pub(super) fn invoke_synthetic(
     invoke(|abi, _task| handler(abi, &mut trapframe))
 }
 
-fn halt_with_status(status: i32, label: &str) -> ! {
+pub(super) fn halt_with_status(status: i32, label: &str) -> ! {
     crate::println!("[unikernel] Linux {} status {}", label, status);
     // A successful/failed Linux exit terminates the unikernel image. Use the
     // architecture power/shutdown path so firmware/emulator runs (QEMU virt +
@@ -238,9 +245,9 @@ fn halt_with_status(status: i32, label: &str) -> ! {
     crate::arch::shutdown_with_code(status as u32)
 }
 
-/// Call the Linux `exit(2)` handler core and stop the CPU.
-pub(super) fn exit_with(status: i32, label: &str) -> ! {
-    halt_with_status(status, label)
+/// End the calling thread; the last one stops the CPU.
+pub(super) fn exit_with(status: i32) -> ! {
+    super::direct_thread::exit(status, 0, 0)
 }
 
 /// Call the Linux `exit_group(2)` handler core and stop the CPU.

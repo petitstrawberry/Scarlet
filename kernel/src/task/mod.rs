@@ -996,6 +996,10 @@ pub struct Task {
     /// Linux ABI state of a directly linked application task.
     #[cfg(all(feature = "unikernel", feature = "abi-linux"))]
     pub(crate) direct_linux_abi: TaskLocal<Option<crate::abi::linux::generic::LinuxAbi>>,
+    /// What a new thread of a linked application runs, until it starts.
+    #[cfg(all(feature = "unikernel", feature = "abi-linux", scheduler))]
+    pub(crate) direct_thread_start:
+        TaskLocal<Option<crate::abi::linux::generic::direct_thread::ThreadStart>>,
     /// Default ABI module (task-local: only accessed by the executing hart)
     pub default_abi: TaskLocal<Option<Box<dyn AbiModule + Send + Sync>>>,
     /// ABI zones map (task-local: only accessed by the executing hart)
@@ -1284,6 +1288,8 @@ impl Task {
             direct_kernel_buffers: AtomicBool::new(false),
             #[cfg(all(feature = "unikernel", feature = "abi-linux"))]
             direct_linux_abi: TaskLocal::new(None),
+            #[cfg(all(feature = "unikernel", feature = "abi-linux", scheduler))]
+            direct_thread_start: TaskLocal::new(None),
             // The unikernel baseline does not dispatch trap syscalls, so it
             // must not instantiate the native ABI trait object (whose vtable
             // pulls the whole native syscall table into the link).
@@ -1321,14 +1327,19 @@ impl Task {
     /// edits that table directly. Its demand faults and protection changes
     /// then take effect without a separate address-space switch.
     ///
-    /// Dropping this task would free the kernel page table with it. Exit stops
-    /// the whole image, so the task is never reaped.
+    /// Dropping the last task that shares the VM manager would free the kernel
+    /// page table with it. The last thread's exit stops the whole image instead.
     #[cfg(feature = "unikernel")]
-    pub(crate) fn init_linked_application(&self) {
+    pub(crate) fn init_linked_application(&mut self) {
         // A scheduled task needs its own kernel stack and entry context.
         // Without a scheduler the application runs on the boot stack.
         #[cfg(scheduler)]
-        self.init();
+        {
+            self.init();
+            // Unlike kernel work, the application is a process whose threads
+            // belong to a resource group.
+            self.resource_membership = resource_group::Membership::initial(true);
+        }
         #[cfg(not(scheduler))]
         self.state.store(TaskState::Running, Ordering::SeqCst);
         self.vm_manager
@@ -3041,6 +3052,17 @@ impl Task {
         self.clone_task_with_vm_snapshot_hook(flags, || {})
     }
 
+    /// Share `parent`'s address space (CLONE_VM): the VM manager and everything
+    /// that describes its contents.
+    fn share_address_space(&mut self, parent: &Task) {
+        self.vm_manager = parent.vm_manager.clone();
+        self.page_allocations = parent.page_allocations.clone();
+        self.task_pages = parent.task_pages.clone();
+        self.brk = parent.brk.clone();
+        self.data_size = parent.data_size.clone();
+        self.brk_transaction = parent.brk_transaction.clone();
+    }
+
     fn clone_task_with_vm_snapshot_hook(
         &self,
         flags: CloneFlags,
@@ -3065,6 +3087,15 @@ impl Task {
 
         // First, set up the virtual memory manager with the same ASID allocation
         match self.task_type {
+            #[cfg(feature = "unikernel")]
+            TaskType::Kernel if self.uses_direct_kernel_buffers() => {
+                // The linked application has one address space: the kernel's.
+                if !flags.is_set(CloneFlagsDef::Vm) {
+                    return Err("A linked application cannot be copied");
+                }
+                child.share_address_space(self);
+                child.enable_direct_kernel_buffers();
+            }
             TaskType::Kernel => {
                 // For kernel tasks, we need to call init to set up the kernel VM
                 child.init();
@@ -3077,13 +3108,7 @@ impl Task {
                     child.vm_manager.set_asid(asid);
                     child.vm_manager.inherit_layout(&self.vm_manager);
                 } else {
-                    // CLONE_VM: share the same address space via Arc<VirtualMemoryManager>
-                    child.vm_manager = self.vm_manager.clone();
-                    child.page_allocations = self.page_allocations.clone();
-                    child.task_pages = self.task_pages.clone();
-                    child.brk = self.brk.clone();
-                    child.data_size = self.data_size.clone();
-                    child.brk_transaction = self.brk_transaction.clone();
+                    child.share_address_space(self);
                 }
             }
         }
@@ -3298,13 +3323,12 @@ impl Task {
         // Clone the default ABI and ABI zones
         // SAFETY: Child task is not yet visible to scheduler, parent is currently executing
         unsafe {
-            *child.default_abi.get_mut() = Some(
-                self.default_abi
-                    .get()
-                    .as_ref()
-                    .expect("default_abi not set")
-                    .clone_boxed(),
+            let default_abi = self.default_abi.get().as_ref().map(|abi| abi.clone_boxed());
+            assert!(
+                default_abi.is_some() || self.is_linked_application(),
+                "default_abi not set"
             );
+            *child.default_abi.get_mut() = default_abi;
             // Clone ABI zones (each zone contains a boxed ABI that needs to be cloned)
             for (start, zone) in self.abi_zones.get().iter() {
                 let new_zone = AbiZone {
@@ -3470,7 +3494,7 @@ impl Task {
         self.exit_with_cleanup(status, |_| {});
     }
 
-    fn unmap_thread_cleanup_range(&self, vaddr: usize, length: usize) {
+    pub(crate) fn unmap_thread_cleanup_range(&self, vaddr: usize, length: usize) {
         if length == 0 || vaddr % PAGE_SIZE != 0 {
             return;
         }
@@ -3568,7 +3592,10 @@ impl Task {
         self.clear_stopped();
         // Let current ABI perform exit-time cleanup (Linux: clear_child_tid, robust list, etc.)
         // Use take/restore to avoid aliasing &mut self and &mut field
-        self.with_default_abi_mut(|abi, task| abi.on_task_exit(task));
+        // A linked application has no trap ABI. Its thread exit does this.
+        if !self.is_linked_application() {
+            self.with_default_abi_mut(|abi, task| abi.on_task_exit(task));
+        }
         crate::breadcrumb::drop(crate::breadcrumb::EXIT_ABI_DONE, self.id as u64, 0);
         self.trace_fork_exit_phase("exit-abi-done", 0);
         self.release_process_memory_maps_if_sole_owner();
@@ -4381,9 +4408,11 @@ impl Task {
         self.task_type == TaskType::User || self.is_linked_application()
     }
 
+    /// Whether this task is a thread of the linked application, which enters
+    /// the kernel by calls instead of traps.
     #[cfg(feature = "unikernel")]
     fn is_linked_application(&self) -> bool {
-        crate::unikernel::is_application_task(self.get_id())
+        crate::unikernel::is_application_group(self.get_thread_group_id())
     }
 
     #[cfg(not(feature = "unikernel"))]
@@ -4527,6 +4556,21 @@ pub fn set_current_task_cwd(path: String) -> bool {
             false // No VfsManager available
         }
     } else {
+        false
+    }
+}
+
+/// Whether an interrupt taken in kernel mode interrupted a thread of a linked
+/// application, which can be switched away like one in user mode. Handlers it
+/// calls run with interrupts masked, so it was running its own code.
+#[cfg(scheduler)]
+pub(crate) fn interrupted_application() -> bool {
+    #[cfg(feature = "unikernel")]
+    {
+        mytask().is_some_and(|task| task.uses_direct_kernel_buffers())
+    }
+    #[cfg(not(feature = "unikernel"))]
+    {
         false
     }
 }

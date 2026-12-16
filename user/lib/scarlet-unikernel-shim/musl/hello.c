@@ -5,6 +5,7 @@
  */
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,9 @@
 #include <unistd.h>
 
 int check_entries(void);
+#ifdef HELLO_THREADS
+int check_threads(void);
+#endif
 
 static int failures;
 static int constructed;
@@ -103,6 +107,17 @@ static void check_system(void) {
     check("thread-local data", tls_data == 42 && tls_zero == 5);
 }
 
+#ifdef HELLO_THREADS
+static pthread_t initial;
+
+/* The rest of the program, after main's thread has ended. */
+static void *finish(void *argument) {
+    (void)argument;
+    check("the initial thread ends first", pthread_join(initial, 0) == 0);
+    exit(failures + check_entries());
+}
+#endif
+
 int main(int argc, char **argv) {
     printf("Hello from musl on Scarlet (%s)\n", argv[0]);
     check("arguments", argc == 1 && argv[1] == 0);
@@ -112,6 +127,16 @@ int main(int argc, char **argv) {
     check_format();
     check_library();
     check_system();
+#ifdef HELLO_THREADS
+    failures += check_threads();
+#endif
     atexit(at_exit);
+#ifdef HELLO_THREADS
+    pthread_t last;
+    initial = pthread_self();
+    if (pthread_create(&last, 0, finish, 0) == 0) {
+        pthread_exit(0);
+    }
+#endif
     return failures + check_entries();
 }

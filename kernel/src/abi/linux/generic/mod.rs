@@ -7,6 +7,11 @@ pub mod credentials;
 mod device_tree;
 #[cfg(feature = "unikernel")]
 pub mod direct;
+#[cfg(all(feature = "unikernel", scheduler))]
+pub(crate) mod direct_thread;
+#[cfg(all(feature = "unikernel", not(scheduler)))]
+#[path = "direct_thread_disabled.rs"]
+pub(crate) mod direct_thread;
 mod power_supply;
 pub mod seccomp;
 #[macro_use]
@@ -215,6 +220,25 @@ impl LinuxAbi {
 
     pub(crate) fn bind_task_signals(&self, task: &crate::task::Task) {
         *task.linux_signal_state.lock() = Some(Arc::downgrade(&self.signal_state));
+    }
+
+    /// The state of a new thread of a linked application: everything but the
+    /// signal mask and the thread's own futex pointers is shared.
+    #[cfg(all(feature = "unikernel", scheduler))]
+    pub(crate) fn for_application_thread(
+        &self,
+        parent: &crate::task::Task,
+        child: &crate::task::Task,
+    ) -> Self {
+        let mut abi = self.clone();
+        abi.clone_signal_state_with_group(true, true);
+        abi.bind_task_signals(child);
+        if abi.thread_state.tgid == 0 {
+            abi.thread_state.tgid = parent.get_namespace_id();
+        }
+        abi.thread_state.robust_list_head = None;
+        abi.thread_state.clear_child_tid_ptr = None;
+        abi
     }
 
     pub(crate) fn fork_signal_state(&mut self) {
@@ -844,7 +868,7 @@ syscall_table! {
 
         Exit => exit = scarlet_unikernel_linux_exit {
             status: i32 = 0,
-        } -> ! = crate::abi::linux::generic::direct::exit_with(status, "exit");
+        } -> ! = crate::abi::linux::generic::direct::exit_with(status);
 
         ExitGroup => exit_group = scarlet_unikernel_linux_exit_group {
             status: i32 = 0,
@@ -1221,6 +1245,12 @@ syscall_table! {
             who: usize = 0,
             usage: usize = 1,
         } -> isize = crate::abi::linux::generic::proc::sys_getrusage;
+
+        SchedSetscheduler => sched_setscheduler = scarlet_unikernel_linux_sched_setscheduler {
+            pid: usize = 0,
+            policy: usize = 1,
+            param: usize = 2,
+        } -> isize = crate::abi::linux::generic::proc::sys_sched_setscheduler;
 
         SchedGetaffinity => sched_getaffinity = scarlet_unikernel_linux_sched_getaffinity {
             pid: usize = 0,

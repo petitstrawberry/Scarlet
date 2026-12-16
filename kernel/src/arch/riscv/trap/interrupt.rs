@@ -20,7 +20,7 @@ fn can_schedule_from_interrupt(from_kernel: bool) -> bool {
         return true;
     }
     let cpu_id = get_cpu().get_cpuid();
-    crate::sched::scheduler::current_task_is_idle(cpu_id)
+    crate::sched::scheduler::current_task_is_idle(cpu_id) || crate::task::interrupted_application()
 }
 
 fn handle_software_interrupt(trapframe: &mut Trapframe, from_kernel: bool) {

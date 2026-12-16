@@ -6636,7 +6636,13 @@ fn kernel_context_switch(cpu_id: usize, from_task_id: usize, to_task_id: usize) 
                     from_task_id as u64,
                     to_task_id as u64,
                 );
+                // Application threads share the kernel's privilege level, so no
+                // trap frame holds their thread pointer.
+                #[cfg(all(feature = "unikernel", scheduler))]
+                let thread_pointer = crate::arch::app_thread::thread_pointer();
                 crate::arch::switch::switch_to(from_ctx_ptr, to_ctx_ptr);
+                #[cfg(all(feature = "unikernel", scheduler))]
+                crate::arch::app_thread::set_thread_pointer(thread_pointer);
             }
 
             let resumed_cpu_id = get_cpu().get_cpuid();

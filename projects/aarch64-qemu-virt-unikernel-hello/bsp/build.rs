@@ -19,11 +19,19 @@ fn main() {
         .unwrap_or_else(|error| panic!("cannot run {}: {error}", script.display()));
     assert!(status.success(), "building musl failed");
 
-    for (name, path) in [
+    // Thread checks are optional, because threads need the kernel's scheduler.
+    let threads = std::env::var_os("HELLO_THREADS").is_some();
+    println!("cargo:rerun-if-env-changed=HELLO_THREADS");
+    let mut sources = vec![
         ("start", "musl/start.c"),
         ("hello", "musl/hello.c"),
         ("entries", "c/entries.c"),
-    ] {
+    ];
+    if threads {
+        sources.push(("threads", "musl/threads.c"));
+    }
+
+    for (name, path) in sources {
         let source = shim.join(path);
         let object = out.join(format!("{name}.o"));
         let status = Command::new(&cc)
@@ -44,6 +52,7 @@ fn main() {
             .arg(musl.join("include"))
             .arg("-I")
             .arg(shim.join("c"))
+            .args(threads.then_some("-DHELLO_THREADS"))
             .arg(&source)
             .arg("-o")
             .arg(&object)

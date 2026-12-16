@@ -97,7 +97,7 @@ pub fn unikernel_entry(boot_info: &BootInfo, heap_paddr: PhysicalMemoryArea) -> 
         heap_size: heap_paddr.size(),
     });
 
-    let application = new_kernel_task("unikernel".to_string(), 0, application_entry);
+    let mut application = new_kernel_task("unikernel".to_string(), 0, application_entry);
     application.init_linked_application();
     #[cfg(feature = "abi-linux")]
     crate::abi::linux::generic::direct::init(&application);
@@ -126,13 +126,14 @@ fn run(application: crate::task::Task, cpu_id: usize) -> ! {
     crate::enter_first_task(start_scheduler())
 }
 
-/// The task that runs the linked application. It runs with kernel privilege,
-/// but it is the application: the process the ABI layers show.
+/// The linked application's initial task, whose ID names its thread group. It
+/// runs with kernel privilege, but it is the application: the process the ABI
+/// layers show.
 static APPLICATION_TASK: Once<usize> = Once::new();
 
-/// Whether `task_id` runs the linked application.
-pub(crate) fn is_application_task(task_id: usize) -> bool {
-    APPLICATION_TASK.get() == Some(&task_id)
+/// Whether `thread_group_id` is the linked application's.
+pub(crate) fn is_application_group(thread_group_id: usize) -> bool {
+    APPLICATION_TASK.get() == Some(&thread_group_id)
 }
 
 /// Call the application on the boot stack as the only task.

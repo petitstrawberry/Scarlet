@@ -15,7 +15,8 @@ functions the application links.
   startup check meant for set-user-ID programs.
 - `start.c` enters `__libc_start_main` with the arguments, auxiliary vector and
   thread-local template that an ELF loader would have provided.
-- `hello.c` is the program of the QEMU virt hello projects.
+- `hello.c` is the program of the QEMU virt hello projects. `threads.c` holds its
+  optional thread checks.
 
 Numbers exist only while musl is compiled. A call whose number is not a
 constant does not compile, so nothing in the image looks a handler up by
@@ -32,8 +33,24 @@ These fail to link:
   needs `openat`. Adding the entry to the kernel's table and to
   `scarlet_unikernel_linux.h` is enough to provide it.
 
-musl's thread exit, `clone`, `vfork` and signal return are assembly with a
-trapping instruction. A system call exception panics.
+- `clone()`, `posix_spawn()` and what uses them. Their `__clone` returns twice,
+  which a function call cannot do, so the build removes it.
+
+musl's `vfork` and signal return are assembly with a trapping instruction. A
+system call exception panics.
+
+## Threads
+
+`pthread_create` calls `scarlet_unikernel_linux_clone_thread`, which starts a
+function on a new thread instead of returning twice. A detached thread ends in
+`scarlet_unikernel_linux_exit_unmap`, which releases the stack the thread is
+running on. `cargo scarlet` selects the kernel's `unikernel-scheduler` component
+for an image that links the first of these.
+
+The kernel's handlers run on the calling thread's stack, and the kernel backs
+the whole stack with memory when the thread starts. A stack smaller than 68 KiB
+is enlarged to that; one the application supplies itself must have at least
+64 KiB below the thread's start arguments, or `pthread_create` returns `EAGAIN`.
 
 ## Floating point
 

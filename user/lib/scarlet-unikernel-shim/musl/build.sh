@@ -53,6 +53,11 @@ patch -p1 -s < "$here/unikernel.patch"
 rm src/misc/syscall.c src/thread/__syscall_cp.c "src/thread/$arch/syscall_cp.s" \
     src/thread/pthread_cancel.c src/unistd/setxid.c
 
+# The trapping clone and thread exit. pthread_create and __unmapself.c call the
+# kernel's thread entries (see the patch); what else needs __clone, such as
+# posix_spawn, fails to link.
+rm src/thread/clone.c "src/thread/$arch/clone.s" "src/thread/$arch/__unmapself.s"
+
 if [ "$arch" = aarch64 ]; then
     # Floating-point and NEON assembly; the generic C versions replace them.
     rm -r src/math/aarch64 src/fenv/aarch64 src/string/aarch64 arch/aarch64/fp_arch.h

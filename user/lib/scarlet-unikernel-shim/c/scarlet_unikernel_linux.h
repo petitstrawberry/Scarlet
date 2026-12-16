@@ -78,11 +78,27 @@ long scarlet_unikernel_linux_statx(usize dirfd, usize pathname, usize flags, usi
 long scarlet_unikernel_linux_readlinkat(usize dirfd, usize pathname, usize buf, usize bufsiz);
 long scarlet_unikernel_linux_pipe2(usize pipefd, usize flags);
 long scarlet_unikernel_linux_getrusage(usize who, usize usage);
+long scarlet_unikernel_linux_sched_setscheduler(usize pid, usize policy, usize param);
 long scarlet_unikernel_linux_sched_getaffinity(usize pid, usize cpusetsize, usize mask);
 long scarlet_unikernel_linux_sched_get_priority_max(usize policy);
 long scarlet_unikernel_linux_sched_get_priority_min(usize policy);
 long scarlet_unikernel_linux_getgroups(usize size, usize list);
 long scarlet_unikernel_linux_capget(usize hdrp, usize datap);
 long scarlet_unikernel_linux_capset(usize hdrp, usize datap);
+
+/*
+ * Threads (kernel/src/abi/linux/generic/direct_thread.rs). These are not
+ * system calls: clone returns twice, which a function call cannot do.
+ */
+
+/* The least stack a thread can have: the kernel's handlers run on it. */
+#define SCARLET_UNIKERNEL_STACK_MIN 0x10000
+
+/* Run function(argument) on a new thread. The stack is the stack_size bytes
+ * below stack. Stores the thread's ID at parent_tid, and clears clear_tid with
+ * a futex wake once the thread no longer uses its stack. Returns the ID. */
+long scarlet_unikernel_linux_clone_thread(usize function, usize argument, usize stack, usize stack_size, usize parent_tid, usize thread_pointer, usize clear_tid);
+/* Unmap the calling thread's stack and end the thread. */
+void scarlet_unikernel_linux_exit_unmap(usize address, usize length) __attribute__((noreturn));
 
 #endif
