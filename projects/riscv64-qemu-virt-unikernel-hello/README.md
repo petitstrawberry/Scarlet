@@ -3,8 +3,11 @@
 A C program on musl, linked with the Scarlet kernel into one image for QEMU
 `virt`. The BSP is the application: `bsp/src/main.rs` sets up the board and
 enters [musl](../../user/lib/scarlet-unikernel-shim/musl/README.md). The program
-checks the libc API (`musl/hello.c`) and then the kernel's entries directly
-(`c/entries.c`). Its exit status is the number of failed checks.
+(`musl/hello.c`) prints one line and exits with status 0.
+
+Set `HELLO_CHECKS=1` for the build to link a program that checks the libc API
+(`musl/checks.c`) and then the kernel's entries directly (`c/entries.c`)
+instead. Its exit status is the number of failed checks.
 
 The kernel provides only the Linux boot entry (`_sbi_start`). This project owns
 the board:
@@ -42,7 +45,7 @@ unikernel-terminal = true
 `pthread_create`, which then fails with `EAGAIN`.
 
 Set `HELLO_THREADS=1` for the build to include the thread checks
-(`musl/threads.c`), and with them the scheduler.
+(`musl/threads.c`) with the other checks, and with them the scheduler.
 
 ## Build and run
 

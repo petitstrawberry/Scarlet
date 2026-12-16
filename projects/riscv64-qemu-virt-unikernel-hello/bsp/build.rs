@@ -19,14 +19,20 @@ fn main() {
         .unwrap_or_else(|error| panic!("cannot run {}: {error}", script.display()));
     assert!(status.success(), "building musl failed");
 
-    // Thread checks are optional, because threads need the kernel's scheduler.
+    // The program is hello.c. HELLO_CHECKS replaces it with the checks of the
+    // libc API and of the kernel's entries. HELLO_THREADS adds the thread
+    // checks to those; they are separate because threads need the scheduler.
     let threads = std::env::var_os("HELLO_THREADS").is_some();
+    let checks = threads || std::env::var_os("HELLO_CHECKS").is_some();
+    println!("cargo:rerun-if-env-changed=HELLO_CHECKS");
     println!("cargo:rerun-if-env-changed=HELLO_THREADS");
-    let mut sources = vec![
-        ("start", "musl/start.c"),
-        ("hello", "musl/hello.c"),
-        ("entries", "c/entries.c"),
-    ];
+    let mut sources = vec![("start", "musl/start.c")];
+    if checks {
+        sources.push(("checks", "musl/checks.c"));
+        sources.push(("entries", "c/entries.c"));
+    } else {
+        sources.push(("hello", "musl/hello.c"));
+    }
     if threads {
         sources.push(("threads", "musl/threads.c"));
     }

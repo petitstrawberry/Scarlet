@@ -15,8 +15,9 @@ functions the application links.
   startup check meant for set-user-ID programs.
 - `start.c` enters `__libc_start_main` with the arguments, auxiliary vector and
   thread-local template that an ELF loader would have provided.
-- `hello.c` is the program of the QEMU virt hello projects. `threads.c` holds its
-  optional thread checks.
+- `hello.c` is the program of the QEMU virt hello projects. `checks.c` replaces
+  it in a build with `HELLO_CHECKS` and checks the libc API; `threads.c` holds
+  its optional thread checks.
 
 Numbers exist only while musl is compiled. A call whose number is not a
 constant does not compile, so nothing in the image looks a handler up by
