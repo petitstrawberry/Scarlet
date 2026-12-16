@@ -2035,10 +2035,10 @@ pub fn sys_close(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             abi.close_descriptor_object(&task, &object);
             0
         } else {
-            usize::MAX // Handle not found in handle table
+            errno::to_result(errno::EBADF)
         }
     } else {
-        usize::MAX // Invalid file descriptor
+        errno::to_result(errno::EBADF)
     }
 }
 
