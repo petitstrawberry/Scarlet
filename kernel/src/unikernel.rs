@@ -2,13 +2,27 @@
 //!
 //! Enabled by the `unikernel` Cargo feature (off by default). In this mode the
 //! kernel reuses only the bare-metal memory preparation performed by
-//! [`crate::start_kernel`] (PMM, boot page table, direct map, heap, FDT, and
-//! early console), then calls the statically linked application entry
-//! [`scarlet_unikernel_main`].
+//! [`crate::start_kernel`] (PMM, kernel page table, direct map, heap, FDT, and
+//! early console) and runs the statically linked application entry
+//! [`scarlet_unikernel_main`] on one CPU, in one address space, with kernel
+//! privilege, calling syscall handlers directly instead of trapping. VFS,
+//! network, Shield, device discovery, and initcalls are not started.
 //!
-//! The baseline assumes one CPU, one address space, kernel privilege, and
-//! direct Rust function calls. Tasks, scheduler, syscalls, ABIs, VFS, network,
-//! Shield, device discovery, and initcalls are not started.
+//! The scheduler is a component (`unikernel-scheduler`):
+//!
+//! - Without it the application is the only execution context. It runs on
+//!   the boot stack with interrupts masked. A call that waits stops the CPU
+//!   until an interrupt is pending and services it, so interrupt handling is
+//!   linked only into an image that waits.
+//! - With it the timer and scheduler start, and the application runs as a
+//!   kernel task. Blocking calls switch to other tasks like any kernel task
+//!   does; a kernel task is not preempted while it computes.
+//!
+//! # Platform
+//!
+//! The BSP defines `scarlet_unikernel_platform_init`, which registers and
+//! initializes the interrupt and timer controllers before the application
+//! (and, with the scheduler, before the scheduler) starts.
 //!
 //! # Application entry
 //!
@@ -23,38 +37,16 @@
 //!     scarlet::unikernel::halt_forever()
 //! }
 //! ```
-//!
-//! # Direct-linked native syscall backend (legacy/comparison slice)
-//!
-//! The main unikernel target is the Linux-compatible ABI surface in
-//! [`linux`] (and `abi::linux::generic::direct`). The native functions below
-//! are a smaller comparison slice for the legacy `scarlet-std` /
-//! `scarlet-sys` raw facade: a native application could call
-//! [`scarlet_unikernel_syscall`] and [`scarlet_unikernel_syscall_u64`] as
-//! ordinary linked functions instead of executing `ecall`/`svc`. That legacy
-//! facade is not modified or given a new unikernel target by this work; whether
-//! to support it later is an open decision. The existing native slice covers:
-//!
-//! - console: `StreamWrite` for handles 1 and 2, and `Putchar`
-//! - time: `MonotonicTime`, `SystemTime` (wall clock if initialized), and
-//!   busy-wait `Sleep`
-//! - exit/halt: `Exit`, `ExitGroup`, and firmware-backed `Shutdown`
-//! - allocator: `Sbrk` (fresh kernel-heap-backed spans for `scarlet-rt`)
-//! - single-app identity: `Getpid`/`Getppid`, no-op `Yield`
-//!
-//! Every other native syscall returns the legacy generic failure sentinel
-//! (`usize::MAX`), except stream reads and the explicit `-errno` status
-//! operations, which return `-ENOSYS`. No task, handle table, VFS, network,
-//! socket, or IPC state exists in this mode.
 
-use core::alloc::Layout;
 use core::fmt;
 
-use scarlet_abi::Syscall;
+use alloc::string::ToString;
 
 use crate::BootInfo;
-use crate::environment::PAGE_SIZE;
+use crate::environment::USER_LOWER_CANONICAL_END;
+use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
 use crate::sync::Once;
+use crate::task::new_kernel_task;
 use crate::vm::vmem::PhysicalMemoryArea;
 
 /// Type of a statically linked unikernel application entry point.
@@ -63,6 +55,8 @@ pub type AppEntry = extern "C" fn() -> !;
 unsafe extern "C" {
     /// Application entry point supplied by the linked unikernel app/BSP.
     pub fn scarlet_unikernel_main() -> !;
+    /// Interrupt and timer controller setup supplied by the BSP.
+    fn scarlet_unikernel_platform_init();
 }
 
 /// Immutable boot context published before the application entry runs.
@@ -90,38 +84,108 @@ pub fn context() -> &'static UnikernelContext {
 /// Enter unikernel mode after shared bare-metal memory preparation.
 ///
 /// Called by [`crate::start_kernel`] when the `unikernel` feature is enabled.
-/// It publishes the boot context and transfers control directly to the linked
-/// application entry `scarlet_unikernel_main`. It does not run initcalls,
-/// initialize the device framework or interrupt controller, mount a VFS, load
-/// `/init`, or start the scheduler.
+/// It publishes the boot context, lets the BSP set up its controllers, and
+/// schedules the linked application. It does not run initcalls, initialize the
+/// device framework, mount a VFS, or load `/init`.
 pub fn unikernel_entry(boot_info: &BootInfo, heap_paddr: PhysicalMemoryArea) -> ! {
-    let heap_size = heap_paddr.size();
+    let cpu_id = boot_info.cpu_id;
     let _ = CONTEXT.set(UnikernelContext {
-        cpu_id: boot_info.cpu_id,
+        cpu_id,
         cpu_count: boot_info.cpu_count,
         cmdline: boot_info.cmdline.unwrap_or(""),
         heap_start: heap_paddr.start,
-        heap_size,
+        heap_size: heap_paddr.size(),
     });
 
-    // Driver selection is owned by the BSP/project. Normal initcall sections
-    // stay absent in unikernel builds; the BSP calls the selected driver
-    // initialization functions directly before/around this entry.
-
+    let application = new_kernel_task("unikernel".to_string(), 0, application_entry);
+    application.init_linked_application();
     #[cfg(feature = "abi-linux")]
-    crate::abi::linux::generic::direct::init();
+    crate::abi::linux::generic::direct::init(&application);
 
-    crate::println!(
-        "[unikernel] entering direct application entry on CPU {} (heap {:#x} + {:#x})",
-        boot_info.cpu_id,
-        heap_paddr.start,
-        heap_size
+    // SAFETY: Unikernel mode requires the linked BSP to provide this symbol.
+    // The kernel heap and page table are ready and interrupts are disabled.
+    unsafe { scarlet_unikernel_platform_init() };
+    run(application, cpu_id)
+}
+
+/// Schedule the application with an idle task and a timer tick.
+#[cfg(scheduler)]
+fn run(application: crate::task::Task, cpu_id: usize) -> ! {
+    use crate::sched::scheduler::{
+        enqueue_task, register_online_cpu, register_task, spawn_idle_task, start_scheduler,
+    };
+
+    // Registered first, so the application is PID 1.
+    let application = register_task(application);
+    APPLICATION_TASK.call_once(|| application);
+    crate::interrupt::enable_cpu_interrupts();
+    crate::timer::get_kernel_timer().init(cpu_id);
+    enqueue_task(application, cpu_id);
+    register_online_cpu(cpu_id);
+    spawn_idle_task(cpu_id);
+    crate::enter_first_task(start_scheduler())
+}
+
+/// The task that runs the linked application. It runs with kernel privilege,
+/// but it is the application: the process the ABI layers show.
+static APPLICATION_TASK: Once<usize> = Once::new();
+
+/// Whether `task_id` runs the linked application.
+pub(crate) fn is_application_task(task_id: usize) -> bool {
+    APPLICATION_TASK.get() == Some(&task_id)
+}
+
+/// Call the application on the boot stack as the only task.
+#[cfg(not(scheduler))]
+fn run(mut application: crate::task::Task, cpu_id: usize) -> ! {
+    // The CPU the application runs on is the one online CPU.
+    crate::sched::scheduler::mark_cpu_online(cpu_id);
+    application
+        .running_cpu
+        .store(cpu_id, core::sync::atomic::Ordering::SeqCst);
+    // What registering with the scheduler would assign.
+    application.set_id(1);
+    application.set_thread_group_id(1);
+    application.set_namespace_id(1);
+    APPLICATION_TASK.call_once(|| 1);
+    crate::task::install_sole_task(application);
+    // Interrupts are serviced by polling, never taken (`interrupt_polled`).
+    assert!(
+        !crate::arch::interrupt::are_interrupts_enabled(),
+        "interrupts enabled without the scheduler component"
     );
+    application_entry();
+    unreachable!("the linked application returned");
+}
 
+fn application_entry() {
+    crate::println!("[unikernel] entering linked application");
     // SAFETY: Unikernel mode requires the linked app/BSP to provide this
-    // symbol. The boot CPU is in kernel mode with the fixed heap and boot page
-    // table ready; the entry never returns.
+    // symbol. This task owns a kernel stack and never returns from the entry.
     unsafe { scarlet_unikernel_main() }
+}
+
+/// Map the page an application access faulted on.
+///
+/// The application has no separate address space, so its demand faults reach
+/// the kernel trap handler. Returns `false` when the address is not covered by
+/// an application mapping that permits `op`.
+pub(crate) fn resolve_application_fault(vaddr: usize, op: AccessOp) -> bool {
+    let Some(task) = crate::task::mytask() else {
+        return false;
+    };
+    if !task.uses_direct_kernel_buffers() || vaddr >= USER_LOWER_CANONICAL_END {
+        return false;
+    }
+    task.vm_manager.search_memory_map(vaddr).is_some()
+        && task
+            .vm_manager
+            .lazy_map_page_with(AccessKind {
+                op,
+                vaddr,
+                size: None,
+            })
+            .is_ok()
 }
 
 /// Linux-compatible direct-call surface for linked unikernel applications.
@@ -131,16 +195,7 @@ pub fn unikernel_entry(boot_info: &BootInfo, heap_paddr: PhysicalMemoryArea) -> 
 /// 0, 1, and 2 are pre-opened to the early console; fd 0 has no input backend.
 #[cfg(feature = "abi-linux")]
 pub mod linux {
-    use super::*;
     use crate::abi::linux::generic::direct;
-
-    /// Invoke a Linux syscall number with six arguments. Unsupported syscalls
-    /// return `-ENOSYS`. Prefer the typed functions or [`syscall_const`] in
-    /// inlined stubs when the number is known at compile time.
-    #[inline]
-    pub fn syscall(number: usize, args: [usize; 6]) -> isize {
-        direct::syscall(number, args)
-    }
 
     /// Compile-time Linux syscall entry for inlined stubs. The const number is
     /// folded to a direct typed handler call.
@@ -198,7 +253,7 @@ pub mod linux {
 pub use crate::abi::linux::generic::direct::{
     scarlet_unikernel_linux_clock_gettime, scarlet_unikernel_linux_exit,
     scarlet_unikernel_linux_exit_group, scarlet_unikernel_linux_read,
-    scarlet_unikernel_linux_syscall, scarlet_unikernel_linux_write,
+    scarlet_unikernel_linux_write,
 };
 
 /// Write formatted text through the early console.
@@ -248,199 +303,5 @@ pub fn halt_forever() -> ! {
     crate::arch::interrupt::disable_interrupts();
     loop {
         core::hint::spin_loop();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Direct-linked syscall backend
-// ---------------------------------------------------------------------------
-
-/// Legacy native generic failure sentinel (`SYSCALL_ERROR`, historically -1).
-const DIRECT_ERROR: usize = usize::MAX;
-/// Explicit ENOSYS for consumers whose ABI decodes a negative errno.
-const DIRECT_ENOSYS: usize = (-(38isize)) as usize;
-
-fn console_write(ptr: usize, len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    if ptr == 0 {
-        return DIRECT_ERROR;
-    }
-    // SAFETY: The direct-linked ABI caller supplies a readable buffer of
-    // `len` bytes. In unikernel mode the application runs in the kernel address
-    // space and there is no user/kernel copy boundary.
-    let data = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-    crate::earlycon::write_bytes(data);
-    len
-}
-
-fn system_time_ns() -> u64 {
-    let Some((unix_ns, anchor_monotonic_ns)) = crate::time::wall_clock_anchor() else {
-        return u64::MAX;
-    };
-    let now_ns = monotonic_time_ns();
-    unix_ns
-        .saturating_add(now_ns.saturating_sub(anchor_monotonic_ns))
-        .min(u64::MAX - 1)
-}
-
-fn sbrk(increment: usize) -> usize {
-    let increment = increment as isize;
-    if increment <= 0 {
-        return DIRECT_ERROR;
-    }
-    let size = increment as usize;
-    let Ok(layout) = Layout::from_size_align(size, PAGE_SIZE) else {
-        return DIRECT_ERROR;
-    };
-    // SAFETY: `layout` is nonzero-sized and page-aligned. The allocation is
-    // intentionally leaked: the application's legacy talc allocator owns this
-    // span as an independent heap and never returns it to the kernel.
-    let ptr = unsafe { alloc::alloc::alloc(layout) };
-    if ptr.is_null() {
-        return DIRECT_ERROR;
-    }
-    ptr as usize
-}
-
-fn sleep_nanos(args: &[usize; 6]) -> u64 {
-    let mut words = [0usize; scarlet_abi::native_scalar::U64_WORDS];
-    words.copy_from_slice(&args[..scarlet_abi::native_scalar::U64_WORDS]);
-    scarlet_abi::native_scalar::u64_from_words(words)
-}
-
-fn errno_style_unsupported(number: usize) -> bool {
-    let number = number;
-    number == Syscall::StreamRead as usize
-        || number == Syscall::StreamReadWithStatus as usize
-        || number == Syscall::StreamWriteWithStatus as usize
-        || number == Syscall::FileSetTimes as usize
-        || number == Syscall::FileSync as usize
-        || number == Syscall::FileSeekWithStatus as usize
-        || number == Syscall::FileTruncateWithStatus as usize
-        || number == Syscall::FileReadAtWithStatus as usize
-        || number == Syscall::FileWriteAtWithStatus as usize
-        || number == Syscall::FileLock as usize
-        || number == Syscall::FileSetMode as usize
-        || number == Syscall::HandleGetFlags as usize
-        || number == Syscall::HandleSetFlags as usize
-        || number == Syscall::HandleCloseWithStatus as usize
-        || number == Syscall::HandleDuplicateWithStatus as usize
-        || number == Syscall::HandleGetDescriptorFlags as usize
-        || number == Syscall::HandleSetDescriptorFlags as usize
-        || number == Syscall::VfsCanonicalize as usize
-        || number == Syscall::VfsSetTimes as usize
-        || number == Syscall::VfsMetadataWithStatus as usize
-        || number == Syscall::VfsCreateDirectoryWithStatus as usize
-        || number == Syscall::VfsOpenAt as usize
-        || number == Syscall::VfsRemoveWithStatus as usize
-        || number == Syscall::VfsRenameWithStatus as usize
-}
-
-fn direct_dispatch(number: usize, args: [usize; 6]) -> u64 {
-    match number {
-        n if n == Syscall::StreamWrite as usize => {
-            let result = match args[0] {
-                1 | 2 => console_write(args[1], args[2]),
-                _ => DIRECT_ERROR,
-            };
-            result as u64
-        }
-        n if n == Syscall::Putchar as usize => {
-            let result = match char::from_u32(args[0] as u32) {
-                Some(ch) => console_write(&(ch as u8) as *const u8 as usize, 1),
-                None => DIRECT_ERROR,
-            };
-            result as u64
-        }
-        n if n == Syscall::MonotonicTime as usize => monotonic_time_ns(),
-        n if n == Syscall::SystemTime as usize => system_time_ns(),
-        n if n == Syscall::Sleep as usize => {
-            delay_ns(sleep_nanos(&args));
-            0
-        }
-        n if n == Syscall::Exit as usize || n == Syscall::ExitGroup as usize => halt_forever(),
-        n if n == Syscall::Shutdown as usize => {
-            let action = match args[0] {
-                0 | 2 => crate::system_power::Action::PowerOff,
-                1 => crate::system_power::Action::Restart,
-                _ => return DIRECT_ERROR as u64,
-            };
-            let _ = crate::arch::firmware_system_power(action);
-            halt_forever()
-        }
-        n if n == Syscall::Sbrk as usize => sbrk(args[0]) as u64,
-        n if n == Syscall::Getpid as usize => 1,
-        n if n == Syscall::Getppid as usize => 0,
-        n if n == Syscall::Yield as usize => 0,
-        n if errno_style_unsupported(n) => DIRECT_ENOSYS as u64,
-        _ => DIRECT_ERROR as u64,
-    }
-}
-
-/// Direct-linked native syscall entry point for the `scarlet-sys` unikernel
-/// backend.
-///
-/// This is a runtime-number fallback for the legacy `scarlet-std` /
-/// `scarlet-sys` facade, not the main unikernel path. New applications should
-/// use the typed Linux ABI entries (`unikernel::linux::{read, write,
-/// clock_gettime, exit, exit_group}`) or per-function libc shim; this entry
-/// keeps a runtime match over native syscall numbers.
-///
-/// # Safety
-///
-/// The caller must satisfy the selected operation's pointer, ownership, and
-/// lifetime contract exactly as for the trap-based syscall ABI. The direct
-/// call does not switch privilege, validate user address ranges, or advance a
-/// trap frame.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scarlet_unikernel_syscall(
-    number: usize,
-    arg0: usize,
-    arg1: usize,
-    arg2: usize,
-    arg3: usize,
-    arg4: usize,
-    arg5: usize,
-) -> usize {
-    direct_dispatch(number, [arg0, arg1, arg2, arg3, arg4, arg5]) as usize
-}
-
-/// Direct-linked wide-result native syscall entry point.
-///
-/// Like [`scarlet_unikernel_syscall`], this is a number-format fallback for
-/// the legacy native facade rather than the typed direct-call path.
-///
-/// # Safety
-///
-/// See [`scarlet_unikernel_syscall`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scarlet_unikernel_syscall_u64(
-    number: usize,
-    arg0: usize,
-    arg1: usize,
-    arg2: usize,
-    arg3: usize,
-    arg4: usize,
-    arg5: usize,
-) -> u64 {
-    direct_dispatch(number, [arg0, arg1, arg2, arg3, arg4, arg5])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test_case]
-    fn unsupported_syscalls_fail_explicitly() {
-        assert_eq!(
-            direct_dispatch(Syscall::VfsOpen as usize, [0; 6]),
-            DIRECT_ERROR as u64
-        );
-        assert_eq!(
-            direct_dispatch(Syscall::StreamRead as usize, [0; 6]),
-            DIRECT_ENOSYS as u64
-        );
     }
 }

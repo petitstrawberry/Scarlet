@@ -13,7 +13,6 @@ use crate::{
     arch::Trapframe,
     object::KernelObject,
     object::timer::Timer,
-    sched::scheduler::wake_task,
     task::{Task, mytask},
     time::{current_time, current_time_ns, system_time_ns},
     timer::{
@@ -254,7 +253,7 @@ impl TimerHandler for PosixTimerHandler {
                 let mut locked = signal_state.lock();
                 locked.add_pending(signal);
                 drop(locked);
-                let _ = wake_task(owner_task_id);
+                let _ = crate::sync::park::wake(owner_task_id);
             }
         }
 
@@ -264,7 +263,7 @@ impl TimerHandler for PosixTimerHandler {
                 && let Some(signal) = LinuxSignal::from_u32(signo as u32)
             {
                 signal_state.lock().add_pending(signal);
-                let _ = wake_task(target.get_id());
+                let _ = crate::sync::park::wake(target.get_id());
             }
         }
 

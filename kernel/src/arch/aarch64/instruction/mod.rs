@@ -25,7 +25,7 @@ impl Instruction {
 #[cfg(feature = "hosted")]
 pub use crate::hosted::interrupts::idle;
 
-#[cfg(not(feature = "hosted"))]
+#[cfg(all(not(feature = "hosted"), scheduler))]
 pub fn idle() -> ! {
     loop {
         // Work this CPU queued for itself while switching to idle has no IPI
@@ -40,6 +40,16 @@ pub fn idle() -> ! {
         unsafe {
             core::arch::asm!("dsb sy", "wfi", options(nostack, preserves_flags));
         }
+    }
+}
+
+/// Stop this CPU. Without the scheduler component there is no other execution
+/// context to run, so idling is halting with interrupts left masked.
+#[cfg(all(not(feature = "hosted"), not(scheduler)))]
+pub fn idle() -> ! {
+    loop {
+        // SAFETY: WFI does not access Rust-managed memory.
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
     }
 }
 

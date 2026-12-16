@@ -7,6 +7,10 @@
 pub mod fuse;
 #[cfg(feature = "hypervisor")]
 pub mod kvm;
+#[cfg(terminal)]
+pub mod tty;
+#[cfg(not(terminal))]
+#[path = "tty_disabled.rs"]
 pub mod tty;
 
 pub mod evdev;

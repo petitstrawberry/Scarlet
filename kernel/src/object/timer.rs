@@ -9,7 +9,6 @@ use crate::object::capability::selectable::{
     ReadyInterest, ReadySet, SelectWaitOutcome, Selectable,
 };
 use crate::object::capability::{StreamError, StreamOps};
-use crate::sched::scheduler::current_task_id;
 use crate::sync::waker::Waker;
 use crate::timer::{
     TimerHandle, TimerHandler as SoftwareTimerHandler, add_timer, cancel_timer,
@@ -320,7 +319,7 @@ impl Selectable for Timer {
 
         let task_id = {
             let cpu_id = crate::arch::get_cpu().get_cpuid();
-            current_task_id(cpu_id).unwrap_or(0)
+            crate::sync::park::current_id(cpu_id).unwrap_or(0)
         };
 
         let woke = if min_wait_ns > 0 {

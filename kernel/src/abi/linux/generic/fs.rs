@@ -10,8 +10,8 @@ use crate::{
         cstring_to_string, parse_c_string_from_userspace, parse_string_array_from_userspace,
     },
     object::capability::StreamError,
-    sched::scheduler::{get_task_by_id, schedule},
-    task::{Task, mytask},
+    sched::scheduler::get_task_by_id,
+    task::mytask,
 };
 use alloc::{
     string::{String, ToString},
@@ -2164,36 +2164,23 @@ fn read_stream_retry(
     }
 }
 
-/// Trapframe-free core of Linux `read(2)`.
-///
-/// `waiting_frame` supplies the saved register context required by a blocking
-/// readiness wait. The direct-call unikernel path passes `None`, because it has
-/// no scheduler or saved trap frame; an operation that would block then fails
-/// with `EAGAIN` instead of waiting.
-pub(crate) fn read_args(
-    abi: &mut LinuxAbi,
-    task: &Task,
-    fd: usize,
-    user_buf: usize,
-    count: usize,
-    mut waiting_frame: Option<&mut Trapframe>,
-) -> usize {
+pub fn sys_read(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     use crate::object::capability::selectable::{ReadyInterest, SelectWaitOutcome};
+    let task = mytask().unwrap();
+    let fd = trapframe.get_arg(0);
+    let user_buf = trapframe.get_arg(1);
+    let count = trapframe.get_arg(2);
+    trapframe.increment_pc_next(&task);
 
-    let handle = match io_handle(abi, task, fd, false) {
+    let handle = match io_handle(abi, &task, fd, false) {
         Ok(handle) => handle,
         Err(error) => return errno::to_result(error),
     };
     let Some(object) = task.handle_table.get(handle) else {
         return errno::to_result(errno::EBADF);
     };
-    if super::log::is_log_file(&object) {
-        let Some(frame) = waiting_frame.as_deref_mut() else {
-            return errno::to_result(errno::ENOSYS);
-        };
-        if let Some(result) = super::log::read_to_user(&object, task, frame, user_buf, count) {
-            return result;
-        }
+    if let Some(result) = super::log::read_to_user(&object, &task, trapframe, user_buf, count) {
+        return result;
     }
     if object
         .as_file()
@@ -2211,7 +2198,7 @@ pub(crate) fn read_args(
     let selectable = object.as_selectable();
     // The open description may also be shared through an inherited/duplicated
     // handle or SCM_RIGHTS. Its nonblocking state can outlive the local fd flags.
-    let nonblocking = current_file_status_flags(abi, task, fd)
+    let nonblocking = current_file_status_flags(abi, &task, fd)
         .is_some_and(|flags| flags as i32 & O_NONBLOCK != 0)
         || selectable.is_some_and(|selectable| selectable.is_nonblocking());
     let read = |buffer: &mut [u8]| {
@@ -2219,45 +2206,37 @@ pub(crate) fn read_args(
             let Some(selectable) = selectable else {
                 return Err(StreamError::WouldBlock);
             };
-            if linux_poll_interrupted(abi, task) {
+            if linux_poll_interrupted(abi, &task) {
                 return Err(StreamError::Interrupted);
             }
-            let Some(frame) = waiting_frame.as_deref_mut() else {
-                return Err(StreamError::WouldBlock);
-            };
-            if selectable.wait_until_ready(ReadyInterest::read(), frame, None, 0)
+            if selectable.wait_until_ready(ReadyInterest::read(), trapframe, None, 0)
                 == SelectWaitOutcome::Interrupted
-                || linux_poll_interrupted(abi, task)
+                || linux_poll_interrupted(abi, &task)
             {
                 return Err(StreamError::Interrupted);
             }
             Ok(())
         })
     };
-    read_stream_to_user(read, task, user_buf, count).unwrap_or_else(errno::to_result)
+    read_stream_to_user(read, &task, user_buf, count).unwrap_or_else(errno::to_result)
 }
 
-pub fn sys_read(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+/// Wait until the stream may make progress, then restart the call: the trap
+/// path re-executes the syscall because the PC was not advanced.
+fn wait_and_restart(trapframe: &mut Trapframe) -> usize {
+    crate::sync::park::block_current(trapframe);
+    usize::MAX
+}
+
+pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = mytask().unwrap();
-    let fd = trapframe.get_arg(0);
+    let fd = trapframe.get_arg(0) as usize;
     let user_buf = trapframe.get_arg(1);
-    let count = trapframe.get_arg(2);
-    trapframe.increment_pc_next(&task);
-    read_args(abi, &task, fd, user_buf, count, Some(trapframe))
-}
+    let count = trapframe.get_arg(2) as usize;
 
-/// Trapframe-free core of Linux `write(2)`.
-///
-/// See [`read_args`] for the `waiting_frame` contract.
-pub(crate) fn write_args(
-    abi: &mut LinuxAbi,
-    task: &Task,
-    fd: usize,
-    user_buf: usize,
-    count: usize,
-    waiting_frame: Option<&mut Trapframe>,
-) -> usize {
-    let handle = match io_handle(abi, task, fd, true) {
+    trapframe.increment_pc_next(&task);
+
+    let handle = match io_handle(abi, &task, fd, true) {
         Ok(h) => h,
         Err(error) => return errno::to_result(error),
     };
@@ -2266,7 +2245,7 @@ pub(crate) fn write_args(
         Some(obj) => obj,
         None => return usize::MAX,
     };
-    if let Some(result) = super::log::write_from_user(&kernel_obj, task, user_buf, count) {
+    if let Some(result) = super::log::write_from_user(&kernel_obj, &task, user_buf, count) {
         return result;
     }
 
@@ -2284,10 +2263,10 @@ pub(crate) fn write_args(
             return errno::to_result(errno::ENOMEM);
         }
         bytes.resize(count, 0);
-        if crate::library::std::usercopy::copy_from_user(task, user_buf, &mut bytes).is_err() {
+        if crate::library::std::usercopy::copy_from_user(&task, user_buf, &mut bytes).is_err() {
             return errno::to_result(errno::EFAULT);
         }
-        let nonblocking = current_file_status_flags(abi, task, fd)
+        let nonblocking = current_file_status_flags(abi, &task, fd)
             .is_some_and(|flags| flags as i32 & O_NONBLOCK != 0);
         return local
             .send_datagram(
@@ -2315,7 +2294,7 @@ pub(crate) fn write_args(
             .write_empty()
             .unwrap_or_else(|error| errno::to_result(stream_error_to_errno(error)));
     }
-    let nonblocking = current_file_status_flags(abi, task, fd)
+    let nonblocking = current_file_status_flags(abi, &task, fd)
         .map(|f| ((f as i32) & O_NONBLOCK) != 0)
         .unwrap_or(false)
         || kernel_obj
@@ -2334,7 +2313,7 @@ pub(crate) fn write_args(
         return errno::to_result(errno::ENOMEM);
     }
     buffer.resize(length, 0);
-    if crate::library::std::usercopy::copy_from_user(task, user_buf, &mut buffer).is_err() {
+    if crate::library::std::usercopy::copy_from_user(&task, user_buf, &mut buffer).is_err() {
         return errno::to_result(errno::EFAULT);
     }
 
@@ -2350,25 +2329,10 @@ pub(crate) fn write_args(
         Err(StreamError::WouldBlock)
             if !nonblocking && count <= crate::environment::PAGE_SIZE - page_offset =>
         {
-            match waiting_frame {
-                Some(frame) => {
-                    schedule(frame);
-                    usize::MAX
-                }
-                None => errno::to_result(errno::EAGAIN),
-            }
+            wait_and_restart(trapframe)
         }
         Err(error) => errno::to_result(stream_error_to_errno(error)),
     }
-}
-
-pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
-    let task = mytask().unwrap();
-    let fd = trapframe.get_arg(0) as usize;
-    let user_buf = trapframe.get_arg(1);
-    let count = trapframe.get_arg(2) as usize;
-    trapframe.increment_pc_next(&task);
-    write_args(abi, &task, fd, user_buf, count, Some(trapframe))
 }
 
 /// sendfile(out_fd, in_fd, offset, count): copy from a file to any writable
@@ -2593,8 +2557,7 @@ fn positional_vector_io(abi: &mut LinuxAbi, trapframe: &mut Trapframe, write: bo
         }
     })();
     if result == errno::to_result(errno::EAGAIN) && flags & O_NONBLOCK as u32 == 0 {
-        schedule(trapframe);
-        usize::MAX
+        wait_and_restart(trapframe)
     } else {
         trapframe.increment_pc_next(&task);
         result
@@ -2685,8 +2648,7 @@ pub fn sys_pread64(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             Err(StreamError::EndOfStream) => break,
             Err(StreamError::WouldBlock) if !nonblocking => {
                 if single_page {
-                    schedule(trapframe);
-                    return usize::MAX;
+                    return wait_and_restart(trapframe);
                 }
                 break;
             }
@@ -2787,8 +2749,7 @@ pub fn sys_pwrite64(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 trapframe.increment_pc_next(&task);
                 errno::to_result(errno::EAGAIN)
             } else {
-                schedule(trapframe);
-                usize::MAX
+                wait_and_restart(trapframe)
             }
         }
         Err(err) => {
@@ -4703,12 +4664,6 @@ fn sys_vectored_io(abi: &mut LinuxAbi, trapframe: &mut Trapframe, reading: bool)
             Ok(amount) => break amount.min(length),
             Err(StreamError::EndOfStream) if reading => return 0,
             Err(StreamError::WouldBlock) if !nonblocking => {
-                #[cfg(feature = "unikernel")]
-                if task.uses_direct_kernel_buffers() {
-                    // The synthetic trapframe has no saved user context to
-                    // resume, so do not hand it to the scheduler.
-                    return errno::to_result(errno::EAGAIN);
-                }
                 let Some(selectable) = object.as_selectable() else {
                     return errno::to_result(errno::EAGAIN);
                 };

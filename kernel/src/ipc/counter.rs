@@ -22,7 +22,7 @@ use crate::object::capability::selectable::{
     ReadyInterest, ReadySet, SelectWaitOutcome, Selectable,
 };
 use crate::object::capability::{CloneOps, StreamError, StreamOps};
-use crate::sched::scheduler::current_task_id;
+use crate::sync::park::current_id;
 use crate::sync::waker::{WaitResult, Waker};
 
 /// Observer notified when a counter is written.
@@ -354,7 +354,7 @@ impl Selectable for Counter {
         let task_id = {
             use crate::arch::get_cpu;
             let cpu_id = get_cpu().get_cpuid();
-            current_task_id(cpu_id).unwrap_or(0)
+            current_id(cpu_id).unwrap_or(0)
         };
 
         let woke = if interest.read {

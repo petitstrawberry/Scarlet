@@ -8,6 +8,10 @@ pub mod namespace;
 pub mod process_scope;
 pub(crate) use group_exit::{KernelTransaction, kernel_transaction};
 pub mod reclaim_preference;
+#[cfg(scheduler)]
+pub mod resource_group;
+#[cfg(not(scheduler))]
+#[path = "resource_group_disabled.rs"]
 pub mod resource_group;
 pub mod syscall;
 
@@ -28,17 +32,17 @@ use alloc::{
 };
 use core::{cell::UnsafeCell, marker::PhantomData, ops::Deref, ptr::NonNull, sync::atomic};
 
-#[cfg(not(feature = "unikernel"))]
-use crate::abi::{AbiModule, EventProcessOutcome, scarlet::ScarletAbi};
 #[cfg(feature = "unikernel")]
 use crate::abi::{AbiModule, EventProcessOutcome};
+#[cfg(not(feature = "unikernel"))]
+use crate::abi::{AbiModule, EventProcessOutcome, scarlet::ScarletAbi};
 use crate::device::char::tty::TtyDevice;
 use crate::sync::Once;
 use crate::sync::waker::Waker;
 use crate::{
     arch::{
-        Trapframe, context::KernelContext, get_cpu, task_context, trap::user::arch_switch_to_user,
-        vcpu::Vcpu, vm::alloc_virtual_address_space,
+        Trapframe, context::KernelContext, get_cpu, task_context, vcpu::Vcpu,
+        vm::alloc_virtual_address_space,
     },
     environment::{
         DEAFAULT_MAX_TASK_DATA_SIZE, DEAFAULT_MAX_TASK_STACK_SIZE, DEAFAULT_MAX_TASK_TEXT_SIZE,
@@ -51,9 +55,8 @@ use crate::{
         capability::memory_mapping::syscall::reclaim_private_removed_mappings, handle::HandleTable,
     },
     sched::scheduler::{
-        cleanup_zombie, complete_non_current_task_exit, current_task, finalize_zombie,
-        get_all_task_ids, get_task_by_id, get_task_pool, release_task_deadline,
-        remove_from_ready_queues, schedule, setup_task_execution, unmark_blocked,
+        cleanup_zombie, complete_non_current_task_exit, finalize_zombie, get_all_task_ids,
+        get_task_pool, release_task_deadline, remove_from_ready_queues, schedule, unmark_blocked,
     },
     timer::{TimerHandle, TimerHandler, add_timer, get_time_ns, ms_to_ns},
     vm::{
@@ -511,6 +514,8 @@ impl AtomicTaskState {
     }
 }
 
+/// The privilege a task runs with. Whether a task is an application is
+/// [`Task::is_application`]: a unikernel application is a `Kernel` task.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum TaskType {
     Kernel,
@@ -988,6 +993,9 @@ pub struct Task {
     /// addresses translated through `vm_manager`.
     #[cfg(feature = "unikernel")]
     direct_kernel_buffers: AtomicBool,
+    /// Linux ABI state of a directly linked application task.
+    #[cfg(all(feature = "unikernel", feature = "abi-linux"))]
+    pub(crate) direct_linux_abi: TaskLocal<Option<crate::abi::linux::generic::LinuxAbi>>,
     /// Default ABI module (task-local: only accessed by the executing hart)
     pub default_abi: TaskLocal<Option<Box<dyn AbiModule + Send + Sync>>>,
     /// ABI zones map (task-local: only accessed by the executing hart)
@@ -1066,8 +1074,9 @@ impl CurrentTaskRef {
         }
     }
 
-    #[cfg(feature = "unikernel")]
-    fn from_unikernel_task(task: &'static Task) -> Self {
+    /// The only task of a kernel without a scheduler, which is never removed.
+    #[cfg(not(scheduler))]
+    fn from_sole_task(task: &'static Task) -> Self {
         Self {
             task: NonNull::from(task),
             _not_send_or_sync: PhantomData,
@@ -1273,6 +1282,8 @@ impl Task {
             vm_manager,
             #[cfg(feature = "unikernel")]
             direct_kernel_buffers: AtomicBool::new(false),
+            #[cfg(all(feature = "unikernel", feature = "abi-linux"))]
+            direct_linux_abi: TaskLocal::new(None),
             // The unikernel baseline does not dispatch trap syscalls, so it
             // must not instantiate the native ABI trait object (whose vtable
             // pulls the whole native syscall table into the link).
@@ -1302,6 +1313,31 @@ impl Task {
     #[cfg(feature = "unikernel")]
     pub(crate) fn enable_direct_kernel_buffers(&self) {
         self.direct_kernel_buffers.store(true, Ordering::Release);
+    }
+
+    /// Prepare this unregistered kernel task to run a linked application.
+    ///
+    /// The application executes on the kernel page table, so its VM manager
+    /// edits that table directly. Its demand faults and protection changes
+    /// then take effect without a separate address-space switch.
+    ///
+    /// Dropping this task would free the kernel page table with it. Exit stops
+    /// the whole image, so the task is never reaped.
+    #[cfg(feature = "unikernel")]
+    pub(crate) fn init_linked_application(&self) {
+        // A scheduled task needs its own kernel stack and entry context.
+        // Without a scheduler the application runs on the boot stack.
+        #[cfg(scheduler)]
+        self.init();
+        #[cfg(not(scheduler))]
+        self.state.store(TaskState::Running, Ordering::SeqCst);
+        self.vm_manager
+            .set_asid(crate::vm::get_kernel_vm_manager().get_asid());
+        // The kernel page table already maps these. `init` records them for a
+        // scheduled task.
+        #[cfg(not(scheduler))]
+        crate::vm::add_kernel_memory_maps(self);
+        self.enable_direct_kernel_buffers();
     }
 
     /// Whether this task uses raw kernel virtual addresses for syscall buffers.
@@ -4331,13 +4367,40 @@ impl WaitError {
 impl Drop for Task {
     fn drop(&mut self) {
         self.cancel_software_timers();
+        #[cfg(scheduler)]
+        self.leave_scheduler();
+        crate::vm::teardown_trampoline_for_task_kstack_window(self);
+    }
+}
+
+impl Task {
+    /// Whether this task runs an application rather than kernel work. Only
+    /// applications are processes to the ABI layers: they have pids that
+    /// calls can name, receive signals, and join process scopes and groups.
+    pub fn is_application(&self) -> bool {
+        self.task_type == TaskType::User || self.is_linked_application()
+    }
+
+    #[cfg(feature = "unikernel")]
+    fn is_linked_application(&self) -> bool {
+        crate::unikernel::is_application_task(self.get_id())
+    }
+
+    #[cfg(not(feature = "unikernel"))]
+    fn is_linked_application(&self) -> bool {
+        false
+    }
+
+    /// Drop the scheduler's bookkeeping for this task and detach it from its
+    /// parent. Without the scheduler there is one task and nothing to leave.
+    #[cfg(scheduler)]
+    fn leave_scheduler(&mut self) {
         release_task_deadline(self);
         if matches!(self.get_state(), TaskState::Zombie | TaskState::Terminated)
             && let Some(parent) = self.get_parent_id().and_then(get_task_by_id)
         {
             parent.remove_child(self.id);
         }
-        crate::vm::teardown_trampoline_for_task_kstack_window(self);
     }
 }
 
@@ -4393,31 +4456,6 @@ pub fn clear_mock_current_task() {
     *MOCK_CURRENT_TASK.lock() = None;
 }
 
-#[cfg(feature = "unikernel")]
-static UNIKERNEL_CURRENT_TASK: atomic::AtomicPtr<Task> = atomic::AtomicPtr::new(core::ptr::null_mut());
-
-/// Publish the single unikernel task as the current task for direct kernel
-/// calls. The caller must keep the leaked task alive for the image lifetime.
-#[cfg(feature = "unikernel")]
-pub(crate) fn install_unikernel_current_task(task: &'static Task) {
-    UNIKERNEL_CURRENT_TASK.store(core::ptr::from_ref(task).cast_mut(), Ordering::Release);
-}
-
-/// Return the single unikernel task directly, without the per-CPU scheduler
-/// fallback used by [`mytask`]. Direct-call handlers use this to keep the
-/// skeleton task lookup out of the call graph.
-#[cfg(feature = "unikernel")]
-pub(crate) fn unikernel_task() -> Option<&'static Task> {
-    let task = UNIKERNEL_CURRENT_TASK.load(Ordering::Acquire);
-    if task.is_null() {
-        None
-    } else {
-        // SAFETY: The unikernel entry installs a leaked task before the
-        // application runs and never removes it.
-        Some(unsafe { &*task })
-    }
-}
-
 /// Get a non-owning guard for the current task.
 ///
 /// # Returns
@@ -4433,18 +4471,41 @@ pub fn mytask() -> Option<CurrentTaskRef> {
         }
     }
 
-    #[cfg(feature = "unikernel")]
+    #[cfg(scheduler)]
     {
-        let task = UNIKERNEL_CURRENT_TASK.load(Ordering::Acquire);
-        if !task.is_null() {
-            // SAFETY: The unikernel entry installs a leaked task before the
-            // application runs and never removes it.
-            return Some(CurrentTaskRef::from_unikernel_task(unsafe { &*task }));
-        }
+        let cpu = get_cpu();
+        crate::sched::scheduler::current_task(cpu.get_cpuid())
     }
+    #[cfg(not(scheduler))]
+    sole_task().map(|task| CurrentTaskRef::from_sole_task(task))
+}
 
-    let cpu = get_cpu();
-    current_task(cpu.get_cpuid())
+/// The only task of a kernel built without a scheduler.
+#[cfg(not(scheduler))]
+static SOLE_TASK: Once<Arc<Task>> = Once::new();
+
+/// Make `task` the current task for the rest of the image's life.
+#[cfg(not(scheduler))]
+pub(crate) fn install_sole_task(task: Task) -> &'static Arc<Task> {
+    SOLE_TASK.call_once(|| Arc::new(task))
+}
+
+/// Find a live task by its id.
+#[cfg(scheduler)]
+pub fn get_task_by_id(task_id: usize) -> Option<Arc<Task>> {
+    crate::sched::scheduler::TaskPool::get_task(task_id)
+}
+
+/// Find a live task by its id: without a scheduler, only the sole task.
+#[cfg(not(scheduler))]
+pub fn get_task_by_id(task_id: usize) -> Option<Arc<Task>> {
+    sole_task().filter(|task| task.get_id() == task_id).cloned()
+}
+
+/// The task [`install_sole_task`] installed, once it has.
+#[cfg(not(scheduler))]
+pub(crate) fn sole_task() -> Option<&'static Arc<Task>> {
+    SOLE_TASK.get()
 }
 
 /// Set the current working directory for the current task via VfsManager
@@ -4470,9 +4531,20 @@ pub fn set_current_task_cwd(path: String) -> bool {
     }
 }
 
+/// Where a new task's kernel context starts. Only the scheduler switches to
+/// a new task; a kernel without one never enters a task context.
+#[cfg(not(scheduler))]
+pub fn task_initial_kernel_entrypoint() -> ! {
+    unreachable!("no scheduler switches to a new task")
+}
+
 /// Internal function to perform kernel context switch between tasks
 /// This function is called when a task is first scheduled.
+#[cfg(scheduler)]
 pub fn task_initial_kernel_entrypoint() -> ! {
+    use crate::arch::trap::user::arch_switch_to_user;
+    use crate::sched::scheduler::{current_task, setup_task_execution};
+
     let cpu = get_cpu();
     crate::sched::scheduler::complete_deferred_context_switch(cpu.get_cpuid());
     if let Some(current_task) = current_task(cpu.get_cpuid()) {

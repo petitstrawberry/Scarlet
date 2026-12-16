@@ -15,25 +15,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sync::IrqSpinLock;
-use crate::task::{AtomicTaskState, BlockedType, TaskState};
-
-#[inline]
-fn transition_waiter_to_blocked(state: &AtomicTaskState) -> Result<bool, TaskState> {
-    let blocked = TaskState::Blocked(BlockedType::Uninterruptible);
-    match state.compare_exchange(
-        TaskState::Running,
-        blocked,
-        Ordering::SeqCst,
-        Ordering::SeqCst,
-    ) {
-        Ok(_) => Ok(true),
-        // A remote exit can publish a terminal state while this task still
-        // owns the current CPU. Preserve that state and let the caller
-        // schedule the task away without adding it to the mutex wait queue.
-        Err(TaskState::Zombie | TaskState::Terminated) => Ok(false),
-        Err(actual) => Err(actual),
-    }
-}
+use crate::sync::park::{Blocking, Waiter, wake};
 
 /// A task-context mutual-exclusion lock that sleeps while contended.
 ///
@@ -121,9 +103,7 @@ impl<T> Mutex<T> {
     #[cold]
     #[track_caller]
     fn lock_contended(&self) -> MutexGuard<'_, T> {
-        let task = crate::task::mytask()
-            .expect("contended Mutex::lock requires a current schedulable task");
-        let task_id = task.get_id();
+        let waiter = Waiter::current("Mutex");
 
         loop {
             {
@@ -135,32 +115,25 @@ impl<T> Mutex<T> {
                     return MutexGuard::new(self);
                 }
 
-                match transition_waiter_to_blocked(&task.state) {
-                    Ok(true) => {
-                        crate::sched::scheduler::mark_blocked(task_id);
-                        if !waiters.contains(&task_id) {
-                            waiters.push_back(task_id);
+                match waiter.prepare() {
+                    Ok(Blocking::Blocked) => {
+                        if !waiters.contains(&waiter.id()) {
+                            waiters.push_back(waiter.id());
                         }
                     }
-                    // The schedule below switches a terminal task away through
-                    // the scheduler's normal running_cpu handoff.
-                    Ok(false) => {}
-                    Err(actual) => {
-                        // Do not strand the mutex's internal spin lock if an
-                        // invariant failure reaches the kernel panic handler.
+                    // An exiting task leaves through the block below without
+                    // queueing itself.
+                    Ok(Blocking::Exiting) => {}
+                    Err(error) => {
                         drop(waiters);
-                        panic!(
-                            "Mutex waiter task {} is not running (state={:?})",
-                            task_id, actual
-                        );
+                        error.report("Mutex");
                     }
                 }
             }
 
             // The waiter spin lock and its preemption guard are gone before
-            // the context switch. The task may already have been woken; the
-            // scheduler handles that Ready-before-schedule race.
-            crate::sched::scheduler::schedule(task.get_trapframe());
+            // blocking. A wake that already arrived is handled by `block`.
+            waiter.block();
         }
     }
 
@@ -174,7 +147,7 @@ impl<T> Mutex<T> {
             let Some(task_id) = task_id else {
                 return;
             };
-            if crate::sched::scheduler::wake_task(task_id) {
+            if wake(task_id) {
                 return;
             }
         }
@@ -272,14 +245,5 @@ mod tests {
         let mut mutex = Mutex::new(7u32);
         *mutex.get_mut() = 9;
         assert_eq!(mutex.into_inner(), 9);
-    }
-
-    #[test_case]
-    fn mutex_waiter_transition_preserves_terminal_states() {
-        for terminal in [TaskState::Zombie, TaskState::Terminated] {
-            let state = AtomicTaskState::new(terminal);
-            assert_eq!(transition_waiter_to_blocked(&state), Ok(false));
-            assert_eq!(state.load(Ordering::SeqCst), terminal);
-        }
     }
 }

@@ -9,4 +9,22 @@ fn main() {
 
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=TARGET={target}");
+
+    // `scheduler`: there can be more than one task, switched by the scheduler.
+    // Everything that only exists between tasks belongs to it, such as
+    // preemption and resource groups; waiting for an interrupt does not. Only a unikernel built without its
+    // scheduler component runs one execution context.
+    println!("cargo::rustc-check-cfg=cfg(scheduler)");
+    let feature = |name: &str| std::env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
+    if !feature("UNIKERNEL") || feature("UNIKERNEL_SCHEDULER") {
+        println!("cargo:rustc-cfg=scheduler");
+    }
+
+    // `terminal`: objects can be terminals (line discipline, controlling
+    // terminal, job control). A unikernel console is a plain stream unless the
+    // image selects its terminal component.
+    println!("cargo::rustc-check-cfg=cfg(terminal)");
+    if !feature("UNIKERNEL") || feature("UNIKERNEL_TERMINAL") {
+        println!("cargo:rustc-cfg=terminal");
+    }
 }

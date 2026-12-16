@@ -136,6 +136,10 @@ fn arch_kernel_exception_handler(trapframe: &mut Trapframe, cause: usize) {
         /* Instruction page fault */
         12 => {
             let vaddr = trapframe.epc as usize;
+            #[cfg(feature = "unikernel")]
+            if crate::unikernel::resolve_application_fault(vaddr, AccessOp::Instruction) {
+                return;
+            }
             crate::println!("[kernel trap] inst page fault at {:#x}", vaddr);
             let manager = get_kernel_vm_manager();
             match manager.search_memory_map(vaddr) {
@@ -161,6 +165,18 @@ fn arch_kernel_exception_handler(trapframe: &mut Trapframe, cause: usize) {
             let mut vaddr;
             unsafe {
                 asm!("csrr {}, stval", out(reg) vaddr);
+            }
+
+            #[cfg(feature = "unikernel")]
+            {
+                let op = if cause == 13 {
+                    AccessOp::Load
+                } else {
+                    AccessOp::Store
+                };
+                if crate::unikernel::resolve_application_fault(vaddr, op) {
+                    return;
+                }
             }
 
             // Detect kernel stack overflow via guard-page hit

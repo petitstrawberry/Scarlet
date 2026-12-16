@@ -1,5 +1,6 @@
 use crate::abi::linux::generic::LinuxAbi;
 use crate::arch::Trapframe;
+use crate::sync::park::{block_current, find_task, mark_blocked, wake};
 use crate::sync::{IrqSpinLock, Once};
 use crate::timer::{TimerHandle, TimerHandler, add_timer, get_time_ns};
 use crate::vm::addr::phys_to_virt;
@@ -272,7 +273,7 @@ fn requeue_key(
     remove_unused_queue(destination);
     result.map(|(selected, moved)| {
         for waiter in &selected {
-            let _ = crate::sched::scheduler::wake_task(waiter.task_id);
+            let _ = wake(waiter.task_id);
             waiter.outcome.complete_wake();
         }
         selected.len() + moved
@@ -308,7 +309,7 @@ fn wake_key(key: FutexKey, max: usize, wake_bitset: u32) -> usize {
     };
 
     for waiter in &selected {
-        let _ = crate::sched::scheduler::wake_task(waiter.task_id);
+        let _ = wake(waiter.task_id);
         waiter.outcome.complete_wake();
     }
     let woken = selected.len();
@@ -329,13 +330,13 @@ impl TimerHandler for FutexTimeoutHandler {
         if timeout_won {
             remove_waiter(self.task_id, &self.outcome);
         }
-        if let Some(task) = crate::sched::scheduler::get_task_by_id(self.task_id)
+        if let Some(task) = find_task(self.task_id)
             && let Some(timer_handle) = self.timer_handle.lock().take()
         {
             task.finish_software_timer(timer_handle);
         }
         if timeout_won {
-            let _ = crate::sched::scheduler::wake_task(self.task_id);
+            let _ = wake(self.task_id);
             self.outcome.complete_timeout();
         }
     }
@@ -515,7 +516,7 @@ pub fn sys_futex(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                         task.set_state(crate::task::TaskState::Blocked(
                             crate::task::BlockedType::Interruptible,
                         ));
-                        crate::sched::scheduler::mark_blocked(tid);
+                        mark_blocked(tid);
                         waiters.push_back(FutexWaiter {
                             task_id: tid,
                             bitset: wait_bitset,
@@ -550,7 +551,7 @@ pub fn sys_futex(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 timer_handle
             });
 
-            crate::sched::scheduler::schedule(trapframe);
+            block_current(trapframe);
             let result = outcome.finish_after_resume();
             // A signal or process-control wake can resume the task without a
             // matching FUTEX_WAKE. Remove this exact registration so a later

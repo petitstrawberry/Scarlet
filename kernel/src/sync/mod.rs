@@ -16,6 +16,7 @@ pub mod irq_guard;
 pub mod lazy;
 pub mod mutex;
 pub mod once;
+pub(crate) mod park;
 pub mod preempt;
 pub mod readiness;
 pub mod rw_mutex;

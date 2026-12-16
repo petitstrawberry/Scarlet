@@ -2,6 +2,7 @@ use core::{arch::asm, ptr::read_unaligned};
 
 pub mod sbi;
 
+#[cfg(scheduler)]
 pub fn idle() -> ! {
     loop {
         // Work this CPU queued for itself while switching to idle has no IPI
@@ -14,6 +15,16 @@ pub fn idle() -> ! {
         unsafe {
             asm!("wfi", options(nostack));
         }
+    }
+}
+
+/// Stop this hart. Without the scheduler component there is no other execution
+/// context to run, so idling is halting with interrupts left masked.
+#[cfg(not(scheduler))]
+pub fn idle() -> ! {
+    loop {
+        // SAFETY: WFI does not access Rust-managed memory.
+        unsafe { asm!("wfi", options(nomem, nostack)) };
     }
 }
 

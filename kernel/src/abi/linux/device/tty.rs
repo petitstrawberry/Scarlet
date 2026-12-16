@@ -884,12 +884,17 @@ pub fn is_tty_ioctl_target(request: u32, kernel_object: &KernelObject) -> bool {
     }
 }
 
+// The predicates only look at what the object is. Fetching the device would
+// coerce `TtyDevice` to `dyn Device` and so link the whole terminal into any
+// image that writes to a file, terminal or not.
 fn is_tty_kernel_object(kernel_object: &KernelObject) -> bool {
-    tty_shared_device_from_object(kernel_object).is_some()
+    devpts_file_object(kernel_object).is_some_and(|devpts| !devpts.is_master_endpoint())
+        || tty_char_device_from_object(kernel_object).is_some()
 }
 
 fn is_tty_or_pty_kernel_object(kernel_object: &KernelObject) -> bool {
-    tty_or_pty_shared_device_from_object(kernel_object).is_some()
+    devpts_file_object(kernel_object).is_some()
+        || tty_char_device_from_object(kernel_object).is_some()
 }
 
 fn tty_shared_device_from_object(
@@ -899,7 +904,13 @@ fn tty_shared_device_from_object(
         let dev: Arc<dyn crate::device::Device> = tty;
         return Some(dev);
     }
+    tty_char_device_from_object(kernel_object)
+}
 
+/// The terminal behind a character-device file.
+fn tty_char_device_from_object(
+    kernel_object: &KernelObject,
+) -> Option<Arc<dyn crate::device::Device>> {
     let file_obj = kernel_object.as_file()?;
     let metadata = file_obj.metadata().ok()?;
     let FileType::CharDevice(info) = metadata.file_type else {
@@ -915,17 +926,6 @@ fn tty_shared_device_from_object(
     } else {
         None
     }
-}
-
-fn tty_or_pty_shared_device_from_object(
-    kernel_object: &KernelObject,
-) -> Option<Arc<dyn crate::device::Device>> {
-    if let Some(devpts) = devpts_file_object(kernel_object) {
-        let dev: Arc<dyn crate::device::Device> = devpts.connected_tty_device();
-        return Some(dev);
-    }
-
-    tty_shared_device_from_object(kernel_object)
 }
 
 fn devpts_file_object(kernel_object: &KernelObject) -> Option<&DevPtsFileObject> {

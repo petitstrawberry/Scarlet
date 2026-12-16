@@ -1,8 +1,12 @@
+#[cfg(scheduler)]
+pub mod cgroup;
+#[cfg(not(scheduler))]
+#[path = "cgroup_disabled.rs"]
 pub mod cgroup;
 pub mod credentials;
+mod device_tree;
 #[cfg(feature = "unikernel")]
 pub mod direct;
-mod device_tree;
 mod power_supply;
 pub mod seccomp;
 #[macro_use]
@@ -831,22 +835,6 @@ syscall_table! {
     FaccessAt2 = 439 => fs::sys_faccessat2,
     ;
     direct {
-        Read => read = scarlet_unikernel_linux_read {
-            fd: usize = 0,
-            buffer: usize = 1,
-            count: usize = 2,
-        } -> isize = crate::abi::linux::generic::direct::invoke(|abi, task| {
-            crate::abi::linux::generic::fs::read_args(abi, task, fd, buffer, count, None)
-        });
-
-        Write => write = scarlet_unikernel_linux_write {
-            fd: usize = 0,
-            buffer: usize = 1,
-            count: usize = 2,
-        } -> isize = crate::abi::linux::generic::direct::invoke(|abi, task| {
-            crate::abi::linux::generic::fs::write_args(abi, task, fd, buffer, count, None)
-        });
-
         ClockGettime => clock_gettime = scarlet_unikernel_linux_clock_gettime {
             clock_id: i32 = 0,
             timespec: usize = 1,
@@ -864,6 +852,101 @@ syscall_table! {
     }
     ;
     synthetic {
+        Read => read = scarlet_unikernel_linux_read {
+            fd: usize = 0,
+            buffer: usize = 1,
+            count: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_read;
+
+        Write => write = scarlet_unikernel_linux_write {
+            fd: usize = 0,
+            buffer: usize = 1,
+            count: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_write;
+
+        Nanosleep => nanosleep = scarlet_unikernel_linux_nanosleep {
+            requested: usize = 0,
+            remaining: usize = 1,
+        } -> isize = crate::abi::linux::generic::time::sys_nanosleep;
+
+        ClockNanosleep => clock_nanosleep = scarlet_unikernel_linux_clock_nanosleep {
+            clock_id: usize = 0,
+            flags: usize = 1,
+            requested: usize = 2,
+            remaining: usize = 3,
+        } -> isize = crate::abi::linux::generic::time::sys_clock_nanosleep;
+
+        Futex => futex = scarlet_unikernel_linux_futex {
+            uaddr: usize = 0,
+            op: usize = 1,
+            value: usize = 2,
+            timeout: usize = 3,
+            uaddr2: usize = 4,
+            value3: usize = 5,
+        } -> isize = crate::abi::linux::generic::futex::sys_futex;
+
+        SchedYield => sched_yield = scarlet_unikernel_linux_sched_yield {
+        } -> isize = crate::abi::linux::generic::proc::sys_sched_yield;
+
+        Ppoll => ppoll = scarlet_unikernel_linux_ppoll {
+            fds: usize = 0,
+            nfds: usize = 1,
+            timeout: usize = 2,
+            sigmask: usize = 3,
+            sigsetsize: usize = 4,
+        } -> isize = crate::abi::linux::generic::fs::sys_ppoll;
+
+        Pselect6 => pselect6 = scarlet_unikernel_linux_pselect6 {
+            nfds: usize = 0,
+            readfds: usize = 1,
+            writefds: usize = 2,
+            exceptfds: usize = 3,
+            timeout: usize = 4,
+            sigmask: usize = 5,
+        } -> isize = crate::abi::linux::generic::fs::sys_pselect6;
+
+        Eventfd2 => eventfd2 = scarlet_unikernel_linux_eventfd2 {
+            initval: usize = 0,
+            flags: usize = 1,
+        } -> isize = crate::abi::linux::generic::fs::sys_eventfd2;
+
+        EpollCreate1 => epoll_create1 = scarlet_unikernel_linux_epoll_create1 {
+            flags: usize = 0,
+        } -> isize = crate::abi::linux::generic::fs::sys_epoll_create1;
+
+        EpollCtl => epoll_ctl = scarlet_unikernel_linux_epoll_ctl {
+            epfd: usize = 0,
+            op: usize = 1,
+            fd: usize = 2,
+            event: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_epoll_ctl;
+
+        EpollPwait => epoll_pwait = scarlet_unikernel_linux_epoll_pwait {
+            epfd: usize = 0,
+            events: usize = 1,
+            maxevents: usize = 2,
+            timeout: usize = 3,
+            sigmask: usize = 4,
+            sigsetsize: usize = 5,
+        } -> isize = crate::abi::linux::generic::fs::sys_epoll_pwait;
+
+        TimerfdCreate => timerfd_create = scarlet_unikernel_linux_timerfd_create {
+            clock_id: usize = 0,
+            flags: usize = 1,
+        } -> isize = crate::abi::linux::generic::time::sys_timerfd_create;
+
+        TimerfdSettime => timerfd_settime = scarlet_unikernel_linux_timerfd_settime {
+            fd: usize = 0,
+            flags: usize = 1,
+            new_value: usize = 2,
+            old_value: usize = 3,
+        } -> isize = crate::abi::linux::generic::time::sys_timerfd_settime;
+
+        TimerfdGettime => timerfd_gettime = scarlet_unikernel_linux_timerfd_gettime {
+            fd: usize = 0,
+            current: usize = 1,
+        } -> isize = crate::abi::linux::generic::time::sys_timerfd_gettime;
+
         Brk => brk = scarlet_unikernel_linux_brk {
             addr: usize = 0,
         } -> isize = crate::abi::linux::generic::proc::sys_brk;

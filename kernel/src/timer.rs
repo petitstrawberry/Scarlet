@@ -723,6 +723,8 @@ pub fn add_timer(
     handler: &Arc<dyn TimerHandler>,
     context: usize,
 ) -> TimerHandle {
+    #[cfg(not(scheduler))]
+    crate::sync::park::use_interrupts();
     let owner_cpu = local_cpu_id();
     let (soft_deadline_ns, _) = software_timer_deadlines(get_time_ns(), deadline_ns, precision);
     let id = {

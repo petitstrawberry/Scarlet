@@ -16,13 +16,15 @@
 /// variant as the number source keeps the trap and direct paths from diverging
 /// on syscall numbers.
 ///
-/// The split between handler and metadata was chosen because the existing
-/// table has entries whose trap handlers need a `Trapframe`. Handlers with a
-/// trapframe-free core stay in `direct`; audited non-blocking handlers whose
-/// only frame use is argument/return passing live in `synthetic`. Handlers
-/// that require a real saved frame (blocking waits, clone/fork, signal
-/// delivery/sigreturn) are intentionally absent. The macro lives in one
-/// invocation in `generic/mod.rs`, so an entry can only name a variant that
+/// A `#[cfg(...)]` before a synthetic entry names the component that provides
+/// it. Without that component the entry returns `-ENOSYS` and links none of the
+/// handler.
+///
+/// Handlers with a trapframe-free core stay in `direct`; handlers whose only
+/// frame use is argument/return passing live in `synthetic`, including ones
+/// that block, because the scheduler saves the caller on its kernel stack.
+/// Handlers that create or rewrite a register context (clone, execve,
+/// sigreturn) are intentionally absent. An entry can only name a variant that
 /// exists in the trap table.
 macro_rules! syscall_table {
     (
@@ -62,6 +64,7 @@ macro_rules! syscall_table {
         ;
         synthetic {
             $(
+                $(#[cfg($s_cfg:meta)])?
                 $s_variant:ident => $s_rust_name:ident = $s_c_name:ident {
                     $(
                         $s_arg_name:ident : $s_arg_ty:ty = $s_arg_index:tt
@@ -117,6 +120,7 @@ macro_rules! syscall_table {
                 /// trap handler. The handler receives a stack-local frame
                 /// containing the syscall arguments; the return value is the
                 /// handler result.
+                #[cfg(all($($s_cfg)?))]
                 #[inline]
                 pub fn $s_rust_name($($s_arg_name: $s_arg_ty),*) -> $s_ret {
                     let mut args = [0usize; 6];
@@ -126,6 +130,15 @@ macro_rules! syscall_table {
                         $s_variant,
                         args,
                     )
+                }
+
+                /// The entry of a component this image leaves out. Linking
+                /// it keeps none of the handler's code.
+                #[cfg(not(all($($s_cfg)?)))]
+                #[inline]
+                pub fn $s_rust_name($($s_arg_name: $s_arg_ty),*) -> $s_ret {
+                    $( let _ = $s_arg_name; )*
+                    crate::abi::linux::generic::direct::enosys()
                 }
 
                 /// C-ABI direct-link symbol generated from the same handler.
@@ -140,24 +153,6 @@ macro_rules! syscall_table {
             #[inline]
             pub fn syscall_const<const NUMBER: usize>(args: [usize; 6]) -> isize {
                 match NUMBER {
-                    $(
-                        $variant => {
-                            $rust_name($(args[$arg_index] as $arg_ty),*)
-                        }
-                    )*
-                    $(
-                        $s_variant => {
-                            $s_rust_name($(args[$s_arg_index] as $s_arg_ty),*)
-                        }
-                    )*
-                    _ => crate::abi::linux::generic::direct::enosys(),
-                }
-            }
-
-            /// Runtime-number fallback for an unmodified single syscall stub.
-            #[inline]
-            pub fn syscall(number: usize, args: [usize; 6]) -> isize {
-                match number {
                     $(
                         $variant => {
                             $rust_name($(args[$arg_index] as $arg_ty),*)

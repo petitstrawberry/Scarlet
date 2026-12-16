@@ -50,5 +50,13 @@ limine = ["dep:limine"]
 # Architecture-specific Linux-compatible entry and early initialization.
 linux-boot = []
 hosted = ["dep:scarlet-hosted-runtime"]
-# Minimal single-task/single-address-space unikernel entry (off by default).
+# Link the kernel into one application image instead of loading `/init`.
 unikernel = []
+# Unikernel component: more than one task. The application runs as a scheduled
+# task, and what only exists between tasks (resource groups, cgroups) comes
+# with it. Waiting (sleep, poll, timers) works without it.
+unikernel-scheduler = ["unikernel"]
+# Unikernel component: terminals. Linux terminal ioctls, controlling terminals
+# and job control, which signals other tasks, so it needs the scheduler.
+# Without it terminal requests fail with ENOTTY.
+unikernel-terminal = ["unikernel-scheduler"]

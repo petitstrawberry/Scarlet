@@ -396,6 +396,14 @@ impl VirtualMemoryPermission {
     pub fn contained_in(&self, permissions: usize) -> bool {
         permissions & (*self as usize) != 0
     }
+
+    /// Whether a leaf entry must be reachable from an unprivileged mode.
+    ///
+    /// A unikernel application runs at kernel privilege, so its mappings keep
+    /// the logical `User` bit in VM metadata but never expose it to hardware.
+    pub(crate) fn needs_unprivileged_entry(permissions: usize) -> bool {
+        !cfg!(feature = "unikernel") && Self::User.contained_in(permissions)
+    }
 }
 
 pub enum VirtualMemoryRegion {

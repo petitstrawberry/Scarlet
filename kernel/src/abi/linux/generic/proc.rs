@@ -8,7 +8,7 @@ use crate::{
     sched::scheduler::{
         get_all_task_ids, get_task_by_id, online_cpu_mask, schedule, update_task_nice,
     },
-    task::{CloneFlags, ExitStatusPolicy, SCHED_NICE_MAX, SCHED_NICE_MIN, Task, TaskType, mytask},
+    task::{CloneFlags, ExitStatusPolicy, SCHED_NICE_MAX, SCHED_NICE_MIN, Task, mytask},
 };
 
 // /// VFS v2 helper function for path absolutization
@@ -209,7 +209,7 @@ fn linux_raw_priority(nice: i32) -> usize {
 }
 
 fn is_linux_scheduler_target(task: &Task) -> bool {
-    matches!(task.task_type, TaskType::User)
+    task.is_application()
 }
 
 fn resolve_task_pid(caller: &Task, pid: usize) -> Result<Arc<Task>, usize> {
@@ -548,7 +548,7 @@ pub fn sys_sched_yield(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize 
     task.fixed_priority.request_yield();
 
     trapframe.increment_pc_next(&task);
-    schedule(trapframe);
+    crate::sync::park::yield_now(trapframe);
 
     0
 }
@@ -627,8 +627,7 @@ fn linux_group_leader_by_pid(current: &Task, pid: i32) -> Option<Arc<Task>> {
         return None;
     }
     let global_id = current.get_namespace().resolve_global_id(pid as usize)?;
-    let member =
-        get_task_by_id(global_id).filter(|task| matches!(task.task_type, TaskType::User))?;
+    let member = get_task_by_id(global_id).filter(|task| task.is_application())?;
     get_task_by_id(member.get_thread_group_id()).or(Some(member))
 }
 
@@ -650,7 +649,7 @@ fn all_linux_group_leaders(current: &Task) -> Vec<Arc<Task>> {
         let Some(task) = get_task_by_id(task_id) else {
             continue;
         };
-        if !matches!(task.task_type, TaskType::User) {
+        if !task.is_application() {
             continue;
         }
         let leader_id = task.get_thread_group_id();
@@ -761,6 +760,13 @@ pub fn sys_brk(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     // If new_brk is 0, just return current brk (query current brk)
     if new_brk == 0 {
+        return task.get_brk();
+    }
+
+    // A linked application's break shares the kernel page table, so it must
+    // not shrink past its start into unrelated mappings.
+    #[cfg(feature = "unikernel")]
+    if new_brk < super::direct::BRK_BASE {
         return task.get_brk();
     }
 
@@ -2462,6 +2468,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::task::TaskType;
 
     #[test_case]
     fn prctl_rejects_unimplemented_tagged_pointer_and_security_operations() {

@@ -12,55 +12,40 @@
 //! syscall definition table that produces the trap dispatcher and `Syscall`
 //! enum. There are two generated forms:
 //!
-//! - Fast path (`read`, `write`, `clock_gettime`, `exit`, `exit_group`): calls
-//!   a trapframe-free handler core directly with no `Trapframe` at all.
+//! - Frame-free (`clock_gettime`, `exit`, `exit_group`): calls a handler core
+//!   with no `Trapframe` at all.
 //! - Synthetic trapframe: builds a stack-local `Trapframe`, fills the syscall
 //!   number and argument registers, calls the existing concrete trap handler
 //!   directly, and returns its result. It never goes through
 //!   `dispatch_standard_common_syscall` or the trap vector.
 //!
 //! Both forms call the handler directly through a monomorphized closure, not a
-//! function pointer or runtime-number table lookup. Trap-premised side effects
-//! are disabled for the single direct-call task: `increment_pc_next` returns
-//! early when `task.uses_direct_kernel_buffers()` is set (RISC-V) or is already
-//! a no-op (AArch64), and blocking waits in the synthetic handlers are refused
-//! instead of saving the synthetic frame in the scheduler. Handlers that need
-//! a real saved frame (clone/fork, blocking waits, signal delivery/sigreturn)
-//! are absent from the synthetic table and therefore return `-ENOSYS`.
+//! function pointer or a lookup by number. With the scheduler component the
+//! handlers may block: the scheduler saves the calling context on the task's
+//! kernel stack and never resumes through the synthetic frame.
+//! `increment_pc_next` has no effect for the application. Handlers that create
+//! or rewrite a register context (clone, execve, sigreturn) are absent from the
+//! table.
 //!
-//! The generated [`syscall_const`] accepts the syscall number as a const
-//! generic so a caller that passes a `Syscall` constant gets the same direct
-//! handler call after monomorphization; Rust can inline the wrapper's MIR
-//! across crate boundaries without LTO. [`syscall`] and
-//! `scarlet_unikernel_linux_syscall` are the runtime-number fallback for a
-//! single unmodified C syscall stub (`__syscall(number, ...)`) and do keep a
-//! small runtime match over the supported calls. They are not the intended
-//! path for new unikernel shims.
+//! # Only the calls an application makes are linked
 //!
-//! # Relation to Unikraft's syscall shim
+//! There is no entry that takes the syscall number at run time, and the
+//! syscall exception (`ecall`/`svc`) panics. The application, or the libc it
+//! is built with, calls each typed entry by name, so the image keeps exactly
+//! the handlers it calls. The generated [`syscall_const`] takes the number as a
+//! const generic, for Rust code that names a call by its `Syscall` constant:
+//! the number is folded at monomorphization to the same typed call.
 //!
-//! The macro-generated per-syscall entries follow the same idea as Unikraft's
-//! `UK_SYSCALL_DEFINE` / `UK_SYSCALL_R_DEFINE` macros and its generated
-//! syscall shim table: one syscall definition produces typed symbols while a
-//! number-indexed table remains available for binary/vsyscall compatibility
-//! (see <https://unikraft.org/docs/internals/syscall-shim> and
-//! <https://unikraft.org/blog/2022-12-02-unikraft-releases-janus>). Unlike
-//! Unikraft's musl integration, this module does not rewrite libc internals at
-//! compile time; an application links either the per-syscall C symbols or the
-//! small function-level libc shim, and the number-format fallback is kept only
-//! for unmodified single-stub callers.
-//!
-//! The linked application and the kernel share one address space. A single
-//! static task supplies the existing handler context (`mytask()`, fd table,
-//! handle table), and its buffer flag makes usercopy access kernel virtual
-//! addresses directly instead of translating through `Task::vm_manager`.
+//! The linked application and the kernel share one address space and one page
+//! table. Usercopy accesses the application's pointers directly, and its
+//! mappings are demand-faulted by the kernel trap handler.
 //! Every syscall not listed in the direct table returns `-ENOSYS`.
 
-use alloc::{boxed::Box, string::ToString, sync::Arc};
+use alloc::sync::Arc;
 use core::any::Any;
 
 use crate::{
-    abi::linux::generic::{LinuxAbi, Syscall, errno},
+    abi::linux::generic::{LinuxAbi, errno},
     arch::Trapframe,
     fs::{FileMetadata, FilePermission, FileType, SeekFrom},
     object::{
@@ -71,22 +56,10 @@ use crate::{
         },
         handle::{AccessMode, HandleMetadata, HandleType, StandardInputOutput},
     },
-    sync::{IrqSpinLock, Once},
-    task::{Task, TaskType},
+    task::Task,
 };
 
 pub use super::direct_generated::*;
-
-/// `read(2)` syscall number used by the const-generic entry point.
-pub const READ_NUMBER: usize = Syscall::Read as usize;
-/// `write(2)` syscall number used by the const-generic entry point.
-pub const WRITE_NUMBER: usize = Syscall::Write as usize;
-/// `clock_gettime(2)` syscall number used by the const-generic entry point.
-pub const CLOCK_GETTIME_NUMBER: usize = Syscall::ClockGettime as usize;
-/// `exit(2)` syscall number used by the const-generic entry point.
-pub const EXIT_NUMBER: usize = Syscall::Exit as usize;
-/// `exit_group(2)` syscall number used by the const-generic entry point.
-pub const EXIT_GROUP_NUMBER: usize = Syscall::ExitGroup as usize;
 
 /// Early console exposed as a Linux stream object.
 ///
@@ -169,29 +142,17 @@ impl FileObject for DirectConsoleFile {
     }
 }
 
-struct DirectState {
-    abi: LinuxAbi,
-}
+/// Start of the application's program break: a quarter of the lower address
+/// range, clear of both the kernel image and the mmap area.
+pub(super) const BRK_BASE: usize = crate::environment::USER_LOWER_CANONICAL_END / 4;
 
-static STATE: Once<IrqSpinLock<DirectState>> = Once::new();
-
-/// Initialize the single unikernel Linux task, its stdio descriptors, and the
-/// shared ABI state. Called from [`crate::unikernel::unikernel_entry`] before
-/// the application entry starts.
-pub fn init() {
-    if STATE.is_completed() {
-        return;
-    }
-
-    let mut boot_task = Task::new("unikernel".to_string(), 0, TaskType::Kernel);
-    // The single static unikernel task is never added to the scheduler's
-    // task pool, but Linux ABI handlers expect a namespace-local PID/TID.
-    boot_task.set_id(1);
-    boot_task.set_thread_group_id(1);
-    boot_task.set_namespace_id(1);
-    let task: &'static Task = Box::leak(Box::new(boot_task));
-    task.enable_direct_kernel_buffers();
-    crate::task::install_unikernel_current_task(task);
+/// Give an unregistered application task its Linux ABI state and standard
+/// descriptors.
+pub(crate) fn init(task: &Task) {
+    // Only publish the starting value: `set_brk` would back everything below it.
+    task.brk
+        .store(BRK_BASE, core::sync::atomic::Ordering::SeqCst);
+    task.vm_manager.set_mmap_base(super::mm::LINUX_MMAP_BASE);
 
     let mut abi = LinuxAbi::default();
     abi.bind_task_signals(task);
@@ -213,7 +174,9 @@ pub fn init() {
     let stderr = insert(StandardInputOutput::Stderr, AccessMode::WriteOnly);
     abi.init_std_fds(stdin, stdout, stderr);
 
-    let _ = STATE.set(IrqSpinLock::new(DirectState { abi }));
+    // SAFETY: The task is not registered with the scheduler yet, so nothing
+    // else can reach its task-local state.
+    unsafe { *task.direct_linux_abi.get_mut() = Some(abi) };
 }
 
 #[inline]
@@ -221,51 +184,50 @@ pub(super) const fn enosys() -> isize {
     -(errno::ENOSYS as isize)
 }
 
-/// Run one trapframe-free Linux ABI handler against the single unikernel task.
+/// Run one Linux ABI handler on the calling application task.
 ///
 /// `handler` is monomorphized so the call is direct; it is not a function
-/// pointer or a runtime-number table lookup. The existing generic handler sees
-/// the same `LinuxAbi`, fd table, and handle table as the trap path, but no
-/// `Trapframe` is created or installed and no trap return happens.
+/// pointer or a runtime-number table lookup. The caller is an ordinary
+/// scheduled kernel task: a handler that blocks switches away on this kernel
+/// stack and resumes here, so no lock may be held across the call.
 #[inline(always)]
-pub(super) fn invoke(handler: impl FnOnce(&mut LinuxAbi, &crate::task::Task) -> usize) -> isize {
-    let Some(state) = STATE.get() else {
+pub(super) fn invoke(handler: impl FnOnce(&mut LinuxAbi, &Task) -> usize) -> isize {
+    let Some(task) = crate::task::mytask() else {
         return enosys();
     };
-    let Some(task) = crate::task::unikernel_task() else {
+    // SAFETY: The state is task-local and the calling task is its owner.
+    // Handlers never reenter these entry points.
+    let Some(abi) = (unsafe { task.direct_linux_abi.get_mut() }) else {
         return enosys();
     };
-    let mut state = state.lock();
-    handler(&mut state.abi, task) as isize
+    // Syscall handlers run with interrupts masked when entered by a trap, and
+    // may share locks with interrupt handlers on that basis.
+    let interrupts = crate::arch::interrupt::save_and_disable_interrupts();
+    #[cfg(not(scheduler))]
+    crate::sync::park::poll_interrupts();
+    let result = handler(abi, &task) as isize;
+    crate::arch::interrupt::restore_interrupts(interrupts);
+    result
 }
 
-/// Run one audited concrete trap handler against a synthetic stack-local
-/// [`Trapframe`] for the single unikernel task.
+/// Run one concrete trap handler against a stack-local [`Trapframe`].
 ///
-/// The frame carries the syscall number and argument registers. Handlers in
-/// this path are restricted to those whose frame use is argument/return
-/// passing only; `increment_pc_next` is disabled for the direct task, and
-/// blocking waits must not be reachable (see `fs::sys_vectored_io` and the
-/// audit table in `UNIKERNEL_STD.md`).
+/// The frame only carries the syscall number and arguments. Scheduling saves
+/// the calling context on the kernel stack, not in this frame, so blocking
+/// handlers work unchanged. Handlers that create or rewrite a register context
+/// (clone, execve, sigreturn) cannot use it.
 #[inline(always)]
 pub(super) fn invoke_synthetic(
     handler: impl FnOnce(&mut LinuxAbi, &mut Trapframe) -> usize,
     number: usize,
     args: [usize; 6],
 ) -> isize {
-    let Some(state) = STATE.get() else {
-        return enosys();
-    };
-    let Some(_task) = crate::task::unikernel_task() else {
-        return enosys();
-    };
     let mut trapframe = Trapframe::new();
     trapframe.set_syscall_number(number);
     for (index, value) in args.into_iter().enumerate() {
         trapframe.set_arg(index, value);
     }
-    let mut state = state.lock();
-    handler(&mut state.abi, &mut trapframe) as isize
+    invoke(|abi, _task| handler(abi, &mut trapframe))
 }
 
 fn halt_with_status(status: i32, label: &str) -> ! {
@@ -278,43 +240,12 @@ fn halt_with_status(status: i32, label: &str) -> ! {
 
 /// Call the Linux `exit(2)` handler core and stop the CPU.
 pub(super) fn exit_with(status: i32, label: &str) -> ! {
-    if STATE.get().is_some()
-        && let Some(task) = crate::task::unikernel_task()
-    {
-        crate::abi::linux::generic::proc::request_exit(task, status);
-    }
     halt_with_status(status, label)
 }
 
 /// Call the Linux `exit_group(2)` handler core and stop the CPU.
 pub(super) fn exit_with_group(status: i32, label: &str) -> ! {
-    if STATE.get().is_some()
-        && let Some(task) = crate::task::unikernel_task()
-    {
-        crate::abi::linux::generic::proc::request_exit_group(task, status);
-    }
     halt_with_status(status, label)
-}
-
-/// C-ABI direct Linux syscall entry for an unmodified libc syscall stub.
-///
-/// This is the runtime-number fallback; it keeps a small match over the
-/// supported calls and cannot fold the syscall number at the call site. Prefer
-/// the per-syscall C symbols (`scarlet_unikernel_linux_read`, etc.) or the
-/// function-level libc shim when linking a custom shim or patched libc. This
-/// fallback exists only for callers that still issue a single numbered
-/// `__syscall(number, ...)` stub.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scarlet_unikernel_linux_syscall(
-    number: usize,
-    arg0: usize,
-    arg1: usize,
-    arg2: usize,
-    arg3: usize,
-    arg4: usize,
-    arg5: usize,
-) -> isize {
-    super::direct_generated::syscall(number, [arg0, arg1, arg2, arg3, arg4, arg5])
 }
 
 #[cfg(test)]
@@ -323,16 +254,6 @@ mod tests {
 
     #[test_case]
     fn unsupported_syscalls_return_enosys() {
-        assert_eq!(syscall(9999, [0; 6]), enosys());
         assert_eq!(super::syscall_const::<{ 9999 }>([0; 6]), enosys());
-    }
-
-    #[test_case]
-    fn direct_table_uses_linux_syscall_numbers() {
-        assert_eq!(READ_NUMBER, 63);
-        assert_eq!(WRITE_NUMBER, 64);
-        assert_eq!(CLOCK_GETTIME_NUMBER, 113);
-        assert_eq!(EXIT_NUMBER, 93);
-        assert_eq!(EXIT_GROUP_NUMBER, 94);
     }
 }

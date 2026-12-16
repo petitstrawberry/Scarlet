@@ -339,7 +339,9 @@ compile_error!("The hosted kernel selects its own boot and execution platform");
 #[cfg(all(feature = "abi-android", not(feature = "abi-linux")))]
 compile_error!("The Android ABI requires the abi-linux feature");
 #[cfg(all(feature = "hosted", feature = "unikernel"))]
-compile_error!("The hosted kernel selects its own execution platform and cannot run as a bare-metal unikernel");
+compile_error!(
+    "The hosted kernel selects its own execution platform and cannot run as a bare-metal unikernel"
+);
 use crate::mem::address::{PhysAddr, VirtAddr};
 use crate::vm::direct_map::DirectMapWindow;
 use alloc::string::ToString;
@@ -723,6 +725,11 @@ pub extern "C" fn start_kernel(boot_info: &BootInfo) -> ! {
     /* After this point, we can use the heap */
     #[cfg(feature = "unikernel")]
     {
+        kernel_vm_init(
+            boot_info.direct_map_regions,
+            boot_info.initramfs_paddr,
+            heap_paddr,
+        );
         crate::unikernel::unikernel_entry(boot_info, heap_paddr);
     }
 

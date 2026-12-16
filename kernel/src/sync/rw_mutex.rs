@@ -14,7 +14,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sync::IrqSpinLock;
-use crate::task::{AtomicTaskState, BlockedType, TaskState};
+use crate::sync::park::{Blocking, Waiter, wake};
 
 /// The state's writer bit; the rest counts readers.
 const WRITER: usize = 1 << (usize::BITS - 1);
@@ -109,9 +109,7 @@ impl<T> RwMutex<T> {
     #[cold]
     #[track_caller]
     fn contended(&self, writer: bool) {
-        let task =
-            crate::task::mytask().expect("contended RwMutex requires a current schedulable task");
-        let task_id = task.get_id();
+        let waiter = Waiter::current("RwMutex");
         loop {
             {
                 // Retrying under the waiter lock closes the release/enqueue
@@ -126,14 +124,13 @@ impl<T> RwMutex<T> {
                 if acquired {
                     return;
                 }
-                match transition_waiter_to_blocked(&task.state) {
-                    Ok(true) => {
-                        crate::sched::scheduler::mark_blocked(task_id);
-                        if !waiters.contains(&task_id) {
-                            waiters.push_back(task_id);
+                match waiter.prepare() {
+                    Ok(Blocking::Blocked) => {
+                        if !waiters.contains(&waiter.id()) {
+                            waiters.push_back(waiter.id());
                         }
                     }
-                    Ok(false) => {
+                    Ok(Blocking::Exiting) => {
                         // A terminal task leaves for good: it must not keep
                         // readers waiting behind its writer intent.
                         if writer {
@@ -142,16 +139,13 @@ impl<T> RwMutex<T> {
                             self.wake_all();
                         }
                     }
-                    Err(actual) => {
+                    Err(error) => {
                         drop(waiters);
-                        panic!(
-                            "RwMutex waiter task {} is not running (state={:?})",
-                            task_id, actual
-                        );
+                        error.report("RwMutex");
                     }
                 }
             }
-            crate::sched::scheduler::schedule(task.get_trapframe());
+            waiter.block();
         }
     }
 
@@ -171,22 +165,8 @@ impl<T> RwMutex<T> {
     fn wake_all(&self) {
         let waiting: VecDeque<usize> = core::mem::take(&mut *self.waiters.lock());
         for task_id in waiting {
-            crate::sched::scheduler::wake_task(task_id);
+            wake(task_id);
         }
-    }
-}
-
-fn transition_waiter_to_blocked(state: &AtomicTaskState) -> Result<bool, TaskState> {
-    let blocked = TaskState::Blocked(BlockedType::Uninterruptible);
-    match state.compare_exchange(
-        TaskState::Running,
-        blocked,
-        Ordering::SeqCst,
-        Ordering::SeqCst,
-    ) {
-        Ok(_) => Ok(true),
-        Err(TaskState::Zombie | TaskState::Terminated) => Ok(false),
-        Err(actual) => Err(actual),
     }
 }
 
