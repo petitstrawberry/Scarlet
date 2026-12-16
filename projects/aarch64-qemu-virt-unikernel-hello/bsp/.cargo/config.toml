@@ -1,6 +1,12 @@
 [profile.dev]
 opt-level = 3
 
+# The release image is built for size.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+
 [build]
 target = "../../../kernel/targets/aarch64-unknown-none-elf-linux-boot.json"
 
