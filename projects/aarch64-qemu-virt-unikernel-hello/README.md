@@ -54,9 +54,8 @@ cargo scarlet run --project projects/aarch64-qemu-virt-unikernel-hello --release
 ```
 
 QEMU passes the FDT in `x0` only to a Linux Image, so `tools/run.sh` converts
-the ELF to a flat Image first, leaving out the `.ksym` symbol table that
-`cargo scarlet` attaches. It boots the image and exits with the application's
-status, read from the console.
+the ELF to a flat Image first. It boots the image and exits with the
+application's status, read from the console.
 
 It uses HVF on an Apple Silicon Mac and KVM on an AArch64 Linux host that gives
 access to `/dev/kvm`, and TCG elsewhere. `SCARLET_QEMU_ACCEL` (`hvf`, `kvm` or

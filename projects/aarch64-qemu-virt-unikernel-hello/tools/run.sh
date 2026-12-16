@@ -1,8 +1,7 @@
 #!/bin/sh
 # Boot the image on QEMU virt and exit with the status the application exited
 # with, read from the console. QEMU passes the FDT in x0 only to a Linux arm64
-# Image, so the ELF is converted to one first. The symbol table cargo-scarlet
-# attaches (.ksym) is not part of the loaded image.
+# Image, so the ELF is converted to one first.
 #
 # SCARLET_QEMU_ACCEL overrides the accelerator: hvf, kvm or tcg.
 set -eu
@@ -12,7 +11,7 @@ PROFILE=debug
 IMAGE="${1:-$PROJECT/bsp/target/aarch64-unknown-none-elf-linux-boot/$PROFILE/scarlet}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-llvm-objcopy -O binary --remove-section=.ksym "$IMAGE" "$WORK/Image"
+llvm-objcopy -O binary "$IMAGE" "$WORK/Image"
 
 # Run on the host's CPU where that is possible: the host must be AArch64 and
 # allow virtual machines, and QEMU must support its interface.
