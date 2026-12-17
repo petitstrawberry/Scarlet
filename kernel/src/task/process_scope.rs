@@ -1,7 +1,7 @@
 //! Explicit lifecycle membership and orphan reaping, independent of PID namespaces.
 use crate::{
     sync::IrqSpinLock,
-    task::{Task, TaskState, TaskType},
+    task::{Task, TaskState},
 };
 use alloc::{
     collections::BTreeMap,
@@ -28,7 +28,7 @@ impl ProcessScope {
         if state.closing {
             return Err("process scope is closing");
         }
-        if task.task_type != TaskType::User || task.get_id() == 1 {
+        if !task.is_application() || task.get_id() == 1 {
             return Err("invalid scope member");
         }
         if let Some(reaper) = state.reaper.upgrade() {
@@ -83,7 +83,7 @@ impl ProcessScope {
         caller: &Task,
         target: &Arc<Task>,
     ) -> Result<(), &'static str> {
-        if target.task_type != TaskType::User
+        if !target.is_application()
             || target.get_id() != target.get_thread_group_id()
             || target.exiting.load(core::sync::atomic::Ordering::Acquire)
             || matches!(

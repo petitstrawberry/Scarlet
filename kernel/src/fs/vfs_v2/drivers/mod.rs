@@ -32,7 +32,9 @@
 pub mod cpiofs;
 pub mod devfs;
 pub mod devpts;
+#[cfg(fs_ext2)]
 pub mod ext2;
+#[cfg(fs_fat32)]
 pub mod fat32;
 pub mod initramfs;
 pub mod overlayfs;

@@ -150,6 +150,23 @@ impl Stimer {
     }
 }
 
+/// Read monotonic nanoseconds directly from the SBI time CSR and the FDT
+/// timebase frequency.
+///
+/// Unlike `get_kernel_timer()`, this does not construct a `Stimer` or query the
+/// interrupt controller, so the unikernel entry can use it before any driver
+/// or interrupt-controller initialization. Returns 0 if the frequency is
+/// unavailable.
+pub fn read_time_ns() -> u64 {
+    let Some(frequency) = crate::arch::riscv::fdt::timebase_frequency_hz_from_fdt() else {
+        return 0;
+    };
+    if frequency == 0 {
+        return 0;
+    }
+    saturating_u128_to_u64(u128::from(read_time()) * 1_000_000_000 / u128::from(frequency))
+}
+
 /// Sample the complete architectural time counter without a torn RV32 read.
 #[inline]
 pub fn read_time() -> u64 {

@@ -3,6 +3,7 @@ pub mod cpuinfo;
 pub mod devfreq;
 pub mod interrupts;
 pub mod kmsg;
+#[cfg(feature = "network")]
 pub mod net_profile;
 pub mod null;
 pub mod power_supply;

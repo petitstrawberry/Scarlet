@@ -1,0 +1,161 @@
+--- a/src/env/__libc_start_main.c
++++ b/src/env/__libc_start_main.c
+@@ -39,6 +39,9 @@
+ 	__init_tls(aux);
+ 	__init_ssp((void *)aux[AT_RANDOM]);
+ 
++	/* A unikernel image is never set-user-ID, so the check that 0-2 are
++	 * open, and the poll and open calls it needs, are left out. */
++#ifndef SCARLET_UNIKERNEL_SYSCALL
+ 	if (aux[AT_UID]==aux[AT_EUID] && aux[AT_GID]==aux[AT_EGID]
+ 		&& !aux[AT_SECURE]) return;
+ 
+@@ -54,6 +57,7 @@
+ 		if (__sys_open("/dev/null", O_RDWR)<0)
+ 			a_crash();
+ 	libc.secure = 1;
++#endif
+ }
+ 
+ static void libc_start_init(void)
+--- a/src/internal/syscall.h
++++ b/src/internal/syscall.h
+@@ -23,8 +23,14 @@
+ typedef long syscall_arg_t;
+ #endif
+ 
+-hidden long __syscall_ret(unsigned long),
+-	__syscall_cp(syscall_arg_t, syscall_arg_t, syscall_arg_t, syscall_arg_t,
++hidden long __syscall_ret(unsigned long);
++
++/* Scarlet unikernel: the generated syscall_arch.h defines __syscall0..6 to
++ * call the kernel entry named for the number, so the rewrapping and the
++ * cancellation-point function below are left out. Cancellation points make
++ * the same call: there is no thread cancellation. */
++#ifndef SCARLET_UNIKERNEL_SYSCALL
++hidden long __syscall_cp(syscall_arg_t, syscall_arg_t, syscall_arg_t, syscall_arg_t,
+ 	             syscall_arg_t, syscall_arg_t, syscall_arg_t);
+ 
+ #define __syscall1(n,a) __syscall1(n,__scc(a))
+@@ -34,6 +40,7 @@
+ #define __syscall5(n,a,b,c,d,e) __syscall5(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e))
+ #define __syscall6(n,a,b,c,d,e,f) __syscall6(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),__scc(f))
+ #define __syscall7(n,a,b,c,d,e,f,g) __syscall7(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),__scc(f),__scc(g))
++#endif
+ 
+ #define __SYSCALL_NARGS_X(a,b,c,d,e,f,g,h,n,...) n
+ #define __SYSCALL_NARGS(...) __SYSCALL_NARGS_X(__VA_ARGS__,7,6,5,4,3,2,1,0,)
+@@ -47,6 +54,15 @@
+ #define socketcall(nm,a,b,c,d,e,f) __syscall_ret(__socketcall(nm,a,b,c,d,e,f))
+ #define socketcall_cp(nm,a,b,c,d,e,f) __syscall_ret(__socketcall_cp(nm,a,b,c,d,e,f))
+ 
++#ifdef SCARLET_UNIKERNEL_SYSCALL
++#define __syscall_cp0(n) __syscall0(n)
++#define __syscall_cp1(n,a) __syscall1(n,a)
++#define __syscall_cp2(n,a,b) __syscall2(n,a,b)
++#define __syscall_cp3(n,a,b,c) __syscall3(n,a,b,c)
++#define __syscall_cp4(n,a,b,c,d) __syscall4(n,a,b,c,d)
++#define __syscall_cp5(n,a,b,c,d,e) __syscall5(n,a,b,c,d,e)
++#define __syscall_cp6(n,a,b,c,d,e,f) __syscall6(n,a,b,c,d,e,f)
++#else
+ #define __syscall_cp0(n) (__syscall_cp)(n,0,0,0,0,0,0)
+ #define __syscall_cp1(n,a) (__syscall_cp)(n,__scc(a),0,0,0,0,0)
+ #define __syscall_cp2(n,a,b) (__syscall_cp)(n,__scc(a),__scc(b),0,0,0,0)
+@@ -54,10 +70,16 @@
+ #define __syscall_cp4(n,a,b,c,d) (__syscall_cp)(n,__scc(a),__scc(b),__scc(c),__scc(d),0,0)
+ #define __syscall_cp5(n,a,b,c,d,e) (__syscall_cp)(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),0)
+ #define __syscall_cp6(n,a,b,c,d,e,f) (__syscall_cp)(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),__scc(f))
++#endif
+ 
+ #define __syscall_cp(...) __SYSCALL_DISP(__syscall_cp,__VA_ARGS__)
+ #define syscall_cp(...) __syscall_ret(__syscall_cp(__VA_ARGS__))
+ 
++#ifdef SCARLET_UNIKERNEL_SYSCALL
++/* No socketcall multiplexer on the 64-bit architectures Scarlet links. */
++#define __socketcall(nm, a, b, c, d, e, f) __syscall(SYS_##nm, a, b, c, d, e, f)
++#define __socketcall_cp(nm, a, b, c, d, e, f) __syscall_cp(SYS_##nm, a, b, c, d, e, f)
++#else
+ static inline long __alt_socketcall(int sys, int sock, int cp, syscall_arg_t a, syscall_arg_t b, syscall_arg_t c, syscall_arg_t d, syscall_arg_t e, syscall_arg_t f)
+ {
+ 	long r;
+@@ -74,6 +96,7 @@
+ 	__scc(a), __scc(b), __scc(c), __scc(d), __scc(e), __scc(f))
+ #define __socketcall_cp(nm, a, b, c, d, e, f) __alt_socketcall(SYS_##nm, __SC_##nm, 1, \
+ 	__scc(a), __scc(b), __scc(c), __scc(d), __scc(e), __scc(f))
++#endif
+ 
+ /* fixup legacy 16-bit junk */
+ 
+--- a/src/thread/__unmapself.c
++++ b/src/thread/__unmapself.c
+@@ -1,24 +1,7 @@
+ #include "pthread_impl.h"
+-#include "atomic.h"
+ #include "syscall.h"
+-/* cheat and reuse CRTJMP macro from dynlink code */
+-#include "dynlink.h"
+-
+-static void *unmap_base;
+-static size_t unmap_size;
+-static char shared_stack[256];
+-
+-static void do_unmap()
+-{
+-	__syscall(SYS_munmap, unmap_base, unmap_size);
+-	__syscall(SYS_exit);
+-}
+ 
+ void __unmapself(void *base, size_t size)
+ {
+-	char *stack = shared_stack + sizeof shared_stack;
+-	stack -= (uintptr_t)stack % 16;
+-	unmap_base = base;
+-	unmap_size = size;
+-	CRTJMP(do_unmap, stack);
++	scarlet_unikernel_linux_exit_unmap((usize)base, size);
+ }
+--- a/src/thread/pthread_create.c
++++ b/src/thread/pthread_create.c
+@@ -240,9 +240,6 @@
+ 	size_t size, guard;
+ 	struct pthread *self, *new;
+ 	unsigned char *map = 0, *stack = 0, *tsd = 0, *stack_limit;
+-	unsigned flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND
+-		| CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS
+-		| CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_DETACHED;
+ 	pthread_attr_t attr = { 0 };
+ 	sigset_t set;
+ 
+@@ -268,6 +265,11 @@
+ 		attr._a_guardsize = __default_guardsize;
+ 	}
+ 
++	/* Kernel handlers run on the thread's stack. Leave room for the start
++	 * arguments and alignment as well. */
++	if (!attr._a_stackaddr && attr._a_stacksize < SCARLET_UNIKERNEL_STACK_MIN + PAGE_SIZE)
++		attr._a_stacksize = SCARLET_UNIKERNEL_STACK_MIN + PAGE_SIZE;
++
+ 	if (attr._a_stackaddr) {
+ 		size_t need = libc.tls_size + __pthread_tsd_size;
+ 		size = attr._a_stacksize;
+@@ -331,8 +333,8 @@
+ 	/* Setup argument structure for the new thread on its stack.
+ 	 * It's safe to access from the caller only until the thread
+ 	 * list is unlocked. */
+-	stack -= (uintptr_t)stack % sizeof(uintptr_t);
+ 	stack -= sizeof(struct start_args);
++	stack -= (uintptr_t)stack % 16;
+ 	struct start_args *args = (void *)stack;
+ 	args->start_func = entry;
+ 	args->start_arg = arg;
+@@ -352,7 +354,9 @@
+ 
+ 	__tl_lock();
+ 	if (!libc.threads_minus_1++) libc.need_locks = 1;
+-	ret = __clone((c11 ? start_c11 : start), stack, flags, args, &new->tid, TP_ADJ(new), &__thread_list_lock);
++	ret = scarlet_unikernel_linux_clone_thread((usize)(c11 ? start_c11 : start),
++		(usize)args, (usize)stack, stack - stack_limit, (usize)&new->tid,
++		(usize)TP_ADJ(new), (usize)&__thread_list_lock);
+ 
+ 	/* All clone failures translate to EAGAIN. If explicit scheduling
+ 	 * was requested, attempt it before unlocking the thread list so

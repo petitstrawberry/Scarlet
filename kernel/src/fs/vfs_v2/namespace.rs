@@ -161,10 +161,7 @@ impl crate::task::Task {
         &self,
         pid: usize,
     ) -> Result<Arc<MountNamespace>, &'static str> {
-        use crate::{
-            sched::scheduler::get_task_by_id,
-            task::{TaskState, TaskType},
-        };
+        use crate::{sched::scheduler::get_task_by_id, task::TaskState};
         if !self
             .credentials
             .read()
@@ -177,7 +174,7 @@ impl crate::task::Task {
             .resolve_global_id(pid)
             .and_then(get_task_by_id)
             .ok_or("mount namespace child not visible")?;
-        if target.task_type != TaskType::User
+        if !target.is_application()
             || matches!(
                 target.get_state(),
                 TaskState::Zombie | TaskState::Terminated

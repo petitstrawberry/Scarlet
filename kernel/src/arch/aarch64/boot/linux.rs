@@ -6,8 +6,12 @@
 
 mod framebuffer;
 mod page_table;
+// Secondary CPUs only run scheduled tasks. Without the scheduler component the
+// kernel has one execution context, so only the boot CPU comes up.
+#[cfg(scheduler)]
 mod smp;
 
+#[cfg(scheduler)]
 pub use smp::secondary_image_entry;
 
 use core::arch::naked_asm;
@@ -254,12 +258,15 @@ pub extern "C" fn linux_image_entry(dtb_paddr: usize) -> ! {
         .get_fdt()
         .and_then(|fdt| fdt.chosen().bootargs());
 
+    #[cfg(scheduler)]
     let cpu_count = smp::initialize(
         fdt_manager
             .get_fdt()
             .expect("relocated FDT must be available"),
         cmdline.unwrap_or(""),
     );
+    #[cfg(not(scheduler))]
+    let cpu_count = 1;
     let bootinfo = BootInfo::new(
         0,
         cpu_count,
@@ -270,10 +277,11 @@ pub extern "C" fn linux_image_entry(dtb_paddr: usize) -> ! {
         cmdline,
         DeviceSource::Fdt(fdt_destination_paddr),
         None,
-        (cpu_count > 1).then_some(smp::start_secondary_cpus as fn()),
+        start_secondary_cpus(cpu_count),
     )
-    .with_usable_memory_regions(memory.usable)
-    .with_probe_secondary_cpus_hook(smp::probe_secondary_cpus);
+    .with_usable_memory_regions(memory.usable);
+    #[cfg(scheduler)]
+    let bootinfo = bootinfo.with_probe_secondary_cpus_hook(smp::probe_secondary_cpus);
     crate::arch::init_user_context_from_fdt();
 
     // SAFETY: The boot CPU owns this static handoff slot. Its stack and the
@@ -283,6 +291,19 @@ pub extern "C" fn linux_image_entry(dtb_paddr: usize) -> ! {
         (&raw mut EARLY_BOOTINFO).write(MaybeUninit::new(bootinfo));
         let bootinfo_ptr = (&raw const EARLY_BOOTINFO).cast::<BootInfo>();
         start_kernel(&*bootinfo_ptr)
+    }
+}
+
+/// The hook that starts the other CPUs, if there are any to start.
+fn start_secondary_cpus(cpu_count: usize) -> Option<fn()> {
+    #[cfg(scheduler)]
+    {
+        (cpu_count > 1).then_some(smp::start_secondary_cpus as fn())
+    }
+    #[cfg(not(scheduler))]
+    {
+        debug_assert_eq!(cpu_count, 1);
+        None
     }
 }
 

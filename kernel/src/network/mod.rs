@@ -837,6 +837,7 @@ impl NetworkManager {
                 if !ip.admit_traffic(interface_name, traffic::Direction::Receive, total_length) {
                     return;
                 }
+                #[cfg(ip_forwarding)]
                 if forward::route_ingress(self, ip, &ip_bytes[..total_length]) {
                     return;
                 }

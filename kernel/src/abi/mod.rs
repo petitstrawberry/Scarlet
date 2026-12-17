@@ -18,9 +18,12 @@ use alloc::{
     vec::Vec,
 };
 use hashbrown::HashMap;
+#[cfg(feature = "abi-android")]
 pub mod android;
+#[cfg(feature = "abi-linux")]
 pub mod linux;
 pub mod scarlet;
+#[cfg(feature = "abi-xv6")]
 pub mod xv6;
 
 pub const MAX_ABI_LENGTH: usize = 64;

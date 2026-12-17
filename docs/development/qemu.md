@@ -85,8 +85,9 @@ nix build .#run-aarch64-limine-full          # ./result, ignored by git
 
 The AArch64 full runner defaults to `SCARLET_QEMU_ACCEL=hvf` on an Apple
 Silicon Mac whose Hypervisor.framework can run guests (`sysctl
-kern.hv_support` is 1), and to `tcg` everywhere else; every other runner
-defaults to `tcg`. A selection that fails, the default included, is not
+kern.hv_support` is 1), and to `tcg` everywhere else. The AArch64 unikernel
+runner does the same, and also defaults to `kvm` on an AArch64 Linux host with
+access to `/dev/kvm`. Every other runner defaults to `tcg`. A selection that fails, the default included, is not
 retried with another accelerator: set `SCARLET_QEMU_ACCEL=tcg` to run without
 one. Display GL is independent of this choice.
 
@@ -136,7 +137,7 @@ for the distinction between hardware virtualization and TCG emulation.
 
 | Variable | Scope | Default | Effect |
 | --- | --- | --- | --- |
-| `SCARLET_QEMU_ACCEL` | All | `hvf` for AArch64 full on an Apple Silicon Mac that supports it; otherwise `tcg` | Passed to `-accel`; select `tcg`, `kvm`, or `hvf` as appropriate. |
+| `SCARLET_QEMU_ACCEL` | All | `hvf` for AArch64 full and unikernel on an Apple Silicon Mac that supports it; `kvm` for AArch64 unikernel on an AArch64 Linux host that allows it; otherwise `tcg` | Passed to `-accel`; select `tcg`, `kvm`, or `hvf` as appropriate. |
 | `SCARLET_QEMU_SMP` | All | Full: `4`; microvm: `1` | Passed to `-smp` to configure virtual CPUs. Defaults are fixed, not derived from the host CPU count. |
 | `SCARLET_QEMU_MEMORY` | All | `8G` | Guest RAM size, passed to `-m`. Also sizes shared memory when vhost-user video is enabled. |
 | `SCARLET_QEMU_MACHINE_AARCH64` | AArch64 full, microvm | `virt,gic-version=3,acpi=off` | Replaces the `-machine` string, including machine options. |

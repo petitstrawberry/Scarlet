@@ -463,8 +463,11 @@ impl TransparentExecutor {
         *image.mount_namespace.write() = mount_namespace;
         // An Environment with its own network places the process there;
         // otherwise the process keeps the network it already acts in.
-        if let Some(network) = environment.as_ref().and_then(|env| env.network()) {
-            image.set_network(network);
+        #[cfg(feature = "network")]
+        {
+            if let Some(network) = environment.as_ref().and_then(|env| env.network()) {
+                image.set_network(network);
+            }
         }
         // An Environment with an identity takes the authority of processes
         // placed in it. A process already in that session keeps it.
@@ -625,7 +628,10 @@ impl TransparentExecutor {
             &mut *task.execution_environment.write(),
             &mut *image.execution_environment.write(),
         );
-        core::mem::swap(&mut *task.network.write(), &mut *image.network.write());
+        #[cfg(feature = "network")]
+        {
+            core::mem::swap(&mut *task.network.write(), &mut *image.network.write());
+        }
         task.text_size
             .store(image.text_size.load(Ordering::Relaxed), Ordering::Relaxed);
         task.stack_size

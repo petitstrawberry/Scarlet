@@ -20,6 +20,8 @@ use crate::task::Task;
 
 #[macro_use]
 pub mod registers;
+#[cfg(feature = "unikernel")]
+pub(crate) mod app_thread;
 pub mod boot;
 pub mod context;
 pub(crate) mod cpu;
@@ -594,6 +596,12 @@ impl Trapframe {
     /// This is typically used after handling a trap or syscall to continue execution.
     ///
     pub fn increment_pc_next(&mut self, task: &Task) {
+        #[cfg(feature = "unikernel")]
+        if task.uses_direct_kernel_buffers() {
+            // Direct-call unikernel syscalls do not execute a trapping
+            // instruction and have no saved user PC to advance.
+            return;
+        }
         let instruction =
             Instruction::fetch(task.vm_manager.translate_to_kva(self.epc as usize).unwrap());
         let len = instruction.len();
@@ -875,8 +883,9 @@ pub fn shutdown() -> ! {
 }
 
 pub fn shutdown_with_code(exit_code: u32) -> ! {
-    // Use reset_reason as exit code for test environments
-    sbi_system_reset(0, exit_code);
+    // SBI defines only "no reason" (0) and "system failure" (1) here, and
+    // firmware refuses other values and returns. Report just the failure.
+    sbi_system_reset(0, u32::from(exit_code != 0));
 }
 
 pub fn reboot() -> ! {

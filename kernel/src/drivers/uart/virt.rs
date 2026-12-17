@@ -63,6 +63,29 @@ pub const FCR_CLEAR_TX: u8 = 0x04; // Clear transmit FIFO
 
 pub const LCR_BAUD_LATCH: u8 = 0x80; // Set baud rate divisor latch access bit
 
+/// Initialize a statically located 16550-compatible UART for BSPs.
+///
+/// This performs only the register programming needed for polled serial
+/// output/input; it does not allocate a device object, register a driver with
+/// [`DeviceManager`], or require FDT discovery. The BSP selects this driver
+/// directly and may then point the early console at the same base address.
+pub fn init_static_ns16550(base_addr: usize) {
+    fn write(base: usize, offset: usize, value: u8) {
+        // SAFETY: The BSP supplies a valid statically mapped MMIO base.
+        unsafe { crate::arch::mmio::write8(base + offset, value) };
+    }
+    write(base_addr, IER_OFFSET, 0x00);
+    write(base_addr, LCR_OFFSET, LCR_BAUD_LATCH);
+    write(base_addr, 0x00, 0x03);
+    write(base_addr, 0x01, 0x00);
+    write(base_addr, LCR_OFFSET, 0x03);
+    write(
+        base_addr,
+        FCR_OFFSET,
+        FCR_ENABLE | FCR_CLEAR_RX | FCR_CLEAR_TX,
+    );
+}
+
 impl Uart {
     pub fn new(base: usize) -> Self {
         Uart {
@@ -317,7 +340,7 @@ impl Selectable for Uart {
     }
 }
 
-fn register_uart() {
+pub(crate) fn register_uart() {
     use alloc::vec;
 
     // Create UART platform device driver

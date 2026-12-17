@@ -415,11 +415,14 @@ pub fn user_vm_init(task: &Task) {
         .unwrap();
 }
 
+/// Record the kernel image, direct map and heap in the task's memory maps,
+/// without touching its page table.
+///
+/// # Returns
+///
+/// The maps of the kernel image and of the heap.
 #[cfg(not(feature = "hosted"))]
-pub fn user_kernel_vm_init(task: &Task) {
-    let asid = alloc_virtual_address_space();
-    task.vm_manager.set_asid(asid);
-
+pub(crate) fn add_kernel_memory_maps(task: &Task) -> (VirtualMemoryMap, VirtualMemoryMap) {
     let kernel_area = *KERNEL_AREA.get().expect("KERNEL_AREA not initialized");
     let direct_map_regions =
         addr::runtime_direct_map_regions().expect("runtime direct-map regions not initialized");
@@ -494,6 +497,18 @@ pub fn user_kernel_vm_init(task: &Task) {
         .add_memory_map(heap_map.clone())
         .map_err(|e| panic!("Failed to add heap memory map: {}", e))
         .unwrap();
+    (kernel_map, heap_map)
+}
+
+#[cfg(not(feature = "hosted"))]
+pub fn user_kernel_vm_init(task: &Task) {
+    let asid = alloc_virtual_address_space();
+    task.vm_manager.set_asid(asid);
+
+    let (kernel_map, heap_map) = add_kernel_memory_maps(task);
+    let kernel_area = kernel_map.vmarea;
+    let direct_map_regions =
+        addr::runtime_direct_map_regions().expect("runtime direct-map regions not initialized");
 
     // Keep the global lock order consistent with lazy mapping and task setup:
     // mutate VMM metadata first, then acquire the per-ASID page-table lock.
@@ -965,4 +980,31 @@ mod stack_capacity_tests {
         assert_eq!(allocator.alloc_slot().unwrap().0, 0);
         assert!(allocator.alloc_slot().is_none());
     }
+}
+
+/// Map the page a linked application access faulted on.
+///
+/// A linked application has no separate address space, so its demand faults reach
+/// the kernel trap handler. Returns `false` when the address is not covered by
+/// an application mapping that permits `op`.
+#[cfg(feature = "unikernel")]
+pub(crate) fn resolve_linked_application_fault(
+    vaddr: usize,
+    op: crate::object::capability::memory_mapping::AccessOp,
+) -> bool {
+    let Some(task) = crate::task::mytask() else {
+        return false;
+    };
+    if !task.uses_direct_kernel_buffers() || vaddr >= crate::environment::USER_LOWER_CANONICAL_END {
+        return false;
+    }
+    task.vm_manager.search_memory_map(vaddr).is_some()
+        && task
+            .vm_manager
+            .lazy_map_page_with(crate::object::capability::memory_mapping::AccessKind {
+                op,
+                vaddr,
+                size: None,
+            })
+            .is_ok()
 }

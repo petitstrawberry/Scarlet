@@ -114,6 +114,7 @@ pub fn install(
 /// Its private stack and entry code are inside the identity-mapped kernel.
 /// The common AP entry immediately replaces this root with the saved runtime
 /// kernel tables, making the allocator and relocated direct map accessible.
+#[cfg(scheduler)]
 pub(super) fn install_secondary() {
     let root = EARLY_ROOT.0.load(Ordering::Acquire);
     assert_ne!(

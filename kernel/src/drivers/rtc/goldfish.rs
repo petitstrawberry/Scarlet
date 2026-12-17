@@ -15,7 +15,7 @@ fn reg_read(base: usize, offset: usize) -> u32 {
     unsafe { crate::arch::mmio::read32(base + offset) }
 }
 
-fn register_goldfish_rtc() {
+pub fn register_goldfish_rtc() {
     let driver = Box::new(PlatformDeviceDriver::new(
         "goldfish-rtc-driver",
         goldfish_rtc_probe,

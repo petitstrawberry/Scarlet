@@ -12,7 +12,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/4fc8f51c28700bcdf99d3e6a9df8efe7345ccef7";
     scarlet-sdk = {
-      url = "github:petitstrawberry/scarlet-sdk/8e6177714623e2829560376e94134414f28e0bf0";
+      url = "github:petitstrawberry/scarlet-sdk/7bd2ceee3e54dead1d35cded1af7172f83c102b5";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
@@ -156,6 +156,20 @@
           keycodemapdb = pkgs.fetchurl {
             url = "https://gitlab.com/qemu-project/keycodemapdb/-/archive/f5772a62ec52591ff6870b7e8ef32482371f22c6/keycodemapdb-f5772a62ec52591ff6870b7e8ef32482371f22c6.tar.gz";
             hash = "sha256-0BS1M4LbsXuBlq0S9Q3n8g0O8bn31UsL5RpsuxQgkZU=";
+          };
+
+          # Linked into the musl unikernel projects; see
+          # user/lib/scarlet-unikernel-shim/musl.
+          musl-tarball = pkgs.fetchurl {
+            url = "https://musl.libc.org/releases/musl-1.2.5.tar.gz";
+            hash = "sha256-qaEYu+hNh2TaDqDSizqz+uhHf8fkCF2QECuFlvx8deQ=";
+          };
+
+          # Linked into the SQLite unikernel project; see
+          # user/lib/scarlet-unikernel-shim/sqlite.
+          sqlite-tarball = pkgs.fetchurl {
+            url = "https://sqlite.org/2026/sqlite-autoconf-3530300.tar.gz";
+            hash = "sha256-yRfX2xZkjslfcUl0rOXl3PRrfccOJmAKChAqMUESXbA=";
           };
 
           berkeley-softfloat-3 = pkgs.fetchurl {
@@ -488,6 +502,8 @@
           TARGET_CC = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
             VULKAN_HEADERS_SOURCE_DIR = "${vulkan-headers-src}";
             SCARLET_LLVM_LIBC_SOURCE_DIR = "${llvm-libc-src}/libc";
+            SCARLET_MUSL_TARBALL = "${musl-tarball}";
+            SCARLET_SQLITE_TARBALL = "${sqlite-tarball}";
             SCARLET_NATIVE_RUNTIME = "${scarlet-sdk.packages.${system}.scarlet-native-runtime}";
             SCARLET_NATIVE_CC = "${pkgs.llvmPackages_21.clang-unwrapped}/bin/clang";
             SCARLET_NATIVE_CXX = "${pkgs.llvmPackages_21.clang-unwrapped}/bin/clang++";
@@ -602,6 +618,8 @@
               Env = [
                 "PATH=/bin"
                 "TARGET_CC=${devEnv.TARGET_CC}"
+                "SCARLET_MUSL_TARBALL=${devEnv.SCARLET_MUSL_TARBALL}"
+                "SCARLET_SQLITE_TARBALL=${devEnv.SCARLET_SQLITE_TARBALL}"
                 "CARGO_NET_GIT_FETCH_WITH_CLI=${devEnv.CARGO_NET_GIT_FETCH_WITH_CLI}"
                 "LD_LIBRARY_PATH=${devEnv.LD_LIBRARY_PATH}"
                 "NIX_PATH=${devEnv.NIX_PATH}"

@@ -10,12 +10,20 @@ use crate::{
     interrupt::{CpuId, InterruptError, InterruptResult, controllers::TimerController},
 };
 
-struct SbiTimer {
+pub struct SbiTimer {
     max_cpus: usize,
     timebase_frequency_hz: u64,
 }
 
 impl SbiTimer {
+    /// Create a firmware-backed SBI TIME controller for direct BSP initialization.
+    pub fn new(max_cpus: usize, timebase_frequency_hz: u64) -> Self {
+        Self {
+            max_cpus,
+            timebase_frequency_hz,
+        }
+    }
+
     /// Validate CPU ID
     fn validate_cpu_id(&self, cpu_id: CpuId) -> InterruptResult<()> {
         if cpu_id as usize >= self.max_cpus {
@@ -95,7 +103,7 @@ fn read_sip() -> usize {
     sip
 }
 
-fn register_driver() {
+pub(crate) fn register_driver() {
     if crate::arch::riscv::fdt::all_cpus_have_isa_extension_from_fdt("sstc").unwrap_or(false) {
         crate::println!("[interrupt] RISC-V timer: skipping SBI TIME, Sstc is available");
         return;

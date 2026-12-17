@@ -1116,6 +1116,7 @@ impl MemoryPressureTracking {
         revision != u64::MAX && state.writers == 0 && state.revision == revision
     }
 
+    #[cfg(scheduler)]
     fn activate(&self) {
         let mut state = self.state.lock();
         state.activation = state.activation.saturating_add(1);
@@ -1331,11 +1332,14 @@ impl Drop for SchedulerPressureChange {
 /// calls originate in task-context reclaim, outside scheduler operations.
 /// Their CPU is a safe point for activation; a scheduler operation already in
 /// flight on another CPU must finish before that CPU acknowledges activation.
+// Only reclaim in a kernel with the scheduler reports state changes.
+#[cfg(scheduler)]
 pub(crate) struct MemoryPressureStateChange {
     _irq: IrqGuard,
     activating: bool,
 }
 
+#[cfg(scheduler)]
 pub(crate) fn memory_pressure_state_change_begin() -> MemoryPressureStateChange {
     let irq = IrqGuard::new();
     MEMORY_PRESSURE_TRACKING.begin();
@@ -1350,6 +1354,7 @@ pub(crate) fn memory_pressure_state_change_begin() -> MemoryPressureStateChange 
     }
 }
 
+#[cfg(scheduler)]
 impl Drop for MemoryPressureStateChange {
     fn drop(&mut self) {
         let active = crate::mem::pressure::reclaim_active_fast();
@@ -3132,6 +3137,12 @@ pub fn refresh_current_task_slice(cpu_id: usize) {
 /// This function returns no value.
 pub fn register_online_cpu(cpu_id: usize) {
     let _pressure_change = SchedulerPressureChange::begin();
+    mark_cpu_online(cpu_id);
+}
+
+/// Record that `cpu_id` runs kernel code. [`register_online_cpu`] does this
+/// for the scheduler, together with its memory-pressure bookkeeping.
+pub fn mark_cpu_online(cpu_id: usize) {
     debug_assert!(cpu_id < MAX_NUM_CPUS);
     if cpu_id < MAX_NUM_CPUS {
         ONLINE_CPU_MASK.fetch_or(1usize << cpu_id, Ordering::Release);
@@ -6316,9 +6327,9 @@ pub fn has_ready_tasks(cpu_id: usize) -> bool {
         || !FAIR_QUEUES[cpu_id].lock().is_empty()
 }
 
-pub fn get_task_by_id(task_id: usize) -> Option<Arc<Task>> {
-    TaskPool::get_task(task_id)
-}
+/// Find a registered task. Callers name it through this path; the answer
+/// comes from the task module, which also covers a kernel without a scheduler.
+pub use crate::task::get_task_by_id;
 
 pub fn wake_task(task_id: usize) -> bool {
     let target_cpu = {
@@ -6625,7 +6636,13 @@ fn kernel_context_switch(cpu_id: usize, from_task_id: usize, to_task_id: usize) 
                     from_task_id as u64,
                     to_task_id as u64,
                 );
+                // Application threads share the kernel's privilege level, so no
+                // trap frame holds their thread pointer.
+                #[cfg(all(feature = "unikernel", scheduler))]
+                let thread_pointer = crate::arch::app_thread::thread_pointer();
                 crate::arch::switch::switch_to(from_ctx_ptr, to_ctx_ptr);
+                #[cfg(all(feature = "unikernel", scheduler))]
+                crate::arch::app_thread::set_thread_pointer(thread_pointer);
             }
 
             let resumed_cpu_id = get_cpu().get_cpuid();

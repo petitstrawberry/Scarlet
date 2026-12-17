@@ -9,7 +9,7 @@ package = "scarlet"
 
 [bsp.kernel]
 source = { path = "../../kernel" }
-features = ["network", "user-fpu", "user-vector", "hypervisor", "limine"]
+features = ["network", "user-fpu", "user-vector", "hypervisor", "limine", "abi-linux", "abi-android", "abi-xv6"]
 
 [runner]
 command = "tools/run_aarch64.sh"

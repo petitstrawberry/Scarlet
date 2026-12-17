@@ -182,36 +182,52 @@ handler!(sys_environment_seal, |task, tf| {
     Ok(0)
 });
 handler!(sys_environment_isolate_network, |task, tf| {
+    #[cfg(not(feature = "network"))]
+    {
+        let _ = (&task, tf);
+        return Err("network feature is disabled");
+    }
     // Processes entering the Environment get a network domain of their own,
     // with only loopback until a link is attached.
-    let env = environment(&task, tf.get_arg(0), true)?;
-    if !crate::shield::authorization::permits_management(
-        &task,
-        crate::shield::authorization::Management::Network,
-    ) {
-        return Err("network management authority required");
+    #[cfg(feature = "network")]
+    {
+        let env = environment(&task, tf.get_arg(0), true)?;
+        if !crate::shield::authorization::permits_management(
+            &task,
+            crate::shield::authorization::Management::Network,
+        ) {
+            return Err("network management authority required");
+        }
+        env.set_network(crate::network::NetworkManager::new_domain())?;
+        Ok(0)
     }
-    env.set_network(crate::network::NetworkManager::new_domain())?;
-    Ok(0)
 });
 handler!(sys_environment_create_veth, |task, tf| {
+    #[cfg(not(feature = "network"))]
+    {
+        let _ = (&task, tf);
+        return Err("network feature is disabled");
+    }
     // Links the caller's network to the Environment's: authority over the
     // caller's side and a writable handle to the Environment are both needed.
-    let env = environment(&task, tf.get_arg(0), true)?;
-    let outer = text_arg(&task, tf.get_arg(1))?;
-    let inner = text_arg(&task, tf.get_arg(2))?;
-    if !crate::shield::authorization::permits_management(
-        &task,
-        crate::shield::authorization::Management::Network,
-    ) {
-        return Err("network management authority required");
+    #[cfg(feature = "network")]
+    {
+        let env = environment(&task, tf.get_arg(0), true)?;
+        let outer = text_arg(&task, tf.get_arg(1))?;
+        let inner = text_arg(&task, tf.get_arg(2))?;
+        if !crate::shield::authorization::permits_management(
+            &task,
+            crate::shield::authorization::Management::Network,
+        ) {
+            return Err("network management authority required");
+        }
+        let local = task.network().ok_or("caller has no network")?;
+        let remote = env
+            .network()
+            .ok_or("Environment has no network of its own")?;
+        crate::network::veth::create_pair(&local, &outer, &remote, &inner)?;
+        Ok(0)
     }
-    let local = task.network().ok_or("caller has no network")?;
-    let remote = env
-        .network()
-        .ok_or("Environment has no network of its own")?;
-    crate::network::veth::create_pair(&local, &outer, &remote, &inner)?;
-    Ok(0)
 });
 handler!(sys_environment_set_identity, |task, tf| {
     // Processes later placed in the Environment run as this user with no
@@ -266,21 +282,29 @@ handler!(sys_environment_set_authority, |task, tf| {
     Ok(0)
 });
 handler!(sys_environment_configure_ipv4, |task, tf| {
+    #[cfg(not(feature = "network"))]
+    {
+        let _ = (&task, tf);
+        return Err("network feature is disabled");
+    }
     // Configures an interface inside the Environment's network, such as the
     // inner end of a veth pair, without entering it.
-    let env = environment(&task, tf.get_arg(0), true)?;
-    if !crate::shield::authorization::permits_management(
-        &task,
-        crate::shield::authorization::Management::Network,
-    ) {
-        return Err("network management authority required");
+    #[cfg(feature = "network")]
+    {
+        let env = environment(&task, tf.get_arg(0), true)?;
+        if !crate::shield::authorization::permits_management(
+            &task,
+            crate::shield::authorization::Management::Network,
+        ) {
+            return Err("network management authority required");
+        }
+        let network = env
+            .network()
+            .ok_or("Environment has no network of its own")?;
+        crate::network::syscall::configure_ipv4_request(&task, tf.get_arg(1), &network)
+            .map_err(|_| "IPv4 configuration failed")?;
+        Ok(0)
     }
-    let network = env
-        .network()
-        .ok_or("Environment has no network of its own")?;
-    crate::network::syscall::configure_ipv4_request(&task, tf.get_arg(1), &network)
-        .map_err(|_| "IPv4 configuration failed")?;
-    Ok(0)
 });
 handler!(sys_environment_current, |task, tf| {
     let env = task
@@ -852,6 +876,7 @@ handler!(sys_environment_spawn, |task, tf| {
     let envp: Vec<_> = options.envp.iter().map(String::as_str).collect();
     // The terminal is checked before anything is made: the handle the child
     // gets at that slot must be a terminal no session controls.
+    #[cfg(feature = "abi-linux")]
     let terminal = match options.placement {
         SpawnPlacement::NewSessionWithTerminal(target) => {
             let source = options
@@ -866,6 +891,10 @@ handler!(sys_environment_spawn, |task, tf| {
         }
         _ => None,
     };
+    #[cfg(not(feature = "abi-linux"))]
+    if let SpawnPlacement::NewSessionWithTerminal(_) = options.placement {
+        return Err("controlling terminal requires the abi-linux feature");
+    }
     let mut child = Task::new_with_namespace(
         "spawn".to_string(),
         0,
@@ -874,7 +903,10 @@ handler!(sys_environment_spawn, |task, tf| {
     );
     place_spawn_child(&task, &child, options.placement)?;
     *child.process_scope.write() = task.process_scope.read().clone();
-    *child.network.write() = task.network.read().clone();
+    #[cfg(feature = "network")]
+    {
+        *child.network.write() = task.network.read().clone();
+    }
     child.set_scheduler_affinity_config(
         task.scheduler_affinity_kind(),
         task.requested_cpu_affinity_mask(),
@@ -920,6 +952,7 @@ handler!(sys_environment_spawn, |task, tf| {
     // Before it first runs, so a shell finds its terminal at once. Another
     // session can claim the terminal only in this short window; the child
     // then starts without one, as a daemon-run process would.
+    #[cfg(feature = "abi-linux")]
     if let Some(terminal) = &terminal {
         let _ = crate::abi::linux::device::tty::attach_controlling_terminal(&child, terminal);
     }

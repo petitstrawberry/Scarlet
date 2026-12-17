@@ -115,6 +115,16 @@ pub extern "C" fn _kernel_trap_entry() {
 pub extern "C" fn arch_kernel_trap_handler(addr: usize) {
     let trapframe: &mut Trapframe = unsafe { transmute(addr) };
 
+    // A trap taken by an application thread may switch tasks before it
+    // returns, and other traps then change the state `sret` restores.
+    #[cfg(all(feature = "unikernel", scheduler))]
+    let status: usize;
+    #[cfg(all(feature = "unikernel", scheduler))]
+    // SAFETY: Reading sstatus has no side effects.
+    unsafe {
+        asm!("csrr {0}, sstatus", out(reg) status)
+    };
+
     let cause: usize;
     unsafe {
         asm!(
@@ -129,6 +139,13 @@ pub extern "C" fn arch_kernel_trap_handler(addr: usize) {
     } else {
         arch_kernel_exception_handler(trapframe, cause & !(1usize << (usize::BITS - 1)));
     }
+
+    #[cfg(all(feature = "unikernel", scheduler))]
+    // SAFETY: This is the value the trap entered with; interrupts are masked
+    // in it, as they are now.
+    unsafe {
+        asm!("csrw sstatus, {0}", in(reg) status)
+    };
 }
 
 fn arch_kernel_exception_handler(trapframe: &mut Trapframe, cause: usize) {
@@ -136,6 +153,10 @@ fn arch_kernel_exception_handler(trapframe: &mut Trapframe, cause: usize) {
         /* Instruction page fault */
         12 => {
             let vaddr = trapframe.epc as usize;
+            #[cfg(feature = "unikernel")]
+            if crate::vm::resolve_linked_application_fault(vaddr, AccessOp::Instruction) {
+                return;
+            }
             crate::println!("[kernel trap] inst page fault at {:#x}", vaddr);
             let manager = get_kernel_vm_manager();
             match manager.search_memory_map(vaddr) {
@@ -161,6 +182,18 @@ fn arch_kernel_exception_handler(trapframe: &mut Trapframe, cause: usize) {
             let mut vaddr;
             unsafe {
                 asm!("csrr {}, stval", out(reg) vaddr);
+            }
+
+            #[cfg(feature = "unikernel")]
+            {
+                let op = if cause == 13 {
+                    AccessOp::Load
+                } else {
+                    AccessOp::Store
+                };
+                if crate::vm::resolve_linked_application_fault(vaddr, op) {
+                    return;
+                }
             }
 
             // Detect kernel stack overflow via guard-page hit

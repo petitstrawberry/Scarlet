@@ -21,6 +21,7 @@ use core::{any::Any, fmt::Debug};
 
 use crate::device::manager::DeviceManager;
 use crate::environment::PAGE_SIZE;
+#[cfg(feature = "network")]
 use crate::network::NetworkManager;
 use crate::object::capability::{ControlOps, StreamError, StreamOps};
 use crate::{
@@ -1236,6 +1237,7 @@ pub struct TmpFileObject {
     device_guard: Option<Arc<dyn Device>>,
 
     /// Optional socket reference for socket files
+    #[cfg(feature = "network")]
     socket_ref: Option<Arc<dyn crate::network::SocketObject>>,
     /// Page-aligned backing for private mmap operations
     mmap_backing: IrqRwSpinLock<Option<ContiguousPages>>,
@@ -1252,6 +1254,7 @@ impl TmpFileObject {
             node,
             position: IrqRwSpinLock::new(0),
             device_guard: None,
+            #[cfg(feature = "network")]
             socket_ref: None,
             mmap_backing: IrqRwSpinLock::new(None),
             mmap_backing_len: IrqSpinLock::new(0),
@@ -1265,6 +1268,7 @@ impl TmpFileObject {
             node,
             position: IrqRwSpinLock::new(0),
             device_guard: None,
+            #[cfg(feature = "network")]
             socket_ref: None,
             mmap_backing: IrqRwSpinLock::new(None),
             mmap_backing_len: IrqSpinLock::new(0),
@@ -1279,6 +1283,7 @@ impl TmpFileObject {
             node,
             position: IrqRwSpinLock::new(0),
             device_guard: Some(device),
+            #[cfg(feature = "network")]
             socket_ref: None,
             mmap_backing: IrqRwSpinLock::new(None),
             mmap_backing_len: IrqSpinLock::new(0),
@@ -1287,6 +1292,7 @@ impl TmpFileObject {
     }
 
     /// Create a new file object for socket files
+    #[cfg(feature = "network")]
     pub fn new_socket(node: Arc<TmpNode>, info: SocketFileInfo) -> Self {
         // Try to get the socket from NetworkManager
         match NetworkManager::get_manager().get_socket(info.socket_id) {
@@ -1316,6 +1322,12 @@ impl TmpFileObject {
                 }
             }
         }
+    }
+
+    /// Socket files cannot be resolved without the network subsystem.
+    #[cfg(not(feature = "network"))]
+    pub fn new_socket(node: Arc<TmpNode>, _info: SocketFileInfo) -> Self {
+        Self::new_regular(node)
     }
 
     fn ensure_mmap_backing(
@@ -1666,21 +1678,27 @@ impl TmpFileObject {
     }
 
     fn read_socket(&self, buffer: &mut [u8]) -> Result<usize, StreamError> {
-        if let Some(ref socket) = self.socket_ref {
-            // Delegate read operation to the socket object
-            socket.read(buffer)
-        } else {
-            Err(StreamError::NotSupported)
+        #[cfg(feature = "network")]
+        {
+            if let Some(ref socket) = self.socket_ref {
+                // Delegate read operation to the socket object
+                return socket.read(buffer);
+            }
         }
+        let _ = buffer;
+        Err(StreamError::NotSupported)
     }
 
     fn write_socket(&self, buffer: &[u8]) -> Result<usize, StreamError> {
-        if let Some(ref socket) = self.socket_ref {
-            // Delegate write operation to the socket object
-            socket.write(buffer)
-        } else {
-            Err(StreamError::NotSupported)
+        #[cfg(feature = "network")]
+        {
+            if let Some(ref socket) = self.socket_ref {
+                // Delegate write operation to the socket object
+                return socket.write(buffer);
+            }
         }
+        let _ = buffer;
+        Err(StreamError::NotSupported)
     }
 }
 

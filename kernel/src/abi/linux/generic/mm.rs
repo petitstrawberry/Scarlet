@@ -73,6 +73,25 @@ fn mmap_permission_errno(object: &crate::object::KernelObject, prot: usize) -> u
     }
 }
 
+/// Whether a range overlaps the kernel's own mappings.
+///
+/// A linked application shares the kernel page table, so replacing or removing
+/// such a range would take the kernel image with it. Separate address spaces
+/// have no such overlap.
+#[cfg(feature = "unikernel")]
+fn overlaps_kernel(addr: usize, length: usize) -> bool {
+    let end = addr.saturating_add(length.saturating_sub(1));
+    crate::vm::get_kernel_vm_manager().with_memmaps(|maps| {
+        maps.values()
+            .any(|map| addr <= map.vmarea.end && map.vmarea.start <= end)
+    })
+}
+
+#[cfg(not(feature = "unikernel"))]
+const fn overlaps_kernel(_addr: usize, _length: usize) -> bool {
+    false
+}
+
 fn checked_mmap_address(addr: usize, length: usize, flags: usize) -> Result<usize, usize> {
     const FIXED_FLAGS: usize = 0x10 | 0x100000; // FIXED and FIXED_NOREPLACE
     let fixed = flags & FIXED_FLAGS != 0;
@@ -84,7 +103,8 @@ fn checked_mmap_address(addr: usize, length: usize, flags: usize) -> Result<usiz
     let valid = length != 0
         && address
             .checked_add(length)
-            .is_some_and(|end| end <= crate::environment::USER_LOWER_CANONICAL_END);
+            .is_some_and(|end| end <= crate::environment::USER_LOWER_CANONICAL_END)
+        && !overlaps_kernel(address, length);
     if valid {
         Ok(address)
     } else if fixed {
@@ -838,6 +858,9 @@ pub fn sys_munmap(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let Some(length) = length.checked_next_multiple_of(PAGE_SIZE) else {
         return to_result(errno::EINVAL);
     };
+    if overlaps_kernel(vaddr, length) {
+        return to_result(errno::EINVAL);
+    }
     let removed_maps = task.vm_manager.remove_memory_map_range(vaddr, length);
 
     // Notify the object owners and clean up page allocations
@@ -900,6 +923,7 @@ pub fn sys_mremap(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             || destination
                 .checked_add(new_len - 1)
                 .is_none_or(|end| end > crate::environment::USER_LOWER_CANONICAL_END)
+            || overlaps_kernel(destination, new_len)
             || (address <= destination + new_len - 1 && destination <= address + old_len - 1)
         {
             return to_result(errno::EINVAL);

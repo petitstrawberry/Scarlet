@@ -22,8 +22,11 @@ use crate::device::video::{
 use crate::driver_initcall;
 use crate::drivers::block::virtio_blk::VirtioBlockDevice;
 use crate::drivers::graphics::virtio_gpu::VirtioGpuDevice;
+#[cfg(feature = "network")]
 use crate::drivers::network::virtio_net::VirtioNetDevice;
-use crate::drivers::virtio::{next_block_device_name, next_net_device_name};
+use crate::drivers::virtio::next_block_device_name;
+#[cfg(feature = "network")]
+use crate::drivers::virtio::next_net_device_name;
 use crate::drivers::virtio_snd::{VirtioSndDevice, register_audio_device};
 use crate::drivers::virtio_video::VirtioVideoDevice;
 use crate::interrupt::{InterruptId, InterruptManager};
@@ -386,6 +389,7 @@ fn probe_virtio_pci(device: &PciDeviceInfo) -> Result<(), &'static str> {
     log_pci_interrupt_capabilities(device, &transport);
 
     match device.device_id() {
+        #[cfg(feature = "network")]
         VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID => {
             let name = next_net_device_name();
             let dev = Arc::new(VirtioNetDevice::new_pci(transport));
@@ -406,6 +410,10 @@ fn probe_virtio_pci(device: &PciDeviceInfo) -> Result<(), &'static str> {
             DeviceManager::get_manager().register_device_with_name(name.clone(), registered);
             println!("[virtio-pci] Registered net device {}", name);
             Ok(())
+        }
+        #[cfg(not(feature = "network"))]
+        VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID => {
+            Err("virtio network device requires the network feature")
         }
         VIRTIO_PCI_TRANSITIONAL_BLOCK_DEVICE_ID | VIRTIO_PCI_MODERN_BLOCK_DEVICE_ID => {
             let name = next_block_device_name();
@@ -469,9 +477,8 @@ fn remove_virtio_pci(_device: &PciDeviceInfo) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn register_driver() {
-    let id_table = vec![
-        PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID),
+pub(crate) fn register_driver() {
+    let mut id_table = vec![
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_TRANSITIONAL_BLOCK_DEVICE_ID),
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_MODERN_BLOCK_DEVICE_ID),
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_TRANSITIONAL_GPU_DEVICE_ID),
@@ -479,6 +486,11 @@ fn register_driver() {
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_MODERN_SOUND_DEVICE_ID),
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_MODERN_VIDEO_DECODER_DEVICE_ID),
     ];
+    #[cfg(feature = "network")]
+    id_table.insert(
+        0,
+        PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID),
+    );
     let driver = PciDeviceDriver::new("virtio-pci", id_table, probe_virtio_pci, remove_virtio_pci);
     DeviceManager::get_manager().register_driver(Box::new(driver), DriverPriority::Standard);
 }

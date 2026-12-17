@@ -80,6 +80,16 @@
 //! `syscall_table!` macro for type safety and consistency.
 //!
 
+#[cfg(not(feature = "network"))]
+use self::network_stubs::{
+    sys_network_clear_ipv4, sys_network_configure_ipv4, sys_network_forwarding_configure_v1,
+    sys_network_list_interfaces, sys_network_list_interfaces_v2, sys_network_list_links_v1,
+    sys_network_read_link_statistics_v1, sys_network_set_gateway, sys_network_set_ipv4,
+    sys_network_set_netmask, sys_network_traffic_configure_v1, sys_network_update_ipv4_v1,
+    sys_socket_accept, sys_socket_bind, sys_socket_bind_interface, sys_socket_connect,
+    sys_socket_create, sys_socket_get_local_address, sys_socket_get_peer_address,
+    sys_socket_listen, sys_socket_recvfrom, sys_socket_sendto, sys_socket_shutdown, sys_socketpair,
+};
 use crate::arch::Trapframe;
 use crate::fs::vfs_v2::syscall::{
     sys_fs_mount, sys_fs_pivot_root, sys_fs_umount, sys_vfs_change_directory,
@@ -96,17 +106,69 @@ use crate::ipc::syscall::{
     sys_socket_recv_handle_and_data, sys_socket_send_handle, sys_socket_send_handle_and_data,
 };
 use crate::lsm::syscall::{sys_lsm_list, sys_lsm_load, sys_lsm_unload};
+#[cfg(feature = "network")]
 use crate::network::syscall::{
     sys_network_clear_ipv4, sys_network_configure_ipv4, sys_network_forwarding_configure_v1,
     sys_network_list_interfaces, sys_network_list_interfaces_v2, sys_network_list_links_v1,
     sys_network_read_link_statistics_v1, sys_network_set_gateway, sys_network_set_ipv4,
     sys_network_set_netmask, sys_network_traffic_configure_v1, sys_network_update_ipv4_v1,
 };
+#[cfg(feature = "network")]
 use crate::network::syscall::{
     sys_socket_accept, sys_socket_bind, sys_socket_bind_interface, sys_socket_connect,
     sys_socket_create, sys_socket_get_local_address, sys_socket_get_peer_address,
     sys_socket_listen, sys_socket_recvfrom, sys_socket_sendto, sys_socket_shutdown, sys_socketpair,
 };
+
+/// Explicit ENOSYS stubs for socket and network syscalls when the network
+/// feature is disabled. The syscall numbers remain decodable so an ABI caller
+/// receives a deterministic error instead of an invalid-syscall failure.
+#[cfg(not(feature = "network"))]
+mod network_stubs {
+    use crate::arch::Trapframe;
+
+    const NATIVE_ENOSYS: usize = (-(38isize)) as usize;
+
+    macro_rules! network_syscall_stubs {
+        ($($name:ident),* $(,)?) => {
+            $(
+                pub fn $name(tf: &mut Trapframe) -> usize {
+                    if let Some(task) = crate::task::mytask() {
+                        tf.increment_pc_next(&task);
+                    }
+                    NATIVE_ENOSYS
+                }
+            )*
+        };
+    }
+
+    network_syscall_stubs!(
+        sys_network_clear_ipv4,
+        sys_network_configure_ipv4,
+        sys_network_forwarding_configure_v1,
+        sys_network_list_interfaces,
+        sys_network_list_interfaces_v2,
+        sys_network_list_links_v1,
+        sys_network_read_link_statistics_v1,
+        sys_network_set_gateway,
+        sys_network_set_ipv4,
+        sys_network_set_netmask,
+        sys_network_traffic_configure_v1,
+        sys_network_update_ipv4_v1,
+        sys_socket_accept,
+        sys_socket_bind,
+        sys_socket_bind_interface,
+        sys_socket_connect,
+        sys_socket_create,
+        sys_socket_get_local_address,
+        sys_socket_get_peer_address,
+        sys_socket_listen,
+        sys_socket_recvfrom,
+        sys_socket_sendto,
+        sys_socket_shutdown,
+        sys_socketpair,
+    );
+}
 use crate::object::capability::file::{sys_file_metadata, sys_file_seek, sys_file_truncate};
 use crate::object::capability::memory_mapping::{
     sys_memory_map, sys_memory_protect, sys_memory_query, sys_memory_unmap,

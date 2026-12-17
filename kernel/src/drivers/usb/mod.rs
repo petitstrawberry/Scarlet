@@ -1,3 +1,4 @@
+#[cfg(feature = "network")]
 pub mod cdc_ncm;
 pub mod core;
 pub mod dwc3;

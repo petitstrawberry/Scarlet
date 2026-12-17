@@ -6,13 +6,17 @@
 use core::arch::asm;
 use core::panic;
 
+#[cfg(not(feature = "unikernel"))]
 use crate::abi::syscall_dispatcher;
 use crate::arch::{Trapframe, get_cpu};
-use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
+#[cfg(scheduler)]
+use crate::object::capability::memory_mapping::AccessKind;
+use crate::object::capability::memory_mapping::AccessOp;
 use crate::println;
 use crate::sched::scheduler::{current_task, schedule};
 use crate::task::mytask;
 
+#[cfg(scheduler)]
 const USER_PAGE_FAULT_EXIT_STATUS: i32 = 139;
 const USER_ILLEGAL_INSTRUCTION_EXIT_STATUS: i32 = 132;
 
@@ -39,10 +43,15 @@ fn get_hcr_el2() -> u64 {
     val
 }
 
+/// Whether the exception came from a task at EL0.
+///
+/// Tasks at EL0 exist only with the scheduler component. A single execution
+/// context never leaves EL1, so without it every exception is the kernel's own
+/// and the user paths (task exit, rescheduling) are not linked.
 fn trap_from_user(trapframe: &Trapframe) -> bool {
     // SPSR_EL1.M[3:0] records the previous exception level/mode.
     // EL0t is encoded as 0b0000.
-    trapframe.spsr & 0xf == 0
+    cfg!(scheduler) && trapframe.spsr & 0xf == 0
 }
 
 /// Get DAIF value
@@ -224,6 +233,7 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, trap_kind: usize) {
         }
 
         // SVC from AArch64 user mode (syscall)
+        #[cfg(not(feature = "unikernel"))]
         ExceptionClass::SvcAarch64 => match syscall_dispatcher(trapframe) {
             Ok(ret) => {
                 trapframe.set_return_value(ret);
@@ -236,14 +246,24 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, trap_kind: usize) {
                 crate::sched::scheduler::process_pending_events_before_user_return(trapframe);
             }
         },
+        #[cfg(feature = "unikernel")]
+        ExceptionClass::SvcAarch64 => {
+            panic!(
+                "trap syscall path is disabled in unikernel mode; call the linked entry points instead"
+            );
+        }
 
         // Instruction abort from lower EL
+        // Lower-EL aborts come from EL0 tasks; without the scheduler component
+        // there are none and the unhandled-exception arm stops the kernel.
+        #[cfg(scheduler)]
         ExceptionClass::InstructionAbortLowerEl => {
             let vaddr = trapframe.elr as usize;
             handle_instruction_fault(trapframe, vaddr);
         }
 
         // Data abort from lower EL
+        #[cfg(scheduler)]
         ExceptionClass::DataAbortLowerEl => {
             let far = user_data_fault_address(trapframe.far_el1);
             let is_write = user_data_abort_is_write(esr);
@@ -252,6 +272,13 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, trap_kind: usize) {
 
         // Instruction abort from same EL (kernel bug)
         ExceptionClass::InstructionAbortSameEl => {
+            #[cfg(feature = "unikernel")]
+            if crate::vm::resolve_linked_application_fault(
+                trapframe.far_el1 as usize,
+                AccessOp::Instruction,
+            ) {
+                return;
+            }
             crate::breadcrumb::drop(crate::breadcrumb::KFAULT, trapframe.far_el1, esr);
             let far = trapframe.far_el1;
             print_trap_info(trapframe, esr);
@@ -268,6 +295,17 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, trap_kind: usize) {
 
         // Data abort from same EL (kernel bug)
         ExceptionClass::DataAbortSameEl => {
+            #[cfg(feature = "unikernel")]
+            {
+                let op = if user_data_abort_is_write(esr) {
+                    AccessOp::Store
+                } else {
+                    AccessOp::Load
+                };
+                if crate::vm::resolve_linked_application_fault(trapframe.far_el1 as usize, op) {
+                    return;
+                }
+            }
             crate::breadcrumb::drop(crate::breadcrumb::KFAULT, trapframe.far_el1, esr);
             let far = trapframe.far_el1;
             print_trap_info(trapframe, esr);
@@ -334,6 +372,7 @@ fn user_data_abort_is_write(esr: u64) -> bool {
 
 /// TBI0 applies to TTBR0 only. Retain bits 55:48 so invalid addresses cannot
 /// alias a valid user mapping, and leave TTBR1/kernel addresses unchanged.
+#[cfg(scheduler)]
 fn user_data_fault_address(address: u64) -> usize {
     if address & (1 << 55) == 0 {
         (address & 0x00ff_ffff_ffff_ffff) as usize
@@ -418,6 +457,7 @@ fn read_user_instruction_with_kva(instr_addr: usize) -> Option<(usize, u32)> {
 }
 
 /// Handle instruction page fault (like RISC-V cause 12)
+#[cfg(scheduler)]
 fn handle_instruction_fault(trapframe: &mut Trapframe, vaddr: usize) {
     let task = current_task(get_cpu().get_cpuid()).unwrap();
     let pc = trapframe.get_current_pc();
@@ -445,6 +485,7 @@ fn handle_instruction_fault(trapframe: &mut Trapframe, vaddr: usize) {
 }
 
 /// Handle data page fault (like RISC-V cause 13/15)
+#[cfg(scheduler)]
 fn handle_data_fault(trapframe: &mut Trapframe, vaddr: usize, is_write: bool) {
     crate::breadcrumb::drop(
         crate::breadcrumb::DATA_FAULT_ENTER,
@@ -484,6 +525,7 @@ fn handle_data_fault(trapframe: &mut Trapframe, vaddr: usize, is_write: bool) {
     }
 }
 
+#[cfg(scheduler)]
 fn terminate_current_user_fault(
     trapframe: &mut Trapframe,
     esr: u64,

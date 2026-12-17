@@ -289,6 +289,7 @@ dependencies = [
  "limine",
  "lock_api",
  "scarlet-abi",
+ "scarlet-dhcp",
  "sha2",
  "talc",
  "zeroize",
@@ -296,6 +297,10 @@ dependencies = [
 
 [[package]]
 name = "scarlet-abi"
+version = "1.0.0"
+
+[[package]]
+name = "scarlet-dhcp"
 version = "1.0.0"
 
 [[package]]

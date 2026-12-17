@@ -670,6 +670,7 @@ impl Aarch64VcpuObject {
 
 impl Drop for Aarch64VcpuObject {
     fn drop(&mut self) {
+        #[cfg(feature = "abi-linux")]
         crate::abi::linux::device::kvm::free_vcpu_run_page(self);
     }
 }

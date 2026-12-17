@@ -13,7 +13,7 @@ libc = "0.2"
 pollster = "0.4"
 vt100 = "0.16"
 wgpu = { version = "24", default-features = false, features = ["metal", "wgsl"] }
-scarlet = { path = "../../../kernel", default-features = false, features = ["hosted", "network", "user-fpu", "user-vector"] }
+scarlet = { path = "../../../kernel", default-features = false, features = ["hosted", "network", "user-fpu", "user-vector", "abi-linux", "abi-android", "abi-xv6"] }
 scarlet-abi = { path = "../../../user/lib/scarlet-abi" }
 scarlet-hosted-devices = { path = "../../shared/hosted", features = ["audio", "network", "scanout", "sgfx"] }
 scarlet-hosted-runtime = { path = "../../../kernel/hosted/runtime" }

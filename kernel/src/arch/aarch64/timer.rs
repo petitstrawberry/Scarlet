@@ -139,6 +139,18 @@ pub fn get_time() -> u64 {
     read_counter()
 }
 
+/// Read monotonic nanoseconds directly from the architectural counter.
+///
+/// Unlike `KernelTimer`, this does not require timer or interrupt-controller
+/// initialization and is usable by the unikernel entry before any initcall.
+pub fn read_time_ns() -> u64 {
+    let frequency = read_counter_frequency_hz();
+    if frequency == 0 {
+        return 0;
+    }
+    saturating_u128_to_u64(u128::from(read_counter()) * 1_000_000_000 / u128::from(frequency))
+}
+
 /// The counter EL0 reads (CNTVCT, which the kernel lets it read), tied to the
 /// kernel's monotonic clock: at `counter` the clock reads exactly what
 /// [`get_time_ns`]-style conversion gives, counter × 10^9 / frequency.

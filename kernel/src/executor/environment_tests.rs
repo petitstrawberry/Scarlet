@@ -352,10 +352,12 @@ fn explicit_exec_checks_seal_and_abi_and_uses_only_mapped_handles() {
     ));
     assert!(!task.bootstrap_environment.load(Ordering::Acquire));
     // An Environment without its own network leaves the process where it was.
+    #[cfg(feature = "network")]
     assert!(task.network.read().is_none());
     task.finish_exec_dispatch();
 }
 
+#[cfg(feature = "network")]
 #[test_case]
 fn environment_network_is_entered_on_exec_and_inherited_by_clones() {
     use crate::network::NetworkManager;
@@ -397,6 +399,7 @@ fn environment_network_is_entered_on_exec_and_inherited_by_clones() {
     assert!(Arc::ptr_eq(&child.network().unwrap(), &network));
 }
 
+#[cfg(all(feature = "abi-linux", feature = "network"))]
 #[test_case]
 fn unshare_newnet_requires_network_authority_and_enters_a_fresh_domain() {
     use crate::abi::linux::generic::{errno, proc::unshare};
@@ -446,6 +449,7 @@ fn environment_clone_keeps_external_binds_and_isolates_mount_topology() {
     assert!(fs.open("/shared/data", 0).is_ok());
 }
 
+#[cfg(feature = "abi-linux")]
 #[test_case]
 fn mount_namespace_preserves_environment_through_fork_exec_and_failed_exec() {
     let (task, original, environment, _) = fixture();
@@ -583,6 +587,7 @@ fn mount_namespace_explicit_spawn_inherits_current_mappings_and_repeated_splits(
     assert!(original.open("/private/new", 0).is_err());
 }
 
+#[cfg(feature = "abi-linux")]
 #[test_case]
 fn unshare_rejects_unknown_flags_without_changes_and_private_mounts_stay_private() {
     use crate::abi::linux::generic::{
@@ -597,6 +602,7 @@ fn unshare_rejects_unknown_flags_without_changes_and_private_mounts_stay_private
         unshare(&task, 0x20000 | 0x04000000 | 0x40000000),
         Err(errno::EOPNOTSUPP)
     );
+    #[cfg(feature = "network")]
     assert!(task.network.read().is_none());
     assert!(Arc::ptr_eq(&namespace, &task.mount_namespace.read()));
     assert!(Arc::ptr_eq(&fs, &task.get_vfs().unwrap()));
@@ -693,6 +699,7 @@ fn mount_restrictions_gate_exec_scripts_and_file_derived_identity_changes() {
     assert_eq!(*task.credentials.read(), credentials);
 }
 
+#[cfg(feature = "abi-linux")]
 #[test_case]
 fn linux_tmpfs_mount_enforces_flags_options_and_native_mount_authority() {
     use crate::abi::linux::generic::{errno, fs::mount_tmpfs};
@@ -722,6 +729,7 @@ fn linux_tmpfs_mount_enforces_flags_options_and_native_mount_authority() {
     );
 }
 
+#[cfg(feature = "abi-linux")]
 #[test_case]
 fn linux_tmpfs_mount_applies_root_identity_options_to_the_new_filesystem() {
     use crate::abi::linux::generic::fs::mount_tmpfs;
@@ -744,6 +752,7 @@ fn linux_tmpfs_mount_applies_root_identity_options_to_the_new_filesystem() {
     assert_eq!(owner.group.0, 1000);
 }
 
+#[cfg(feature = "abi-linux")]
 #[test_case]
 fn shared_mount_accepts_null_filesystem_type_and_creates_native_peer_group() {
     use crate::abi::linux::generic::{LinuxAbi, errno, fs::sys_mount};

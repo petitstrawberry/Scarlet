@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use crate::sched::scheduler::{
     get_task_by_id, mark_blocked, push_ready_task, remove_from_ready_queues, unmark_blocked,
 };
-use crate::task::{Task, TaskType};
+use crate::task::Task;
 
 /// Linux signal numbers (POSIX standard)
 #[repr(u32)]
@@ -1635,7 +1635,7 @@ fn resolve_task_by_linux_tid(current: &Task, tid: i32) -> Option<Arc<Task>> {
         return None;
     }
     let global_id = current.get_namespace().resolve_global_id(tid as usize)?;
-    get_task_by_id(global_id).filter(|task| matches!(task.task_type, TaskType::User))
+    get_task_by_id(global_id).filter(|task| task.is_application())
 }
 
 /// Wake a task that may be blocked so it can observe kernel state changes.
@@ -2181,6 +2181,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::task::TaskType;
 
     #[test_case]
     fn thread_server_call_masks_do_not_block_other_threads() {
@@ -2309,6 +2310,7 @@ mod tests {
 #[cfg(test)]
 mod signal_delivery_tests {
     use super::*;
+    use crate::task::TaskType;
 
     #[test_case]
     fn reserved_realtime_record_holds_capacity_and_failed_copy_restores_fifo() {

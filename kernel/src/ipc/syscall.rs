@@ -22,7 +22,9 @@ use alloc::{string::ToString, sync::Arc, vec};
 const NATIVE_EINTR: usize = (-(4isize)) as usize;
 const NATIVE_EAGAIN: usize = (-(11isize)) as usize;
 const NATIVE_EMSGSIZE: usize = (-(90isize)) as usize;
+const NATIVE_ENOSYS: usize = (-(38isize)) as usize;
 
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn socket_ipc_error_result(error: crate::ipc::IpcError) -> usize {
     match error {
         crate::ipc::IpcError::ChannelEmpty | crate::ipc::IpcError::ChannelFull => NATIVE_EAGAIN,
@@ -645,34 +647,43 @@ pub fn sys_socket_send_handle(trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    // Get the socket object (LocalSocket-only)
-    let socket_obj = match task
-        .handle_table
-        .get(socket_handle)
-        .and_then(KernelObject::into_socket_arc)
+    #[cfg(not(feature = "network"))]
     {
-        Some(socket) => socket,
-        None => return usize::MAX, // Invalid socket handle
-    };
+        let _ = (&task, trapframe);
+        return NATIVE_ENOSYS;
+    }
 
-    use crate::network::local::LocalSocket;
-    let local_socket = match LocalSocket::from_socket_object(socket_obj.as_ref()) {
-        Some(s) => s,
-        None => return usize::MAX, // Not a LocalSocket
-    };
+    #[cfg(feature = "network")]
+    {
+        // Get the socket object (LocalSocket-only)
+        let socket_obj = match task
+            .handle_table
+            .get(socket_handle)
+            .and_then(KernelObject::into_socket_arc)
+        {
+            Some(socket) => socket,
+            None => return usize::MAX, // Invalid socket handle
+        };
 
-    // Get the kernel object to send with dup semantics
-    // Use clone_for_dup() to properly increment reference counts for objects like Pipes
-    let (object, metadata) = match task.handle_table.clone_for_dup(object_handle) {
-        Some(entry) => entry,
-        None => return usize::MAX, // Invalid object handle
-    };
+        use crate::network::local::LocalSocket;
+        let local_socket = match LocalSocket::from_socket_object(socket_obj.as_ref()) {
+            Some(s) => s,
+            None => return usize::MAX, // Not a LocalSocket
+        };
 
-    // Send the handle through the socket
-    local_socket
-        .send_handle(object, metadata)
-        .map(|()| 0)
-        .unwrap_or_else(socket_ipc_error_result)
+        // Get the kernel object to send with dup semantics
+        // Use clone_for_dup() to properly increment reference counts for objects like Pipes
+        let (object, metadata) = match task.handle_table.clone_for_dup(object_handle) {
+            Some(entry) => entry,
+            None => return usize::MAX, // Invalid object handle
+        };
+
+        // Send the handle through the socket
+        local_socket
+            .send_handle(object, metadata)
+            .map(|()| 0)
+            .unwrap_or_else(socket_ipc_error_result)
+    }
 }
 
 /// sys_socket_recv_handle - Receive a kernel object handle from a socket
@@ -699,42 +710,51 @@ pub fn sys_socket_recv_handle(trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    // Get the socket object (LocalSocket-only)
-    let socket_obj = match task
-        .handle_table
-        .get(socket_handle)
-        .and_then(KernelObject::into_socket_arc)
+    #[cfg(not(feature = "network"))]
     {
-        Some(socket) => socket,
-        None => return usize::MAX, // Invalid socket handle
-    };
+        let _ = (&task, trapframe);
+        return NATIVE_ENOSYS;
+    }
 
-    // Block only while the ordered receive queue is empty. If another segment
-    // type is first, recv_handle_blocking returns EAGAIN instead of skipping it.
-    use crate::network::local::LocalSocket;
-    let local_socket = match LocalSocket::from_socket_object(socket_obj.as_ref()) {
-        Some(s) => s,
-        None => return usize::MAX, // Not a LocalSocket
-    };
+    #[cfg(feature = "network")]
+    {
+        // Get the socket object (LocalSocket-only)
+        let socket_obj = match task
+            .handle_table
+            .get(socket_handle)
+            .and_then(KernelObject::into_socket_arc)
+        {
+            Some(socket) => socket,
+            None => return usize::MAX, // Invalid socket handle
+        };
 
-    let received = if local_socket.is_nonblocking() {
-        local_socket.recv_handle()
-    } else {
-        local_socket.recv_handle_blocking(task.get_id(), trapframe)
-    };
-    let (object, metadata) = match received {
-        Ok(entry) => entry,
-        Err(error) => return socket_ipc_error_result(error),
-    };
+        // Block only while the ordered receive queue is empty. If another segment
+        // type is first, recv_handle_blocking returns EAGAIN instead of skipping it.
+        use crate::network::local::LocalSocket;
+        let local_socket = match LocalSocket::from_socket_object(socket_obj.as_ref()) {
+            Some(s) => s,
+            None => return usize::MAX, // Not a LocalSocket
+        };
 
-    let Ok((object, metadata)) = crate::shield::access::receive_handle(&task, object, metadata)
-    else {
-        return usize::MAX;
-    };
-    // Insert the received object into this task's handle table
-    match task.handle_table.insert_with_metadata(object, metadata) {
-        Ok(handle) => handle as usize,
-        Err(_) => usize::MAX, // Too many open handles
+        let received = if local_socket.is_nonblocking() {
+            local_socket.recv_handle()
+        } else {
+            local_socket.recv_handle_blocking(task.get_id(), trapframe)
+        };
+        let (object, metadata) = match received {
+            Ok(entry) => entry,
+            Err(error) => return socket_ipc_error_result(error),
+        };
+
+        let Ok((object, metadata)) = crate::shield::access::receive_handle(&task, object, metadata)
+        else {
+            return usize::MAX;
+        };
+        // Insert the received object into this task's handle table
+        match task.handle_table.insert_with_metadata(object, metadata) {
+            Ok(handle) => handle as usize,
+            Err(_) => usize::MAX, // Too many open handles
+        }
     }
 }
 
@@ -769,41 +789,50 @@ pub fn sys_socket_send_handle_and_data(trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    // Get the socket object (LocalSocket-only)
-    let socket_obj = match task
-        .handle_table
-        .get(socket_handle)
-        .and_then(KernelObject::into_socket_arc)
+    #[cfg(not(feature = "network"))]
     {
-        Some(socket) => socket,
-        None => return usize::MAX, // Invalid socket handle
-    };
-
-    use crate::network::local::LocalSocket;
-    let local_socket = match LocalSocket::from_socket_object(socket_obj.as_ref()) {
-        Some(s) => s,
-        None => return usize::MAX, // Not a LocalSocket
-    };
-
-    // Get the kernel object to send with dup semantics
-    let (object, metadata) = match task.handle_table.clone_for_dup(object_handle) {
-        Some(entry) => entry,
-        None => return usize::MAX, // Invalid object handle
-    };
-
-    if data_len > crate::network::local::MAX_HANDLE_DATA_RECORD_SIZE {
-        return NATIVE_EMSGSIZE;
+        let _ = (&task, trapframe);
+        return NATIVE_ENOSYS;
     }
 
-    let mut data = vec![0u8; data_len];
-    if data_len != 0 && copy_from_user(&task, data_ptr, &mut data).is_err() {
-        return usize::MAX;
-    }
+    #[cfg(feature = "network")]
+    {
+        // Get the socket object (LocalSocket-only)
+        let socket_obj = match task
+            .handle_table
+            .get(socket_handle)
+            .and_then(KernelObject::into_socket_arc)
+        {
+            Some(socket) => socket,
+            None => return usize::MAX, // Invalid socket handle
+        };
 
-    local_socket
-        .send_handle_and_data(object, metadata, &data)
-        .map(|()| 0)
-        .unwrap_or_else(socket_ipc_error_result)
+        use crate::network::local::LocalSocket;
+        let local_socket = match LocalSocket::from_socket_object(socket_obj.as_ref()) {
+            Some(s) => s,
+            None => return usize::MAX, // Not a LocalSocket
+        };
+
+        // Get the kernel object to send with dup semantics
+        let (object, metadata) = match task.handle_table.clone_for_dup(object_handle) {
+            Some(entry) => entry,
+            None => return usize::MAX, // Invalid object handle
+        };
+
+        if data_len > crate::network::local::MAX_HANDLE_DATA_RECORD_SIZE {
+            return NATIVE_EMSGSIZE;
+        }
+
+        let mut data = vec![0u8; data_len];
+        if data_len != 0 && copy_from_user(&task, data_ptr, &mut data).is_err() {
+            return usize::MAX;
+        }
+
+        local_socket
+            .send_handle_and_data(object, metadata, &data)
+            .map(|()| 0)
+            .unwrap_or_else(socket_ipc_error_result)
+    }
 }
 
 /// sys_socket_recv_handle_and_data - Receive a kernel object handle and data atomically
@@ -838,79 +867,88 @@ pub fn sys_socket_recv_handle_and_data(trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    // Get the socket object (LocalSocket-only)
-    let socket_obj = match task
-        .handle_table
-        .get(socket_handle)
-        .and_then(KernelObject::into_socket_arc)
+    #[cfg(not(feature = "network"))]
     {
-        Some(socket) => socket,
-        None => return usize::MAX, // Invalid socket handle
-    };
-
-    use crate::network::local::LocalSocket;
-    let local_socket = match LocalSocket::from_socket_object(socket_obj.as_ref()) {
-        Some(s) => s,
-        None => return usize::MAX, // Not a LocalSocket
-    };
-
-    if handle_ptr == 0 || (max_data_len != 0 && data_ptr == 0) {
-        return usize::MAX;
+        let _ = (&task, trapframe);
+        return NATIVE_ENOSYS;
     }
 
-    // Receive handle and data atomically. A blocking socket waits for a
-    // record, as recv_handle does: a server may read a connection it has just
-    // accepted before the client has sent anything.
-    let received = if local_socket.is_nonblocking() {
-        local_socket.recv_handle_and_data(max_data_len)
-    } else {
-        local_socket.recv_handle_and_data_blocking(max_data_len, task.get_id(), trapframe)
-    };
-    let (object, metadata, data) = match received {
-        Ok(entry) => entry,
-        Err(crate::ipc::IpcError::BufferTooSmall { required }) => {
-            if required_len_ptr != 0
-                && copy_to_user(&task, required_len_ptr, &required.to_le_bytes()).is_err()
-            {
+    #[cfg(feature = "network")]
+    {
+        // Get the socket object (LocalSocket-only)
+        let socket_obj = match task
+            .handle_table
+            .get(socket_handle)
+            .and_then(KernelObject::into_socket_arc)
+        {
+            Some(socket) => socket,
+            None => return usize::MAX, // Invalid socket handle
+        };
+
+        use crate::network::local::LocalSocket;
+        let local_socket = match LocalSocket::from_socket_object(socket_obj.as_ref()) {
+            Some(s) => s,
+            None => return usize::MAX, // Not a LocalSocket
+        };
+
+        if handle_ptr == 0 || (max_data_len != 0 && data_ptr == 0) {
+            return usize::MAX;
+        }
+
+        // Receive handle and data atomically. A blocking socket waits for a
+        // record, as recv_handle does: a server may read a connection it has just
+        // accepted before the client has sent anything.
+        let received = if local_socket.is_nonblocking() {
+            local_socket.recv_handle_and_data(max_data_len)
+        } else {
+            local_socket.recv_handle_and_data_blocking(max_data_len, task.get_id(), trapframe)
+        };
+        let (object, metadata, data) = match received {
+            Ok(entry) => entry,
+            Err(crate::ipc::IpcError::BufferTooSmall { required }) => {
+                if required_len_ptr != 0
+                    && copy_to_user(&task, required_len_ptr, &required.to_le_bytes()).is_err()
+                {
+                    return usize::MAX;
+                }
+                return NATIVE_EMSGSIZE;
+            }
+            Err(error) => return socket_ipc_error_result(error),
+        };
+
+        if required_len_ptr != 0
+            && copy_to_user(&task, required_len_ptr, &data.len().to_le_bytes()).is_err()
+        {
+            return usize::MAX;
+        }
+
+        let Ok((object, metadata)) = crate::shield::access::receive_handle(&task, object, metadata)
+        else {
+            return usize::MAX;
+        };
+        // Insert the received object into this task's handle table
+        let new_handle = match task.handle_table.insert_with_metadata(object, metadata) {
+            Ok(h) => h,
+            Err(_) => return usize::MAX, // Too many open handles
+        };
+
+        // Write the handle value to userspace
+        // Write the data to userspace
+        if !data.is_empty() {
+            if copy_to_user(&task, data_ptr, &data).is_err() {
+                let _ = task.handle_table.remove(new_handle);
                 return usize::MAX;
             }
-            return NATIVE_EMSGSIZE;
         }
-        Err(error) => return socket_ipc_error_result(error),
-    };
 
-    if required_len_ptr != 0
-        && copy_to_user(&task, required_len_ptr, &data.len().to_le_bytes()).is_err()
-    {
-        return usize::MAX;
-    }
-
-    let Ok((object, metadata)) = crate::shield::access::receive_handle(&task, object, metadata)
-    else {
-        return usize::MAX;
-    };
-    // Insert the received object into this task's handle table
-    let new_handle = match task.handle_table.insert_with_metadata(object, metadata) {
-        Ok(h) => h,
-        Err(_) => return usize::MAX, // Too many open handles
-    };
-
-    // Write the handle value to userspace
-    // Write the data to userspace
-    if !data.is_empty() {
-        if copy_to_user(&task, data_ptr, &data).is_err() {
+        // Publish the handle only after the complete record payload is copied.
+        if copy_to_user(&task, handle_ptr, &new_handle.to_le_bytes()).is_err() {
             let _ = task.handle_table.remove(new_handle);
             return usize::MAX;
         }
-    }
 
-    // Publish the handle only after the complete record payload is copied.
-    if copy_to_user(&task, handle_ptr, &new_handle.to_le_bytes()).is_err() {
-        let _ = task.handle_table.remove(new_handle);
-        return usize::MAX;
+        data.len()
     }
-
-    data.len()
 }
 
 // === Scarlet Native Event Handling System Calls ===

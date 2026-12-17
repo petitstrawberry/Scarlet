@@ -320,6 +320,8 @@ pub mod task;
 pub mod time;
 pub mod timer;
 pub mod traits;
+#[cfg(feature = "unikernel")]
+pub mod unikernel;
 pub mod vm;
 
 #[cfg(test)]
@@ -334,6 +336,12 @@ extern crate std;
     any(feature = "limine", feature = "linux-boot", feature = "hypervisor")
 ))]
 compile_error!("The hosted kernel selects its own boot and execution platform");
+#[cfg(all(feature = "abi-android", not(feature = "abi-linux")))]
+compile_error!("The Android ABI requires the abi-linux feature");
+#[cfg(all(feature = "hosted", feature = "unikernel"))]
+compile_error!(
+    "The hosted kernel selects its own execution platform and cannot run as a bare-metal unikernel"
+);
 use crate::mem::address::{PhysAddr, VirtAddr};
 use crate::vm::direct_map::DirectMapWindow;
 use alloc::string::ToString;
@@ -715,36 +723,49 @@ pub extern "C" fn start_kernel(boot_info: &BootInfo) -> ! {
     println!("[Scarlet Kernel] Detected {} CPU(s)", cpu_count);
     let heap_paddr = prepare_bare_metal_memory(boot_info);
     /* After this point, we can use the heap */
-    early_initcall_call();
-    fence(Ordering::SeqCst); // Ensure early initcalls are completed before proceeding
-    driver_initcall_call();
+    #[cfg(feature = "unikernel")]
+    {
+        kernel_vm_init(
+            boot_info.direct_map_regions,
+            boot_info.initramfs_paddr,
+            heap_paddr,
+        );
+        crate::unikernel::unikernel_entry(boot_info, heap_paddr);
+    }
 
-    println!("[Scarlet Kernel] Initializing Virtual Memory...");
-    kernel_vm_init(
-        boot_info.direct_map_regions,
-        boot_info.initramfs_paddr,
-        heap_paddr,
-    );
-    /* After this point, we can use the heap and virtual memory */
-    /* We will also be restricted to the kernel address space */
+    #[cfg(not(feature = "unikernel"))]
+    {
+        early_initcall_call();
+        fence(Ordering::SeqCst); // Ensure early initcalls are completed before proceeding
+        driver_initcall_call();
 
-    lsm::symbol::init_kernel_symbols();
+        println!("[Scarlet Kernel] Initializing Virtual Memory...");
+        kernel_vm_init(
+            boot_info.direct_map_regions,
+            boot_info.initramfs_paddr,
+            heap_paddr,
+        );
+        /* After this point, we can use the heap and virtual memory */
+        /* We will also be restricted to the kernel address space */
 
-    start_prepared_kernel(PreparedBoot {
-        cpu_id,
-        cpu_count,
-        cmdline: boot_info.get_cmdline(),
-        device_source: boot_info.device_source,
-        initramfs: boot_info.get_initramfs_vaddr(),
-        probe_buses: probe_bare_metal_pci,
-        seed_wall_clock: seed_bare_metal_wall_clock,
-        probe_secondary_cpus: boot_info.probe_secondary_cpus_hook,
-        start_secondary_cpus: || {
-            if let Some(start) = boot_info.start_secondary_cpus_hook {
-                start();
-            }
-        },
-    })
+        lsm::symbol::init_kernel_symbols();
+
+        start_prepared_kernel(PreparedBoot {
+            cpu_id,
+            cpu_count,
+            cmdline: boot_info.get_cmdline(),
+            device_source: boot_info.device_source,
+            initramfs: boot_info.get_initramfs_vaddr(),
+            probe_buses: probe_bare_metal_pci,
+            seed_wall_clock: seed_bare_metal_wall_clock,
+            probe_secondary_cpus: boot_info.probe_secondary_cpus_hook,
+            start_secondary_cpus: || {
+                if let Some(start) = boot_info.start_secondary_cpus_hook {
+                    start();
+                }
+            },
+        })
+    }
 }
 
 #[cfg(not(feature = "hosted"))]
@@ -1032,6 +1053,7 @@ fn start_prepared_kernel(boot: PreparedBoot<'_, impl FnOnce()>) -> ! {
     println!("[boot] Retrying deferred devices after root filesystem initialization...");
     device_manager.retry_deferred_probes();
 
+    #[cfg(feature = "abi-linux")]
     crate::abi::linux::generic::mm::configure_page_size(boot.cmdline);
 
     /* Apply network configuration from cmdline */
@@ -1066,6 +1088,7 @@ fn start_prepared_kernel(boot: PreparedBoot<'_, impl FnOnce()>) -> ! {
     let init_cmdline = boot.cmdline;
     task.bootstrap_environment.store(true, Ordering::Release);
     // Init holds the root network; every other task inherits a domain from it.
+    #[cfg(feature = "network")]
     task.set_network(crate::network::NetworkManager::root().clone());
     let init_path = init_cmdline
         .split_whitespace()

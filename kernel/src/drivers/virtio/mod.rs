@@ -8,6 +8,7 @@ pub mod pci;
 pub mod queue;
 
 static BLOCK_COUNTER: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "network")]
 static NET_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Allocate the next VirtIO block device name.
@@ -24,6 +25,7 @@ pub(crate) fn next_block_device_name() -> String {
 /// # Returns
 ///
 /// A transport-wide unique `vethN` device name.
+#[cfg(feature = "network")]
 pub(crate) fn next_net_device_name() -> String {
     format!("veth{}", NET_COUNTER.fetch_add(1, Ordering::SeqCst))
 }

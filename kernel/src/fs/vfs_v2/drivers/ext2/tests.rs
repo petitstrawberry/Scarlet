@@ -2722,6 +2722,7 @@ fn ext2_directory_rename_persists_dotdot_and_parent_links() {
     }
 }
 
+#[cfg(feature = "abi-linux")]
 #[test_case]
 fn ext2_fd_chmod_chown_preserve_grown_directory_and_regular_file_sizes() {
     use crate::abi::linux::generic::{
@@ -2875,6 +2876,7 @@ fn ext2_staged_cross_parent_swap_updates_each_directory_back_reference() {
     }
 }
 
+#[cfg(feature = "abi-linux")]
 #[test_case]
 fn ext2_unsupported_rename_exchange_syscall_preserves_both_entries() {
     use crate::abi::linux::generic::{LinuxAbi, errno, fs::sys_renameat2};
@@ -3407,6 +3409,7 @@ mod inode_table_request_tests {
     }
 }
 
+#[cfg(feature = "abi-linux")]
 #[test_case]
 fn ext2_dac_native_and_linux_open_survive_remount() {
     use crate::{

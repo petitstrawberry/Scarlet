@@ -249,6 +249,23 @@ pub fn sbi_debug_console_write_byte(c: char) {
     let _ = sbi_call(Extension::DebugConsole, 0x2, c as usize, 0);
 }
 
+/// Reads one byte through the SBI debug-console extension without waiting.
+pub fn sbi_debug_console_read_byte() -> Option<u8> {
+    // Firmware writes through the physical address, so the byte is not kept
+    // on a stack the kernel might map elsewhere.
+    static BYTE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    let paddr = crate::vm::addr::kernel_virt_to_phys(BYTE.as_ptr() as usize);
+    #[cfg(target_pointer_width = "32")]
+    let args = [1, paddr as u32 as usize, (paddr >> 32) as usize, 0, 0, 0];
+    #[cfg(target_pointer_width = "64")]
+    let args = [1, paddr as usize, 0, 0, 0, 0];
+    let ret = sbi_call_v02_raw(Extension::DebugConsole, 0x1, args);
+    match sbi_result_value(ret) {
+        Ok(1) => Some(BYTE.load(core::sync::atomic::Ordering::Relaxed)),
+        _ => None,
+    }
+}
+
 /// SBI encodes a 2*XLEN argument as low word then high word, without ABI padding.
 const fn timer_request_args(deadline: u64) -> [usize; 2] {
     #[cfg(target_pointer_width = "32")]

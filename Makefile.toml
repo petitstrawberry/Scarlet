@@ -54,7 +54,7 @@ cargo check --locked --target "${SGFX_LEGACY_TARGET}" --bin ui-demo
 '''
 
 [tasks.test-release-contracts]
-description = "Run host-native ABI representation and SWS wire contract tests"
+description = "Run host-native ABI representation, SWS and DHCP wire contract tests"
 script = '''
 set -eu
 # Stay at the repository root: crate-local configs select legacy bare targets.
@@ -62,6 +62,7 @@ contract_host=$(rustc -vV | sed -n 's/^host: //p')
 test -n "$contract_host"
 cargo test --locked --manifest-path user/lib/scarlet-abi/Cargo.toml --target "$contract_host"
 cargo test --locked --manifest-path user/lib/sws-protocol/Cargo.toml --target "$contract_host" --no-default-features --features std
+cargo test --locked --manifest-path user/lib/scarlet-dhcp/Cargo.toml --target "$contract_host"
 '''
 
 [tasks.test-abi-foundation]
@@ -564,7 +565,7 @@ description = "Run RV32IMA kernel tests through the Linux-compatible entry"
 cwd = "kernel"
 env = { "CARGO_TARGET_RISCV32IMA_UNKNOWN_NONE_ELF_RUNNER" = "tools/test.sh --arch riscv32", "CARGO_TARGET_RISCV32IMA_UNKNOWN_NONE_ELF_RUSTFLAGS" = "-C link-arg=-Tlds/riscv32_sbi.ld" }
 command = "cargo"
-args = ["test", "--locked", "--target", "targets/riscv32ima-unknown-none-elf.json", "--no-default-features", "--features", "linux-boot,network,sync-debug"]
+args = ["test", "--locked", "--target", "targets/riscv32ima-unknown-none-elf.json", "--no-default-features", "--features", "linux-boot,network,sync-debug,abi-linux,abi-android,abi-xv6"]
 
 [tasks.test-kernel-riscv64]
 description = "Run kernel tests (RISC-V)"

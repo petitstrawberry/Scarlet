@@ -8,6 +8,11 @@ pub fn get_time() -> u64 {
     CLOCK_START.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
+/// Read monotonic nanoseconds from the host clock.
+pub fn read_time_ns() -> u64 {
+    get_time()
+}
+
 pub struct ArchTimer {
     deadline: u64,
 }

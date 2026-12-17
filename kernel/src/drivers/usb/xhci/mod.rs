@@ -19,7 +19,9 @@ use crate::device::block::{
 use crate::device::events::InterruptCapableDevice;
 use crate::device::iommu::{DmaContext, DmaMapping, IommuMapFlags};
 use crate::device::manager::{DeviceManager, DriverPriority};
+#[cfg(feature = "network")]
 use crate::device::network::DevicePacket;
+#[cfg(feature = "network")]
 use crate::device::network::MacAddress;
 use crate::device::pci::config::{self, PciConfig};
 use crate::device::pci::device::PciDeviceInfo;
@@ -30,6 +32,7 @@ use crate::device::usb::{
     UsbInterruptInEndpointInfo, UsbInterruptInHandler,
 };
 use crate::driver_initcall;
+#[cfg(feature = "network")]
 use crate::drivers::usb::cdc_ncm::{
     CdcNcmDevice, CdcNcmInterfaceConfig, CdcNcmParameters, CdcNcmTransport, Ntb16TxBatch,
     ntb_input_size_payload, parse_configuration as parse_cdc_ncm_configuration, parse_mac_address,
@@ -56,6 +59,7 @@ use crate::interrupt::{
 };
 use crate::mem::address::PhysAddr;
 use crate::mem::page::ContiguousPages;
+#[cfg(feature = "network")]
 use crate::network::profile as net_profile;
 use crate::object::capability::{ControlOps, MemoryMappingInfo, MemoryMappingOps, Selectable};
 use crate::sync::diagnostic::{DiagnosticCounter, ReportInterval};
@@ -463,12 +467,14 @@ struct MassStorageRuntime {
     bulk_out: BulkEndpointRuntime,
 }
 
+#[cfg(feature = "network")]
 struct CdcNcmDmaBuffer {
     // Keep the DMA mapping before its backing pages so it is unmapped first.
     mapping: DmaMapping,
     pages: ContiguousPages,
 }
 
+#[cfg(feature = "network")]
 struct InFlightCdcNcmRx {
     buffer: CdcNcmDmaBuffer,
     trb_dma: u64,
@@ -476,6 +482,7 @@ struct InFlightCdcNcmRx {
 
 // Own the completed mapping and pages while preparing the next request outside
 // the controller-wide slot registry. The device Arc pins the runtime generation.
+#[cfg(feature = "network")]
 struct CompletedCdcNcmRx {
     request: InFlightCdcNcmRx,
     device: Arc<CdcNcmDevice>,
@@ -484,6 +491,7 @@ struct CompletedCdcNcmRx {
     transfer_size: usize,
 }
 
+#[cfg(feature = "network")]
 struct InFlightCdcNcmTx {
     buffer: CdcNcmDmaBuffer,
     transfer_len: usize,
@@ -492,6 +500,7 @@ struct InFlightCdcNcmTx {
     trb_dma: u64,
 }
 
+#[cfg(feature = "network")]
 struct CdcNcmRuntime {
     _ring_mappings: [DmaMapping; 3],
     notification: InterruptEndpointRuntime,
@@ -775,6 +784,7 @@ struct SlotRuntime {
     interrupt_max_packet_size: Option<u16>,
     interrupt_trb_dma: Option<u64>,
     storage: Option<MassStorageRuntime>,
+    #[cfg(feature = "network")]
     cdc_ncm: Option<CdcNcmRuntime>,
     hid: Option<HidDeviceState>,
     hid_device_id: Option<usize>,
@@ -867,6 +877,7 @@ pub struct XhciController {
     self_weak: Once<Weak<XhciController>>,
 }
 
+#[cfg(feature = "network")]
 fn prefer_cdc_ncm_descriptor_mac<F>(
     descriptor_mac: Result<MacAddress, &'static str>,
     fallback: F,
@@ -1769,10 +1780,13 @@ impl XhciController {
                 for runtime in &slot.usb_interrupt_in {
                     endpoints.push((slot_id, runtime.dci));
                 }
-                if let Some(ncm) = slot.cdc_ncm.as_ref() {
-                    endpoints.push((slot_id, ncm.bulk_in.dci));
-                    endpoints.push((slot_id, ncm.bulk_out.dci));
-                    endpoints.push((slot_id, ncm.notification.dci));
+                #[cfg(feature = "network")]
+                {
+                    if let Some(ncm) = slot.cdc_ncm.as_ref() {
+                        endpoints.push((slot_id, ncm.bulk_in.dci));
+                        endpoints.push((slot_id, ncm.bulk_out.dci));
+                        endpoints.push((slot_id, ncm.notification.dci));
+                    }
                 }
             }
             endpoints
@@ -1794,6 +1808,7 @@ impl XhciController {
         processed
     }
 
+    #[cfg(feature = "network")]
     fn enqueue_cdc_ncm_tx(
         &self,
         slot_id: u8,
@@ -1834,6 +1849,7 @@ impl XhciController {
         Ok(())
     }
 
+    #[cfg(feature = "network")]
     fn take_pending_cdc_ncm_tx(
         &self,
     ) -> Option<(u8, u8, Arc<CdcNcmDevice>, Ntb16TxBatch, CdcNcmDmaBuffer)> {
@@ -1876,6 +1892,7 @@ impl XhciController {
         None
     }
 
+    #[cfg(feature = "network")]
     fn restore_cdc_ncm_tx_buffer(
         &self,
         slot_id: u8,
@@ -1896,6 +1913,7 @@ impl XhciController {
         }
     }
 
+    #[cfg(feature = "network")]
     fn process_pending_cdc_ncm_tx(&self) -> usize {
         let mut processed = 0usize;
         let mut doorbells = [(0u8, 0u8); XHCI_CDC_NCM_TX_WORK_BUDGET];
@@ -2004,6 +2022,7 @@ impl XhciController {
         processed
     }
 
+    #[cfg(feature = "network")]
     fn set_cdc_ncm_packet_filter(
         &self,
         slot_id: u8,
@@ -2478,6 +2497,7 @@ impl XhciController {
             interrupt_max_packet_size: None,
             interrupt_trb_dma: None,
             storage: None,
+            #[cfg(feature = "network")]
             cdc_ncm: None,
             hid: None,
             hid_device_id: None,
@@ -3000,31 +3020,29 @@ impl XhciController {
             .ok()
             .map(|endpoint| unsafe { read_volatile(endpoint) });
 
-        let endpoint_and_label = slot
-            .storage
-            .as_ref()
-            .and_then(|storage| {
-                if storage.bulk_in.dci == endpoint_id {
-                    Some(("storage bulk-in", &storage.bulk_in))
-                } else if storage.bulk_out.dci == endpoint_id {
-                    Some(("storage bulk-out", &storage.bulk_out))
+        let endpoint_and_label = slot.storage.as_ref().and_then(|storage| {
+            if storage.bulk_in.dci == endpoint_id {
+                Some(("storage bulk-in", &storage.bulk_in))
+            } else if storage.bulk_out.dci == endpoint_id {
+                Some(("storage bulk-out", &storage.bulk_out))
+            } else {
+                None
+            }
+        });
+        #[cfg(feature = "network")]
+        let endpoint_and_label = endpoint_and_label.or_else(|| {
+            slot.cdc_ncm.as_ref().and_then(|ncm| {
+                if ncm.notification.dci == endpoint_id {
+                    None
+                } else if ncm.bulk_in.dci == endpoint_id {
+                    Some(("ncm bulk-in", &ncm.bulk_in))
+                } else if ncm.bulk_out.dci == endpoint_id {
+                    Some(("ncm bulk-out", &ncm.bulk_out))
                 } else {
                     None
                 }
             })
-            .or_else(|| {
-                slot.cdc_ncm.as_ref().and_then(|ncm| {
-                    if ncm.notification.dci == endpoint_id {
-                        None
-                    } else if ncm.bulk_in.dci == endpoint_id {
-                        Some(("ncm bulk-in", &ncm.bulk_in))
-                    } else if ncm.bulk_out.dci == endpoint_id {
-                        Some(("ncm bulk-out", &ncm.bulk_out))
-                    } else {
-                        None
-                    }
-                })
-            });
+        });
         let Some((label, endpoint)) = endpoint_and_label else {
             return;
         };
@@ -3721,6 +3739,7 @@ impl XhciController {
         Ok(true)
     }
 
+    #[cfg(feature = "network")]
     fn find_cdc_ncm_configuration(
         &self,
         slot: &Ep0Runtime,
@@ -3743,6 +3762,7 @@ impl XhciController {
         Ok(None)
     }
 
+    #[cfg(feature = "network")]
     fn read_cdc_ncm_parameters(
         &self,
         slot: &Ep0Runtime,
@@ -3759,6 +3779,7 @@ impl XhciController {
         CdcNcmParameters::parse(&bytes)
     }
 
+    #[cfg(feature = "network")]
     fn read_cdc_ncm_mac_address(
         &self,
         slot: &Ep0Runtime,
@@ -3916,6 +3937,7 @@ impl XhciController {
         Ok(value)
     }
 
+    #[cfg(feature = "network")]
     fn configure_cdc_ncm_slot(&self, slot_id: u8) -> Result<bool, &'static str> {
         {
             let slots = self.slot_runtime.lock();
@@ -4349,10 +4371,13 @@ impl XhciController {
             }
         }
 
-        match self.configure_cdc_ncm_slot(slot_id) {
-            Ok(true) => println!("[xHCI] Slot {} CDC-NCM configured", slot_id),
-            Ok(false) => {}
-            Err(error) => println!("[xHCI] Slot {} CDC-NCM setup failed: {}", slot_id, error),
+        #[cfg(feature = "network")]
+        {
+            match self.configure_cdc_ncm_slot(slot_id) {
+                Ok(true) => println!("[xHCI] Slot {} CDC-NCM configured", slot_id),
+                Ok(false) => {}
+                Err(error) => println!("[xHCI] Slot {} CDC-NCM setup failed: {}", slot_id, error),
+            }
         }
     }
 
@@ -5671,6 +5696,7 @@ impl XhciController {
             return;
         }
 
+        #[cfg(feature = "network")]
         {
             let slots = self.slot_runtime.lock();
             for (_, slot_id) in &slots_to_disable {
@@ -5736,21 +5762,25 @@ impl XhciController {
                     interface.handler.disconnected();
                 }
 
-                if let Some(ncm) = runtime.cdc_ncm.take() {
-                    let name = ncm.device.registered_interface_name();
-                    crate::network::get_network_manager().unregister_interface(name);
-                    if let Some(layer) = crate::network::get_network_manager().get_layer("ethernet")
-                        && let Some(ethernet) = layer
-                            .as_any()
-                            .downcast_ref::<crate::network::ethernet::EthernetLayer>(
-                        )
-                    {
-                        ethernet.unregister_interface(name);
+                #[cfg(feature = "network")]
+                {
+                    if let Some(ncm) = runtime.cdc_ncm.take() {
+                        let name = ncm.device.registered_interface_name();
+                        crate::network::get_network_manager().unregister_interface(name);
+                        if let Some(layer) =
+                            crate::network::get_network_manager().get_layer("ethernet")
+                            && let Some(ethernet) = layer
+                                .as_any()
+                                .downcast_ref::<crate::network::ethernet::EthernetLayer>(
+                            )
+                        {
+                            ethernet.unregister_interface(name);
+                        }
+                        if let Some(device_id) = ncm.device_id {
+                            DeviceManager::get_manager().unregister_device(device_id);
+                        }
+                        println!("[usb-ncm] Unregistered disconnected interface {}", name);
                     }
-                    if let Some(device_id) = ncm.device_id {
-                        DeviceManager::get_manager().unregister_device(device_id);
-                    }
-                    println!("[usb-ncm] Unregistered disconnected interface {}", name);
                 }
                 println!("[xHCI] Removed disconnected slot {}", slot_id);
             }
@@ -5806,31 +5836,29 @@ impl XhciController {
                 .iter()
                 .find(|slot| slot.usb_device.slot_id() == slot_id)
                 .ok_or("Unknown slot for bulk transfer")?;
-            let endpoint = slot
-                .storage
-                .as_ref()
-                .and_then(|storage| {
-                    let _context_paddr = storage.input_context.as_paddr();
-                    if storage.bulk_in.endpoint_address == endpoint_address {
-                        Some(&storage.bulk_in)
-                    } else if storage.bulk_out.endpoint_address == endpoint_address {
-                        Some(&storage.bulk_out)
+            let endpoint = slot.storage.as_ref().and_then(|storage| {
+                let _context_paddr = storage.input_context.as_paddr();
+                if storage.bulk_in.endpoint_address == endpoint_address {
+                    Some(&storage.bulk_in)
+                } else if storage.bulk_out.endpoint_address == endpoint_address {
+                    Some(&storage.bulk_out)
+                } else {
+                    None
+                }
+            });
+            #[cfg(feature = "network")]
+            let endpoint = endpoint.or_else(|| {
+                slot.cdc_ncm.as_ref().and_then(|ncm| {
+                    if ncm.bulk_in.endpoint_address == endpoint_address {
+                        Some(&ncm.bulk_in)
+                    } else if ncm.bulk_out.endpoint_address == endpoint_address {
+                        Some(&ncm.bulk_out)
                     } else {
                         None
                     }
                 })
-                .or_else(|| {
-                    slot.cdc_ncm.as_ref().and_then(|ncm| {
-                        if ncm.bulk_in.endpoint_address == endpoint_address {
-                            Some(&ncm.bulk_in)
-                        } else if ncm.bulk_out.endpoint_address == endpoint_address {
-                            Some(&ncm.bulk_out)
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .ok_or("Bulk endpoint not configured for slot")?;
+            });
+            let endpoint = endpoint.ok_or("Bulk endpoint not configured for slot")?;
             if endpoint.dci != dci {
                 return Err("Bulk endpoint DCI mismatch");
             }
@@ -5940,6 +5968,7 @@ impl XhciController {
         }
     }
 
+    #[cfg(feature = "network")]
     fn submit_cdc_ncm_rx(&self, slot_id: u8) -> Result<(), &'static str> {
         let (dci, submitted, first_error) = {
             let mut slots = self.slot_runtime.lock();
@@ -5985,6 +6014,7 @@ impl XhciController {
         first_error.map_or(Ok(()), Err)
     }
 
+    #[cfg(feature = "network")]
     fn submit_cdc_ncm_notification(&self, slot_id: u8) -> Result<(), &'static str> {
         let dci;
         {
@@ -6141,6 +6171,7 @@ impl XhciController {
         Ok(())
     }
 
+    #[cfg(feature = "network")]
     fn complete_cdc_ncm_rx(&self, event: Trb, completed: CompletedCdcNcmRx) {
         let CompletedCdcNcmRx {
             request,
@@ -6260,6 +6291,7 @@ impl XhciController {
             return false;
         };
 
+        #[cfg(feature = "network")]
         if let Some(ncm) = slot.cdc_ncm.as_mut()
             && ncm.bulk_out.dci == endpoint_id
         {
@@ -6348,6 +6380,7 @@ impl XhciController {
             return true;
         }
 
+        #[cfg(feature = "network")]
         if let Some(ncm) = slot.cdc_ncm.as_ref()
             && ncm.notification.dci == endpoint_id
         {
@@ -6388,6 +6421,7 @@ impl XhciController {
             return true;
         }
 
+        #[cfg(feature = "network")]
         if let Some(ncm) = slot.cdc_ncm.as_mut()
             && ncm.bulk_in.dci == endpoint_id
         {
@@ -6741,10 +6775,14 @@ impl XhciController {
         // head-of-line block unrelated xHCI work when a function stops
         // responding. Serve TX before deferring another full RX pass so
         // sustained ingress cannot starve queued responses or TCP ACKs.
+        #[cfg(feature = "network")]
         let _submitted_tx = self.process_pending_cdc_ncm_tx();
 
         if processed == EVENT_RING_TRBS {
-            net_profile::event(net_profile::Stage::XhciFullEventBudget, 0, 0);
+            #[cfg(feature = "network")]
+            {
+                net_profile::event(net_profile::Stage::XhciFullEventBudget, 0, 0);
+            }
             self.interrupt_work_pending.store(true, Ordering::Release);
             return true;
         }
@@ -6947,12 +6985,14 @@ impl XhciController {
 }
 
 static USB_BLOCK_COUNTER: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "network")]
 static USB_NETWORK_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn next_usb_block_device_name() -> alloc::string::String {
     alloc::format!("usbblk{}", USB_BLOCK_COUNTER.fetch_add(1, Ordering::SeqCst))
 }
 
+#[cfg(feature = "network")]
 fn next_usb_network_device_name() -> alloc::string::String {
     alloc::format!(
         "usbnet{}",
@@ -6960,6 +7000,7 @@ fn next_usb_network_device_name() -> alloc::string::String {
     )
 }
 
+#[cfg(feature = "network")]
 struct XhciCdcNcmTransport {
     controller: Weak<XhciController>,
     slot_id: u8,
@@ -6969,6 +7010,7 @@ struct XhciCdcNcmTransport {
     operation_lock: Mutex<()>,
 }
 
+#[cfg(feature = "network")]
 impl CdcNcmTransport for XhciCdcNcmTransport {
     fn enqueue_frame(&self, packet: DevicePacket) -> Result<(), &'static str> {
         let controller = self
@@ -8213,6 +8255,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "network")]
     #[test_case]
     fn cdc_ncm_mac_prefers_descriptor_string_without_calling_fallback() {
         let descriptor_mac = MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
@@ -8229,6 +8272,7 @@ mod tests {
         assert!(!fallback_called);
     }
 
+    #[cfg(feature = "network")]
     #[test_case]
     fn cdc_ncm_mac_uses_control_request_as_descriptor_fallback() {
         let control_mac = MacAddress::new([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);

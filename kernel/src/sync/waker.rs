@@ -7,12 +7,11 @@
 extern crate alloc;
 
 use crate::arch::Trapframe;
-use crate::sched::scheduler::{
-    current_task_id, get_task_by_id, remove_from_ready_queues, schedule, unmark_blocked, wake_task,
-    wake_task_on,
-};
 use crate::sync::IrqSpinLock;
 use crate::sync::ReadinessRegistration;
+use crate::sync::park::{
+    block_current, current_id, dequeue, find_task, mark_blocked, unmark_blocked, wake, wake_on,
+};
 use crate::sync::readiness::ReadinessSource;
 use crate::task::{BlockedType, TaskState};
 use alloc::collections::VecDeque;
@@ -67,7 +66,7 @@ impl WaitOutcome {
 
     /// Claim a readiness notification that was latched before queueing.
     ///
-    /// No producer still owes a `wake_task()` call in this path, so the event
+    /// No producer still owes a `wake()` call in this path, so the event
     /// is published directly as complete.
     fn claim_coalesced_event(&self) -> bool {
         self.state
@@ -93,7 +92,7 @@ impl WaitOutcome {
 
     /// Publish that the timeout callback can no longer wake this task.
     ///
-    /// The callback must call this only after its `wake_task()` attempt. A task
+    /// The callback must call this only after its `wake()` attempt. A task
     /// can otherwise be resumed by an unrelated interruptible wake while the
     /// timeout callback is still running, enter a later wait, and have that
     /// later wait consumed by the old callback.
@@ -228,9 +227,9 @@ impl Waker {
         crate::breadcrumb::drop(crate::breadcrumb::WAKER_WAKE, task_id as u64, 0);
         let woke = if DIAGNOSTIC_WAKE_EVENT_WAITERS_ON_SOURCE_CPU && self.name.starts_with("event_")
         {
-            wake_task_on(task_id, crate::arch::get_cpu().get_cpuid())
+            wake_on(task_id, crate::arch::get_cpu().get_cpuid())
         } else {
-            wake_task(task_id)
+            wake(task_id)
         };
         woke
     }
@@ -360,7 +359,7 @@ impl Waker {
     ///
     /// To prevent race conditions between wait() and wake_one()/wake_all():
     /// 1. Set task state to Blocked BEFORE adding to queue
-    /// 2. This ensures wake_task() can safely operate even if called immediately
+    /// 2. This ensures wake() can safely operate even if called immediately
     pub fn wait(&self, task_id: usize, trapframe: &mut Trapframe) {
         let _ = self.wait_result(task_id, trapframe);
     }
@@ -398,7 +397,7 @@ impl Waker {
             should_schedule = false;
         }
         if should_schedule {
-            schedule(trapframe);
+            block_current(trapframe);
         }
         let result = outcome.finish_after_resume();
         let _ = self.remove_wait_registration(task_id, &outcome);
@@ -446,7 +445,7 @@ impl Waker {
         let weak_waker = Arc::downgrade(&self);
         drop(self);
         if should_schedule {
-            schedule(trapframe);
+            block_current(trapframe);
         }
         let result = outcome.finish_after_resume();
         if let Some(waker) = weak_waker.upgrade() {
@@ -529,7 +528,7 @@ impl Waker {
                     self.task_id as u64,
                     u64::from(timeout_won),
                 );
-                if let Some(task) = crate::sched::scheduler::get_task_by_id(self.task_id)
+                if let Some(task) = find_task(self.task_id)
                     && let Some(timer_handle) = self.timer_handle.lock().take()
                 {
                     task.finish_software_timer(timer_handle);
@@ -538,13 +537,13 @@ impl Waker {
                     let _ = self
                         .waker
                         .remove_wait_registration(self.task_id, &self.outcome);
-                    let _ = wake_task(self.task_id);
+                    let _ = wake(self.task_id);
                     self.outcome.complete_timeout_wake();
                 }
             }
         }
 
-        let Some(task) = crate::sched::scheduler::get_task_by_id(task_id) else {
+        let Some(task) = find_task(task_id) else {
             return WaitResult::TimedOut;
         };
         let outcome = Arc::new(WaitOutcome::new());
@@ -568,7 +567,7 @@ impl Waker {
         drop(task);
 
         if !outcome.is_pending() {
-            if let Some(task) = crate::sched::scheduler::get_task_by_id(task_id) {
+            if let Some(task) = find_task(task_id) {
                 let _ = task.finish_software_timer(timer_handle);
             }
             return outcome.finish_after_resume();
@@ -586,14 +585,14 @@ impl Waker {
         let weak_waker = Arc::downgrade(&self);
         drop(self);
         if should_schedule {
-            schedule(trapframe);
+            block_current(trapframe);
         }
 
         let result = outcome.finish_after_resume();
         if let Some(waker) = weak_waker.upgrade() {
             let _ = waker.remove_wait_registration(task_id, &outcome);
         }
-        if let Some(task) = crate::sched::scheduler::get_task_by_id(task_id) {
+        if let Some(task) = find_task(task_id) {
             let _ = task.finish_software_timer(timer_handle);
         }
         result
@@ -650,7 +649,7 @@ impl Waker {
             return false;
         }
 
-        let task = get_task_by_id(task_id)
+        let task = find_task(task_id)
             .unwrap_or_else(|| panic!("[WAKER] Task ID {} not found in scheduler", task_id));
         // Process-control delivery decides whether to wake an interruptible
         // task while holding this same queue lock. Keep it across the state
@@ -681,7 +680,7 @@ impl Waker {
                     Err(actual) => state = actual,
                 },
                 TaskState::Ready
-                    if current_task_id(local_cpu) == Some(task_id)
+                    if current_id(local_cpu) == Some(task_id)
                         && task.running_cpu.load(Ordering::SeqCst) == local_cpu =>
                 {
                     // A task that is physically executing on this CPU cannot
@@ -691,7 +690,7 @@ impl Waker {
                     // normalization. Remove any stale queue entry before
                     // blocking so wait loops cannot degrade into a userspace
                     // CPU spin.
-                    remove_from_ready_queues(task_id);
+                    dequeue(task_id);
                     match task.state.compare_exchange(
                         TaskState::Ready,
                         blocked_state,
@@ -718,7 +717,7 @@ impl Waker {
             }
         }
 
-        crate::sched::scheduler::mark_blocked(task_id);
+        mark_blocked(task_id);
 
         // Enqueue and re-check pending_wakes under the same lock acquisition.
         // This closes the SMP lost-wake window: wake_one()/wake_all() that fires
@@ -743,7 +742,7 @@ impl Waker {
         drop(pending_events);
         drop(task);
 
-        let terminated_while_enqueuing = get_task_by_id(task_id).is_some_and(|task| {
+        let terminated_while_enqueuing = find_task(task_id).is_some_and(|task| {
             matches!(task.get_state(), TaskState::Zombie | TaskState::Terminated)
         });
         if terminated_while_enqueuing {
@@ -778,10 +777,10 @@ impl Waker {
         outcome: Option<&Arc<WaitOutcome>>,
     ) -> bool {
         let local_cpu = crate::arch::get_cpu().get_cpuid();
-        let Some(task) = get_task_by_id(task_id) else {
+        let Some(task) = find_task(task_id) else {
             return false;
         };
-        if crate::sched::scheduler::current_task_id(local_cpu) != Some(task_id)
+        if current_id(local_cpu) != Some(task_id)
             || task.running_cpu.load(Ordering::SeqCst) != local_cpu
         {
             if crate::sched::scheduler::DEBUG_SMP_TASK_FLOW {
@@ -804,7 +803,7 @@ impl Waker {
             });
         }
         unmark_blocked(task_id);
-        remove_from_ready_queues(task_id);
+        dequeue(task_id);
 
         let blocked_state = TaskState::Blocked(self.block_type);
         let mut state = task.state.load(Ordering::SeqCst);
@@ -953,13 +952,13 @@ impl Waker {
                         self.task_id as u64,
                         u64::from(timeout_won),
                     );
-                    if let Some(task) = crate::sched::scheduler::get_task_by_id(self.task_id) {
+                    if let Some(task) = find_task(self.task_id) {
                         if let Some(timer_handle) = self.timer_handle.lock().take() {
                             task.finish_software_timer(timer_handle);
                         }
                     }
                     if timeout_won {
-                        let _ = wake_task(self.task_id);
+                        let _ = wake(self.task_id);
                         self.outcome.complete_timeout_wake();
                     }
                 }
@@ -967,7 +966,7 @@ impl Waker {
 
             let outcome = Arc::new(WaitOutcome::new());
             let timer_handle = {
-                let Some(task) = crate::sched::scheduler::get_task_by_id(task_id) else {
+                let Some(task) = find_task(task_id) else {
                     return WaitResult::TimedOut;
                 };
                 let handler = Arc::new(TimeoutWake {
@@ -991,7 +990,7 @@ impl Waker {
             };
 
             if !outcome.is_pending() {
-                if let Some(task) = crate::sched::scheduler::get_task_by_id(task_id) {
+                if let Some(task) = find_task(task_id) {
                     let _ = task.finish_software_timer(timer_handle);
                 }
                 return outcome.finish_after_resume();
@@ -1007,12 +1006,12 @@ impl Waker {
                 should_schedule = false;
             }
             if should_schedule {
-                schedule(trapframe);
+                block_current(trapframe);
             }
 
             let result = outcome.finish_after_resume();
             let _ = self.remove_wait_registration(task_id, &outcome);
-            if let Some(task) = crate::sched::scheduler::get_task_by_id(task_id) {
+            if let Some(task) = find_task(task_id) {
                 let _ = task.finish_software_timer(timer_handle);
             }
             result
@@ -1057,7 +1056,7 @@ impl Waker {
         let deadline_ns = timeout_ns.map(|duration| started_ns.saturating_add(duration));
         let minimum_ns = timeout_ns.map_or(min_wait_ns, |duration| min_wait_ns.min(duration));
         if minimum_ns > 0 {
-            let Some(task) = get_task_by_id(task_id) else {
+            let Some(task) = find_task(task_id) else {
                 return WaitResult::Interrupted;
             };
             if !task.sleep_interruptible_with_precision(
@@ -1123,7 +1122,7 @@ impl Waker {
             .unwrap_or(min_wait_ns);
 
         if minimum_duration_ns > 0 {
-            let Some(task) = get_task_by_id(task_id) else {
+            let Some(task) = find_task(task_id) else {
                 return false;
             };
             // Do not register on the selectable's event Waker during the
@@ -1171,7 +1170,7 @@ impl Waker {
     //         queue.push_back(task_id);
     //     }
 
-    //     if let Some(task) = get_scheduler().get_task_by_id(task_id) {
+    //     if let Some(task) = get_scheduler().find_task(task_id) {
     //         // Set task state to blocked
     //         task.set_state(TaskState::Blocked(self.block_type));
     //     } else {
@@ -1237,7 +1236,7 @@ impl Waker {
             let task_id = entry.task_id;
             let woke = self.wake_waiting_task(task_id);
             let delivered = woke
-                || get_task_by_id(task_id).is_some_and(|task| {
+                || find_task(task_id).is_some_and(|task| {
                     matches!(task.get_state(), TaskState::Ready | TaskState::Running)
                 });
             // Sample delivery before releasing the completion barrier. Once
@@ -1311,7 +1310,7 @@ impl Waker {
                 let task_id = entry.task_id;
                 let woke = self.wake_waiting_task(task_id);
                 let delivered = woke
-                    || get_task_by_id(task_id).is_some_and(|task| {
+                    || find_task(task_id).is_some_and(|task| {
                         matches!(task.get_state(), TaskState::Ready | TaskState::Running)
                     });
                 entry.complete_event_wake();
@@ -1540,8 +1539,8 @@ pub struct WakerStats {
 mod tests {
     use super::*;
     use crate::sched::scheduler::{
-        add_task, get_task_by_id, has_ready_tasks, mark_blocked, register_online_cpu, reset,
-        set_current_task_for_test,
+        add_task, get_task_by_id, has_ready_tasks, mark_blocked, register_online_cpu,
+        remove_from_ready_queues, reset, set_current_task_for_test, wake_task,
     };
     use crate::task::{Task, TaskType};
     use alloc::string::ToString;

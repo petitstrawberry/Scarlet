@@ -55,13 +55,22 @@ fn metadata(name: &str, size: usize) -> FileMetadata {
 
 pub(super) fn path_metadata(path: &str) -> Option<FileMetadata> {
     let name = name(path)?;
-    let meter = crate::network::NetworkManager::current()?.traffic_meter(name)?;
-    Some(metadata(
-        name,
-        format!("{}\n", meter.snapshot().remaining).len(),
-    ))
+    #[cfg(feature = "network")]
+    {
+        let meter = crate::network::NetworkManager::current()?.traffic_meter(name)?;
+        Some(metadata(
+            name,
+            format!("{}\n", meter.snapshot().remaining).len(),
+        ))
+    }
+    #[cfg(not(feature = "network"))]
+    {
+        let _ = name;
+        None
+    }
 }
 
+#[cfg(feature = "network")]
 struct QuotaFile {
     name: String,
     meter: Arc<crate::network::traffic_policy::Meter>,
@@ -69,6 +78,7 @@ struct QuotaFile {
     access: i32,
 }
 
+#[cfg(feature = "network")]
 impl StreamOps for QuotaFile {
     fn read(&self, buffer: &mut [u8]) -> Result<usize, StreamError> {
         let mut position = self.position.write();
@@ -102,7 +112,9 @@ impl StreamOps for QuotaFile {
     }
 }
 
+#[cfg(feature = "network")]
 impl ControlOps for QuotaFile {}
+#[cfg(feature = "network")]
 impl MemoryMappingOps for QuotaFile {
     fn supports_mmap(&self) -> bool {
         false
@@ -111,6 +123,7 @@ impl MemoryMappingOps for QuotaFile {
         Err("quota files are not mappable")
     }
 }
+#[cfg(feature = "network")]
 impl Selectable for QuotaFile {
     fn current_ready(&self, interest: ReadyInterest) -> crate::object::capability::ReadySet {
         let mut ready = crate::object::capability::ReadySet::none();
@@ -128,6 +141,7 @@ impl Selectable for QuotaFile {
         SelectWaitOutcome::Ready
     }
 }
+#[cfg(feature = "network")]
 impl FileObject for QuotaFile {
     fn seek(&self, whence: SeekFrom) -> Result<u64, StreamError> {
         let size = format!("{}\n", self.meter.snapshot().remaining).len();
@@ -161,26 +175,34 @@ pub(super) fn open_proc_quota_file(
     flags: i32,
 ) -> Option<usize> {
     let name = name(path)?;
-    let Some(meter) =
-        crate::network::NetworkManager::current().and_then(|network| network.traffic_meter(name))
-    else {
+    #[cfg(not(feature = "network"))]
+    {
+        let _ = (abi, task, name, flags);
         return Some(errno::to_result(errno::ENOENT));
-    };
-    if flags & 3 == 3 {
-        return Some(errno::to_result(errno::EINVAL));
     }
-    let file = Arc::new(QuotaFile {
-        name: String::from(name),
-        meter,
-        position: IrqRwSpinLock::new(0),
-        access: flags & 3,
-    });
-    let handle = task.handle_table.insert(KernelObject::File(file)).ok()?;
-    match abi.allocate_fd(handle) {
-        Ok(fd) => Some(fd),
-        Err(_) => {
-            let _ = task.handle_table.remove(handle);
-            Some(errno::to_result(errno::EMFILE))
+    #[cfg(feature = "network")]
+    {
+        let Some(meter) = crate::network::NetworkManager::current()
+            .and_then(|network| network.traffic_meter(name))
+        else {
+            return Some(errno::to_result(errno::ENOENT));
+        };
+        if flags & 3 == 3 {
+            return Some(errno::to_result(errno::EINVAL));
+        }
+        let file = Arc::new(QuotaFile {
+            name: String::from(name),
+            meter,
+            position: IrqRwSpinLock::new(0),
+            access: flags & 3,
+        });
+        let handle = task.handle_table.insert(KernelObject::File(file)).ok()?;
+        match abi.allocate_fd(handle) {
+            Ok(fd) => Some(fd),
+            Err(_) => {
+                let _ = task.handle_table.remove(handle);
+                Some(errno::to_result(errno::EMFILE))
+            }
         }
     }
 }

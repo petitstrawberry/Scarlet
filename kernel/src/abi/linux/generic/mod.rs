@@ -1,6 +1,19 @@
+#[cfg(scheduler)]
+pub mod cgroup;
+#[cfg(not(scheduler))]
+#[path = "cgroup_disabled.rs"]
 pub mod cgroup;
 pub mod credentials;
 mod device_tree;
+#[cfg(feature = "unikernel")]
+pub mod direct;
+#[cfg(feature = "unikernel")]
+mod direct_signal;
+#[cfg(all(feature = "unikernel", scheduler))]
+pub(crate) mod direct_thread;
+#[cfg(all(feature = "unikernel", not(scheduler)))]
+#[path = "direct_thread_disabled.rs"]
+pub(crate) mod direct_thread;
 mod power_supply;
 pub mod seccomp;
 #[macro_use]
@@ -30,6 +43,10 @@ pub(crate) mod quota;
 mod record_lock;
 pub mod signal;
 mod signalfd;
+#[cfg(feature = "network")]
+pub mod socket;
+#[cfg(not(feature = "network"))]
+#[path = "socket_disabled.rs"]
 pub mod socket;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -205,6 +222,25 @@ impl LinuxAbi {
 
     pub(crate) fn bind_task_signals(&self, task: &crate::task::Task) {
         *task.linux_signal_state.lock() = Some(Arc::downgrade(&self.signal_state));
+    }
+
+    /// The state of a new thread of a linked application: everything but the
+    /// signal mask and the thread's own futex pointers is shared.
+    #[cfg(all(feature = "unikernel", scheduler))]
+    pub(crate) fn for_application_thread(
+        &self,
+        parent: &crate::task::Task,
+        child: &crate::task::Task,
+    ) -> Self {
+        let mut abi = self.clone();
+        abi.clone_signal_state_with_group(true, true);
+        abi.bind_task_signals(child);
+        if abi.thread_state.tgid == 0 {
+            abi.thread_state.tgid = parent.get_namespace_id();
+        }
+        abi.thread_state.robust_list_head = None;
+        abi.thread_state.clear_child_tid_ptr = None;
+        abi
     }
 
     pub(crate) fn fork_signal_state(&mut self) {
@@ -823,6 +859,820 @@ syscall_table! {
     RenameAt2 = 276 => fs::sys_renameat2,
     Membarrier = 283 => proc::sys_membarrier,
     FaccessAt2 = 439 => fs::sys_faccessat2,
+    ;
+    direct {
+        ClockGettime => clock_gettime = scarlet_unikernel_linux_clock_gettime {
+            clock_id: i32 = 0,
+            timespec: usize = 1,
+        } -> isize = crate::abi::linux::generic::direct::invoke(|_abi, task| {
+            crate::abi::linux::generic::time::clock_gettime_args(task, clock_id, timespec)
+        });
+
+        RtSigprocmask => rt_sigprocmask = scarlet_unikernel_linux_rt_sigprocmask {
+            how: usize = 0,
+            set: usize = 1,
+            oldset: usize = 2,
+            sigsetsize: usize = 3,
+        } -> isize = crate::abi::linux::generic::direct_signal::rt_sigprocmask(how, set, oldset, sigsetsize);
+
+        Kill => kill = scarlet_unikernel_linux_kill {
+            pid: i32 = 0,
+            signal: i32 = 1,
+        } -> isize = crate::abi::linux::generic::direct_signal::kill(pid, signal);
+
+        Tkill => tkill = scarlet_unikernel_linux_tkill {
+            tid: i32 = 0,
+            signal: i32 = 1,
+        } -> isize = crate::abi::linux::generic::direct_signal::tkill(tid, signal);
+
+        Tgkill => tgkill = scarlet_unikernel_linux_tgkill {
+            tgid: i32 = 0,
+            tid: i32 = 1,
+            signal: i32 = 2,
+        } -> isize = crate::abi::linux::generic::direct_signal::tgkill(tgid, tid, signal);
+
+        Exit => exit = scarlet_unikernel_linux_exit {
+            status: i32 = 0,
+        } -> ! = crate::abi::linux::generic::direct::exit_with(status);
+
+        ExitGroup => exit_group = scarlet_unikernel_linux_exit_group {
+            status: i32 = 0,
+        } -> ! = crate::abi::linux::generic::direct::exit_with_group(status, "exit_group");
+    }
+    ;
+    synthetic {
+        Read => read = scarlet_unikernel_linux_read {
+            fd: usize = 0,
+            buffer: usize = 1,
+            count: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_read;
+
+        Write => write = scarlet_unikernel_linux_write {
+            fd: usize = 0,
+            buffer: usize = 1,
+            count: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_write;
+
+        Nanosleep => nanosleep = scarlet_unikernel_linux_nanosleep {
+            requested: usize = 0,
+            remaining: usize = 1,
+        } -> isize = crate::abi::linux::generic::time::sys_nanosleep;
+
+        ClockNanosleep => clock_nanosleep = scarlet_unikernel_linux_clock_nanosleep {
+            clock_id: usize = 0,
+            flags: usize = 1,
+            requested: usize = 2,
+            remaining: usize = 3,
+        } -> isize = crate::abi::linux::generic::time::sys_clock_nanosleep;
+
+        Futex => futex = scarlet_unikernel_linux_futex {
+            uaddr: usize = 0,
+            op: usize = 1,
+            value: usize = 2,
+            timeout: usize = 3,
+            uaddr2: usize = 4,
+            value3: usize = 5,
+        } -> isize = crate::abi::linux::generic::futex::sys_futex;
+
+        SchedYield => sched_yield = scarlet_unikernel_linux_sched_yield {
+        } -> isize = crate::abi::linux::generic::proc::sys_sched_yield;
+
+        Ppoll => ppoll = scarlet_unikernel_linux_ppoll {
+            fds: usize = 0,
+            nfds: usize = 1,
+            timeout: usize = 2,
+            sigmask: usize = 3,
+            sigsetsize: usize = 4,
+        } -> isize = crate::abi::linux::generic::fs::sys_ppoll;
+
+        Pselect6 => pselect6 = scarlet_unikernel_linux_pselect6 {
+            nfds: usize = 0,
+            readfds: usize = 1,
+            writefds: usize = 2,
+            exceptfds: usize = 3,
+            timeout: usize = 4,
+            sigmask: usize = 5,
+        } -> isize = crate::abi::linux::generic::fs::sys_pselect6;
+
+        Eventfd2 => eventfd2 = scarlet_unikernel_linux_eventfd2 {
+            initval: usize = 0,
+            flags: usize = 1,
+        } -> isize = crate::abi::linux::generic::fs::sys_eventfd2;
+
+        EpollCreate1 => epoll_create1 = scarlet_unikernel_linux_epoll_create1 {
+            flags: usize = 0,
+        } -> isize = crate::abi::linux::generic::fs::sys_epoll_create1;
+
+        EpollCtl => epoll_ctl = scarlet_unikernel_linux_epoll_ctl {
+            epfd: usize = 0,
+            op: usize = 1,
+            fd: usize = 2,
+            event: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_epoll_ctl;
+
+        EpollPwait => epoll_pwait = scarlet_unikernel_linux_epoll_pwait {
+            epfd: usize = 0,
+            events: usize = 1,
+            maxevents: usize = 2,
+            timeout: usize = 3,
+            sigmask: usize = 4,
+            sigsetsize: usize = 5,
+        } -> isize = crate::abi::linux::generic::fs::sys_epoll_pwait;
+
+        TimerfdCreate => timerfd_create = scarlet_unikernel_linux_timerfd_create {
+            clock_id: usize = 0,
+            flags: usize = 1,
+        } -> isize = crate::abi::linux::generic::time::sys_timerfd_create;
+
+        TimerfdSettime => timerfd_settime = scarlet_unikernel_linux_timerfd_settime {
+            fd: usize = 0,
+            flags: usize = 1,
+            new_value: usize = 2,
+            old_value: usize = 3,
+        } -> isize = crate::abi::linux::generic::time::sys_timerfd_settime;
+
+        TimerfdGettime => timerfd_gettime = scarlet_unikernel_linux_timerfd_gettime {
+            fd: usize = 0,
+            current: usize = 1,
+        } -> isize = crate::abi::linux::generic::time::sys_timerfd_gettime;
+
+        Brk => brk = scarlet_unikernel_linux_brk {
+            addr: usize = 0,
+        } -> isize = crate::abi::linux::generic::proc::sys_brk;
+
+        Mmap => mmap = scarlet_unikernel_linux_mmap {
+            addr: usize = 0,
+            length: usize = 1,
+            prot: usize = 2,
+            flags: usize = 3,
+            fd: usize = 4,
+            offset: usize = 5,
+        } -> isize = crate::abi::linux::generic::mm::sys_mmap;
+
+        Munmap => munmap = scarlet_unikernel_linux_munmap {
+            addr: usize = 0,
+            length: usize = 1,
+        } -> isize = crate::abi::linux::generic::mm::sys_munmap;
+
+        Mprotect => mprotect = scarlet_unikernel_linux_mprotect {
+            addr: usize = 0,
+            length: usize = 1,
+            prot: usize = 2,
+        } -> isize = crate::abi::linux::generic::mm::sys_mprotect;
+
+        Madvise => madvise = scarlet_unikernel_linux_madvise {
+            addr: usize = 0,
+            length: usize = 1,
+            advice: usize = 2,
+        } -> isize = crate::abi::linux::generic::mm::sys_madvise;
+
+        Mremap => mremap = scarlet_unikernel_linux_mremap {
+            old_address: usize = 0,
+            old_size: usize = 1,
+            new_size: usize = 2,
+            flags: usize = 3,
+            new_address: usize = 4,
+        } -> isize = crate::abi::linux::generic::mm::sys_mremap;
+
+        Msync => msync = scarlet_unikernel_linux_msync {
+            addr: usize = 0,
+            length: usize = 1,
+            flags: usize = 2,
+        } -> isize = crate::abi::linux::generic::mm::sys_msync;
+
+        Mlock => mlock = scarlet_unikernel_linux_mlock {
+            addr: usize = 0,
+            length: usize = 1,
+        } -> isize = crate::abi::linux::generic::mm::sys_mlock;
+
+        Munlock => munlock = scarlet_unikernel_linux_munlock {
+            addr: usize = 0,
+            length: usize = 1,
+        } -> isize = crate::abi::linux::generic::mm::sys_munlock;
+
+        Mlockall => mlockall = scarlet_unikernel_linux_mlockall {
+            flags: usize = 0,
+        } -> isize = crate::abi::linux::generic::mm::sys_mlockall;
+
+        Munlockall => munlockall = scarlet_unikernel_linux_munlockall {
+        } -> isize = crate::abi::linux::generic::mm::sys_munlockall;
+
+        Mincore => mincore = scarlet_unikernel_linux_mincore {
+            addr: usize = 0,
+            length: usize = 1,
+            vec: usize = 2,
+        } -> isize = crate::abi::linux::generic::mm::sys_mincore;
+
+        Mlock2 => mlock2 = scarlet_unikernel_linux_mlock2 {
+            addr: usize = 0,
+            length: usize = 1,
+            flags: usize = 2,
+        } -> isize = crate::abi::linux::generic::mm::sys_mlock2;
+
+        SetTidAddress => set_tid_address = scarlet_unikernel_linux_set_tid_address {
+            tidptr: usize = 0,
+        } -> isize = crate::abi::linux::generic::proc::sys_set_tid_address;
+
+        SetRobustList => set_robust_list = scarlet_unikernel_linux_set_robust_list {
+            head: usize = 0,
+            len: usize = 1,
+        } -> isize = crate::abi::linux::generic::proc::sys_set_robust_list;
+
+        Sigaltstack => sigaltstack = scarlet_unikernel_linux_sigaltstack {
+            ss: usize = 0,
+            old_ss: usize = 1,
+        } -> isize = crate::abi::linux::generic::signal::sys_sigaltstack;
+
+        RtSigaction => rt_sigaction = scarlet_unikernel_linux_rt_sigaction {
+            signum: usize = 0,
+            act: usize = 1,
+            oldact: usize = 2,
+            sigsetsize: usize = 3,
+        } -> isize = crate::abi::linux::generic::signal::sys_rt_sigaction;
+
+        Ioctl => ioctl = scarlet_unikernel_linux_ioctl {
+            fd: usize = 0,
+            request: usize = 1,
+            arg: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_ioctl;
+
+        Writev => writev = scarlet_unikernel_linux_writev {
+            fd: usize = 0,
+            iov: usize = 1,
+            iovcnt: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_writev;
+
+        Readv => readv = scarlet_unikernel_linux_readv {
+            fd: usize = 0,
+            iov: usize = 1,
+            iovcnt: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_readv;
+
+        Lseek => lseek = scarlet_unikernel_linux_lseek {
+            fd: usize = 0,
+            offset: usize = 1,
+            whence: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_lseek;
+
+        Close => close = scarlet_unikernel_linux_close {
+            fd: usize = 0,
+        } -> isize = crate::abi::linux::generic::fs::sys_close;
+
+        Fcntl => fcntl = scarlet_unikernel_linux_fcntl {
+            fd: usize = 0,
+            cmd: usize = 1,
+            arg: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_fcntl;
+
+        Dup => dup = scarlet_unikernel_linux_dup {
+            oldfd: usize = 0,
+        } -> isize = crate::abi::linux::generic::fs::sys_dup;
+
+        Dup3 => dup3 = scarlet_unikernel_linux_dup3 {
+            oldfd: usize = 0,
+            newfd: usize = 1,
+            flags: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_dup3;
+
+        GetPid => getpid = scarlet_unikernel_linux_getpid {
+        } -> isize = crate::abi::linux::generic::proc::sys_getpid;
+
+        GetPpid => getppid = scarlet_unikernel_linux_getppid {
+        } -> isize = crate::abi::linux::generic::proc::sys_getppid;
+
+        GetTid => gettid = scarlet_unikernel_linux_gettid {
+        } -> isize = crate::abi::linux::generic::proc::sys_gettid;
+
+        GetUid => getuid = scarlet_unikernel_linux_getuid {
+        } -> isize = crate::abi::linux::generic::credentials::sys_getuid;
+
+        GetEuid => geteuid = scarlet_unikernel_linux_geteuid {
+        } -> isize = crate::abi::linux::generic::credentials::sys_geteuid;
+
+        GetGid => getgid = scarlet_unikernel_linux_getgid {
+        } -> isize = crate::abi::linux::generic::credentials::sys_getgid;
+
+        GetEgid => getegid = scarlet_unikernel_linux_getegid {
+        } -> isize = crate::abi::linux::generic::credentials::sys_getegid;
+
+        GetResUid => getresuid = scarlet_unikernel_linux_getresuid {
+            ruid: usize = 0,
+            euid: usize = 1,
+            suid: usize = 2,
+        } -> isize = crate::abi::linux::generic::credentials::sys_getresuid;
+
+        GetResGid => getresgid = scarlet_unikernel_linux_getresgid {
+            rgid: usize = 0,
+            egid: usize = 1,
+            sgid: usize = 2,
+        } -> isize = crate::abi::linux::generic::credentials::sys_getresgid;
+
+        Uname => uname = scarlet_unikernel_linux_uname {
+            buf: usize = 0,
+        } -> isize = crate::abi::linux::generic::proc::sys_uname;
+
+        Prlimit64 => prlimit64 = scarlet_unikernel_linux_prlimit64 {
+            pid: usize = 0,
+            resource: usize = 1,
+            new_limit: usize = 2,
+            old_limit: usize = 3,
+        } -> isize = crate::abi::linux::generic::proc::sys_prlimit64;
+
+        Getrlimit => getrlimit = scarlet_unikernel_linux_getrlimit {
+            resource: usize = 0,
+            rlim: usize = 1,
+        } -> isize = crate::abi::linux::generic::proc::sys_getrlimit;
+
+        Sysinfo => sysinfo = scarlet_unikernel_linux_sysinfo {
+            info: usize = 0,
+        } -> isize = crate::abi::linux::generic::proc::sys_sysinfo;
+
+        ClockGetres => clock_getres = scarlet_unikernel_linux_clock_getres {
+            clock_id: usize = 0,
+            res: usize = 1,
+        } -> isize = crate::abi::linux::generic::time::sys_clock_getres;
+
+        Gettimeofday => gettimeofday = scarlet_unikernel_linux_gettimeofday {
+            tv: usize = 0,
+            tz: usize = 1,
+        } -> isize = crate::abi::linux::generic::time::sys_gettimeofday;
+
+        Getrandom => getrandom = scarlet_unikernel_linux_getrandom {
+            buf: usize = 0,
+            buflen: usize = 1,
+            flags: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_getrandom;
+
+        Membarrier => membarrier = scarlet_unikernel_linux_membarrier {
+            cmd: usize = 0,
+            flags: usize = 1,
+            cpu_id: usize = 2,
+        } -> isize = crate::abi::linux::generic::proc::sys_membarrier;
+
+        Prctl => prctl = scarlet_unikernel_linux_prctl {
+            option: usize = 0,
+            arg2: usize = 1,
+            arg3: usize = 2,
+            arg4: usize = 3,
+            arg5: usize = 4,
+        } -> isize = crate::abi::linux::generic::proc::sys_prctl;
+
+        Getcpu => getcpu = scarlet_unikernel_linux_getcpu {
+            cpu: usize = 0,
+            node: usize = 1,
+        } -> isize = crate::abi::linux::generic::proc::sys_getcpu;
+
+        Getcwd => getcwd = scarlet_unikernel_linux_getcwd {
+            buf: usize = 0,
+            size: usize = 1,
+        } -> isize = crate::abi::linux::generic::fs::sys_getcwd;
+
+        NewFstAtAt => newfstatat = scarlet_unikernel_linux_newfstatat {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            statbuf: usize = 2,
+            flags: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_newfstatat;
+
+        NewFstat => fstat = scarlet_unikernel_linux_fstat {
+            fd: usize = 0,
+            statbuf: usize = 1,
+        } -> isize = crate::abi::linux::generic::fs::sys_newfstat;
+
+        Statx => statx = scarlet_unikernel_linux_statx {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            flags: usize = 2,
+            mask: usize = 3,
+            statxbuf: usize = 4,
+        } -> isize = crate::abi::linux::generic::fs::sys_statx;
+
+        ReadLinkAt => readlinkat = scarlet_unikernel_linux_readlinkat {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            buf: usize = 2,
+            bufsiz: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_readlinkat;
+
+        Pipe2 => pipe2 = scarlet_unikernel_linux_pipe2 {
+            pipefd: usize = 0,
+            flags: usize = 1,
+        } -> isize = crate::abi::linux::generic::pipe::sys_pipe2;
+
+        Getrusage => getrusage = scarlet_unikernel_linux_getrusage {
+            who: usize = 0,
+            usage: usize = 1,
+        } -> isize = crate::abi::linux::generic::proc::sys_getrusage;
+
+        SchedSetscheduler => sched_setscheduler = scarlet_unikernel_linux_sched_setscheduler {
+            pid: usize = 0,
+            policy: usize = 1,
+            param: usize = 2,
+        } -> isize = crate::abi::linux::generic::proc::sys_sched_setscheduler;
+
+        SchedGetaffinity => sched_getaffinity = scarlet_unikernel_linux_sched_getaffinity {
+            pid: usize = 0,
+            cpusetsize: usize = 1,
+            mask: usize = 2,
+        } -> isize = crate::abi::linux::generic::proc::sys_sched_getaffinity;
+
+        SchedGetPriorityMax => sched_get_priority_max = scarlet_unikernel_linux_sched_get_priority_max {
+            policy: usize = 0,
+        } -> isize = crate::abi::linux::generic::proc::sys_sched_get_priority_max;
+
+        SchedGetPriorityMin => sched_get_priority_min = scarlet_unikernel_linux_sched_get_priority_min {
+            policy: usize = 0,
+        } -> isize = crate::abi::linux::generic::proc::sys_sched_get_priority_min;
+
+        GetGroups => getgroups = scarlet_unikernel_linux_getgroups {
+            size: usize = 0,
+            list: usize = 1,
+        } -> isize = crate::abi::linux::generic::credentials::sys_getgroups;
+
+        Capget => capget = scarlet_unikernel_linux_capget {
+            hdrp: usize = 0,
+            datap: usize = 1,
+        } -> isize = crate::abi::linux::generic::credentials::sys_capget;
+
+        Capset => capset = scarlet_unikernel_linux_capset {
+            hdrp: usize = 0,
+            datap: usize = 1,
+        } -> isize = crate::abi::linux::generic::credentials::sys_capset;
+
+        #[cfg(feature = "unikernel-fs")]
+        OpenAt => openat = scarlet_unikernel_linux_openat {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            flags: usize = 2,
+            mode: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_openat;
+
+        #[cfg(feature = "unikernel-fs")]
+        MkdirAt => mkdirat = scarlet_unikernel_linux_mkdirat {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            mode: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_mkdirat;
+
+        #[cfg(feature = "unikernel-fs")]
+        MknodAt => mknodat = scarlet_unikernel_linux_mknodat {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            mode: usize = 2,
+            dev: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_mknodat;
+
+        #[cfg(feature = "unikernel-fs")]
+        UnlinkAt => unlinkat = scarlet_unikernel_linux_unlinkat {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            flags: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_unlinkat;
+
+        #[cfg(feature = "unikernel-fs")]
+        SymlinkAt => symlinkat = scarlet_unikernel_linux_symlinkat {
+            target: usize = 0,
+            newdirfd: usize = 1,
+            linkpath: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_symlinkat;
+
+        #[cfg(feature = "unikernel-fs")]
+        LinkAt => linkat = scarlet_unikernel_linux_linkat {
+            olddirfd: usize = 0,
+            oldpath: usize = 1,
+            newdirfd: usize = 2,
+            newpath: usize = 3,
+            flags: usize = 4,
+        } -> isize = crate::abi::linux::generic::fs::sys_linkat;
+
+        #[cfg(feature = "unikernel-fs")]
+        RenameAt => renameat = scarlet_unikernel_linux_renameat {
+            olddirfd: usize = 0,
+            oldpath: usize = 1,
+            newdirfd: usize = 2,
+            newpath: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_renameat;
+
+        #[cfg(feature = "unikernel-fs")]
+        RenameAt2 => renameat2 = scarlet_unikernel_linux_renameat2 {
+            olddirfd: usize = 0,
+            oldpath: usize = 1,
+            newdirfd: usize = 2,
+            newpath: usize = 3,
+            flags: usize = 4,
+        } -> isize = crate::abi::linux::generic::fs::sys_renameat2;
+
+        #[cfg(feature = "unikernel-fs")]
+        Statfs => statfs = scarlet_unikernel_linux_statfs {
+            pathname: usize = 0,
+            buf: usize = 1,
+        } -> isize = crate::abi::linux::generic::fs::sys_statfs;
+
+        #[cfg(feature = "unikernel-fs")]
+        Fstatfs => fstatfs = scarlet_unikernel_linux_fstatfs {
+            fd: usize = 0,
+            buf: usize = 1,
+        } -> isize = crate::abi::linux::generic::fs::sys_fstatfs;
+
+        #[cfg(feature = "unikernel-fs")]
+        Ftruncate => ftruncate = scarlet_unikernel_linux_ftruncate {
+            fd: usize = 0,
+            length: usize = 1,
+        } -> isize = crate::abi::linux::generic::fs::sys_ftruncate;
+
+        #[cfg(feature = "unikernel-fs")]
+        Fallocate => fallocate = scarlet_unikernel_linux_fallocate {
+            fd: usize = 0,
+            mode: usize = 1,
+            offset: usize = 2,
+            length: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_fallocate;
+
+        #[cfg(feature = "unikernel-fs")]
+        FaccessAt => faccessat = scarlet_unikernel_linux_faccessat {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            mode: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_faccessat;
+
+        #[cfg(feature = "unikernel-fs")]
+        FaccessAt2 => faccessat2 = scarlet_unikernel_linux_faccessat2 {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            mode: usize = 2,
+            flags: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_faccessat2;
+
+        #[cfg(feature = "unikernel-fs")]
+        Chdir => chdir = scarlet_unikernel_linux_chdir {
+            pathname: usize = 0,
+        } -> isize = crate::abi::linux::generic::fs::sys_chdir;
+
+        #[cfg(feature = "unikernel-fs")]
+        Fchdir => fchdir = scarlet_unikernel_linux_fchdir {
+            fd: usize = 0,
+        } -> isize = crate::abi::linux::generic::fs::sys_fchdir;
+
+        #[cfg(feature = "unikernel-fs")]
+        Fchmod => fchmod = scarlet_unikernel_linux_fchmod {
+            fd: usize = 0,
+            mode: usize = 1,
+        } -> isize = crate::abi::linux::generic::fs::sys_fchmod;
+
+        #[cfg(feature = "unikernel-fs")]
+        FchmodAt => fchmodat = scarlet_unikernel_linux_fchmodat {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            mode: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_fchmodat;
+
+        #[cfg(feature = "unikernel-fs")]
+        FchownAt => fchownat = scarlet_unikernel_linux_fchownat {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            owner: usize = 2,
+            group: usize = 3,
+            flags: usize = 4,
+        } -> isize = crate::abi::linux::generic::fs::sys_fchownat;
+
+        #[cfg(feature = "unikernel-fs")]
+        Fchown => fchown = scarlet_unikernel_linux_fchown {
+            fd: usize = 0,
+            owner: usize = 1,
+            group: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_fchown;
+
+        #[cfg(feature = "unikernel-fs")]
+        GetDents64 => getdents64 = scarlet_unikernel_linux_getdents64 {
+            fd: usize = 0,
+            dirp: usize = 1,
+            count: usize = 2,
+        } -> isize = crate::abi::linux::generic::fs::sys_getdents64;
+
+        #[cfg(feature = "unikernel-fs")]
+        Pread64 => pread64 = scarlet_unikernel_linux_pread64 {
+            fd: usize = 0,
+            buffer: usize = 1,
+            count: usize = 2,
+            offset: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_pread64;
+
+        #[cfg(feature = "unikernel-fs")]
+        Pwrite64 => pwrite64 = scarlet_unikernel_linux_pwrite64 {
+            fd: usize = 0,
+            buffer: usize = 1,
+            count: usize = 2,
+            offset: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_pwrite64;
+
+        #[cfg(feature = "unikernel-fs")]
+        Preadv => preadv = scarlet_unikernel_linux_preadv {
+            fd: usize = 0,
+            iov: usize = 1,
+            iovcnt: usize = 2,
+            offset_low: usize = 3,
+            offset_high: usize = 4,
+        } -> isize = crate::abi::linux::generic::fs::sys_preadv;
+
+        #[cfg(feature = "unikernel-fs")]
+        Pwritev => pwritev = scarlet_unikernel_linux_pwritev {
+            fd: usize = 0,
+            iov: usize = 1,
+            iovcnt: usize = 2,
+            offset_low: usize = 3,
+            offset_high: usize = 4,
+        } -> isize = crate::abi::linux::generic::fs::sys_pwritev;
+
+        #[cfg(feature = "unikernel-fs")]
+        Sendfile => sendfile = scarlet_unikernel_linux_sendfile {
+            out_fd: usize = 0,
+            in_fd: usize = 1,
+            offset: usize = 2,
+            count: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_sendfile;
+
+        #[cfg(feature = "unikernel-fs")]
+        Fsync => fsync = scarlet_unikernel_linux_fsync {
+            fd: usize = 0,
+        } -> isize = crate::abi::linux::generic::fs::sys_fsync;
+
+        #[cfg(feature = "unikernel-fs")]
+        Fdatasync => fdatasync = scarlet_unikernel_linux_fdatasync {
+            fd: usize = 0,
+        } -> isize = crate::abi::linux::generic::fs::sys_fsync;
+
+        #[cfg(feature = "unikernel-fs")]
+        UtimensAt => utimensat = scarlet_unikernel_linux_utimensat {
+            dirfd: usize = 0,
+            pathname: usize = 1,
+            times: usize = 2,
+            flags: usize = 3,
+        } -> isize = crate::abi::linux::generic::utimens::sys_utimensat;
+
+        #[cfg(feature = "unikernel-fs")]
+        Umask => umask = scarlet_unikernel_linux_umask {
+            mask: usize = 0,
+        } -> isize = crate::abi::linux::generic::fs::sys_umask;
+
+        #[cfg(feature = "unikernel-fs")]
+        Mount => mount = scarlet_unikernel_linux_mount {
+            source: usize = 0,
+            target: usize = 1,
+            filesystemtype: usize = 2,
+            mountflags: usize = 3,
+            data: usize = 4,
+        } -> isize = crate::abi::linux::generic::fs::sys_mount;
+
+        #[cfg(feature = "unikernel-fs")]
+        Umount2 => umount2 = scarlet_unikernel_linux_umount2 {
+            target: usize = 0,
+            flags: usize = 1,
+        } -> isize = crate::abi::linux::generic::fs::sys_umount2;
+
+        #[cfg(feature = "unikernel-fs")]
+        Flock => flock = scarlet_unikernel_linux_flock {
+            fd: usize = 0,
+            operation: usize = 1,
+        } -> isize = crate::abi::linux::generic::fs::sys_flock;
+
+        #[cfg(feature = "unikernel-fs")]
+        Fadvise64 => fadvise64 = scarlet_unikernel_linux_fadvise64 {
+            fd: usize = 0,
+            offset: usize = 1,
+            length: usize = 2,
+            advice: usize = 3,
+        } -> isize = crate::abi::linux::generic::fs::sys_fadvise64;
+
+        #[cfg(feature = "network")]
+        Socket => socket = scarlet_unikernel_linux_socket {
+            domain: usize = 0,
+            kind: usize = 1,
+            protocol: usize = 2,
+        } -> isize = crate::abi::linux::generic::socket::sys_socket;
+
+        #[cfg(all(feature = "network", local_sockets))]
+        Socketpair => socketpair = scarlet_unikernel_linux_socketpair {
+            domain: usize = 0,
+            kind: usize = 1,
+            protocol: usize = 2,
+            sv: usize = 3,
+        } -> isize = crate::abi::linux::generic::socket::sys_socketpair;
+
+        #[cfg(feature = "network")]
+        Bind => bind = scarlet_unikernel_linux_bind {
+            sockfd: usize = 0,
+            addr: usize = 1,
+            addrlen: usize = 2,
+        } -> isize = crate::abi::linux::generic::socket::sys_bind;
+
+        #[cfg(feature = "network")]
+        Listen => listen = scarlet_unikernel_linux_listen {
+            sockfd: usize = 0,
+            backlog: usize = 1,
+        } -> isize = crate::abi::linux::generic::socket::sys_listen;
+
+        #[cfg(feature = "network")]
+        Accept => accept = scarlet_unikernel_linux_accept {
+            sockfd: usize = 0,
+            addr: usize = 1,
+            addrlen: usize = 2,
+        } -> isize = crate::abi::linux::generic::socket::sys_accept;
+
+        #[cfg(feature = "network")]
+        Accept4 => accept4 = scarlet_unikernel_linux_accept4 {
+            sockfd: usize = 0,
+            addr: usize = 1,
+            addrlen: usize = 2,
+            flags: usize = 3,
+        } -> isize = crate::abi::linux::generic::socket::sys_accept4;
+
+        #[cfg(feature = "network")]
+        Connect => connect = scarlet_unikernel_linux_connect {
+            sockfd: usize = 0,
+            addr: usize = 1,
+            addrlen: usize = 2,
+        } -> isize = crate::abi::linux::generic::socket::sys_connect;
+
+        #[cfg(feature = "network")]
+        GetSockname => getsockname = scarlet_unikernel_linux_getsockname {
+            sockfd: usize = 0,
+            addr: usize = 1,
+            addrlen: usize = 2,
+        } -> isize = crate::abi::linux::generic::socket::sys_getsockname;
+
+        #[cfg(feature = "network")]
+        GetPeerName => getpeername = scarlet_unikernel_linux_getpeername {
+            sockfd: usize = 0,
+            addr: usize = 1,
+            addrlen: usize = 2,
+        } -> isize = crate::abi::linux::generic::socket::sys_getpeername;
+
+        #[cfg(feature = "network")]
+        Sendto => sendto = scarlet_unikernel_linux_sendto {
+            sockfd: usize = 0,
+            buffer: usize = 1,
+            length: usize = 2,
+            flags: usize = 3,
+            dest_addr: usize = 4,
+            addrlen: usize = 5,
+        } -> isize = crate::abi::linux::generic::socket::sys_sendto;
+
+        #[cfg(feature = "network")]
+        Recvfrom => recvfrom = scarlet_unikernel_linux_recvfrom {
+            sockfd: usize = 0,
+            buffer: usize = 1,
+            length: usize = 2,
+            flags: usize = 3,
+            src_addr: usize = 4,
+            addrlen: usize = 5,
+        } -> isize = crate::abi::linux::generic::socket::sys_recvfrom;
+
+        #[cfg(feature = "network")]
+        SetSockopt => setsockopt = scarlet_unikernel_linux_setsockopt {
+            sockfd: usize = 0,
+            level: usize = 1,
+            optname: usize = 2,
+            optval: usize = 3,
+            optlen: usize = 4,
+        } -> isize = crate::abi::linux::generic::socket::sys_setsockopt;
+
+        #[cfg(feature = "network")]
+        GetSockopt => getsockopt = scarlet_unikernel_linux_getsockopt {
+            sockfd: usize = 0,
+            level: usize = 1,
+            optname: usize = 2,
+            optval: usize = 3,
+            optlen: usize = 4,
+        } -> isize = crate::abi::linux::generic::socket::sys_getsockopt;
+
+        #[cfg(feature = "network")]
+        Shutdown => shutdown = scarlet_unikernel_linux_shutdown {
+            sockfd: usize = 0,
+            how: usize = 1,
+        } -> isize = crate::abi::linux::generic::socket::sys_shutdown;
+
+        #[cfg(feature = "network")]
+        Sendmsg => sendmsg = scarlet_unikernel_linux_sendmsg {
+            sockfd: usize = 0,
+            msg: usize = 1,
+            flags: usize = 2,
+        } -> isize = crate::abi::linux::generic::socket::sys_sendmsg;
+
+        #[cfg(feature = "network")]
+        Recvmsg => recvmsg = scarlet_unikernel_linux_recvmsg {
+            sockfd: usize = 0,
+            msg: usize = 1,
+            flags: usize = 2,
+        } -> isize = crate::abi::linux::generic::socket::sys_recvmsg;
+
+        #[cfg(feature = "network")]
+        Sendmmsg => sendmmsg = scarlet_unikernel_linux_sendmmsg {
+            sockfd: usize = 0,
+            msgvec: usize = 1,
+            vlen: usize = 2,
+            flags: usize = 3,
+        } -> isize = crate::abi::linux::generic::socket::sys_sendmmsg;
+    }
 }
 
 #[cfg(test)]

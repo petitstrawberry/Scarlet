@@ -144,8 +144,8 @@ const fn fast_timer_pending(timer_pending_before: bool, timer_pending_after: boo
     timer_pending_before || timer_pending_after
 }
 
-fn can_schedule_from_interrupt(spsr: u64, current_is_idle: bool) -> bool {
-    !crate::arch::is_privileged_return_mode(spsr) || current_is_idle
+fn can_schedule_from_interrupt(spsr: u64, preemptible_in_kernel: bool) -> bool {
+    !crate::arch::is_privileged_return_mode(spsr) || preemptible_in_kernel
 }
 
 #[inline]
@@ -233,7 +233,8 @@ pub fn arch_irq_handler(trapframe: &mut Trapframe, trap_kind: usize) {
     let from_kernel = crate::arch::is_privileged_return_mode(trapframe.spsr);
     let can_schedule = can_schedule_from_interrupt(
         trapframe.spsr,
-        crate::sched::scheduler::current_task_is_idle(cpu_id as usize),
+        crate::sched::scheduler::current_task_is_idle(cpu_id as usize)
+            || crate::task::interrupted_application(),
     ) && crate::sched::scheduler::may_schedule_from_interrupt(cpu_id as usize);
     let mut ran_scheduler = false;
     crate::breadcrumb::drop(

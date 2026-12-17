@@ -13,8 +13,7 @@ use crate::{
     arch::Trapframe,
     object::KernelObject,
     object::timer::Timer,
-    sched::scheduler::wake_task,
-    task::mytask,
+    task::{Task, mytask},
     time::{current_time, current_time_ns, system_time_ns},
     timer::{
         TimerHandle, TimerHandler, add_timer, cancel_timer, coalesce_periodic_deadline, get_time_ns,
@@ -254,7 +253,7 @@ impl TimerHandler for PosixTimerHandler {
                 let mut locked = signal_state.lock();
                 locked.add_pending(signal);
                 drop(locked);
-                let _ = wake_task(owner_task_id);
+                let _ = crate::sync::park::wake(owner_task_id);
             }
         }
 
@@ -264,7 +263,7 @@ impl TimerHandler for PosixTimerHandler {
                 && let Some(signal) = LinuxSignal::from_u32(signo as u32)
             {
                 signal_state.lock().add_pending(signal);
-                let _ = wake_task(target.get_id());
+                let _ = crate::sync::park::wake(target.get_id());
             }
         }
 
@@ -1089,14 +1088,8 @@ fn write_gettimeofday(
 /// - 0 on success
 /// - -EINVAL (-22) for invalid clock_id
 /// - -EFAULT (-14) for invalid timespec pointer
-pub fn sys_clock_gettime(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
-    let task = mytask().expect("No current task found");
-    let clock_id = trapframe.get_arg(0) as i32; // a0
-
-    trapframe.increment_pc_next(&task);
-
-    let timespec_ptr = trapframe.get_arg(1);
-
+/// Trapframe-free core of Linux `clock_gettime(2)`.
+pub(crate) fn clock_gettime_args(task: &Task, clock_id: i32, timespec_ptr: usize) -> usize {
     // Get the current time based on the clock type
     let timespec = match clock_id {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM => {
@@ -1136,7 +1129,15 @@ pub fn sys_clock_gettime(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usiz
         }
     };
 
-    write_clock_timespec(&task, timespec_ptr, &timespec).map_or_else(errno::to_result, |_| 0)
+    write_clock_timespec(task, timespec_ptr, &timespec).map_or_else(errno::to_result, |_| 0)
+}
+
+pub fn sys_clock_gettime(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
+    let task = mytask().expect("No current task found");
+    let clock_id = trapframe.get_arg(0) as i32;
+    trapframe.increment_pc_next(&task);
+    let timespec_ptr = trapframe.get_arg(1);
+    clock_gettime_args(&task, clock_id, timespec_ptr)
 }
 
 /// Sleep relative to monotonic time, validating the Linux timespec and writing

@@ -8,6 +8,10 @@ pub mod namespace;
 pub mod process_scope;
 pub(crate) use group_exit::{KernelTransaction, kernel_transaction};
 pub mod reclaim_preference;
+#[cfg(scheduler)]
+pub mod resource_group;
+#[cfg(not(scheduler))]
+#[path = "resource_group_disabled.rs"]
 pub mod resource_group;
 pub mod syscall;
 
@@ -28,14 +32,17 @@ use alloc::{
 };
 use core::{cell::UnsafeCell, marker::PhantomData, ops::Deref, ptr::NonNull, sync::atomic};
 
+#[cfg(feature = "unikernel")]
+use crate::abi::{AbiModule, EventProcessOutcome};
+#[cfg(not(feature = "unikernel"))]
 use crate::abi::{AbiModule, EventProcessOutcome, scarlet::ScarletAbi};
 use crate::device::char::tty::TtyDevice;
 use crate::sync::Once;
 use crate::sync::waker::Waker;
 use crate::{
     arch::{
-        Trapframe, context::KernelContext, get_cpu, task_context, trap::user::arch_switch_to_user,
-        vcpu::Vcpu, vm::alloc_virtual_address_space,
+        Trapframe, context::KernelContext, get_cpu, task_context, vcpu::Vcpu,
+        vm::alloc_virtual_address_space,
     },
     environment::{
         DEAFAULT_MAX_TASK_DATA_SIZE, DEAFAULT_MAX_TASK_STACK_SIZE, DEAFAULT_MAX_TASK_TEXT_SIZE,
@@ -48,9 +55,8 @@ use crate::{
         capability::memory_mapping::syscall::reclaim_private_removed_mappings, handle::HandleTable,
     },
     sched::scheduler::{
-        cleanup_zombie, complete_non_current_task_exit, current_task, finalize_zombie,
-        get_all_task_ids, get_task_by_id, get_task_pool, release_task_deadline,
-        remove_from_ready_queues, schedule, setup_task_execution, unmark_blocked,
+        cleanup_zombie, complete_non_current_task_exit, finalize_zombie, get_all_task_ids,
+        get_task_pool, release_task_deadline, remove_from_ready_queues, schedule, unmark_blocked,
     },
     timer::{TimerHandle, TimerHandler, add_timer, get_time_ns, ms_to_ns},
     vm::{
@@ -508,6 +514,8 @@ impl AtomicTaskState {
     }
 }
 
+/// The privilege a task runs with. Whether a task is an application is
+/// [`Task::is_application`]: a unikernel application is a `Kernel` task.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum TaskType {
     Kernel,
@@ -936,6 +944,7 @@ pub struct Task {
     /// Init is given the root network and every other task inherits its
     /// creator's across clone, spawn and exec. `None` is no network, so a
     /// creation path that forgets to pass the domain on fails closed.
+    #[cfg(feature = "network")]
     pub(crate) network: IrqRwSpinLock<Option<Arc<crate::network::NetworkManager>>>,
     /// Ordinary processes belong to a sealed execution environment.
     pub execution_environment:
@@ -979,6 +988,15 @@ pub struct Task {
     pub kernel_context: KernelContextIrqSpinLock,
     /// Virtual memory manager (already thread-safe internally)
     pub vm_manager: VirtualMemoryManager,
+    /// Whether syscall buffer pointers are raw kernel virtual addresses in the
+    /// single-address-space unikernel direct-call mode instead of user
+    /// addresses translated through `vm_manager`.
+    #[cfg(feature = "unikernel")]
+    direct_kernel_buffers: AtomicBool,
+    /// State of the ABI that a linked application task calls directly. That
+    /// ABI owns its type: the task only keeps it, as it keeps `default_abi`.
+    #[cfg(feature = "unikernel")]
+    pub(crate) direct_abi_state: TaskLocal<Option<Box<dyn core::any::Any + Send>>>,
     /// Default ABI module (task-local: only accessed by the executing hart)
     pub default_abi: TaskLocal<Option<Box<dyn AbiModule + Send + Sync>>>,
     /// ABI zones map (task-local: only accessed by the executing hart)
@@ -989,6 +1007,7 @@ pub struct Task {
     clear_child_tid: IrqSpinLock<Option<usize>>,
     /// Published Linux signal state, accessible without borrowing the active ABI.
     /// File operations resolve the reader's state here (including inherited FDs).
+    #[cfg(feature = "abi-linux")]
     pub(crate) linux_signal_state: IrqSpinLock<
         Option<alloc::sync::Weak<IrqSpinLock<crate::abi::linux::generic::signal::SignalState>>>,
     >,
@@ -1050,6 +1069,15 @@ impl CurrentTaskRef {
 
     #[cfg(test)]
     fn from_mock_task(task: &Task) -> Self {
+        Self {
+            task: NonNull::from(task),
+            _not_send_or_sync: PhantomData,
+        }
+    }
+
+    /// The only task of a kernel without a scheduler, which is never removed.
+    #[cfg(not(scheduler))]
+    fn from_sole_task(task: &'static Task) -> Self {
         Self {
             task: NonNull::from(task),
             _not_send_or_sync: PhantomData,
@@ -1221,6 +1249,7 @@ impl Task {
             task_pages: vm_manager.task_pages_handle(),
             vfs: IrqRwSpinLock::new(None),
             mount_namespace: IrqRwSpinLock::new(crate::fs::vfs_v2::namespace::MountNamespace::new()),
+            #[cfg(feature = "network")]
             network: IrqRwSpinLock::new(None),
             execution_environment: IrqRwSpinLock::new(None),
             bootstrap_environment: AtomicBool::new(false),
@@ -1252,10 +1281,21 @@ impl Task {
             })),
             kernel_context: KernelContextIrqSpinLock::new(KernelContext::new()),
             vm_manager,
+            #[cfg(feature = "unikernel")]
+            direct_kernel_buffers: AtomicBool::new(false),
+            #[cfg(feature = "unikernel")]
+            direct_abi_state: TaskLocal::new(None),
+            // The unikernel baseline does not dispatch trap syscalls, so it
+            // must not instantiate the native ABI trait object (whose vtable
+            // pulls the whole native syscall table into the link).
+            #[cfg(not(feature = "unikernel"))]
             default_abi: TaskLocal::new(Some(Box::new(ScarletAbi::default()))),
+            #[cfg(feature = "unikernel")]
+            default_abi: TaskLocal::new(None),
             abi_zones: TaskLocal::new(BTreeMap::new()),
             deferred_exit_request: IrqSpinLock::new(None),
             clear_child_tid: IrqSpinLock::new(None),
+            #[cfg(feature = "abi-linux")]
             linux_signal_state: IrqSpinLock::new(None),
             handle_table: HandleTable::new(),
             kernel_stack_window_base: IrqSpinLock::new(None),
@@ -1267,6 +1307,49 @@ impl Task {
             event_queue: IrqSpinLock::new(crate::ipc::event::TaskEventQueue::new()),
             events_enabled: IrqSpinLock::new(true),
         }
+    }
+
+    /// Switch syscall buffer access to raw kernel virtual addresses for the
+    /// single-address-space unikernel direct-call path.
+    #[cfg(feature = "unikernel")]
+    pub(crate) fn enable_direct_kernel_buffers(&self) {
+        self.direct_kernel_buffers.store(true, Ordering::Release);
+    }
+
+    /// Prepare this unregistered kernel task to run a linked application.
+    ///
+    /// The application executes on the kernel page table, so its VM manager
+    /// edits that table directly. Its demand faults and protection changes
+    /// then take effect without a separate address-space switch.
+    ///
+    /// Dropping the last task that shares the VM manager would free the kernel
+    /// page table with it. The last thread's exit stops the whole image instead.
+    #[cfg(feature = "unikernel")]
+    pub(crate) fn init_linked_application(&mut self) {
+        // A scheduled task needs its own kernel stack and entry context.
+        // Without a scheduler the application runs on the boot stack.
+        #[cfg(scheduler)]
+        {
+            self.init();
+            // Unlike kernel work, the application is a process whose threads
+            // belong to a resource group.
+            self.resource_membership = resource_group::Membership::initial(true);
+        }
+        #[cfg(not(scheduler))]
+        self.state.store(TaskState::Running, Ordering::SeqCst);
+        self.vm_manager
+            .set_asid(crate::vm::get_kernel_vm_manager().get_asid());
+        // The kernel page table already maps these. `init` records them for a
+        // scheduled task.
+        #[cfg(not(scheduler))]
+        crate::vm::add_kernel_memory_maps(self);
+        self.enable_direct_kernel_buffers();
+    }
+
+    /// Whether this task uses raw kernel virtual addresses for syscall buffers.
+    #[cfg(feature = "unikernel")]
+    pub(crate) fn uses_direct_kernel_buffers(&self) -> bool {
+        self.direct_kernel_buffers.load(Ordering::Acquire)
     }
 
     pub fn init(&self) {
@@ -2522,6 +2605,7 @@ impl Task {
         }
         self.cancel_software_timers();
         crate::sync::futex::remove_task_waiter(self.id, self.thread_group_id);
+        #[cfg(feature = "abi-linux")]
         crate::abi::linux::generic::futex::remove_task_waiter(self.id);
         release_task_deadline(self);
     }
@@ -2846,6 +2930,7 @@ impl Task {
         if crate::library::std::usercopy::copy_to_user(self, ptr, &cleared).is_err() {
             return;
         }
+        #[cfg(feature = "abi-linux")]
         let _ = crate::abi::linux::generic::futex::wake_task_address(self, ptr, 1);
     }
 
@@ -2962,6 +3047,17 @@ impl Task {
         self.clone_task_with_vm_snapshot_hook(flags, || {})
     }
 
+    /// Share `parent`'s address space (CLONE_VM): the VM manager and everything
+    /// that describes its contents.
+    fn share_address_space(&mut self, parent: &Task) {
+        self.vm_manager = parent.vm_manager.clone();
+        self.page_allocations = parent.page_allocations.clone();
+        self.task_pages = parent.task_pages.clone();
+        self.brk = parent.brk.clone();
+        self.data_size = parent.data_size.clone();
+        self.brk_transaction = parent.brk_transaction.clone();
+    }
+
     fn clone_task_with_vm_snapshot_hook(
         &self,
         flags: CloneFlags,
@@ -2986,6 +3082,15 @@ impl Task {
 
         // First, set up the virtual memory manager with the same ASID allocation
         match self.task_type {
+            #[cfg(feature = "unikernel")]
+            TaskType::Kernel if self.uses_direct_kernel_buffers() => {
+                // The linked application has one address space: the kernel's.
+                if !flags.is_set(CloneFlagsDef::Vm) {
+                    return Err("A linked application cannot be copied");
+                }
+                child.share_address_space(self);
+                child.enable_direct_kernel_buffers();
+            }
             TaskType::Kernel => {
                 // For kernel tasks, we need to call init to set up the kernel VM
                 child.init();
@@ -2998,13 +3103,7 @@ impl Task {
                     child.vm_manager.set_asid(asid);
                     child.vm_manager.inherit_layout(&self.vm_manager);
                 } else {
-                    // CLONE_VM: share the same address space via Arc<VirtualMemoryManager>
-                    child.vm_manager = self.vm_manager.clone();
-                    child.page_allocations = self.page_allocations.clone();
-                    child.task_pages = self.task_pages.clone();
-                    child.brk = self.brk.clone();
-                    child.data_size = self.data_size.clone();
-                    child.brk_transaction = self.brk_transaction.clone();
+                    child.share_address_space(self);
                 }
             }
         }
@@ -3219,13 +3318,12 @@ impl Task {
         // Clone the default ABI and ABI zones
         // SAFETY: Child task is not yet visible to scheduler, parent is currently executing
         unsafe {
-            *child.default_abi.get_mut() = Some(
-                self.default_abi
-                    .get()
-                    .as_ref()
-                    .expect("default_abi not set")
-                    .clone_boxed(),
+            let default_abi = self.default_abi.get().as_ref().map(|abi| abi.clone_boxed());
+            assert!(
+                default_abi.is_some() || self.is_linked_application(),
+                "default_abi not set"
             );
+            *child.default_abi.get_mut() = default_abi;
             // Clone ABI zones (each zone contains a boxed ABI that needs to be cloned)
             for (start, zone) in self.abi_zones.get().iter() {
                 let new_zone = AbiZone {
@@ -3327,7 +3425,10 @@ impl Task {
             *child.vfs.write() = Some(VfsManager::clone_with_shared_mount_namespace(&vfs));
         }
         *child.execution_environment.write() = self.execution_environment.read().clone();
-        *child.network.write() = self.network.read().clone();
+        #[cfg(feature = "network")]
+        {
+            *child.network.write() = self.network.read().clone();
+        }
         *child.mount_namespace.write() = self.mount_namespace.read().clone();
         *child.process_scope.write() = self.process_scope.read().clone();
         child.resource_membership = if flags.is_set(CloneFlagsDef::Thread) {
@@ -3388,7 +3489,7 @@ impl Task {
         self.exit_with_cleanup(status, |_| {});
     }
 
-    fn unmap_thread_cleanup_range(&self, vaddr: usize, length: usize) {
+    pub(crate) fn unmap_thread_cleanup_range(&self, vaddr: usize, length: usize) {
         if length == 0 || vaddr % PAGE_SIZE != 0 {
             return;
         }
@@ -3486,7 +3587,10 @@ impl Task {
         self.clear_stopped();
         // Let current ABI perform exit-time cleanup (Linux: clear_child_tid, robust list, etc.)
         // Use take/restore to avoid aliasing &mut self and &mut field
-        self.with_default_abi_mut(|abi, task| abi.on_task_exit(task));
+        // A linked application has no trap ABI. Its thread exit does this.
+        if !self.is_linked_application() {
+            self.with_default_abi_mut(|abi, task| abi.on_task_exit(task));
+        }
         crate::breadcrumb::drop(crate::breadcrumb::EXIT_ABI_DONE, self.id as u64, 0);
         self.trace_fork_exit_phase("exit-abi-done", 0);
         self.release_process_memory_maps_if_sole_owner();
@@ -3889,12 +3993,14 @@ impl Task {
     }
 
     /// The network domain this task acts in, or `None` if it has no network.
+    #[cfg(feature = "network")]
     pub fn network(&self) -> Option<Arc<crate::network::NetworkManager>> {
         self.network.read().clone()
     }
 
     /// Move this task into `network` for its future sockets and network
     /// management. Sockets it already holds stay in their own domain.
+    #[cfg(feature = "network")]
     pub(crate) fn set_network(&self, network: Arc<crate::network::NetworkManager>) {
         *self.network.write() = Some(network);
     }
@@ -3916,7 +4022,10 @@ impl Task {
         image.group_exit = self.group_exit.clone();
         image.resource_membership.retire();
         *image.process_scope.write() = self.process_scope.read().clone();
-        *image.network.write() = self.network.read().clone();
+        #[cfg(feature = "network")]
+        {
+            *image.network.write() = self.network.read().clone();
+        }
         *image.security_subject.write() = self.security_subject.read().clone();
         *image.credentials.write() = self.credentials.read().clone();
         // Exec preserves the process preference and inherited permission ceiling.
@@ -4080,13 +4189,24 @@ impl Task {
     /// Whether this task's ABI would discard `control` without delivering
     /// anything, so that a sender need neither queue it nor wake the task.
     pub fn discards_process_control(&self, control: crate::ipc::event::ProcessControlType) -> bool {
-        self.linux_signal_state
-            .lock()
-            .as_ref()
-            .and_then(alloc::sync::Weak::upgrade)
-            .is_some_and(|state| {
-                crate::abi::linux::generic::signal::discards_process_control(&state.lock(), control)
-            })
+        #[cfg(feature = "abi-linux")]
+        {
+            self.linux_signal_state
+                .lock()
+                .as_ref()
+                .and_then(alloc::sync::Weak::upgrade)
+                .is_some_and(|state| {
+                    crate::abi::linux::generic::signal::discards_process_control(
+                        &state.lock(),
+                        control,
+                    )
+                })
+        }
+        #[cfg(not(feature = "abi-linux"))]
+        {
+            let _ = control;
+            false
+        }
     }
 
     pub fn has_pending_process_control(&self) -> bool {
@@ -4234,8 +4354,26 @@ impl Task {
     ///
     /// The trapframe contains user register state during system calls,
     /// interrupts, and context switches. The platform owns its storage.
+    #[cfg(scheduler)]
     pub fn get_trapframe(&self) -> &mut Trapframe {
         task_context::trapframe(self)
+    }
+
+    /// The trapframe of the only execution context.
+    ///
+    /// Nothing switches away from it, so it has no kernel stack that holds a
+    /// frame and nothing ever reads one back. Code that waits without the
+    /// frame of a system call asks for this one only to hand it to
+    /// [`crate::sync::park::block_current`], which ignores it.
+    #[cfg(not(scheduler))]
+    pub fn get_trapframe(&self) -> &mut Trapframe {
+        struct Frame(core::cell::UnsafeCell<core::mem::MaybeUninit<Trapframe>>);
+        // SAFETY: There is one execution context.
+        unsafe impl Sync for Frame {}
+        static FRAME: Frame = Frame(core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
+        // SAFETY: A trapframe is plain register values, for which zero is
+        // valid, and the only execution context is the only user.
+        unsafe { (*FRAME.0.get()).assume_init_mut() }
     }
 
     /// Internal: set kernel stack window base (slot index and base vaddr)
@@ -4269,13 +4407,43 @@ impl WaitError {
 impl Drop for Task {
     fn drop(&mut self) {
         self.cancel_software_timers();
+        #[cfg(scheduler)]
+        self.leave_scheduler();
+        crate::vm::teardown_trampoline_for_task_kstack_window(self);
+    }
+}
+
+impl Task {
+    /// Whether this task runs an application rather than kernel work. Only
+    /// applications are processes to the ABI layers: they have pids that
+    /// calls can name, receive signals, and join process scopes and groups.
+    pub fn is_application(&self) -> bool {
+        self.task_type == TaskType::User || self.is_linked_application()
+    }
+
+    /// Whether this task is a thread of the linked application, which enters
+    /// the kernel by calls instead of traps. Only such a task, and the threads
+    /// it creates, address their buffers directly.
+    #[cfg(feature = "unikernel")]
+    fn is_linked_application(&self) -> bool {
+        self.uses_direct_kernel_buffers()
+    }
+
+    #[cfg(not(feature = "unikernel"))]
+    fn is_linked_application(&self) -> bool {
+        false
+    }
+
+    /// Drop the scheduler's bookkeeping for this task and detach it from its
+    /// parent. Without the scheduler there is one task and nothing to leave.
+    #[cfg(scheduler)]
+    fn leave_scheduler(&mut self) {
         release_task_deadline(self);
         if matches!(self.get_state(), TaskState::Zombie | TaskState::Terminated)
             && let Some(parent) = self.get_parent_id().and_then(get_task_by_id)
         {
             parent.remove_child(self.id);
         }
-        crate::vm::teardown_trampoline_for_task_kstack_window(self);
     }
 }
 
@@ -4346,8 +4514,41 @@ pub fn mytask() -> Option<CurrentTaskRef> {
         }
     }
 
-    let cpu = get_cpu();
-    current_task(cpu.get_cpuid())
+    #[cfg(scheduler)]
+    {
+        let cpu = get_cpu();
+        crate::sched::scheduler::current_task(cpu.get_cpuid())
+    }
+    #[cfg(not(scheduler))]
+    sole_task().map(|task| CurrentTaskRef::from_sole_task(task))
+}
+
+/// The only task of a kernel built without a scheduler.
+#[cfg(not(scheduler))]
+static SOLE_TASK: Once<Arc<Task>> = Once::new();
+
+/// Make `task` the current task for the rest of the image's life.
+#[cfg(not(scheduler))]
+pub(crate) fn install_sole_task(task: Task) -> &'static Arc<Task> {
+    SOLE_TASK.call_once(|| Arc::new(task))
+}
+
+/// Find a live task by its id.
+#[cfg(scheduler)]
+pub fn get_task_by_id(task_id: usize) -> Option<Arc<Task>> {
+    crate::sched::scheduler::TaskPool::get_task(task_id)
+}
+
+/// Find a live task by its id: without a scheduler, only the sole task.
+#[cfg(not(scheduler))]
+pub fn get_task_by_id(task_id: usize) -> Option<Arc<Task>> {
+    sole_task().filter(|task| task.get_id() == task_id).cloned()
+}
+
+/// The task [`install_sole_task`] installed, once it has.
+#[cfg(not(scheduler))]
+pub(crate) fn sole_task() -> Option<&'static Arc<Task>> {
+    SOLE_TASK.get()
 }
 
 /// Set the current working directory for the current task via VfsManager
@@ -4373,9 +4574,35 @@ pub fn set_current_task_cwd(path: String) -> bool {
     }
 }
 
+/// Whether an interrupt taken in kernel mode interrupted a thread of a linked
+/// application, which can be switched away like one in user mode. Handlers it
+/// calls run with interrupts masked, so it was running its own code.
+#[cfg(scheduler)]
+pub(crate) fn interrupted_application() -> bool {
+    #[cfg(feature = "unikernel")]
+    {
+        mytask().is_some_and(|task| task.uses_direct_kernel_buffers())
+    }
+    #[cfg(not(feature = "unikernel"))]
+    {
+        false
+    }
+}
+
+/// Where a new task's kernel context starts. Only the scheduler switches to
+/// a new task; a kernel without one never enters a task context.
+#[cfg(not(scheduler))]
+pub fn task_initial_kernel_entrypoint() -> ! {
+    unreachable!("no scheduler switches to a new task")
+}
+
 /// Internal function to perform kernel context switch between tasks
 /// This function is called when a task is first scheduled.
+#[cfg(scheduler)]
 pub fn task_initial_kernel_entrypoint() -> ! {
+    use crate::arch::trap::user::arch_switch_to_user;
+    use crate::sched::scheduler::{current_task, setup_task_execution};
+
     let cpu = get_cpu();
     crate::sched::scheduler::complete_deferred_context_switch(cpu.get_cpuid());
     if let Some(current_task) = current_task(cpu.get_cpuid()) {

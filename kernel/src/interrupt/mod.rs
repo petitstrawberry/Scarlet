@@ -1201,6 +1201,8 @@ impl InterruptManager {
         self.irq_desc_or_legacy(interrupt_id);
         let mut handlers = self.external_handlers.lock();
         handlers.insert(interrupt_id, handler);
+        #[cfg(not(scheduler))]
+        crate::sync::park::use_interrupts();
         Ok(())
     }
 
@@ -1241,6 +1243,8 @@ impl InterruptManager {
         updated.push(source);
         let updated: Arc<[Arc<dyn InterruptSource>]> = Arc::from(updated);
         sources.insert(interrupt_id, updated);
+        #[cfg(not(scheduler))]
+        crate::sync::park::use_interrupts();
         Ok(())
     }
 

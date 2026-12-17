@@ -899,7 +899,8 @@ impl PageTable {
 
         // AP[7:6] encoding
         let is_write = VirtualMemoryPermission::Write.contained_in(permissions);
-        let ap = match (is_user, is_write) {
+        let unprivileged = VirtualMemoryPermission::needs_unprivileged_entry(permissions);
+        let ap = match (unprivileged, is_write) {
             (false, true) => 0b00,
             (true, true) => 0b01,
             (false, false) => 0b10,

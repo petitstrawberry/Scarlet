@@ -433,10 +433,28 @@ pub(crate) struct ReclaimStallGuard {
     task_id: usize,
 }
 
+/// Tell the scheduler a reclaim interval starts or ends. It counts CPUs that
+/// stall on reclaim to report full pressure. Hold the token around the change
+/// to `PRESSURE`, as [`crate::sched::scheduler::MemoryPressureStateChange`]
+/// documents.
+#[cfg(scheduler)]
+fn scheduler_state_change() -> crate::sched::scheduler::MemoryPressureStateChange {
+    crate::sched::scheduler::memory_pressure_state_change_begin()
+}
+
+/// Without the scheduler there is one task, so a stall is never "full" in the
+/// scheduler's sense and there is nobody to tell.
+#[cfg(not(scheduler))]
+fn scheduler_state_change() -> NoScheduler {
+    NoScheduler
+}
+
+#[cfg(not(scheduler))]
+struct NoScheduler;
+
 pub(crate) fn begin_reclaim() -> ReclaimStallGuard {
-    let scheduler_change = crate::sched::scheduler::memory_pressure_state_change_begin();
-    let task_id =
-        crate::sched::scheduler::current_task_id(crate::arch::get_cpu().get_cpuid()).unwrap_or(0);
+    let scheduler_change = scheduler_state_change();
+    let task_id = crate::sync::park::current_id(crate::arch::get_cpu().get_cpuid()).unwrap_or(0);
     let mut pressure = PRESSURE.lock();
     let started_ns = crate::timer::diagnostic_time_ns();
     if let Some(started_ns) = started_ns {
@@ -457,7 +475,7 @@ impl Drop for ReclaimStallGuard {
         if self.started_ns.take().is_none() {
             return;
         }
-        let scheduler_change = crate::sched::scheduler::memory_pressure_state_change_begin();
+        let scheduler_change = scheduler_state_change();
         let mut awakened = [const { None }; MAX_TRIGGERS];
         {
             let mut pressure = PRESSURE.lock();

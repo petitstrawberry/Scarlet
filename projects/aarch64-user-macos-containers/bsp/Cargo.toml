@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 clap = { version = "4.5.32", features = ["derive"] }
 libc = "0.2"
-scarlet = { path = "../../../kernel", default-features = false, features = ["hosted", "network", "user-fpu", "user-vector"] }
+scarlet = { path = "../../../kernel", default-features = false, features = ["hosted", "network", "user-fpu", "user-vector", "abi-linux", "abi-android", "abi-xv6"] }
 scarlet-hosted-devices = { path = "../../shared/hosted", features = ["network"] }
 scarlet-hosted-runtime = { path = "../../../kernel/hosted/runtime" }
 scbox-cli = { path = "../../../user/containers/cli" }

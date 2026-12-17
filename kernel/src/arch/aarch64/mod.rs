@@ -19,6 +19,8 @@ pub const fn is_hv_available() -> bool {
 pub const fn is_vhe_enabled() -> bool {
     false
 }
+#[cfg(feature = "unikernel")]
+pub(crate) mod app_thread;
 #[cfg_attr(feature = "hosted", path = "../../hosted/cache.rs")]
 mod cache;
 #[cfg(not(feature = "hosted"))]
@@ -587,8 +589,13 @@ fn trap_init(aarch64: &mut Aarch64) {
 
     let trap_stack = trap_stack_start + stack_size * (aarch64.cpuid + 1) as usize;
     aarch64.kernel_stack = trap_stack as u64;
-    // Trampoline (EL0->EL1) jumps to this handler via CPU struct.
-    aarch64.kernel_trap = get_user_trap_handler() as u64;
+    // Trampoline (EL0->EL1) jumps to this handler via CPU struct. Tasks at EL0
+    // exist only with the scheduler component; a single execution context
+    // never leaves EL1, so nothing installs the user trap path.
+    #[cfg(scheduler)]
+    {
+        aarch64.kernel_trap = get_user_trap_handler() as u64;
+    }
 
     let scratch_addr = aarch64 as *const _ as usize;
 

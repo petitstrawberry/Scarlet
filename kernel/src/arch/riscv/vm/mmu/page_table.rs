@@ -424,7 +424,7 @@ impl PageTable {
         if VirtualMemoryPermission::Execute.contained_in(attrs.permissions) {
             pte.executable();
         }
-        if VirtualMemoryPermission::User.contained_in(attrs.permissions) {
+        if VirtualMemoryPermission::needs_unprivileged_entry(attrs.permissions) {
             pte.accesible_from_user();
         }
         if attrs.accessed {

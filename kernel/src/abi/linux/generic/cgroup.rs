@@ -14,7 +14,7 @@ use crate::{
     },
     shield::identity::{ActiveIdentity, Group, MANAGE_RESOURCES, Principal},
     sync::{IrqRwSpinLock, IrqSpinLock, Mutex, sequence::IdSequence},
-    task::{Task, TaskState, TaskType, resource_group::ResourceGroup},
+    task::{Task, TaskState, resource_group::ResourceGroup},
 };
 use alloc::{
     boxed::Box,
@@ -469,7 +469,7 @@ impl File {
                 let mut pids = alloc::collections::BTreeSet::new();
                 for id in crate::sched::scheduler::get_task_pool().task_ids_snapshot() {
                     if let Some(peer) = crate::sched::scheduler::get_task_by_id(id) {
-                        if peer.task_type == TaskType::User
+                        if peer.is_application()
                             && !matches!(
                                 peer.get_state(),
                                 TaskState::Zombie | TaskState::Terminated
@@ -620,7 +620,7 @@ impl StreamOps for File {
         {
             return Err(StreamError::PermissionDenied);
         }
-        if target.task_type != TaskType::User
+        if !target.is_application()
             || !target
                 .resource_membership
                 .group_in(&fs.root.group)

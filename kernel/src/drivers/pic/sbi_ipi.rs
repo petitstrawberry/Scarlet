@@ -7,11 +7,16 @@ use crate::{
     interrupt::{CpuId, InterruptError, InterruptResult, controllers::SoftwareInterruptController},
 };
 
-struct SbiIpi {
+pub struct SbiIpi {
     max_cpus: usize,
 }
 
 impl SbiIpi {
+    /// Create a firmware-backed SBI IPI controller for direct BSP initialization.
+    pub fn new(max_cpus: usize) -> Self {
+        Self { max_cpus }
+    }
+
     /// Validate CPU ID
     fn validate_cpu_id(&self, cpu_id: CpuId) -> InterruptResult<()> {
         if cpu_id as usize >= self.max_cpus {
@@ -96,7 +101,7 @@ fn read_sip() -> usize {
     sip
 }
 
-fn register_driver() {
+pub(crate) fn register_driver() {
     let controller = Box::new(SbiIpi {
         max_cpus: crate::environment::MAX_NUM_CPUS as usize,
     });

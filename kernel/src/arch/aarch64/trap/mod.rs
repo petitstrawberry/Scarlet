@@ -8,6 +8,10 @@ use crate::arch::Trapframe;
 use crate::println;
 
 pub mod exception;
+#[cfg(scheduler)]
+pub mod interrupt;
+#[cfg(not(scheduler))]
+#[path = "interrupt_polled.rs"]
 pub mod interrupt;
 pub mod kernel;
 pub mod user;

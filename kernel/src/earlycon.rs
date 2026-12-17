@@ -56,3 +56,15 @@ pub fn print(args: core::fmt::Arguments) {
     let mut writer = EarlyConsole {};
     let _ = writer.write_fmt(args);
 }
+
+/// Write raw bytes through the early console and kernel log ring.
+///
+/// Unlike [`print`], this accepts arbitrary bytes (for example a byte stream
+/// written through the direct unikernel `StreamWrite` backend).
+pub fn write_bytes(data: &[u8]) {
+    let _guard = crate::log::PrintGuard::acquire();
+    for &byte in data {
+        write_console_byte(byte);
+        crate::log::write_byte(byte);
+    }
+}
