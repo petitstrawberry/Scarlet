@@ -65,8 +65,7 @@ use core::fmt;
 
 use alloc::string::ToString;
 
-use crate::environment::{TASK_KERNEL_STACK_SIZE, USER_LOWER_CANONICAL_END};
-use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
+use crate::environment::TASK_KERNEL_STACK_SIZE;
 use crate::sync::Once;
 use crate::task::new_kernel_task;
 use crate::vm::vmem::PhysicalMemoryArea;
@@ -223,23 +222,12 @@ fn run(application: crate::task::Task, cpu_id: usize) -> ! {
 
     // Registered first, so the application is PID 1.
     let application = register_task(application);
-    APPLICATION_TASK.call_once(|| application);
     crate::interrupt::enable_cpu_interrupts();
     crate::timer::get_kernel_timer().init(cpu_id);
     enqueue_task(application, cpu_id);
     register_online_cpu(cpu_id);
     spawn_idle_task(cpu_id);
     crate::enter_first_task(start_scheduler())
-}
-
-/// The linked application's initial task, whose ID names its thread group. It
-/// runs with kernel privilege, but it is the application: the process the ABI
-/// layers show.
-static APPLICATION_TASK: Once<usize> = Once::new();
-
-/// Whether `thread_group_id` is the linked application's.
-pub(crate) fn is_application_group(thread_group_id: usize) -> bool {
-    APPLICATION_TASK.get() == Some(&thread_group_id)
 }
 
 /// Call the application as the only task.
@@ -254,7 +242,6 @@ fn run(mut application: crate::task::Task, cpu_id: usize) -> ! {
     application.set_id(1);
     application.set_thread_group_id(1);
     application.set_namespace_id(1);
-    APPLICATION_TASK.call_once(|| 1);
     crate::task::install_sole_task(application);
     // Interrupts are serviced by polling, never taken (`interrupt_polled`).
     assert!(
@@ -296,29 +283,6 @@ extern "C" fn on_application_stack(_: usize, _: usize) -> ! {
     // SAFETY: Unikernel mode requires the linked app/BSP to provide this
     // symbol.
     unsafe { scarlet_unikernel_main() }
-}
-
-/// Map the page an application access faulted on.
-///
-/// The application has no separate address space, so its demand faults reach
-/// the kernel trap handler. Returns `false` when the address is not covered by
-/// an application mapping that permits `op`.
-pub(crate) fn resolve_application_fault(vaddr: usize, op: AccessOp) -> bool {
-    let Some(task) = crate::task::mytask() else {
-        return false;
-    };
-    if !task.uses_direct_kernel_buffers() || vaddr >= USER_LOWER_CANONICAL_END {
-        return false;
-    }
-    task.vm_manager.search_memory_map(vaddr).is_some()
-        && task
-            .vm_manager
-            .lazy_map_page_with(AccessKind {
-                op,
-                vaddr,
-                size: None,
-            })
-            .is_ok()
 }
 
 /// Linux-compatible direct-call surface for linked unikernel applications.

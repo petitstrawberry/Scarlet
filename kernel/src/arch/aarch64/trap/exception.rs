@@ -273,7 +273,7 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, trap_kind: usize) {
         // Instruction abort from same EL (kernel bug)
         ExceptionClass::InstructionAbortSameEl => {
             #[cfg(feature = "unikernel")]
-            if crate::unikernel::resolve_application_fault(
+            if crate::vm::resolve_linked_application_fault(
                 trapframe.far_el1 as usize,
                 AccessOp::Instruction,
             ) {
@@ -302,7 +302,7 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, trap_kind: usize) {
                 } else {
                     AccessOp::Load
                 };
-                if crate::unikernel::resolve_application_fault(trapframe.far_el1 as usize, op) {
+                if crate::vm::resolve_linked_application_fault(trapframe.far_el1 as usize, op) {
                     return;
                 }
             }

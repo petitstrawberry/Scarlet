@@ -993,13 +993,10 @@ pub struct Task {
     /// addresses translated through `vm_manager`.
     #[cfg(feature = "unikernel")]
     direct_kernel_buffers: AtomicBool,
-    /// Linux ABI state of a directly linked application task.
-    #[cfg(all(feature = "unikernel", feature = "abi-linux"))]
-    pub(crate) direct_linux_abi: TaskLocal<Option<crate::abi::linux::generic::LinuxAbi>>,
-    /// What a new thread of a linked application runs, until it starts.
-    #[cfg(all(feature = "unikernel", feature = "abi-linux", scheduler))]
-    pub(crate) direct_thread_start:
-        TaskLocal<Option<crate::abi::linux::generic::direct_thread::ThreadStart>>,
+    /// State of the ABI that a linked application task calls directly. That
+    /// ABI owns its type: the task only keeps it, as it keeps `default_abi`.
+    #[cfg(feature = "unikernel")]
+    pub(crate) direct_abi_state: TaskLocal<Option<Box<dyn core::any::Any + Send>>>,
     /// Default ABI module (task-local: only accessed by the executing hart)
     pub default_abi: TaskLocal<Option<Box<dyn AbiModule + Send + Sync>>>,
     /// ABI zones map (task-local: only accessed by the executing hart)
@@ -1286,10 +1283,8 @@ impl Task {
             vm_manager,
             #[cfg(feature = "unikernel")]
             direct_kernel_buffers: AtomicBool::new(false),
-            #[cfg(all(feature = "unikernel", feature = "abi-linux"))]
-            direct_linux_abi: TaskLocal::new(None),
-            #[cfg(all(feature = "unikernel", feature = "abi-linux", scheduler))]
-            direct_thread_start: TaskLocal::new(None),
+            #[cfg(feature = "unikernel")]
+            direct_abi_state: TaskLocal::new(None),
             // The unikernel baseline does not dispatch trap syscalls, so it
             // must not instantiate the native ABI trait object (whose vtable
             // pulls the whole native syscall table into the link).
@@ -4427,10 +4422,11 @@ impl Task {
     }
 
     /// Whether this task is a thread of the linked application, which enters
-    /// the kernel by calls instead of traps.
+    /// the kernel by calls instead of traps. Only such a task, and the threads
+    /// it creates, address their buffers directly.
     #[cfg(feature = "unikernel")]
     fn is_linked_application(&self) -> bool {
-        crate::unikernel::is_application_group(self.get_thread_group_id())
+        self.uses_direct_kernel_buffers()
     }
 
     #[cfg(not(feature = "unikernel"))]

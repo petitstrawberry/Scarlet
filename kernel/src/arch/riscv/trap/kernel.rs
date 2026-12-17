@@ -154,7 +154,7 @@ fn arch_kernel_exception_handler(trapframe: &mut Trapframe, cause: usize) {
         12 => {
             let vaddr = trapframe.epc as usize;
             #[cfg(feature = "unikernel")]
-            if crate::unikernel::resolve_application_fault(vaddr, AccessOp::Instruction) {
+            if crate::vm::resolve_linked_application_fault(vaddr, AccessOp::Instruction) {
                 return;
             }
             crate::println!("[kernel trap] inst page fault at {:#x}", vaddr);
@@ -191,7 +191,7 @@ fn arch_kernel_exception_handler(trapframe: &mut Trapframe, cause: usize) {
                 } else {
                     AccessOp::Store
                 };
-                if crate::unikernel::resolve_application_fault(vaddr, op) {
+                if crate::vm::resolve_linked_application_fault(vaddr, op) {
                     return;
                 }
             }

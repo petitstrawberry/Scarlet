@@ -208,7 +208,41 @@ pub(crate) fn init(task: &Task) {
 
     // SAFETY: The task is not registered with the scheduler yet, so nothing
     // else can reach its task-local state.
-    unsafe { *task.direct_linux_abi.get_mut() = Some(abi) };
+    unsafe { *task.direct_abi_state.get_mut() = Some(DirectState::new(abi)) };
+}
+
+/// What the Linux ABI keeps on a linked application task, in the task's
+/// ABI-neutral direct-call slot.
+pub(super) struct DirectState {
+    pub(super) abi: LinuxAbi,
+    /// What a new thread runs, until it starts.
+    #[cfg(scheduler)]
+    pub(super) thread_start: Option<super::direct_thread::ThreadStart>,
+}
+
+impl DirectState {
+    pub(super) fn new(abi: LinuxAbi) -> alloc::boxed::Box<dyn Any + Send> {
+        alloc::boxed::Box::new(Self {
+            abi,
+            #[cfg(scheduler)]
+            thread_start: None,
+        })
+    }
+
+    /// The Linux state of `task`, if it is a linked application task.
+    ///
+    /// # Safety
+    ///
+    /// The state is task-local: only `task` itself, or whoever sets up a task
+    /// that is not registered yet, may call this, and not while a reference
+    /// it returned is alive.
+    #[allow(clippy::mut_from_ref)]
+    pub(super) unsafe fn of(task: &Task) -> Option<&mut Self> {
+        // SAFETY: The caller upholds the task-local access rule.
+        unsafe { task.direct_abi_state.get_mut() }
+            .as_mut()
+            .and_then(|state| state.downcast_mut::<Self>())
+    }
 }
 
 #[inline]
@@ -253,10 +287,9 @@ pub(super) fn invoke(handler: impl FnOnce(&mut LinuxAbi, &Task) -> usize) -> isi
     let (task, interrupts) = enter();
     // SAFETY: The state is task-local and the calling task is its owner.
     // Handlers never reenter these entry points.
-    let abi = unsafe { task.direct_linux_abi.get_mut() }
-        .as_mut()
+    let state = unsafe { DirectState::of(&task) }
         .expect("only a linked application calls the direct entries");
-    let result = handler(abi, &task) as isize;
+    let result = handler(&mut state.abi, &task) as isize;
     crate::arch::interrupt::restore_interrupts(interrupts);
     result
 }

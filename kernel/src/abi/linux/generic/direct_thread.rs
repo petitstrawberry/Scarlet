@@ -9,7 +9,10 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{direct, errno};
+use super::{
+    direct::{self, DirectState},
+    errno,
+};
 use crate::{
     abi::linux::generic::LinuxAbi,
     arch::Trapframe,
@@ -80,8 +83,10 @@ fn spawn(
     // SAFETY: The child is not registered yet, so nothing else can reach its
     // task-local state.
     unsafe {
-        *child.direct_linux_abi.get_mut() = Some(child_abi);
-        *child.direct_thread_start.get_mut() = Some(start);
+        *child.direct_abi_state.get_mut() = Some(alloc::boxed::Box::new(DirectState {
+            abi: child_abi,
+            thread_start: Some(start),
+        }));
     }
 
     let cpu = scheduler::select_cpu_for_task(&child);
@@ -126,8 +131,8 @@ fn populate(task: &Task, start: usize, end: usize) -> Result<(), usize> {
 fn run() {
     let task = mytask().expect("a thread runs as a task");
     // SAFETY: This is the task's own state, set before it was registered.
-    let start = unsafe { task.direct_thread_start.get_mut() }
-        .take()
+    let start = unsafe { DirectState::of(&task) }
+        .and_then(|state| state.thread_start.take())
         .expect("a thread has a start function");
     crate::arch::app_thread::set_thread_pointer(start.thread_pointer);
     // SAFETY: `spawn` backed this stack, and its caller gave it to the thread.
@@ -158,7 +163,7 @@ extern "C" fn finish(address: usize, length: usize) -> ! {
     {
         let task = mytask().expect("a thread runs as a task");
         // SAFETY: This is the task's own state and no handler is running.
-        unsafe { *task.direct_linux_abi.get_mut() = None };
+        unsafe { *task.direct_abi_state.get_mut() = None };
         task.exit_with_cleanup(0, |task| {
             task.unmap_thread_cleanup_range(address, length);
             // Whoever waits for this may release the thread's stack.

@@ -981,3 +981,30 @@ mod stack_capacity_tests {
         assert!(allocator.alloc_slot().is_none());
     }
 }
+
+/// Map the page a linked application access faulted on.
+///
+/// A linked application has no separate address space, so its demand faults reach
+/// the kernel trap handler. Returns `false` when the address is not covered by
+/// an application mapping that permits `op`.
+#[cfg(feature = "unikernel")]
+pub(crate) fn resolve_linked_application_fault(
+    vaddr: usize,
+    op: crate::object::capability::memory_mapping::AccessOp,
+) -> bool {
+    let Some(task) = crate::task::mytask() else {
+        return false;
+    };
+    if !task.uses_direct_kernel_buffers() || vaddr >= crate::environment::USER_LOWER_CANONICAL_END {
+        return false;
+    }
+    task.vm_manager.search_memory_map(vaddr).is_some()
+        && task
+            .vm_manager
+            .lazy_map_page_with(crate::object::capability::memory_mapping::AccessKind {
+                op,
+                vaddr,
+                size: None,
+            })
+            .is_ok()
+}

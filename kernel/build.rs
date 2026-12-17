@@ -54,4 +54,12 @@ fn main() {
     if !feature("UNIKERNEL") || feature("UNIKERNEL_FAT32") {
         println!("cargo:rustc-cfg=fs_fat32");
     }
+
+    // `ip_forwarding`: the network routes packets between interfaces. Only
+    // management calls turn it on, and a unikernel has none, so it is an end
+    // host and the router is not linked.
+    println!("cargo::rustc-check-cfg=cfg(ip_forwarding)");
+    if !feature("UNIKERNEL") {
+        println!("cargo:rustc-cfg=ip_forwarding");
+    }
 }
