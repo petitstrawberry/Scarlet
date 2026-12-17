@@ -7,9 +7,10 @@ name = "scarlet-aarch64-qemu-virt-unikernel-hello-nolibc"
 path = "bsp"
 package = "scarlet"
 
-# The kernel is linked with the application. Components are kernel features:
-# `unikernel-scheduler` allows more than one task, `unikernel-terminal` adds
-# terminals and needs the scheduler. Turn one on in scarlet.local.toml.
+# The kernel is linked with the application. Components are kernel features
+# (docs/kernel/unikernel.md): `cargo scarlet` selects the scheduler, files and
+# the network from what the application links. Turn one on or off in
+# scarlet.local.toml.
 [bsp.kernel]
 source = { path = "../../kernel" }
 features = { linux-boot = true, unikernel = true, abi-linux = true }

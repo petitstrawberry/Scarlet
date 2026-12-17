@@ -20,12 +20,23 @@ fn main() {
     assert!(status.success(), "building musl failed");
 
     // The program is hello.c. HELLO_CHECKS replaces it with the checks of the
-    // libc API and of the kernel's entries. HELLO_THREADS adds the thread
-    // checks to those; they are separate because threads need the scheduler.
-    let threads = std::env::var_os("HELLO_THREADS").is_some();
-    let checks = threads || std::env::var_os("HELLO_CHECKS").is_some();
+    // libc API and of the kernel's entries. HELLO_THREADS, HELLO_FILES and
+    // HELLO_SOCKETS add checks to those; they are separate because each needs
+    // a component of the kernel.
+    let optional = [
+        ("HELLO_THREADS", "threads", "musl/threads.c"),
+        ("HELLO_FILES", "files", "musl/files.c"),
+        ("HELLO_SOCKETS", "sockets", "musl/sockets.c"),
+    ];
+    let selected: Vec<_> = optional
+        .iter()
+        .filter(|(variable, ..)| {
+            println!("cargo:rerun-if-env-changed={variable}");
+            std::env::var_os(variable).is_some()
+        })
+        .collect();
+    let checks = !selected.is_empty() || std::env::var_os("HELLO_CHECKS").is_some();
     println!("cargo:rerun-if-env-changed=HELLO_CHECKS");
-    println!("cargo:rerun-if-env-changed=HELLO_THREADS");
     let mut sources = vec![("start", "musl/start.c")];
     if checks {
         sources.push(("checks", "musl/checks.c"));
@@ -33,8 +44,8 @@ fn main() {
     } else {
         sources.push(("hello", "musl/hello.c"));
     }
-    if threads {
-        sources.push(("threads", "musl/threads.c"));
+    for (_, name, path) in &selected {
+        sources.push((name, path));
     }
 
     for (name, path) in sources {
@@ -58,7 +69,7 @@ fn main() {
             .arg(musl.join("include"))
             .arg("-I")
             .arg(shim.join("c"))
-            .args(threads.then_some("-DHELLO_THREADS"))
+            .args(selected.iter().map(|(variable, ..)| format!("-D{variable}")))
             .arg(&source)
             .arg("-o")
             .arg(&object)

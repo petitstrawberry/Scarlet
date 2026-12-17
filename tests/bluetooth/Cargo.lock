@@ -367,6 +367,7 @@ dependencies = [
  "hashbrown",
  "lock_api",
  "scarlet-abi",
+ "scarlet-dhcp",
  "sha2",
  "talc",
  "zeroize",
@@ -400,6 +401,10 @@ dependencies = [
  "serde_json",
  "zeroize",
 ]
+
+[[package]]
+name = "scarlet-dhcp"
+version = "1.0.0"
 
 [[package]]
 name = "scarlet-os"

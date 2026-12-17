@@ -66,7 +66,7 @@ pub(crate) use scheduled::{
 #[cfg(not(scheduler))]
 pub(crate) use single::{
     Waiter, block_current, current_id, dequeue, find_task, mark_blocked, poll_interrupts,
-    unmark_blocked, use_interrupts, wake, wake_on, yield_now,
+    unmark_blocked, use_deferred_work, use_interrupts, wake, wake_on, yield_now,
 };
 
 #[cfg(scheduler)]
@@ -233,6 +233,7 @@ mod single {
         while matches!(task.state.load(Ordering::SeqCst), TaskState::Blocked(_)) {
             wait_for_interrupt();
             service_pending_interrupts();
+            run_deferred_work();
         }
     }
 
@@ -257,6 +258,24 @@ mod single {
     pub(crate) fn poll_interrupts() {
         if let Some(service) = SERVICE.get() {
             service();
+        }
+        run_deferred_work();
+    }
+
+    /// What an interrupt handler leaves for a task to finish, such as
+    /// delivering received packets. With a scheduler a kernel task does it.
+    static DEFERRED: Once<fn()> = Once::new();
+
+    /// Run `work` whenever interrupts have been serviced, from now on. Only
+    /// the first caller's work is kept.
+    #[allow(dead_code)] // Only a component with such work calls it.
+    pub(crate) fn use_deferred_work(work: fn()) {
+        DEFERRED.call_once(|| work);
+    }
+
+    fn run_deferred_work() {
+        if let Some(work) = DEFERRED.get() {
+            work();
         }
     }
 }

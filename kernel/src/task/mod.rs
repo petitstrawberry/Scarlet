@@ -4359,8 +4359,26 @@ impl Task {
     ///
     /// The trapframe contains user register state during system calls,
     /// interrupts, and context switches. The platform owns its storage.
+    #[cfg(scheduler)]
     pub fn get_trapframe(&self) -> &mut Trapframe {
         task_context::trapframe(self)
+    }
+
+    /// The trapframe of the only execution context.
+    ///
+    /// Nothing switches away from it, so it has no kernel stack that holds a
+    /// frame and nothing ever reads one back. Code that waits without the
+    /// frame of a system call asks for this one only to hand it to
+    /// [`crate::sync::park::block_current`], which ignores it.
+    #[cfg(not(scheduler))]
+    pub fn get_trapframe(&self) -> &mut Trapframe {
+        struct Frame(core::cell::UnsafeCell<core::mem::MaybeUninit<Trapframe>>);
+        // SAFETY: There is one execution context.
+        unsafe impl Sync for Frame {}
+        static FRAME: Frame = Frame(core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
+        // SAFETY: A trapframe is plain register values, for which zero is
+        // valid, and the only execution context is the only user.
+        unsafe { (*FRAME.0.get()).assume_init_mut() }
     }
 
     /// Internal: set kernel stack window base (slot index and base vaddr)

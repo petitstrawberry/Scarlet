@@ -27,4 +27,31 @@ fn main() {
     if !feature("UNIKERNEL") || feature("UNIKERNEL_TERMINAL") {
         println!("cargo:rustc-cfg=terminal");
     }
+
+    // `procfs`: `open` synthesizes the files of `/proc` and `/sys` that
+    // describe processes, mounts and resource pressure. A unikernel is one
+    // program, so its file component leaves them out unless the image asks.
+    println!("cargo::rustc-check-cfg=cfg(procfs)");
+    if !feature("UNIKERNEL") || feature("UNIKERNEL_PROCFS") {
+        println!("cargo:rustc-cfg=procfs");
+    }
+
+    // `local_sockets`: AF_UNIX sockets and socket pairs. A unikernel's
+    // network component is the Internet protocols unless the image asks.
+    println!("cargo::rustc-check-cfg=cfg(local_sockets)");
+    if !feature("UNIKERNEL") || feature("UNIKERNEL_LOCAL_SOCKETS") {
+        println!("cargo:rustc-cfg=local_sockets");
+    }
+
+    // File systems on a device. The full kernel registers every driver; a
+    // unikernel image names the ones its disks hold, since nothing in the
+    // application says which.
+    println!("cargo::rustc-check-cfg=cfg(fs_ext2)");
+    if !feature("UNIKERNEL") || feature("UNIKERNEL_EXT2") {
+        println!("cargo:rustc-cfg=fs_ext2");
+    }
+    println!("cargo::rustc-check-cfg=cfg(fs_fat32)");
+    if !feature("UNIKERNEL") || feature("UNIKERNEL_FAT32") {
+        println!("cargo:rustc-cfg=fs_fat32");
+    }
 }

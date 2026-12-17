@@ -23,13 +23,21 @@ calls they make are linked. A trapping system call panics.
 
 ## Components
 
-Components are kernel features. Neither is named in `scarlet.toml`:
+Components are kernel features, described in
+[Unikernel components](../../docs/kernel/unikernel.md). None is named in
+`scarlet.toml`; `cargo scarlet` turns one on when the program links what it
+provides:
 
 - `unikernel-scheduler`: more than one task. Without it the application is the
   only execution context and interrupts stay masked. A call that waits stops the
   CPU until an interrupt is pending and services it; otherwise pending
-  interrupts are serviced at the next system call. `cargo scarlet` turns it on
-  when the program links `pthread_create`.
+  interrupts are serviced at the next system call. Selected by `pthread_create`.
+- `unikernel-fs`: a root file system in memory and the calls that take a path.
+  Selected by `open`.
+- `unikernel-network`: the network stack and sockets. Selected by `socket`.
+  This project registers no network device, so only the loopback interface
+  exists.
+- `unikernel-local-sockets`: AF_UNIX sockets. Selected by `socketpair`.
 - `unikernel-terminal`: terminal ioctls, controlling terminals and job control.
   It turns the scheduler on. Without it no object is a terminal, so terminal
   ioctls return `-ENOTTY`.
@@ -44,8 +52,15 @@ unikernel-terminal = true
 `unikernel-scheduler = false` keeps the scheduler off even if the program links
 `pthread_create`, which then fails with `EAGAIN`.
 
-Set `HELLO_THREADS=1` for the build to include the thread checks
-(`musl/threads.c`) with the other checks, and with them the scheduler.
+With `HELLO_CHECKS=1`, each of these adds checks and the component they use:
+
+| Variable | Checks | Component |
+| --- | --- | --- |
+| `HELLO_THREADS=1` | `musl/threads.c` | scheduler |
+| `HELLO_FILES=1` | `musl/files.c` | files |
+| `HELLO_SOCKETS=1` | `musl/sockets.c`: TCP and UDP over loopback, a socket pair | network, local sockets |
+
+`SCARLET_UNIKERNEL_CMDLINE` is passed to the image as its boot command line.
 
 ## Build and run
 

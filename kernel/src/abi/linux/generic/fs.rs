@@ -1539,6 +1539,32 @@ pub(crate) fn change_mount_propagation(
         })
 }
 
+/// Open one of the synthesized process, pressure or quota names of `/proc`.
+#[cfg(procfs)]
+fn open_synthesized_directory(
+    abi: &mut LinuxAbi,
+    task: &crate::task::Task,
+    absolute: &str,
+    flags: i32,
+) -> Option<usize> {
+    if let Some(fd) = super::proc_fd::open_process_directory(abi, task, absolute, flags) {
+        return Some(fd);
+    }
+    if let Some(fd) = super::proc_fd::open_task_directory(abi, task, absolute, flags) {
+        return Some(fd);
+    }
+    if let Some(fd) = super::pressure::open(abi, task, absolute, flags) {
+        return Some(fd);
+    }
+    if let Some(fd) = super::quota::open_proc_quota_file(abi, task, absolute, flags) {
+        return Some(fd);
+    }
+    if super::proc_fd::is_self_fd_directory(absolute) {
+        return Some(super::proc_fd::open_self_fd_directory(abi, task, flags));
+    }
+    None
+}
+
 /// Linux sys_openat implementation for Scarlet VFS v2
 ///
 /// Opens a file relative to a directory file descriptor (dirfd) and path.
@@ -1605,20 +1631,12 @@ pub fn sys_openat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         if let Some(fd) = abi.extensions.open(abi, &task, &absolute, flags) {
             return fd;
         }
-        if let Some(fd) = super::proc_fd::open_process_directory(abi, &task, &absolute, flags) {
+        // The synthesized `/proc` and `/sys` files describe a system of
+        // processes; an image without the `procfs` component has no such
+        // names, and these paths resolve in its file system like any other.
+        #[cfg(procfs)]
+        if let Some(fd) = open_synthesized_directory(abi, &task, &absolute, flags) {
             return fd;
-        }
-        if let Some(fd) = super::proc_fd::open_task_directory(abi, &task, &absolute, flags) {
-            return fd;
-        }
-        if let Some(fd) = super::pressure::open(abi, &task, &absolute, flags) {
-            return fd;
-        }
-        if let Some(fd) = super::quota::open_proc_quota_file(abi, &task, &absolute, flags) {
-            return fd;
-        }
-        if super::proc_fd::is_self_fd_directory(&absolute) {
-            return super::proc_fd::open_self_fd_directory(abi, &task, flags);
         }
         // `/dev/stdout`, `/proc/self/fd/1` and links to them (images link
         // their logs to `/dev/stdout`) open what the descriptor has. Those
@@ -1633,9 +1651,11 @@ pub fn sys_openat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         {
             return reopen_descriptor(abi, &task, fd, flags);
         }
+        #[cfg(procfs)]
         if let Some(fd) = super::mount_namespace::open(abi, &task, &absolute, flags) {
             return fd;
         }
+        #[cfg(procfs)]
         if let Some(fd) = super::proc_text::open_proc_text_file(abi, &task, &absolute, flags) {
             return fd;
         }

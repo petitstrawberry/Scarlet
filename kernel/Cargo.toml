@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 scarlet-abi = { path = "../user/lib/scarlet-abi" }
+scarlet-dhcp = { path = "../user/lib/scarlet-dhcp" }
 fdt = "0.1.5"
 talc = "4.4"
 hashbrown = "0.16.0"
@@ -27,6 +28,9 @@ scarlet-hosted-runtime = { path = "hosted/runtime", optional = true }
 # of the feature's symbols, so an application selects components by what it calls.
 [package.metadata.scarlet.link-features]
 unikernel-scheduler = ["scarlet_unikernel_linux_clone_thread"]
+unikernel-fs = ["scarlet_unikernel_linux_openat"]
+unikernel-network = ["scarlet_unikernel_linux_socket"]
+unikernel-local-sockets = ["scarlet_unikernel_linux_socketpair"]
 
 [features]
 default = [
@@ -66,3 +70,26 @@ unikernel-scheduler = ["unikernel"]
 # and job control, which signals other tasks, so it needs the scheduler.
 # Without it terminal requests fail with ENOTTY.
 unikernel-terminal = ["unikernel-scheduler"]
+# Unikernel component: files. A file system in memory is the root, filled from
+# the boot initramfs when there is one, and the calls that take a path work.
+# Without it they fail with ENOSYS. `cargo scarlet` selects it for an
+# application that opens a file.
+unikernel-fs = ["unikernel"]
+# Unikernel component: the synthesized files of `/proc` and `/sys` (process
+# directories, mounts, memory and pressure reports) for a program that reads
+# them. Without it those paths are ordinary names in the file system.
+unikernel-procfs = ["unikernel-fs"]
+# Unikernel components: file systems on a block device. Nothing in the
+# application says which file system a disk holds, so a project names the ones
+# it uses; the boot command line's `mount=` or the BSP mounts them.
+unikernel-ext2 = ["unikernel-fs"]
+unikernel-fat32 = ["unikernel-fs"]
+# Unikernel component: the network stack and the socket calls. Without it they
+# fail with ENOSYS. `cargo scarlet` selects it for an application that creates
+# a socket. The BSP names the network device drivers.
+unikernel-network = ["unikernel", "network"]
+# Unikernel component: AF_UNIX sockets and socket pairs; turns the network
+# component on. Without it `socket(AF_UNIX)` fails with EAFNOSUPPORT and
+# `socketpair` with ENOSYS. `cargo scarlet` selects it for an application that
+# links `socketpair`; one that only uses named local sockets names it.
+unikernel-local-sockets = ["unikernel-network"]

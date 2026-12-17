@@ -1,0 +1,8 @@
+[package]
+name = "scarlet-dhcp"
+version = "1.0.0"
+edition = "2024"
+
+[lib]
+name = "scarlet_dhcp"
+path = "src/lib.rs"

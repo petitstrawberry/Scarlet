@@ -8,6 +8,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,12 @@
 int check_entries(void);
 #ifdef HELLO_THREADS
 int check_threads(void);
+#endif
+#ifdef HELLO_FILES
+int check_files(void);
+#endif
+#ifdef HELLO_SOCKETS
+int check_sockets(void);
 #endif
 
 static int failures;
@@ -91,6 +98,65 @@ static void check_library(void) {
     check("gmtime_r", gmtime_r(&day, &tm) && tm.tm_year == 70 && tm.tm_mday == 2);
 }
 
+static volatile sig_atomic_t signals_seen;
+static volatile sig_atomic_t signal_was_blocked;
+static sigjmp_buf abort_return;
+
+static void count_signal(int signal) {
+    sigset_t blocked;
+    sigprocmask(SIG_BLOCK, 0, &blocked);
+    signal_was_blocked = sigismember(&blocked, signal);
+    signals_seen++;
+}
+
+static void describe_signal(int signal, siginfo_t *info, void *context) {
+    (void)context;
+    if (info && info->si_signo == signal)
+        signals_seen += 10;
+}
+
+static void leave_abort(int signal) {
+    (void)signal;
+    siglongjmp(abort_return, 1);
+}
+
+/* A signal the program sends itself runs its handler before the call returns. */
+static void check_signals(void) {
+    signal(SIGUSR1, count_signal);
+    signals_seen = 0;
+    check("raise calls the handler", raise(SIGUSR1) == 0 && signals_seen == 1);
+    check("the signal is blocked in its handler", signal_was_blocked);
+    check("kill of the own process", kill(getpid(), SIGUSR1) == 0 && signals_seen == 2);
+    check("kill of another process fails", kill(getpid() + 1, SIGUSR1) == -1 && errno == ESRCH);
+
+    sigset_t one, old;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &one, &old);
+    raise(SIGUSR1);
+    check("a blocked signal waits", signals_seen == 2);
+    sigprocmask(SIG_SETMASK, &old, 0);
+    check("unblocking delivers it", signals_seen == 3);
+
+    struct sigaction action = {.sa_sigaction = describe_signal, .sa_flags = SA_SIGINFO};
+    sigaction(SIGUSR2, &action, 0);
+    signals_seen = 0;
+    raise(SIGUSR2);
+    check("a handler with signal information", signals_seen == 10);
+
+    signal(SIGUSR2, SIG_IGN);
+    check("an ignored signal", raise(SIGUSR2) == 0 && signals_seen == 10);
+    signal(SIGUSR1, SIG_DFL);
+    signal(SIGUSR2, SIG_DFL);
+    check("a signal ignored by default", raise(SIGCHLD) == 0);
+
+    signal(SIGABRT, leave_abort);
+    if (!sigsetjmp(abort_return, 1))
+        abort();
+    check("abort reaches its handler", 1);
+    signal(SIGABRT, SIG_DFL);
+}
+
 static void check_system(void) {
     errno = 0;
     check("a failed call sets errno", close(99) == -1 && errno == EBADF);
@@ -121,15 +187,28 @@ static void *finish(void *argument) {
 
 int main(int argc, char **argv) {
     printf("Hello from musl on Scarlet (%s)\n", argv[0]);
-    check("arguments", argc == 1 && argv[1] == 0);
+    /* The boot command line "HELLO_ARGUMENTS=2 -- a b" checks itself. */
+    const char *expected = getenv("HELLO_ARGUMENTS");
+    check("arguments", argc == (expected ? atoi(expected) + 1 : 1) && argv[argc] == 0);
     check("constructor ran", constructed);
     check("thread-local template", tls_data == 42 && tls_zero == 0);
     check_memory();
     check_format();
     check_library();
     check_system();
+    check_signals();
+    /* The boot command line "HELLO_ABORT=1" ends the checks with SIGABRT's
+     * default action: exit status 134. */
+    if (getenv("HELLO_ABORT"))
+        abort();
 #ifdef HELLO_THREADS
     failures += check_threads();
+#endif
+#ifdef HELLO_FILES
+    failures += check_files();
+#endif
+#ifdef HELLO_SOCKETS
+    failures += check_sockets();
 #endif
     atexit(at_exit);
 #ifdef HELLO_THREADS

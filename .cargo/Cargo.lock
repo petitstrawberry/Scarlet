@@ -3685,6 +3685,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "scarlet-dhcp"
+version = "1.0.0"
+
+[[package]]
 name = "scarlet-fs"
 version = "1.0.0"
 dependencies = [
@@ -5209,6 +5213,7 @@ dependencies = [
  "scarlet-accounts",
  "scarlet-bluetooth",
  "scarlet-desktop-config 1.0.0",
+ "scarlet-dhcp",
  "scarlet-os",
  "scarlet-std",
  "scarlet-sys",

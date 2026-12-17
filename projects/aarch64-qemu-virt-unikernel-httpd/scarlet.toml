@@ -1,0 +1,23 @@
+schema_version = 2
+
+[project]
+name = "scarlet-aarch64-qemu-virt-unikernel-httpd"
+
+[bsp]
+path = "bsp"
+package = "scarlet"
+
+# The kernel is linked with the application. Components are kernel features
+# (docs/kernel/unikernel.md): `cargo scarlet` selects the scheduler, files and
+# the network from what the application links. Turn one on or off in
+# scarlet.local.toml.
+[bsp.kernel]
+source = { path = "../../kernel" }
+# The disk holds ext2, which nothing in the application can tell, so the
+# project names it. The boot command line mounts it.
+features = { linux-boot = true, unikernel = true, abi-linux = true, unikernel-ext2 = true }
+
+[modules]
+
+[runner]
+command = "tools/run.sh"

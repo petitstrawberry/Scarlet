@@ -5,6 +5,11 @@
  * an ELF loader leaves on the stack. Here there is no loader, so this builds
  * the same block and enters __libc_start_main, which sets up the thread
  * pointer, runs constructors, calls main and exits with its result.
+ *
+ * The arguments and environment come from the boot command line, read the way
+ * Linux reads it for init: words after "--" are arguments, and words of the
+ * form NAME=value before it are environment variables. Words are separated by
+ * spaces; there is no quoting.
  */
 #include <elf.h>
 #include <limits.h>
@@ -20,6 +25,45 @@ extern int __libc_start_main(int (*)(), int, char **, void (*)(void),
 extern char __TLS_START[], __TLS_DATA_END[], __TLS_END[];
 #define TLS_ALIGN 16 /* asserted by the linker script */
 
+#define CMDLINE_MAX 1024
+#define WORDS_MAX 32 /* arguments, and as many environment variables */
+
+/* Split the command line in place. Returns the number of arguments, argv[0]
+ * included; envp is terminated by a null pointer. */
+static int split_cmdline(char *line, char **argv, char **envp) {
+    int argc = 1, envc = 0, arguments = 0;
+    char *p = line;
+    while (*p) {
+        while (*p == ' ')
+            *p++ = 0;
+        if (!*p)
+            break;
+        char *word = p;
+        int assignment = 0;
+        while (*p && *p != ' ') {
+            if (*p == '=' && p != word)
+                assignment = 1;
+            p++;
+        }
+        /* The loop above ends the word when it clears the next space. */
+        int last = !*p;
+        *p = 0;
+        if (arguments) {
+            if (argc < WORDS_MAX)
+                argv[argc++] = word;
+        } else if (word[0] == '-' && word[1] == '-' && !word[2]) {
+            arguments = 1;
+        } else if (assignment && envc < WORDS_MAX) {
+            envp[envc++] = word;
+        }
+        if (last)
+            break;
+        p++;
+    }
+    envp[envc] = 0;
+    return argc;
+}
+
 _Noreturn void scarlet_unikernel_start_c(void) {
     static unsigned char random[16];
     static Elf64_Phdr tls;
@@ -34,12 +78,21 @@ _Noreturn void scarlet_unikernel_start_c(void) {
         .p_align = TLS_ALIGN,
     };
 
+    static char cmdline[CMDLINE_MAX];
+    static char *argv[WORDS_MAX], *envp[WORDS_MAX + 1];
+    scarlet_unikernel_cmdline(cmdline, sizeof(cmdline));
+    argv[0] = name;
+    int argc = split_cmdline(cmdline, argv, envp);
+
     /* musl keeps pointers into this block for the life of the program. */
-    static size_t block[16];
+    static size_t block[2 * WORDS_MAX + 16];
     size_t i = 0;
-    block[i++] = (size_t)name; /* argv */
+    for (int k = 0; k < argc; k++)
+        block[i++] = (size_t)argv[k];
     block[i++] = 0;
-    block[i++] = 0; /* empty environment */
+    for (int k = 0; envp[k]; k++)
+        block[i++] = (size_t)envp[k];
+    block[i++] = 0;
     block[i++] = AT_PAGESZ;
     block[i++] = 4096;
     block[i++] = AT_RANDOM;
@@ -53,6 +106,6 @@ _Noreturn void scarlet_unikernel_start_c(void) {
     block[i++] = AT_NULL;
     block[i++] = 0;
 
-    __libc_start_main(main, 1, (char **)block, 0, 0, 0);
+    __libc_start_main(main, argc, (char **)block, 0, 0, 0);
     __builtin_unreachable();
 }

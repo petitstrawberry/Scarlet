@@ -85,6 +85,41 @@ fn try_uart_putc(c: u8) -> bool {
     true
 }
 
+/// Take one received byte from the early UART, if one is waiting.
+///
+/// This polls the receiver; it does not use the UART's interrupt.
+pub fn early_getc() -> Option<u8> {
+    let kind = EarlyUartKind::from_raw(EARLY_UART_KIND.load(Ordering::Acquire));
+    let uart = EARLY_UART_VADDR.load(Ordering::Relaxed);
+    if uart == 0 {
+        return None;
+    }
+    match kind {
+        EarlyUartKind::Pl011 => {
+            const UART_DR: usize = 0x000;
+            const UART_FR: usize = 0x018;
+            const UART_FR_RXFE: u32 = 1 << 4;
+            // SAFETY: as for output, the published address is a mapped PL011.
+            unsafe {
+                if ((uart + UART_FR) as *const u32).read_volatile() & UART_FR_RXFE != 0 {
+                    return None;
+                }
+                Some(((uart + UART_DR) as *const u32).read_volatile() as u8)
+            }
+        }
+        EarlyUartKind::Ns16550 => {
+            // SAFETY: as for output, byte-wide unshifted registers.
+            unsafe {
+                if ((uart + 5) as *const u8).read_volatile() & 0x01 == 0 {
+                    return None;
+                }
+                Some((uart as *const u8).read_volatile())
+            }
+        }
+        EarlyUartKind::None | EarlyUartKind::QcomGeni => None,
+    }
+}
+
 fn emergency_uart_putc(c: u8) {
     let kind = EarlyUartKind::from_raw(EARLY_UART_KIND.load(Ordering::Acquire));
     let uart = EARLY_UART_VADDR.load(Ordering::Relaxed);

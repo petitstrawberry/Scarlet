@@ -22,6 +22,7 @@ target. The tracked reference projects are:
 | [riscv64-qemu-virt-unikernel-hello](../../projects/riscv64-qemu-virt-unikernel-hello/README.md) | `riscv64gc-unknown-none-elf-linux-boot.json` | RISC-V QEMU unikernel: a C program linked with the kernel |
 | [aarch64-qemu-virt-unikernel-hello](../../projects/aarch64-qemu-virt-unikernel-hello/README.md) | `aarch64-unknown-none-elf-linux-boot.json` | AArch64 QEMU unikernel: a C program linked with the kernel |
 | [aarch64-qemu-virt-unikernel-sqlite](../../projects/aarch64-qemu-virt-unikernel-sqlite/README.md) | `aarch64-unknown-none-elf-linux-boot.json` | AArch64 QEMU unikernel: SQLite on musl, with a database in memory |
+| [aarch64-qemu-virt-unikernel-httpd](../../projects/aarch64-qemu-virt-unikernel-httpd/README.md) | `aarch64-unknown-none-elf-linux-boot.json` | AArch64 QEMU unikernel: an HTTP server on virtio-net with files from an initramfs |
 | [riscv64-qemu-virt-unikernel-hello-nolibc](../../projects/riscv64-qemu-virt-unikernel-hello-nolibc/README.md) | `riscv64gc-unknown-none-elf-linux-boot.json` | RISC-V QEMU unikernel: a C program without a C library |
 | [aarch64-qemu-virt-unikernel-hello-nolibc](../../projects/aarch64-qemu-virt-unikernel-hello-nolibc/README.md) | `aarch64-unknown-none-elf-linux-boot.json` | AArch64 QEMU unikernel: a C program without a C library |
 

@@ -12,7 +12,6 @@ extern int printf(const char *format, ...);
 #define MAP_PRIVATE_ANON 0x22
 #define MAP_FIXED 0x10
 #define EAGAIN 11
-#define EIO 5
 #define EINVAL 22
 #define ENOSYS 38
 #define ENOTTY 25
@@ -153,11 +152,17 @@ static usize untouched(void) {
 }
 
 /* Syscall buffers in pages nothing has touched yet. */
-/* fd 0 has no input backend: reading it fails instead of waiting. */
+/* fd 0 is the console. The runner types an empty line, which firmware that
+ * resets the UART while it starts may swallow part of, and then "scarlet". A
+ * read waits for input and returns one line. */
 static void check_stdin(void) {
-    char c;
-    long r = scarlet_unikernel_linux_read(0, (usize)&c, 1);
-    check("read from stdin fails", r == -EIO, r);
+    char line[16] = { 0 };
+    long r;
+    do {
+        r = scarlet_unikernel_linux_read(0, (usize)line, sizeof(line));
+    } while (r == 1 && line[0] == '\n');
+    check("read a line from stdin",
+          r == 8 && line[0] == 's' && line[6] == 't' && line[7] == '\n', r);
     /* The console is a plain stream, so isatty() is false. */
     unsigned short winsize[4];
     r = scarlet_unikernel_linux_ioctl(1, TIOCGWINSZ, (usize)winsize);

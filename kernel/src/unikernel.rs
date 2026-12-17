@@ -5,10 +5,24 @@
 //! [`crate::start_kernel`] (PMM, kernel page table, direct map, heap, FDT, and
 //! early console) and runs the statically linked application entry
 //! [`scarlet_unikernel_main`] on one CPU, in one address space, with kernel
-//! privilege, calling syscall handlers directly instead of trapping. VFS,
-//! network, Shield, device discovery, and initcalls are not started.
+//! privilege, calling syscall handlers directly instead of trapping. Initcalls
+//! do not run: what an image contains is what its application and BSP name.
 //!
-//! The scheduler is a component (`unikernel-scheduler`):
+//! # Components
+//!
+//! A component is a kernel feature. `cargo scarlet` turns one on when the
+//! image links the call that needs it, so a project does not list them.
+//!
+//! - `unikernel-fs`: a root file system in memory ([`fs`]), and the calls
+//!   that take a path.
+//! - `unikernel-network`: the network stack and the socket calls. The address
+//!   comes from the boot command line (`ip=`, `mask=`, `gw=`).
+//! - `unikernel-terminal`: terminals.
+//!
+//! Devices are not a component. The BSP registers the drivers it wants by
+//! name and calls [`probe_devices`], so the image links those drivers only.
+//!
+//! The scheduler is a component too (`unikernel-scheduler`):
 //!
 //! - Without it the application is the only execution context. It runs with
 //!   interrupts masked. A call that waits stops the CPU
@@ -51,7 +65,7 @@ use core::fmt;
 
 use alloc::string::ToString;
 
-use crate::BootInfo;
+use crate::{BootInfo, DeviceSource};
 use crate::environment::{TASK_KERNEL_STACK_SIZE, USER_LOWER_CANONICAL_END};
 use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
 use crate::sync::Once;
@@ -84,6 +98,73 @@ pub struct UnikernelContext {
     pub heap_start: u64,
     /// Size in bytes of the fixed kernel heap reserved during boot.
     pub heap_size: usize,
+    /// Where the boot protocol describes the board's devices.
+    pub device_source: DeviceSource,
+}
+
+/// The file system component.
+#[cfg(feature = "unikernel-fs")]
+pub mod fs;
+
+#[cfg(feature = "network")]
+mod dhcp;
+
+/// Find the board's devices and give each to a driver registered for it.
+///
+/// The BSP calls this from `scarlet_unikernel_platform_init`, after it has
+/// initialized the interrupt controllers and registered its drivers, for
+/// example with
+/// [`register_mmio_driver_with`](crate::drivers::virtio::device::register_mmio_driver_with).
+/// A device no registered driver matches is left alone.
+pub fn probe_devices() {
+    crate::device::manager::DeviceManager::get_manager()
+        .populate_devices_from_source(&context().device_source, None);
+}
+
+/// Mount the `fstype` file system on the block device `device` (such as
+/// `vblk0`) at `target`, creating `target` if it does not exist.
+///
+/// For a BSP that decides what to mount itself; usually the boot command
+/// line's `mount=<device>:<type>:<path>` does it. Only the file systems the
+/// image selects (`unikernel-ext2`, `unikernel-fat32`) are available, and
+/// without the file component (`unikernel-fs`) this fails.
+pub fn mount_block_device(
+    device: &str,
+    fstype: &str,
+    target: &str,
+) -> Result<(), crate::fs::FileSystemError> {
+    #[cfg(feature = "unikernel-fs")]
+    return fs::mount_block_device(device, fstype, target);
+    #[cfg(not(feature = "unikernel-fs"))]
+    {
+        let _ = (device, fstype, target);
+        Err(crate::fs::FileSystemError::new(
+            crate::fs::FileSystemErrorKind::NotSupported,
+            "the file component is off",
+        ))
+    }
+}
+
+/// The boot command line as a C string, for the application's start code.
+///
+/// Copies at most `size - 1` bytes to `buffer`, ends them with a zero byte and
+/// returns the length of the whole command line.
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scarlet_unikernel_cmdline(buffer: *mut u8, size: usize) -> usize {
+    let cmdline = context().cmdline.as_bytes();
+    if size > 0 {
+        let length = cmdline.len().min(size - 1);
+        // SAFETY: The caller provides `size` writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(cmdline.as_ptr(), buffer, length);
+            buffer.add(length).write(0);
+        }
+    }
+    cmdline.len()
 }
 
 static CONTEXT: Once<UnikernelContext> = Once::new();
@@ -107,16 +188,29 @@ pub fn unikernel_entry(boot_info: &BootInfo, heap_paddr: PhysicalMemoryArea) -> 
         cmdline: boot_info.cmdline.unwrap_or(""),
         heap_start: heap_paddr.start,
         heap_size: heap_paddr.size(),
+        device_source: boot_info.device_source,
     });
 
     let mut application = new_kernel_task("unikernel".to_string(), 0, application_entry);
     application.init_linked_application();
     #[cfg(feature = "abi-linux")]
     crate::abi::linux::generic::direct::init(&application);
+    #[cfg(feature = "unikernel-fs")]
+    fs::init(&application, boot_info.get_initramfs_vaddr());
+    // The protocol layers exist before a driver registers an interface.
+    #[cfg(feature = "network")]
+    {
+        crate::network::NetworkManager::init();
+        application.set_network(crate::network::NetworkManager::root().clone());
+    }
 
     // SAFETY: Unikernel mode requires the linked BSP to provide this symbol.
     // The kernel heap and page table are ready and interrupts are disabled.
     unsafe { scarlet_unikernel_platform_init() };
+    #[cfg(feature = "unikernel-fs")]
+    fs::mount_from_cmdline(context().cmdline);
+    #[cfg(feature = "network")]
+    crate::network::config::apply_cmdline_config(context().cmdline);
     run(application, cpu_id)
 }
 
@@ -187,6 +281,18 @@ fn application_entry() {
 }
 
 extern "C" fn on_application_stack(_: usize, _: usize) -> ! {
+    // `ip=dhcp` on the command line: the application task can wait for the
+    // replies, which nothing before it can.
+    #[cfg(feature = "network")]
+    if context()
+        .cmdline
+        .split_whitespace()
+        .any(|word| word == "ip=dhcp" || word == "net.ip=dhcp")
+    {
+        let interrupts = crate::arch::interrupt::save_and_disable_interrupts();
+        dhcp::configure(crate::network::NetworkManager::root());
+        crate::arch::interrupt::restore_interrupts(interrupts);
+    }
     // SAFETY: Unikernel mode requires the linked app/BSP to provide this
     // symbol.
     unsafe { scarlet_unikernel_main() }

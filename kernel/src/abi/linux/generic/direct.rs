@@ -63,14 +63,46 @@ pub use super::direct_generated::*;
 
 /// Early console exposed as a Linux stream object.
 ///
-/// Output goes through [`crate::earlycon::write_bytes`], which does not require
-/// the TTY/device framework. There is no unikernel input backend yet, so reads
-/// report an I/O error instead of pretending to reach EOF.
+/// Output goes through [`crate::earlycon::write_bytes`] and input comes from
+/// the same console, neither of which requires the TTY/device framework.
 struct DirectConsoleFile;
 
 impl StreamOps for DirectConsoleFile {
-    fn read(&self, _buffer: &mut [u8]) -> Result<usize, StreamError> {
-        Err(StreamError::IoError)
+    /// Wait for a line of input and return it, or as much of it as fits.
+    ///
+    /// The console is polled, not interrupt driven. As on a terminal by
+    /// default, a read ends at the end of a line and a carriage return reads
+    /// as a newline. Nothing is echoed and nothing edits the line.
+    fn read(&self, buffer: &mut [u8]) -> Result<usize, StreamError> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let mut count = 0;
+        loop {
+            while count < buffer.len() {
+                let Some(byte) = crate::arch::early_getc() else {
+                    break;
+                };
+                buffer[count] = if byte == b'\r' { b'\n' } else { byte };
+                count += 1;
+                if byte == b'\r' || byte == b'\n' {
+                    return Ok(count);
+                }
+            }
+            if count == buffer.len() {
+                return Ok(count);
+            }
+            // Let other threads run while there is no input.
+            #[cfg(scheduler)]
+            if let Some(task) = crate::task::mytask() {
+                crate::sched::scheduler::schedule(task.get_trapframe());
+            }
+            #[cfg(not(scheduler))]
+            {
+                crate::sync::park::poll_interrupts();
+                core::hint::spin_loop();
+            }
+        }
     }
 
     fn write(&self, buffer: &[u8]) -> Result<usize, StreamError> {
@@ -182,6 +214,18 @@ pub(crate) fn init(task: &Task) {
 #[inline]
 pub(super) const fn enosys() -> isize {
     -(errno::ENOSYS as isize)
+}
+
+/// The result of an entry whose component the image leaves out.
+///
+/// Each entry passes its own number and the number is kept, so the entries
+/// stay different functions. The compiler would otherwise merge them into one
+/// function with every entry's name, and `cargo scarlet`, which selects a
+/// component when the image contains its entry, would see all of them.
+#[inline(never)]
+pub(super) fn missing_component(number: usize) -> isize {
+    core::hint::black_box(number);
+    enosys()
 }
 
 /// Mask interrupts and find the calling task, for every entry.
