@@ -158,20 +158,6 @@
             hash = "sha256-0BS1M4LbsXuBlq0S9Q3n8g0O8bn31UsL5RpsuxQgkZU=";
           };
 
-          # Linked into the musl unikernel projects; see
-          # user/lib/scarlet-unikernel-shim/musl.
-          musl-tarball = pkgs.fetchurl {
-            url = "https://musl.libc.org/releases/musl-1.2.5.tar.gz";
-            hash = "sha256-qaEYu+hNh2TaDqDSizqz+uhHf8fkCF2QECuFlvx8deQ=";
-          };
-
-          # Linked into the SQLite unikernel project; see
-          # user/lib/scarlet-unikernel-shim/sqlite.
-          sqlite-tarball = pkgs.fetchurl {
-            url = "https://sqlite.org/2026/sqlite-autoconf-3530300.tar.gz";
-            hash = "sha256-yRfX2xZkjslfcUl0rOXl3PRrfccOJmAKChAqMUESXbA=";
-          };
-
           berkeley-softfloat-3 = pkgs.fetchurl {
             url = "https://gitlab.com/qemu-project/berkeley-softfloat-3/-/archive/b64af41c3276f97f0e181920400ee056b9c88037/berkeley-softfloat-3-b64af41c3276f97f0e181920400ee056b9c88037.tar.gz";
             hash = "sha256-+q6ImBTqaikvfKA9mzbmx+lbqypkd3gEiDzIIrjUh1c=";
@@ -502,8 +488,6 @@
           TARGET_CC = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
             VULKAN_HEADERS_SOURCE_DIR = "${vulkan-headers-src}";
             SCARLET_LLVM_LIBC_SOURCE_DIR = "${llvm-libc-src}/libc";
-            SCARLET_MUSL_TARBALL = "${musl-tarball}";
-            SCARLET_SQLITE_TARBALL = "${sqlite-tarball}";
             SCARLET_NATIVE_RUNTIME = "${scarlet-sdk.packages.${system}.scarlet-native-runtime}";
             SCARLET_NATIVE_CC = "${pkgs.llvmPackages_21.clang-unwrapped}/bin/clang";
             SCARLET_NATIVE_CXX = "${pkgs.llvmPackages_21.clang-unwrapped}/bin/clang++";
@@ -618,8 +602,6 @@
               Env = [
                 "PATH=/bin"
                 "TARGET_CC=${devEnv.TARGET_CC}"
-                "SCARLET_MUSL_TARBALL=${devEnv.SCARLET_MUSL_TARBALL}"
-                "SCARLET_SQLITE_TARBALL=${devEnv.SCARLET_SQLITE_TARBALL}"
                 "CARGO_NET_GIT_FETCH_WITH_CLI=${devEnv.CARGO_NET_GIT_FETCH_WITH_CLI}"
                 "LD_LIBRARY_PATH=${devEnv.LD_LIBRARY_PATH}"
                 "NIX_PATH=${devEnv.NIX_PATH}"

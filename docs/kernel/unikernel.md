@@ -4,7 +4,8 @@ A unikernel image is the kernel linked with one application. The application
 calls the Linux handlers by name (`scarlet_unikernel_linux_<name>`), and the
 linker drops every handler nothing calls. What a handler needs behind it, such
 as a file system or the network stack, is a component: a kernel feature that is
-off unless the image selects it.
+off unless the image selects it. The projects that build such images are in
+[uni-scarlet](https://github.com/petitstrawberry/uni-scarlet).
 
 ## Components
 

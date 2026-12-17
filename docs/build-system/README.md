@@ -65,10 +65,8 @@ The tracked reference projects are
 [AArch64 microvm](../../projects/aarch64-limine-microvm/README.md),
 [AArch64 crosvm](../../projects/aarch64-limine-crosvm/README.md), and
 [RV32GC SBI desktop](../../projects/riscv32-sbi-desktop/README.md). The
-unikernel projects link one application with the kernel on QEMU virt:
-[RISC-V](../../projects/riscv64-qemu-virt-unikernel-hello/README.md) and
-[AArch64](../../projects/aarch64-qemu-virt-unikernel-hello/README.md).
-Their BSP is the application, and
+unikernel projects, which link one application with the kernel on QEMU virt,
+are in [uni-scarlet](https://github.com/petitstrawberry/uni-scarlet). Their BSP is the application, and
 [unikernel components](../kernel/unikernel.md) lists what such an image can
 select. The hosted
 projects ([Linux](../../projects/aarch64-user-linux-minimum/README.md),
