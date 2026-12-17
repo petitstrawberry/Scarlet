@@ -35,4 +35,11 @@ fn main() {
     if !feature("UNIKERNEL") || feature("UNIKERNEL_PROCFS") {
         println!("cargo:rustc-cfg=procfs");
     }
+
+    // `local_sockets`: AF_UNIX sockets and socket pairs. A unikernel's
+    // network component is the Internet protocols unless the image asks.
+    println!("cargo::rustc-check-cfg=cfg(local_sockets)");
+    if !feature("UNIKERNEL") || feature("UNIKERNEL_LOCAL_SOCKETS") {
+        println!("cargo:rustc-cfg=local_sockets");
+    }
 }

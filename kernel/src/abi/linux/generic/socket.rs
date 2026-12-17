@@ -452,6 +452,7 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Android uses a close-only PF_KEY socket as an RCU quiescence barrier
     // after swapping BPF maps. Scarlet's map state is synchronously visible,
     // so provide the required socket lifetime without emulating PF_KEY data.
+    #[cfg(local_sockets)]
     if domain == 15 && _protocol == 2 && socket_base_type == SOCK_RAW {
         let socket: Arc<dyn crate::network::SocketObject> =
             match LocalSocket::try_new(SocketType::Datagram, SocketProtocol::Default) {
@@ -500,6 +501,11 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     if domain == AF_INET6 {
         return errno::to_result(errno::EAFNOSUPPORT);
     }
+    // A unikernel without the local socket component has no AF_UNIX.
+    #[cfg(not(local_sockets))]
+    if domain == AF_UNIX {
+        return errno::to_result(errno::EAFNOSUPPORT);
+    }
 
     // Map Linux socket domain to Scarlet domain
     let scarlet_domain = match domain {
@@ -539,6 +545,7 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     };
 
     let socket_obj: Arc<dyn crate::network::SocketObject> = match scarlet_domain {
+        #[cfg(local_sockets)]
         SocketDomain::Local => {
             let local_socket = match LocalSocket::try_new(scarlet_type, SocketProtocol::Default) {
                 Ok(socket) => Arc::new(socket),

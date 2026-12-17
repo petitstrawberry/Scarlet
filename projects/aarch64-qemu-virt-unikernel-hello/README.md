@@ -37,6 +37,7 @@ provides:
 - `unikernel-network`: the network stack and sockets. Selected by `socket`.
   This project registers no network device, so only the loopback interface
   exists.
+- `unikernel-local-sockets`: AF_UNIX sockets. Selected by `socketpair`.
 - `unikernel-terminal`: terminal ioctls, controlling terminals and job control.
   It turns the scheduler on. Without it no object is a terminal, so terminal
   ioctls return `-ENOTTY`.
@@ -57,7 +58,7 @@ With `HELLO_CHECKS=1`, each of these adds checks and the component they use:
 | --- | --- | --- |
 | `HELLO_THREADS=1` | `musl/threads.c` | scheduler |
 | `HELLO_FILES=1` | `musl/files.c` | files |
-| `HELLO_SOCKETS=1` | `musl/sockets.c`: TCP and UDP over loopback, a socket pair | network |
+| `HELLO_SOCKETS=1` | `musl/sockets.c`: TCP and UDP over loopback, a socket pair | network, local sockets |
 
 `SCARLET_UNIKERNEL_CMDLINE` is passed to the image as its boot command line.
 

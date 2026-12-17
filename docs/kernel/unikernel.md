@@ -14,7 +14,8 @@ off unless the image selects it.
 | `unikernel-terminal` | Terminal ioctls, controlling terminals, job control; turns the scheduler on | by name only |
 | `unikernel-fs` | A root file system in memory, the boot initramfs, and the calls that take a path | `openat` (`open`, `fopen`) |
 | `unikernel-procfs` | The synthesized files of `/proc` and `/sys`; turns the file component on | by name only |
-| `unikernel-network` | The network stack and the socket calls | `socket` |
+| `unikernel-network` | The Internet protocols (TCP, UDP, ICMP over IPv4) and the socket calls | `socket` |
+| `unikernel-local-sockets` | AF_UNIX sockets and socket pairs; turns the network component on | `socketpair` |
 
 `cargo scarlet` builds an image, looks for the symbols in the third column and
 builds it again with the features they name
@@ -27,7 +28,12 @@ or turn one off, in `scarlet.toml` or `scarlet.local.toml`:
 unikernel-procfs = true
 ```
 
-A call whose component is off returns `-ENOSYS`.
+A call whose component is off returns `-ENOSYS`, and `socket(AF_UNIX)` without
+the local socket component returns `-EAFNOSUPPORT`. A program that uses named
+local sockets but never `socketpair` names that component itself.
+
+A unikernel is an end host: the network component has no packet forwarding or
+address translation.
 
 Without the scheduler the application is the only execution context. Interrupts
 stay masked and are serviced when a call waits and at each system call; the

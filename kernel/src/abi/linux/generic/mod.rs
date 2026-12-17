@@ -1550,7 +1550,7 @@ syscall_table! {
             protocol: usize = 2,
         } -> isize = crate::abi::linux::generic::socket::sys_socket;
 
-        #[cfg(feature = "network")]
+        #[cfg(all(feature = "network", local_sockets))]
         Socketpair => socketpair = scarlet_unikernel_linux_socketpair {
             domain: usize = 0,
             kind: usize = 1,

@@ -29,6 +29,7 @@ scarlet-hosted-runtime = { path = "hosted/runtime", optional = true }
 unikernel-scheduler = ["scarlet_unikernel_linux_clone_thread"]
 unikernel-fs = ["scarlet_unikernel_linux_openat"]
 unikernel-network = ["scarlet_unikernel_linux_socket"]
+unikernel-local-sockets = ["scarlet_unikernel_linux_socketpair"]
 
 [features]
 default = [
@@ -81,3 +82,8 @@ unikernel-procfs = ["unikernel-fs"]
 # fail with ENOSYS. `cargo scarlet` selects it for an application that creates
 # a socket. The BSP names the network device drivers.
 unikernel-network = ["unikernel", "network"]
+# Unikernel component: AF_UNIX sockets and socket pairs; turns the network
+# component on. Without it `socket(AF_UNIX)` fails with EAFNOSUPPORT and
+# `socketpair` with ENOSYS. `cargo scarlet` selects it for an application that
+# links `socketpair`; one that only uses named local sockets names it.
+unikernel-local-sockets = ["unikernel-network"]

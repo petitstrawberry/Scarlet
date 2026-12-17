@@ -49,8 +49,8 @@ function (see [Signals](../../../../docs/kernel/unikernel.md#signals)).
 The calls that take a path and the socket calls have entries, but their
 handlers need a kernel [component](../../../../docs/kernel/unikernel.md).
 `cargo scarlet` selects the file component for an image that links `openat`
-and the network component for one that links `socket`; without the component
-the call fails with `ENOSYS`.
+the network component for one that links `socket` and AF_UNIX sockets for one
+that links `socketpair`; without the component the call fails with `ENOSYS`.
 
 ## Threads
 

@@ -618,9 +618,18 @@ impl LocalSocket {
     ///
     /// Returns None if the socket is not a LocalSocket.
     /// This is completely safe and does not use any unsafe code.
+    #[cfg(local_sockets)]
     pub fn from_socket_object(socket: &dyn SocketObject) -> Option<&Self> {
         // Use SocketObject's as_any() to get &dyn Any
         socket.as_any().downcast_ref::<LocalSocket>()
+    }
+
+    /// No socket is local in an image without the component, so what callers
+    /// would do with one is not linked.
+    #[cfg(not(local_sockets))]
+    #[inline(always)]
+    pub fn from_socket_object(_socket: &dyn SocketObject) -> Option<&Self> {
+        None
     }
 
     /// Create a new local socket

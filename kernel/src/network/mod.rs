@@ -837,6 +837,9 @@ impl NetworkManager {
                 if !ip.admit_traffic(interface_name, traffic::Direction::Receive, total_length) {
                     return;
                 }
+                // A unikernel is an end host: nothing in it can turn
+                // forwarding on, so the router is not linked.
+                #[cfg(not(feature = "unikernel"))]
                 if forward::route_ingress(self, ip, &ip_bytes[..total_length]) {
                     return;
                 }
