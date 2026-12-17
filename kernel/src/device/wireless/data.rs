@@ -37,6 +37,9 @@ struct State {
     stale_rx: Option<DevicePacket>,
     stats: DataTest,
     association: Option<Association>,
+    /// Gate epoch of the last full retirement (association or transport change).
+    /// Controlled-port retirements within an association advance the gate only.
+    association_epoch: u64,
     eapol: EapolInbox,
     ccmp: Option<KeyRing>,
 }
@@ -73,6 +76,28 @@ fn push_eapol(s: &mut State, frame: Eapol) {
     }
     if let Some(notifier) = &s.notifier {
         notifier.notify();
+    }
+}
+/// Admit a frame of the current association through the uncontrolled port
+/// only: EAPOL (plaintext, or CCMP-protected) is queued, anything else dropped.
+/// Used for frames that arrived before a controlled-port retirement within the
+/// same association, which must not retire the uncontrolled port with it.
+fn admit_control_only(s: &mut State, own: [u8; 6], packet: &DevicePacket) {
+    let bytes = &packet.data[..packet.len.min(packet.data.len())];
+    let frame = match s.association {
+        Some(association) if bytes.len() >= 14 && bytes[12..14] == [0x88, 0x8e] => {
+            decode_eapol(bytes, own, association, false)
+        }
+        Some(association) if bytes.len() >= 14 && bytes[12..14] == [0x88, 0xb5] => s
+            .ccmp
+            .as_mut()
+            .and_then(|crypto| crypto.open_control(association, own, &bytes[14..]).ok())
+            .and_then(|plain| decode_eapol(&plain, own, association, true)),
+        _ => None,
+    };
+    match frame {
+        Some(frame) => push_eapol(s, frame),
+        None => s.stats.rx_dropped += 1,
     }
 }
 fn wrap_mpdu(own: [u8; 6], peer: [u8; 6], mpdu: &[u8], token: Option<(u64, u64)>) -> DevicePacket {
@@ -119,6 +144,7 @@ impl WirelessInterface {
                 stale_rx: None,
                 stats: DataTest::default(),
                 association: None,
+                association_epoch: 0,
                 eapol: EapolInbox::default(),
                 ccmp: ccmp.then(KeyRing::default),
             }),
@@ -169,7 +195,7 @@ impl WirelessInterface {
             let retired = if same_association {
                 self.transport.retire_data_packets()
             } else {
-                self.transport.retire_packets()
+                self.transport.retire_packets().map(|()| Vec::new())
             };
             let advanced = state.gate.retire();
             state.stats.tx_dropped += state.tx.len() as u64;
@@ -183,6 +209,16 @@ impl WirelessInterface {
                 state.eapol.clear();
                 state.association = association;
             }
+            if !same_association {
+                // Frames stamped before a full retirement never reach EAPOL.
+                state.association_epoch = state.gate.epoch;
+            }
+            let own = *self.transport.mac_address().as_bytes();
+            let retired = retired.map(|frames| {
+                for packet in &frames {
+                    admit_control_only(&mut state, own, packet);
+                }
+            });
             id = state.gate.link_id;
             retirement = if advanced {
                 retired
@@ -443,12 +479,29 @@ impl NetworkInterface for WirelessInterface {
         let mut plaintext = None;
         {
             let mut s = self.state.lock();
-            if packet.len < 14
-                || packet.len > packet.data.len()
-                || !self.transport_matches(&s)
-                || packet.link_token != Some((s.gate.link_id, s.gate.epoch))
-            {
+            if packet.len < 14 || packet.len > packet.data.len() || !self.transport_matches(&s) {
                 s.stats.rx_dropped += 1;
+                return;
+            }
+            if packet.link_token != Some((s.gate.link_id, s.gate.epoch)) {
+                // Stamped before a controlled-port retirement (key install, port
+                // close) within this association: the uncontrolled port stays
+                // open, so EAPOL is still delivered. Data is not.
+                let control = packet.data[12..14] == [0x88, 0x8e]
+                    || (packet.data[12..14] == [0x88, 0xb5] && s.ccmp.is_some());
+                let association_epoch = s.association_epoch;
+                let link_id = s.gate.link_id;
+                if control
+                    && s.association.is_some()
+                    && packet.link_token.is_some_and(|(link, epoch)| {
+                        link == link_id && epoch >= association_epoch
+                    })
+                {
+                    let own = *self.transport.mac_address().as_bytes();
+                    admit_control_only(&mut s, own, packet);
+                } else {
+                    s.stats.rx_dropped += 1;
+                }
                 return;
             }
             if packet.data[12..14] == [0x88, 0x8e] {
@@ -559,7 +612,12 @@ impl AuthenticationPort for WirelessInterface {
             s.hold = false;
             s.stats.retirements += 1;
             id = s.gate.link_id;
-            result = self.transport.retire_data_packets();
+            let own = *self.transport.mac_address().as_bytes();
+            result = self.transport.retire_data_packets().map(|frames| {
+                for packet in &frames {
+                    admit_control_only(&mut s, own, packet);
+                }
+            });
         }
         let cleared = get_network_manager().retire_link_ipv4(&self.name, id);
         if !advanced {

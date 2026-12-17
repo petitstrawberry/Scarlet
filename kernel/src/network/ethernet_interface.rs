@@ -66,6 +66,9 @@ impl NetworkInterface for EthernetNetworkInterface {
     fn retire_packets(&self) -> Result<(), &'static str> {
         self.device.retire_packets()
     }
+    fn retire_data_packets(&self) -> Result<Vec<DevicePacket>, &'static str> {
+        self.device.retire_packets_returning_rx()
+    }
 
     fn ip_address(&self) -> Option<Ipv4Address> {
         *self.ip_address.lock()
