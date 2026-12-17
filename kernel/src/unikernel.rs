@@ -65,12 +65,12 @@ use core::fmt;
 
 use alloc::string::ToString;
 
-use crate::{BootInfo, DeviceSource};
 use crate::environment::{TASK_KERNEL_STACK_SIZE, USER_LOWER_CANONICAL_END};
 use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
 use crate::sync::Once;
 use crate::task::new_kernel_task;
 use crate::vm::vmem::PhysicalMemoryArea;
+use crate::{BootInfo, DeviceSource};
 
 /// Type of a statically linked unikernel application entry point.
 pub type AppEntry = extern "C" fn() -> !;

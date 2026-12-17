@@ -69,7 +69,11 @@ fn main() {
             .arg(musl.join("include"))
             .arg("-I")
             .arg(shim.join("c"))
-            .args(selected.iter().map(|(variable, ..)| format!("-D{variable}")))
+            .args(
+                selected
+                    .iter()
+                    .map(|(variable, ..)| format!("-D{variable}")),
+            )
             .arg(&source)
             .arg("-o")
             .arg(&object)
