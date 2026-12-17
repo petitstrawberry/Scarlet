@@ -1821,48 +1821,46 @@ impl ScarletVideoOpen {
         Ok(0)
     }
 
+    #[cfg(not(feature = "gpu"))]
+    fn dequeue_image(&self, _arg: usize) -> Result<i32, &'static str> {
+        Err("scarlet-video: GPU support is disabled")
+    }
+
+    #[cfg(feature = "gpu")]
     fn dequeue_image(&self, arg: usize) -> Result<i32, &'static str> {
-        #[cfg(not(feature = "gpu"))]
+        let mut request: VideoDequeuedImage = read_user_value(arg)?;
+        if request.image_handle != 0
+            || request.flags != 0
+            || request.reserved != 0
+            || self.output_mode.lock().0 != VIDEO_OUTPUT_SHARED_IMAGE
         {
-            let _ = arg;
-            return Err("scarlet-video: GPU support is disabled");
+            return Err("scarlet-video: shared output was not negotiated");
         }
-        #[cfg(feature = "gpu")]
-        {
-            let mut request: VideoDequeuedImage = read_user_value(arg)?;
-            if request.image_handle != 0
-                || request.flags != 0
-                || request.reserved != 0
-                || self.output_mode.lock().0 != VIDEO_OUTPUT_SHARED_IMAGE
-            {
-                return Err("scarlet-video: shared output was not negotiated");
-            }
-            let Some(frame) = self.dequeue_frame(request.stream_id)? else {
-                return Ok(0);
-            };
-            let image = frame
-                .image
-                .ok_or("scarlet-video: backend omitted shared image")?;
-            let task = mytask().ok_or("scarlet-video: no current task")?;
-            let handle = task
-                .handle_table
-                .insert_with_metadata(
-                    crate::object::KernelObject::Gpu(image),
-                    crate::device::gpu::child_handle_metadata(
-                        crate::object::handle::AccessMode::ReadOnly,
-                    ),
-                )
-                .map_err(|_| "scarlet-video: image handle allocation failed")?;
-            request.stream_id = frame.stream_id;
-            request.image_handle = handle;
-            request.timestamp = frame.frame.timestamp;
-            request.flags = frame.frame.flags;
-            if let Err(error) = write_user_value(arg, &request) {
-                task.handle_table.remove(handle);
-                return Err(error);
-            }
-            Ok(1)
+        let Some(frame) = self.dequeue_frame(request.stream_id)? else {
+            return Ok(0);
+        };
+        let image = frame
+            .image
+            .ok_or("scarlet-video: backend omitted shared image")?;
+        let task = mytask().ok_or("scarlet-video: no current task")?;
+        let handle = task
+            .handle_table
+            .insert_with_metadata(
+                crate::object::KernelObject::Gpu(image),
+                crate::device::gpu::child_handle_metadata(
+                    crate::object::handle::AccessMode::ReadOnly,
+                ),
+            )
+            .map_err(|_| "scarlet-video: image handle allocation failed")?;
+        request.stream_id = frame.stream_id;
+        request.image_handle = handle;
+        request.timestamp = frame.frame.timestamp;
+        request.flags = frame.frame.flags;
+        if let Err(error) = write_user_value(arg, &request) {
+            task.handle_table.remove(handle);
+            return Err(error);
         }
+        Ok(1)
     }
 
     fn handle_get_buffer(&self, arg: usize) -> Result<i32, &'static str> {

@@ -564,6 +564,7 @@ mod integration_tests {
         }
     }
 
+    #[cfg(feature = "gpu")]
     #[test_case]
     #[cfg(target_arch = "riscv64")]
     fn test_dev_fb0_gradient_drawing() {

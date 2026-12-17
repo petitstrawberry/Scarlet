@@ -1,7 +1,6 @@
 //! Bounded HID 1.11 short-item parser. Input offsets are independent for every
 //! report ID and advance across padding, unmapped usages and other collections.
-#[cfg(feature = "usb")]
-use crate::drivers::usb::hid::boot::translate_boot_key;
+use crate::device::hid::keyboard::translate_boot_key;
 use alloc::{vec, vec::Vec};
 
 pub(super) const MAX_DESCRIPTOR: usize = 4096;
@@ -184,12 +183,9 @@ fn key_usage(kind: Kind, usage: u32) -> Key {
         (Kind::Keyboard, 7, 1..=3) => return Key::Rollover,
         (Kind::Keyboard, 7, 0x68..=0x73) => 183 + id - 0x68, // F13..F24
         (Kind::Keyboard, 7, 0x7f..=0x81) => [113, 115, 114][usize::from(id - 0x7f)],
-        #[cfg(feature = "usb")]
         (Kind::Keyboard, 7, 0..=255) => {
             return translate_boot_key(id as u8).map_or(Key::Ignored, Key::Code);
         }
-        #[cfg(not(feature = "usb"))]
-        (Kind::Keyboard, 7, 0..=255) => return Key::Ignored,
         (Kind::Mouse, 9, 1..=8) => 0x110 + id - 1,
         (Kind::Gamepad, 9, 1..=16) => 0x130 + id - 1,
         (Kind::Joystick, 9, 1..=16) => 0x120 + id - 1,

@@ -2,19 +2,23 @@
 
 use super::super::{AccessMode, Handle, HandleMetadata, HandleTable, HandleType, KernelObject};
 use super::mock::{MockFileObject, MockPipeObject};
+#[cfg(feature = "gpu")]
 use crate::device::gpu::GpuObject;
 use crate::ipc::pipe::PipeObject;
 use alloc::{format, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[cfg(feature = "gpu")]
 struct ReentrantDropGpuObject {
     table: HandleTable,
     dropped: Arc<AtomicBool>,
     observed_open_count: Arc<AtomicUsize>,
 }
 
+#[cfg(feature = "gpu")]
 impl GpuObject for ReentrantDropGpuObject {}
 
+#[cfg(feature = "gpu")]
 impl Drop for ReentrantDropGpuObject {
     fn drop(&mut self) {
         self.observed_open_count
@@ -253,6 +257,7 @@ fn test_handle_table_close_all() {
     assert_eq!(table.free_handles_len(), HandleTable::MAX_HANDLES);
 }
 
+#[cfg(feature = "gpu")]
 #[test_case]
 fn test_handle_table_close_all_drops_objects_after_unlock() {
     let table = HandleTable::new();
@@ -703,6 +708,7 @@ fn descriptor_reservation_install_publishes_exact_slot_and_metadata() {
     assert_eq!(table.free_handles_len(), HandleTable::MAX_HANDLES);
 }
 
+#[cfg(feature = "gpu")]
 #[test_case]
 fn gpu_capabilities_above_legacy_fd_count_survive_clone_and_reuse() {
     struct TestGpu;

@@ -5,6 +5,7 @@ use crate::sync::Mutex;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 mod generic;
+pub mod keyboard;
 pub(super) mod raw;
 
 /// Validate the HID item structure without requiring a known usage or driver.

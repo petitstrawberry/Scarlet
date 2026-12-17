@@ -982,7 +982,9 @@ fn start_prepared_kernel(boot: PreparedBoot<'_, impl FnOnce()>) -> ! {
         if device_count > 0 {
             GraphicsManager::get_manager().discover_graphics_devices();
         } else {
-            println!("[Scarlet Kernel] Warning: No devices found, skipping graphics initialization");
+            println!(
+                "[Scarlet Kernel] Warning: No devices found, skipping graphics initialization"
+            );
         }
 
         fence(Ordering::SeqCst); // Ensure graphics devices are discovered before proceeding
@@ -1075,7 +1077,7 @@ fn start_prepared_kernel(boot: PreparedBoot<'_, impl FnOnce()>) -> ! {
         crate::hypervisor::init_hv_per_cpu(cpu_id);
     }
 
-    #[cfg(all(feature = "wireless-mock", feature = "wireless"))]
+    #[cfg(feature = "wireless-mock")]
     if let Err(error) = crate::device::wireless::init_mocks(boot.cmdline) {
         println!("wireless mock initialization failed: {}", error);
     }

@@ -859,7 +859,6 @@ impl KernelObject {
     #[cfg(feature = "gpu")]
     pub fn as_gpu(&self) -> Option<&dyn GpuObject> {
         match self {
-            #[cfg(feature = "gpu")]
             KernelObject::Gpu(gpu) => Some(gpu.as_ref()),
             _ => None,
         }
