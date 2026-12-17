@@ -6292,185 +6292,173 @@ impl XhciController {
         };
 
         #[cfg(feature = "network")]
+        if let Some(ncm) = slot.cdc_ncm.as_mut()
+            && ncm.bulk_out.dci == endpoint_id
         {
-            if let Some(ncm) = slot.cdc_ncm.as_mut()
-                && ncm.bulk_out.dci == endpoint_id
-            {
-                let device = ncm.device.clone();
-                if ncm.tx_in_flight.is_empty() {
-                    drop(slots);
-                    println!(
-                        "[xHCI] Unexpected CDC-NCM bulk OUT completion: slot={} dci={} trb={:#x}",
-                        slot_id,
-                        endpoint_id,
-                        event.trb_pointer()
-                    );
-                    return true;
-                }
-                let completed_trb_dma = event.trb_pointer() & !0xf;
-                let Some(completed_index) = ncm
-                    .tx_in_flight
-                    .iter()
-                    .position(|in_flight| (in_flight.trb_dma & !0xf) == completed_trb_dma)
-                else {
-                    let expected = ncm
-                        .tx_in_flight
-                        .front()
-                        .map(|in_flight| in_flight.trb_dma)
-                        .unwrap_or(0);
-                    drop(slots);
-                    println!(
-                        "[xHCI] Stale CDC-NCM bulk OUT completion: slot={} dci={} trb={:#x} expected={:#x}",
-                        slot_id,
-                        endpoint_id,
-                        event.trb_pointer(),
-                        expected
-                    );
-                    return true;
-                };
-
-                let completed = ncm
-                    .tx_in_flight
-                    .remove(completed_index)
-                    .expect("CDC-NCM transmit request disappeared while completing it");
-                let has_queued = !ncm.tx_queue.is_empty();
-                let successful = Self::transfer_successful(event) && event.transfer_length() == 0;
-                let frame_len = completed.frame_len;
-                let frame_count = completed.frame_count;
-                let transfer_len = completed.transfer_len;
-                ncm.tx_available.push(completed.buffer);
+            let device = ncm.device.clone();
+            if ncm.tx_in_flight.is_empty() {
                 drop(slots);
-
-                if successful {
-                    device.handle_transmit_complete(frame_len, frame_count);
-                } else if Self::transfer_successful(event) {
-                    println!(
-                        "[xHCI] Short CDC-NCM bulk OUT: slot={} dci={} code={} len={} residual={} trb={:#x}",
-                        slot_id,
-                        endpoint_id,
-                        event.completion_code(),
-                        transfer_len,
-                        event.transfer_length(),
-                        event.trb_pointer()
-                    );
-                    device.handle_transmit_error("Short CDC-NCM bulk OUT transfer", frame_count);
-                } else {
-                    println!(
-                        "[xHCI] Failed CDC-NCM bulk OUT: slot={} dci={} code={} len={} residual={} trb={:#x}",
-                        slot_id,
-                        endpoint_id,
-                        event.completion_code(),
-                        transfer_len,
-                        event.transfer_length(),
-                        event.trb_pointer()
-                    );
-                    device.handle_transmit_error(
-                        "xHCI CDC-NCM bulk OUT transfer failed",
-                        frame_count,
-                    );
-                }
-                if XHCI_VERBOSE_TRACE {
-                    println!(
-                        "[xHCI] CDC-NCM bulk OUT complete: slot={} dci={} len={} residual={}",
-                        slot_id,
-                        endpoint_id,
-                        transfer_len,
-                        event.transfer_length()
-                    );
-                }
-                if has_queued {
-                    self.queue_interrupt_work(false);
-                }
-                return true;
-            }
-        }
-
-        #[cfg(feature = "network")]
-        {
-            if let Some(ncm) = slot.cdc_ncm.as_ref()
-                && ncm.notification.dci == endpoint_id
-            {
-                if !ncm.device.is_attached() {
-                    return true;
-                }
-                if !Self::transfer_successful(event) {
-                    let device = ncm.device.clone();
-                    drop(slots);
-                    device.handle_receive_error("xHCI CDC-NCM notification transfer failed");
-                    return true;
-                }
-
-                let actual = usize::from(ncm.notification.max_packet_size)
-                    .saturating_sub(event.transfer_length() as usize);
-                sync_pages_after_device_write(&ncm.notification.buffer);
-                // SAFETY: `actual` is bounded by the configured maximum packet
-                // size, and the notification DMA allocation contains that range.
-                let notification = unsafe {
-                    core::slice::from_raw_parts(
-                        ncm.notification.buffer.as_vaddr() as *const u8,
-                        actual,
-                    )
-                    .to_vec()
-                };
-                let device = ncm.device.clone();
-                sync_pages_before_device_write(&ncm.notification.buffer);
-                let resubmit = ncm.notification.ring.enqueue(Trb::normal_transfer_in(
-                    ncm.notification.buffer_mapping.dma_addr().as_u64(),
-                    u32::from(ncm.notification.max_packet_size),
-                ));
-                let dci = ncm.notification.dci;
-                drop(slots);
-
-                if let Err(error) = resubmit {
-                    device.handle_receive_error(error);
-                } else {
-                    self.ring_endpoint_doorbell(slot_id, dci);
-                }
-                device.handle_notification(&notification);
-                return true;
-            }
-        }
-
-        #[cfg(feature = "network")]
-        {
-            if let Some(ncm) = slot.cdc_ncm.as_mut()
-                && ncm.bulk_in.dci == endpoint_id
-            {
-                let completed_trb_dma = event.trb_pointer() & !0xf;
-                let Some(completed_index) = ncm
-                    .rx_in_flight
-                    .iter()
-                    .position(|in_flight| (in_flight.trb_dma & !0xf) == completed_trb_dma)
-                else {
-                    let expected = ncm
-                        .rx_in_flight
-                        .front()
-                        .map(|in_flight| in_flight.trb_dma)
-                        .unwrap_or(0);
-                    drop(slots);
-                    println!(
-                        "[xHCI] Stale CDC-NCM bulk IN completion: slot={} dci={} trb={:#x} expected={:#x}",
-                        slot_id,
-                        endpoint_id,
-                        event.trb_pointer(),
-                        expected
-                    );
-                    return true;
-                };
-                let completed = CompletedCdcNcmRx {
-                    request: ncm
-                        .rx_in_flight
-                        .remove(completed_index)
-                        .expect("CDC-NCM receive request disappeared while completing it"),
-                    device: ncm.device.clone(),
+                println!(
+                    "[xHCI] Unexpected CDC-NCM bulk OUT completion: slot={} dci={} trb={:#x}",
                     slot_id,
-                    dci: ncm.bulk_in.dci,
-                    transfer_size: ncm.rx_transfer_size,
-                };
-                drop(slots);
-                self.complete_cdc_ncm_rx(event, completed);
+                    endpoint_id,
+                    event.trb_pointer()
+                );
                 return true;
             }
+            let completed_trb_dma = event.trb_pointer() & !0xf;
+            let Some(completed_index) = ncm
+                .tx_in_flight
+                .iter()
+                .position(|in_flight| (in_flight.trb_dma & !0xf) == completed_trb_dma)
+            else {
+                let expected = ncm
+                    .tx_in_flight
+                    .front()
+                    .map(|in_flight| in_flight.trb_dma)
+                    .unwrap_or(0);
+                drop(slots);
+                println!(
+                    "[xHCI] Stale CDC-NCM bulk OUT completion: slot={} dci={} trb={:#x} expected={:#x}",
+                    slot_id,
+                    endpoint_id,
+                    event.trb_pointer(),
+                    expected
+                );
+                return true;
+            };
+
+            let completed = ncm
+                .tx_in_flight
+                .remove(completed_index)
+                .expect("CDC-NCM transmit request disappeared while completing it");
+            let has_queued = !ncm.tx_queue.is_empty();
+            let successful = Self::transfer_successful(event) && event.transfer_length() == 0;
+            let frame_len = completed.frame_len;
+            let frame_count = completed.frame_count;
+            let transfer_len = completed.transfer_len;
+            ncm.tx_available.push(completed.buffer);
+            drop(slots);
+
+            if successful {
+                device.handle_transmit_complete(frame_len, frame_count);
+            } else if Self::transfer_successful(event) {
+                println!(
+                    "[xHCI] Short CDC-NCM bulk OUT: slot={} dci={} code={} len={} residual={} trb={:#x}",
+                    slot_id,
+                    endpoint_id,
+                    event.completion_code(),
+                    transfer_len,
+                    event.transfer_length(),
+                    event.trb_pointer()
+                );
+                device.handle_transmit_error("Short CDC-NCM bulk OUT transfer", frame_count);
+            } else {
+                println!(
+                    "[xHCI] Failed CDC-NCM bulk OUT: slot={} dci={} code={} len={} residual={} trb={:#x}",
+                    slot_id,
+                    endpoint_id,
+                    event.completion_code(),
+                    transfer_len,
+                    event.transfer_length(),
+                    event.trb_pointer()
+                );
+                device.handle_transmit_error("xHCI CDC-NCM bulk OUT transfer failed", frame_count);
+            }
+            if XHCI_VERBOSE_TRACE {
+                println!(
+                    "[xHCI] CDC-NCM bulk OUT complete: slot={} dci={} len={} residual={}",
+                    slot_id,
+                    endpoint_id,
+                    transfer_len,
+                    event.transfer_length()
+                );
+            }
+            if has_queued {
+                self.queue_interrupt_work(false);
+            }
+            return true;
+        }
+
+        #[cfg(feature = "network")]
+        if let Some(ncm) = slot.cdc_ncm.as_ref()
+            && ncm.notification.dci == endpoint_id
+        {
+            if !ncm.device.is_attached() {
+                return true;
+            }
+            if !Self::transfer_successful(event) {
+                let device = ncm.device.clone();
+                drop(slots);
+                device.handle_receive_error("xHCI CDC-NCM notification transfer failed");
+                return true;
+            }
+
+            let actual = usize::from(ncm.notification.max_packet_size)
+                .saturating_sub(event.transfer_length() as usize);
+            sync_pages_after_device_write(&ncm.notification.buffer);
+            // SAFETY: `actual` is bounded by the configured maximum packet
+            // size, and the notification DMA allocation contains that range.
+            let notification = unsafe {
+                core::slice::from_raw_parts(ncm.notification.buffer.as_vaddr() as *const u8, actual)
+                    .to_vec()
+            };
+            let device = ncm.device.clone();
+            sync_pages_before_device_write(&ncm.notification.buffer);
+            let resubmit = ncm.notification.ring.enqueue(Trb::normal_transfer_in(
+                ncm.notification.buffer_mapping.dma_addr().as_u64(),
+                u32::from(ncm.notification.max_packet_size),
+            ));
+            let dci = ncm.notification.dci;
+            drop(slots);
+
+            if let Err(error) = resubmit {
+                device.handle_receive_error(error);
+            } else {
+                self.ring_endpoint_doorbell(slot_id, dci);
+            }
+            device.handle_notification(&notification);
+            return true;
+        }
+
+        #[cfg(feature = "network")]
+        if let Some(ncm) = slot.cdc_ncm.as_mut()
+            && ncm.bulk_in.dci == endpoint_id
+        {
+            let completed_trb_dma = event.trb_pointer() & !0xf;
+            let Some(completed_index) = ncm
+                .rx_in_flight
+                .iter()
+                .position(|in_flight| (in_flight.trb_dma & !0xf) == completed_trb_dma)
+            else {
+                let expected = ncm
+                    .rx_in_flight
+                    .front()
+                    .map(|in_flight| in_flight.trb_dma)
+                    .unwrap_or(0);
+                drop(slots);
+                println!(
+                    "[xHCI] Stale CDC-NCM bulk IN completion: slot={} dci={} trb={:#x} expected={:#x}",
+                    slot_id,
+                    endpoint_id,
+                    event.trb_pointer(),
+                    expected
+                );
+                return true;
+            };
+            let completed = CompletedCdcNcmRx {
+                request: ncm
+                    .rx_in_flight
+                    .remove(completed_index)
+                    .expect("CDC-NCM receive request disappeared while completing it"),
+                device: ncm.device.clone(),
+                slot_id,
+                dci: ncm.bulk_in.dci,
+                transfer_size: ncm.rx_transfer_size,
+            };
+            drop(slots);
+            self.complete_cdc_ncm_rx(event, completed);
+            return true;
         }
 
         if let Some(runtime_index) = slot

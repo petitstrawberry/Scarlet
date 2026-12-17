@@ -41,6 +41,9 @@ def ncm_suites(c):
         ncm += '\n' + block(ns, marker)
     rxmethod = block(xs, '    fn handle_transfer_event(')
     prefix = rxmethod[:rxmethod.index('        if let Some(ncm)')]
+    # The production blocks are cfg-gated on the kernel's network feature; the
+    # harness always compiles them, so drop the attribute left at the cut.
+    prefix = prefix.removesuffix('        #[cfg(feature = "network")]\n')
     rx = block(rxmethod, '        if let Some(ncm) = slot.cdc_ncm.as_mut()\n            && ncm.bulk_in.dci == endpoint_id')
     tx = block(rxmethod, '        if let Some(ncm) = slot.cdc_ncm.as_mut()\n            && ncm.bulk_out.dci == endpoint_id')
     ring = (c / 'kernel/src/drivers/usb/xhci/ring.rs').read_text()
