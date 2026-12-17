@@ -67,7 +67,8 @@ quoting:
 
 - `ip=<address> mask=<mask> gw=<gateway>` configure the first network
   interface. `ip=dhcp` asks a DHCP server for them once, before the
-  application starts; the lease is not renewed.
+  application starts; the lease is not renewed. The messages are built and
+  read by `user/lib/scarlet-dhcp`, which the full system's `netcfgd` uses too.
 - With musl, `NAME=value` words before `--` become the environment and the words
   after `--` become `argv[1..]`.
 - `scarlet_unikernel_cmdline(buffer, size)` copies the whole line for a program

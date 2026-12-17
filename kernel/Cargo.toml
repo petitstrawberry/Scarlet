@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 scarlet-abi = { path = "../user/lib/scarlet-abi" }
+scarlet-dhcp = { path = "../user/lib/scarlet-dhcp" }
 fdt = "0.1.5"
 talc = "4.4"
 hashbrown = "0.16.0"

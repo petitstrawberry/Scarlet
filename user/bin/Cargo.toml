@@ -197,6 +197,7 @@ scarlet-accounts = { path = "../lib/scarlet-accounts" }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 scarlet-ui-core = { optional = true, git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d", default-features = false, features = ["legacy-scarlet-std"] }
 scarlet-abi = { path = "../lib/scarlet-abi" }
+scarlet-dhcp = { path = "../lib/scarlet-dhcp" }
 scarlet-std = { path = "../lib/std", features = ["alloc_debug"] }
 scpm = { path = "../lib/scpm" }
 framebuffer = { path = "../lib/framebuffer" }

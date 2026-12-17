@@ -458,6 +458,7 @@ dependencies = [
  "hashbrown",
  "lock_api",
  "scarlet-abi",
+ "scarlet-dhcp",
  "scarlet-hosted-runtime",
  "sha2",
  "talc",
@@ -480,6 +481,10 @@ dependencies = [
 
 [[package]]
 name = "scarlet-abi"
+version = "1.0.0"
+
+[[package]]
+name = "scarlet-dhcp"
 version = "1.0.0"
 
 [[package]]
