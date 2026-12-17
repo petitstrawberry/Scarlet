@@ -6,6 +6,7 @@
 
 pub mod audio;
 pub mod block;
+#[cfg(feature = "bluetooth")]
 pub mod bluetooth;
 pub mod char;
 pub mod clk;
@@ -15,7 +16,9 @@ pub mod dma;
 pub mod events;
 pub mod fdt;
 pub mod gpio;
+#[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "graphics")]
 pub mod graphics;
 pub mod hid;
 pub mod i2c;
@@ -37,10 +40,11 @@ pub mod reset;
 pub mod sensor;
 pub mod spi;
 pub mod thermal;
+#[cfg(feature = "usb")]
 pub mod usb;
 pub mod video;
 pub mod watchdog;
-#[cfg(feature = "network")]
+#[cfg(feature = "wireless")]
 pub mod wireless;
 
 extern crate alloc;
@@ -301,6 +305,7 @@ pub trait Device: Send + Sync + ControlOps + MemoryMappingOps + Selectable {
     ///
     /// # Returns
     /// A borrowed graphics interface, or `None` by default.
+    #[cfg(feature = "graphics")]
     fn as_graphics_device(&self) -> Option<&dyn graphics::GraphicsDevice> {
         None
     }
@@ -352,6 +357,7 @@ pub trait Device: Send + Sync + ControlOps + MemoryMappingOps + Selectable {
     ///
     /// # Returns
     /// An owned graphics interface, or `None` by default, releasing the supplied reference.
+    #[cfg(feature = "graphics")]
     fn into_graphics_device(
         self: alloc::sync::Arc<Self>,
     ) -> Option<alloc::sync::Arc<dyn graphics::GraphicsDevice>> {
@@ -560,6 +566,7 @@ impl<T: Device + ?Sized + 'static> Device for DefaultDeviceOpen<T> {
         self.device.as_block_device()
     }
 
+    #[cfg(feature = "graphics")]
     fn as_graphics_device(&self) -> Option<&dyn graphics::GraphicsDevice> {
         self.device.as_graphics_device()
     }

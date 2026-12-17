@@ -52,7 +52,7 @@ version = "0.1.0"
 edition = "2024"
 [workspace]
 [dependencies]
-scarlet = {{ path = "{ROOT / 'kernel'}", default-features = false, features = ["linux-boot", "network", "user-fpu", "user-vector", "abi-linux", "abi-android", "abi-xv6"] }}
+scarlet = {{ path = "{ROOT / 'kernel'}", default-features = false, features = ["linux-boot", "network", "bluetooth", "wireless", "gpu", "usb", "graphics", "user-fpu", "user-vector", "abi-linux", "abi-android", "abi-xv6"] }}
 [profile.release]
 panic = "abort"
 ''')

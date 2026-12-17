@@ -15,9 +15,10 @@ audio = []
 # Ethernet through a host libslirp loaded at run time.
 network = ["scarlet/network", "dep:scarlet-abi"]
 # CPU scanout surfaces behind Scarlet's display endpoint.
-scanout = []
+scanout = ["scarlet/graphics"]
 # SGFX command execution on the host GPU through wgpu.
 sgfx = [
+    "scarlet/gpu",
     "dep:pollster",
     "dep:wgpu",
     "dep:scarlet-hosted-sgfx-protocol",

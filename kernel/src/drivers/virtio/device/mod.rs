@@ -9,7 +9,6 @@ use crate::{
     arch::io_mb,
     device::{
         Device,
-        gpu::{GpuBackend, register_gpu_control_device},
         manager::{DeviceManager, DriverPriority},
         platform::{
             PlatformDeviceDriver, PlatformDeviceInfo, resource::PlatformDeviceResourceType,
@@ -18,7 +17,6 @@ use crate::{
     driver_initcall,
     drivers::{
         block::virtio_blk::VirtioBlockDevice,
-        graphics::virtio_gpu::VirtioGpuDevice,
         virtio::next_block_device_name,
         virtio::pci::VirtioPciTransport,
         virtio_input::VirtioInputDevice,
@@ -28,6 +26,10 @@ use crate::{
     println,
 };
 
+#[cfg(feature = "gpu")]
+use crate::device::gpu::{GpuBackend, register_gpu_control_device};
+#[cfg(feature = "gpu")]
+use crate::drivers::graphics::virtio_gpu::VirtioGpuDevice;
 #[cfg(feature = "network")]
 use crate::drivers::network::virtio_net::VirtioNetDevice;
 
@@ -1245,6 +1247,12 @@ fn probe_net(device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(not(feature = "gpu"))]
+fn probe_gpu(_device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
+    Err("Virtio GPU device requires the gpu feature")
+}
+
+#[cfg(feature = "gpu")]
 fn probe_gpu(device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
     let base_addr = device.base_addr;
     let dev = Arc::new(

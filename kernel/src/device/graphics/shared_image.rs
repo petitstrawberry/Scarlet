@@ -2,7 +2,9 @@
 //! and consumers. Keeping the capability alive leases all backing memory.
 
 use super::GpuBackingSegment;
+#[cfg(feature = "gpu")]
 use crate::device::gpu::GpuObject;
+#[cfg(feature = "gpu")]
 use crate::object::capability::ControlOps;
 use alloc::sync::Arc;
 pub use scarlet_abi::shared_image::*;
@@ -71,6 +73,7 @@ impl SharedImage {
     }
 }
 
+#[cfg(feature = "gpu")]
 impl GpuObject for SharedImage {
     fn as_control_ops(&self) -> Option<&dyn ControlOps> {
         Some(self)
@@ -80,6 +83,7 @@ impl GpuObject for SharedImage {
     }
 }
 
+#[cfg(feature = "gpu")]
 impl ControlOps for SharedImage {
     fn control(&self, command: u32, arg: usize) -> Result<i32, &'static str> {
         if command != SHARED_IMAGE_QUERY {

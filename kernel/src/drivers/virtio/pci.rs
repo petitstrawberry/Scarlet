@@ -10,6 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 
 use crate::device::Device;
+#[cfg(feature = "gpu")]
 use crate::device::gpu::{GpuBackend, register_gpu_control_device};
 use crate::device::manager::{DeviceManager, DriverPriority};
 use crate::device::pci::config::{self, PciConfig, capability, command, status, vendor};
@@ -21,6 +22,7 @@ use crate::device::video::{
 };
 use crate::driver_initcall;
 use crate::drivers::block::virtio_blk::VirtioBlockDevice;
+#[cfg(feature = "gpu")]
 use crate::drivers::graphics::virtio_gpu::VirtioGpuDevice;
 #[cfg(feature = "network")]
 use crate::drivers::network::virtio_net::VirtioNetDevice;
@@ -422,6 +424,7 @@ fn probe_virtio_pci(device: &PciDeviceInfo) -> Result<(), &'static str> {
             println!("[virtio-pci] Registered block device {}", name);
             Ok(())
         }
+        #[cfg(feature = "gpu")]
         VIRTIO_PCI_TRANSITIONAL_GPU_DEVICE_ID | VIRTIO_PCI_MODERN_GPU_DEVICE_ID => {
             let address = device.address();
             let identity = alloc::format!(
@@ -443,6 +446,10 @@ fn probe_virtio_pci(device: &PciDeviceInfo) -> Result<(), &'static str> {
             let (_, gpu_name) = register_gpu_control_device(gpu_backend)?;
             println!("[virtio-pci] Registered GPU device {}", gpu_name);
             Ok(())
+        }
+        #[cfg(not(feature = "gpu"))]
+        VIRTIO_PCI_TRANSITIONAL_GPU_DEVICE_ID | VIRTIO_PCI_MODERN_GPU_DEVICE_ID => {
+            Err("virtio GPU device requires the gpu feature")
         }
         VIRTIO_PCI_MODERN_SOUND_DEVICE_ID => {
             let backend = Arc::new(VirtioSndDevice::new_pci(transport));

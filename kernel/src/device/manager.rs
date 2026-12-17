@@ -76,6 +76,7 @@ use super::pinctrl::{PinctrlBias, PinctrlController, PinctrlError, PinctrlState}
 use super::remoteproc::{RemoteProcessor, RemoteprocService, RemoteprocServiceId};
 use super::reset::{ResetController, ResetHandle};
 use super::spi::SpiBus;
+#[cfg(feature = "usb")]
 use super::usb::{TypecPort, UsbHostController, UsbInterruptInDriver};
 use super::watchdog::Watchdog;
 use crate::DeviceSource;
@@ -240,8 +241,11 @@ pub struct DeviceManager {
     /* Bus controller registries (phandle → bus) */
     spi_buses: IrqSpinLock<BTreeMap<u32, Arc<dyn SpiBus>>>,
     i2c_buses: IrqSpinLock<BTreeMap<u32, Arc<dyn I2cBus>>>,
+    #[cfg(feature = "usb")]
     usb_hosts: IrqSpinLock<BTreeMap<u32, Arc<dyn UsbHostController>>>,
+    #[cfg(feature = "usb")]
     usb_interrupt_in_drivers: IrqSpinLock<Vec<Arc<dyn UsbInterruptInDriver>>>,
+    #[cfg(feature = "usb")]
     typec_ports: IrqSpinLock<BTreeMap<u32, Arc<dyn TypecPort>>>,
     gpio_controllers: IrqSpinLock<BTreeMap<u32, Arc<dyn GpioController>>>,
     pinctrl_controllers: IrqSpinLock<BTreeMap<u32, Arc<dyn PinctrlController>>>,
@@ -277,8 +281,11 @@ impl DeviceManager {
             bound_pci_devices: IrqSpinLock::new(Vec::new()),
             spi_buses: IrqSpinLock::new(BTreeMap::new()),
             i2c_buses: IrqSpinLock::new(BTreeMap::new()),
+            #[cfg(feature = "usb")]
             usb_hosts: IrqSpinLock::new(BTreeMap::new()),
+            #[cfg(feature = "usb")]
             usb_interrupt_in_drivers: IrqSpinLock::new(Vec::new()),
+            #[cfg(feature = "usb")]
             typec_ports: IrqSpinLock::new(BTreeMap::new()),
             gpio_controllers: IrqSpinLock::new(BTreeMap::new()),
             pinctrl_controllers: IrqSpinLock::new(BTreeMap::new()),
@@ -1496,10 +1503,12 @@ impl DeviceManager {
         self.i2c_buses.lock().get(&phandle).cloned()
     }
 
+    #[cfg(feature = "usb")]
     pub fn register_usb_host(&self, id: u32, host: Arc<dyn UsbHostController>) {
         self.usb_hosts.lock().insert(id, host);
     }
 
+    #[cfg(feature = "usb")]
     pub fn get_usb_host(&self, id: u32) -> Option<Arc<dyn UsbHostController>> {
         self.usb_hosts.lock().get(&id).cloned()
     }
@@ -1509,6 +1518,7 @@ impl DeviceManager {
     /// # Arguments
     ///
     /// * `driver` - Driver that matches descriptors and binds report handlers.
+    #[cfg(feature = "usb")]
     pub fn register_usb_interrupt_in_driver(&self, driver: Arc<dyn UsbInterruptInDriver>) {
         self.usb_interrupt_in_drivers.lock().push(driver);
     }
@@ -1519,6 +1529,7 @@ impl DeviceManager {
     ///
     /// Driver references in registration order. The registry lock is released
     /// before any driver callback is invoked.
+    #[cfg(feature = "usb")]
     pub fn usb_interrupt_in_drivers(&self) -> Vec<Arc<dyn UsbInterruptInDriver>> {
         self.usb_interrupt_in_drivers.lock().clone()
     }
@@ -1529,6 +1540,7 @@ impl DeviceManager {
     ///
     /// * `endpoint_phandle` - FDT endpoint phandle belonging to the connector graph.
     /// * `port` - Type-C port provider responsible for that endpoint.
+    #[cfg(feature = "usb")]
     pub fn register_typec_port_endpoint(&self, endpoint_phandle: u32, port: Arc<dyn TypecPort>) {
         self.typec_ports.lock().insert(endpoint_phandle, port);
     }
@@ -1542,6 +1554,7 @@ impl DeviceManager {
     /// # Returns
     ///
     /// Type-C port provider registered for `endpoint_phandle`, or `None` when missing.
+    #[cfg(feature = "usb")]
     pub fn get_typec_port_by_endpoint(&self, endpoint_phandle: u32) -> Option<Arc<dyn TypecPort>> {
         self.typec_ports.lock().get(&endpoint_phandle).cloned()
     }
@@ -1583,6 +1596,7 @@ impl DeviceManager {
     ///
     /// Type-C port provider connected to the device, or `None` when no matching
     /// endpoint has been registered.
+    #[cfg(feature = "usb")]
     pub fn get_typec_port_for_platform_device(
         &self,
         device: &PlatformDeviceInfo,
@@ -2949,6 +2963,7 @@ impl DeviceManager {
         Ok(())
     }
 
+    #[cfg(feature = "usb")]
     pub fn for_each_usb_host<F>(&self, mut f: F)
     where
         F: FnMut(&Arc<dyn UsbHostController>),
@@ -3892,6 +3907,7 @@ impl DeviceManager {
         self.bound_pci_devices.lock().clear();
         self.spi_buses.lock().clear();
         self.i2c_buses.lock().clear();
+        #[cfg(feature = "usb")]
         self.usb_hosts.lock().clear();
         self.gpio_controllers.lock().clear();
         self.audio_codecs.lock().clear();

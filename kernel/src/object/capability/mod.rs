@@ -11,6 +11,7 @@ pub mod selectable;
 pub mod stream;
 
 #[cfg(test)]
+#[cfg(feature = "graphics")]
 mod control_tests;
 
 use crate::object::KernelObject;

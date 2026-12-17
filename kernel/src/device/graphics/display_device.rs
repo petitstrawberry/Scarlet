@@ -862,6 +862,12 @@ impl DisplayCharDevice {
         Ok(0)
     }
 
+    #[cfg(not(feature = "gpu"))]
+    fn handle_present_image(&self, _arg: usize) -> Result<i32, &'static str> {
+        Err("Display image present requires the gpu feature")
+    }
+
+    #[cfg(feature = "gpu")]
     fn handle_present_image(&self, arg: usize) -> Result<i32, &'static str> {
         if arg == 0 {
             return Err("Invalid display image present pointer");

@@ -659,6 +659,7 @@ impl VirtioNetDevice {
             *epoch = epoch.saturating_add(1);
         }
         drop(epoch);
+        #[cfg(feature = "wireless")]
         crate::device::wireless::notify_transport_change();
     }
 

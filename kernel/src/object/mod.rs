@@ -8,6 +8,7 @@ pub mod handle;
 pub mod introspection;
 pub mod timer;
 
+#[cfg(feature = "gpu")]
 use crate::device::gpu::GpuObject;
 use crate::fs::FileObject;
 use crate::ipc::StreamIpcOps;
@@ -47,6 +48,7 @@ pub enum KernelObject {
     Socket(SocketHandle),
     SharedMemory(Arc<dyn SharedMemoryObject>),
     /// GPU child capability object with optional control, mapping, and readiness capabilities.
+    #[cfg(feature = "gpu")]
     Gpu(Arc<dyn GpuObject>),
     #[cfg(feature = "hypervisor")]
     HypervisorVm(hypervisor::VmRef),
@@ -170,10 +172,12 @@ impl Drop for SocketHandle {
 }
 
 /// Strong mapping owner that retains a GPU child object while a VMA exists.
+#[cfg(feature = "gpu")]
 struct GpuMemoryMappingOwner {
     gpu: Arc<dyn GpuObject>,
 }
 
+#[cfg(feature = "gpu")]
 impl MemoryMappingOps for GpuMemoryMappingOwner {
     fn get_mapping_info(
         &self,
@@ -298,6 +302,7 @@ impl<'a> KernelObjectRef<'a> {
             KernelObject::EventChannel(_) => "EventChannel",
             KernelObject::EventSubscription(_) => "EventSubscription",
             KernelObject::SharedMemory(_) => "SharedMemory",
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(_) => "Gpu",
             KernelObject::ProcessScope(_) => "ProcessScope",
             KernelObject::ResourceGroup(_) => "ResourceGroup",
@@ -401,6 +406,7 @@ impl<'a> KernelObjectRef<'a> {
     /// # Returns
     ///
     /// GPU object if this borrowed object is GPU-backed.
+    #[cfg(feature = "gpu")]
     pub fn as_gpu(&self) -> Option<&'a dyn GpuObject> {
         self.object().as_gpu()
     }
@@ -498,6 +504,7 @@ impl KernelObject {
             KernelObject::EventChannel(_) => "EventChannel",
             KernelObject::EventSubscription(_) => "EventSubscription",
             KernelObject::SharedMemory(_) => "SharedMemory",
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(_) => "Gpu",
             KernelObject::ProcessScope(_) => "ProcessScope",
             KernelObject::ResourceGroup(_) => "ResourceGroup",
@@ -600,6 +607,7 @@ impl KernelObject {
     }
 
     /// Create a KernelObject from a GPU child capability object.
+    #[cfg(feature = "gpu")]
     pub fn from_gpu_object(gpu: Arc<dyn GpuObject>) -> Self {
         KernelObject::Gpu(gpu)
     }
@@ -654,6 +662,7 @@ impl KernelObject {
                 // Shared memory doesn't provide stream operations
                 None
             }
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(_) => None,
             KernelObject::ShieldPolicyFactory(_) => None,
             KernelObject::ResourceGroup(_)
@@ -704,6 +713,7 @@ impl KernelObject {
                 // Shared memory doesn't provide stream IPC operations
                 None
             }
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(_) => None,
             KernelObject::ShieldPolicyFactory(_) => None,
             KernelObject::ResourceGroup(_)
@@ -753,6 +763,7 @@ impl KernelObject {
                 // Shared memory doesn't provide file operations
                 None
             }
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(_) => None,
             KernelObject::ShieldPolicyFactory(_) => None,
             KernelObject::ResourceGroup(_)
@@ -801,6 +812,7 @@ impl KernelObject {
                 // Shared memory doesn't provide pipe operations
                 None
             }
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(_) => None,
             KernelObject::ShieldPolicyFactory(_) => None,
             KernelObject::ResourceGroup(_)
@@ -844,6 +856,7 @@ impl KernelObject {
     /// # Returns
     ///
     /// GPU object if this object is GPU-backed.
+    #[cfg(feature = "gpu")]
     pub fn as_gpu(&self) -> Option<&dyn GpuObject> {
         match self {
             KernelObject::Gpu(gpu) => Some(gpu.as_ref()),
@@ -887,6 +900,7 @@ impl KernelObject {
                 // Shared memory doesn't implement CloneOps, use Arc::clone directly
                 None
             }
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(_) => None,
             KernelObject::ShieldPolicyFactory(_) => None,
             KernelObject::ResourceGroup(_)
@@ -936,6 +950,7 @@ impl KernelObject {
                 // Shared memory doesn't provide control operations
                 None
             }
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(gpu) => gpu.as_control_ops(),
             KernelObject::ShieldPolicyFactory(_) => None,
             KernelObject::ResourceGroup(_)
@@ -992,6 +1007,7 @@ impl KernelObject {
                 let memory_mapping_ops: &dyn MemoryMappingOps = shared_memory.as_ref();
                 Some(memory_mapping_ops)
             }
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(gpu) => gpu.as_memory_mappable(),
             KernelObject::ShieldPolicyFactory(_) => None,
             KernelObject::ResourceGroup(_)
@@ -1044,6 +1060,7 @@ impl KernelObject {
                 let weak_shmem = Arc::downgrade(shared_memory);
                 Some(weak_shmem)
             }
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(_) => None,
             KernelObject::ShieldPolicyFactory(_) => None,
             KernelObject::ResourceGroup(_)
@@ -1082,6 +1099,7 @@ impl KernelObject {
             | KernelObject::ShieldPolicy(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => None,
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(gpu) => gpu.as_memory_mappable().map(|_| {
                 Arc::new(GpuMemoryMappingOwner {
                     gpu: Arc::clone(gpu),
@@ -1161,6 +1179,7 @@ impl KernelObject {
             KernelObject::EventChannel(_) => None,
             KernelObject::EventSubscription(_) => None,
             KernelObject::SharedMemory(_) => None,
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(gpu) => gpu.as_selectable(),
             KernelObject::ShieldPolicyFactory(_) => None,
             KernelObject::ResourceGroup(_)
@@ -1202,6 +1221,7 @@ impl KernelObject {
             KernelObject::SharedMemory(shared_memory) => {
                 KernelObject::SharedMemory(Arc::clone(shared_memory))
             }
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(gpu) => KernelObject::Gpu(Arc::clone(gpu)),
             KernelObject::ResourceGroup(group) => KernelObject::ResourceGroup(group.clone()),
             KernelObject::ProcessScope(scope) => KernelObject::ProcessScope(scope.clone()),
@@ -1245,6 +1265,7 @@ impl Clone for KernelObject {
                 KernelObject::SharedMemory(shared_memory) => {
                     KernelObject::SharedMemory(Arc::clone(shared_memory))
                 }
+                #[cfg(feature = "gpu")]
                 KernelObject::Gpu(gpu) => KernelObject::Gpu(Arc::clone(gpu)),
                 KernelObject::ResourceGroup(group) => KernelObject::ResourceGroup(group.clone()),
                 KernelObject::ProcessScope(scope) => KernelObject::ProcessScope(scope.clone()),

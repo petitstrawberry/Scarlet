@@ -339,7 +339,7 @@ mod tests {
         task::{Task, TaskType, clear_mock_current_task, set_mock_current_task},
     };
     use alloc::{sync::Arc, vec};
-    #[cfg(feature = "abi-linux")]
+    #[cfg(all(feature = "abi-linux", feature = "graphics"))]
     #[test_case]
     fn physical_seat_open_requires_authority_across_filesystems() {
         use crate::device::{

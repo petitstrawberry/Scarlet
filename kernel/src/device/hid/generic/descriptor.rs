@@ -1,6 +1,6 @@
 //! Bounded HID 1.11 short-item parser. Input offsets are independent for every
 //! report ID and advance across padding, unmapped usages and other collections.
-use crate::drivers::usb::hid::boot::translate_boot_key;
+use crate::device::hid::keyboard::translate_boot_key;
 use alloc::{vec, vec::Vec};
 
 pub(super) const MAX_DESCRIPTOR: usize = 4096;

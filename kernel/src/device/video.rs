@@ -16,6 +16,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::arch::Trapframe;
+#[cfg(feature = "graphics")]
 use crate::device::graphics::shared_image::SharedImage;
 use crate::device::{Device, DeviceType, char::CharDevice, manager::DeviceManager};
 use crate::environment::PAGE_SIZE;
@@ -333,6 +334,7 @@ pub struct VideoBackendVp9StatelessRequest {
 #[derive(Clone, Debug, Default)]
 pub struct VideoBackendDecodedFrame {
     /// Ready immutable image lease, present only for negotiated shared output.
+    #[cfg(feature = "graphics")]
     pub image: Option<Arc<SharedImage>>,
     /// Backend stream/session identifier.
     pub stream_id: u32,
@@ -1819,6 +1821,12 @@ impl ScarletVideoOpen {
         Ok(0)
     }
 
+    #[cfg(not(feature = "gpu"))]
+    fn dequeue_image(&self, _arg: usize) -> Result<i32, &'static str> {
+        Err("scarlet-video: GPU support is disabled")
+    }
+
+    #[cfg(feature = "gpu")]
     fn dequeue_image(&self, arg: usize) -> Result<i32, &'static str> {
         let mut request: VideoDequeuedImage = read_user_value(arg)?;
         if request.image_handle != 0

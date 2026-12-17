@@ -59,7 +59,7 @@ version = "0.1.0"
 edition = "2024"
 [workspace]
 [dependencies]
-scarlet = { path = ''' + json.dumps(str(repo / 'kernel')) + ''', default-features = false, features = ["network", "user-fpu", "user-vector", "limine", "abi-linux", "abi-android", "abi-xv6"] }
+scarlet = { path = ''' + json.dumps(str(repo / 'kernel')) + ''', default-features = false, features = ["network", "bluetooth", "wireless", "gpu", "usb", "graphics", "user-fpu", "user-vector", "limine", "abi-linux", "abi-android", "abi-xv6"] }
 [profile.dev]
 opt-level = 3
 panic = "abort"
