@@ -56,6 +56,7 @@ impl LinkRegistry {
                 ..*record
             };
             if next != *record || *old_epoch != epoch {
+                #[cfg(feature = "wireless")]
                 crate::device::wireless::notify_transport_change();
                 *record = NetworkLinkInfoV1 {
                     generation: record.generation.saturating_add(1),

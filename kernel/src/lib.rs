@@ -353,8 +353,9 @@ use initcall::{call_initcalls, driver::driver_initcall_call, early::early_initca
 
 const MIN_HEAP_SIZE: usize = 32 * 1024;
 
+#[cfg(feature = "graphics")]
+use crate::device::graphics::manager::GraphicsManager;
 use crate::{
-    device::graphics::manager::GraphicsManager,
     executor::executor::TransparentExecutor,
     fs::{drivers::initramfs::init_initramfs, vfs_v2::manager::init_global_vfs_manager},
 };
@@ -964,25 +965,28 @@ fn start_prepared_kernel(boot: PreparedBoot<'_, impl FnOnce()>) -> ! {
     library::std::print::enable_normal_console();
 
     /* Initialize Graphics Manager and discover graphics devices */
-    println!("[Scarlet Kernel] Initializing graphics subsystem...");
+    #[cfg(feature = "graphics")]
+    {
+        println!("[Scarlet Kernel] Initializing graphics subsystem...");
 
-    // Add extra safety measures for optimized builds
-    fence(Ordering::SeqCst); // Ensure device population is complete before proceeding
+        // Add extra safety measures for optimized builds
+        fence(Ordering::SeqCst); // Ensure device population is complete before proceeding
 
-    // Verify that devices are actually registered before attempting graphics initialization
-    let device_count = DeviceManager::get_manager().get_devices_count();
-    println!(
-        "[Scarlet Kernel] Found {} devices before graphics initialization",
-        device_count
-    );
+        // Verify that devices are actually registered before attempting graphics initialization
+        let device_count = DeviceManager::get_manager().get_devices_count();
+        println!(
+            "[Scarlet Kernel] Found {} devices before graphics initialization",
+            device_count
+        );
 
-    if device_count > 0 {
-        GraphicsManager::get_manager().discover_graphics_devices();
-    } else {
-        println!("[Scarlet Kernel] Warning: No devices found, skipping graphics initialization");
+        if device_count > 0 {
+            GraphicsManager::get_manager().discover_graphics_devices();
+        } else {
+            println!("[Scarlet Kernel] Warning: No devices found, skipping graphics initialization");
+        }
+
+        fence(Ordering::SeqCst); // Ensure graphics devices are discovered before proceeding
     }
-
-    fence(Ordering::SeqCst); // Ensure graphics devices are discovered before proceeding
 
     #[cfg(test)]
     test_main();
@@ -1071,7 +1075,7 @@ fn start_prepared_kernel(boot: PreparedBoot<'_, impl FnOnce()>) -> ! {
         crate::hypervisor::init_hv_per_cpu(cpu_id);
     }
 
-    #[cfg(feature = "wireless-mock")]
+    #[cfg(all(feature = "wireless-mock", feature = "wireless"))]
     if let Err(error) = crate::device::wireless::init_mocks(boot.cmdline) {
         println!("wireless mock initialization failed: {}", error);
     }

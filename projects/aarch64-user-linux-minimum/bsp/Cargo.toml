@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 libc = "0.2"
-scarlet = { path = "../../../kernel", default-features = false, features = ["hosted", "network", "user-fpu", "user-vector", "abi-linux", "abi-android", "abi-xv6"] }
+scarlet = { path = "../../../kernel", default-features = false, features = ["hosted", "network", "bluetooth", "wireless", "gpu", "usb", "graphics", "user-fpu", "user-vector", "abi-linux", "abi-android", "abi-xv6"] }
 scarlet-hosted-devices = { path = "../../shared/hosted" }
 scarlet-hosted-runtime = { path = "../../../kernel/hosted/runtime" }
 

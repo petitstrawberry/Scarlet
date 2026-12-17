@@ -35,6 +35,11 @@ unikernel-local-sockets = ["scarlet_unikernel_linux_socketpair"]
 [features]
 default = [
     "network",
+    "bluetooth",
+    "wireless",
+    "gpu",
+    "usb",
+    "graphics",
     "user-fpu",
     "user-vector",
     "hypervisor",
@@ -46,12 +51,18 @@ default = [
 profiler = []
 sync-debug = []
 network = []
+bluetooth = []
+wireless = ["network"]
+# GPU child capabilities are built on the shared graphics types.
+gpu = ["graphics"]
+usb = []
+graphics = []
 # Optional compatibility ABIs. Scarlet native ABI is always built.
 abi-linux = []
 abi-android = ["abi-linux"]
 abi-xv6 = []
 # Explicit test-only radio simulator; also requires wifi.mock=1 at boot.
-wireless-mock = ["network"]
+wireless-mock = ["wireless"]
 user-fpu = []
 user-vector = []
 hypervisor = []

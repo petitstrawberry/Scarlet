@@ -863,6 +863,13 @@ impl DisplayCharDevice {
     }
 
     fn handle_present_image(&self, arg: usize) -> Result<i32, &'static str> {
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = arg;
+            return Err("Display image present requires the gpu feature");
+        }
+        #[cfg(feature = "gpu")]
+        {
         if arg == 0 {
             return Err("Invalid display image present pointer");
         }
@@ -970,6 +977,7 @@ impl DisplayCharDevice {
                 )?;
         }
         Ok(0)
+        }
     }
 
     fn present_region(&self, region: DisplayRegion) -> Result<(), &'static str> {

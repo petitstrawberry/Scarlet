@@ -7,6 +7,7 @@ pub mod clk;
 pub mod cpufreq;
 pub mod display;
 pub mod gpio;
+#[cfg(feature = "graphics")]
 pub mod graphics;
 pub mod i2c;
 pub mod iommu;
@@ -22,6 +23,7 @@ pub mod soc;
 pub mod special;
 pub mod spi;
 pub mod uart;
+#[cfg(feature = "usb")]
 pub mod usb;
 pub mod virtio;
 pub mod virtio_input;

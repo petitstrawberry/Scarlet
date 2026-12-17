@@ -16,6 +16,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::arch::Trapframe;
+#[cfg(feature = "graphics")]
 use crate::device::graphics::shared_image::SharedImage;
 use crate::device::{Device, DeviceType, char::CharDevice, manager::DeviceManager};
 use crate::environment::PAGE_SIZE;
@@ -333,6 +334,7 @@ pub struct VideoBackendVp9StatelessRequest {
 #[derive(Clone, Debug, Default)]
 pub struct VideoBackendDecodedFrame {
     /// Ready immutable image lease, present only for negotiated shared output.
+    #[cfg(feature = "graphics")]
     pub image: Option<Arc<SharedImage>>,
     /// Backend stream/session identifier.
     pub stream_id: u32,
@@ -1820,39 +1822,47 @@ impl ScarletVideoOpen {
     }
 
     fn dequeue_image(&self, arg: usize) -> Result<i32, &'static str> {
-        let mut request: VideoDequeuedImage = read_user_value(arg)?;
-        if request.image_handle != 0
-            || request.flags != 0
-            || request.reserved != 0
-            || self.output_mode.lock().0 != VIDEO_OUTPUT_SHARED_IMAGE
+        #[cfg(not(feature = "gpu"))]
         {
-            return Err("scarlet-video: shared output was not negotiated");
+            let _ = arg;
+            return Err("scarlet-video: GPU support is disabled");
         }
-        let Some(frame) = self.dequeue_frame(request.stream_id)? else {
-            return Ok(0);
-        };
-        let image = frame
-            .image
-            .ok_or("scarlet-video: backend omitted shared image")?;
-        let task = mytask().ok_or("scarlet-video: no current task")?;
-        let handle = task
-            .handle_table
-            .insert_with_metadata(
-                crate::object::KernelObject::Gpu(image),
-                crate::device::gpu::child_handle_metadata(
-                    crate::object::handle::AccessMode::ReadOnly,
-                ),
-            )
-            .map_err(|_| "scarlet-video: image handle allocation failed")?;
-        request.stream_id = frame.stream_id;
-        request.image_handle = handle;
-        request.timestamp = frame.frame.timestamp;
-        request.flags = frame.frame.flags;
-        if let Err(error) = write_user_value(arg, &request) {
-            task.handle_table.remove(handle);
-            return Err(error);
+        #[cfg(feature = "gpu")]
+        {
+            let mut request: VideoDequeuedImage = read_user_value(arg)?;
+            if request.image_handle != 0
+                || request.flags != 0
+                || request.reserved != 0
+                || self.output_mode.lock().0 != VIDEO_OUTPUT_SHARED_IMAGE
+            {
+                return Err("scarlet-video: shared output was not negotiated");
+            }
+            let Some(frame) = self.dequeue_frame(request.stream_id)? else {
+                return Ok(0);
+            };
+            let image = frame
+                .image
+                .ok_or("scarlet-video: backend omitted shared image")?;
+            let task = mytask().ok_or("scarlet-video: no current task")?;
+            let handle = task
+                .handle_table
+                .insert_with_metadata(
+                    crate::object::KernelObject::Gpu(image),
+                    crate::device::gpu::child_handle_metadata(
+                        crate::object::handle::AccessMode::ReadOnly,
+                    ),
+                )
+                .map_err(|_| "scarlet-video: image handle allocation failed")?;
+            request.stream_id = frame.stream_id;
+            request.image_handle = handle;
+            request.timestamp = frame.frame.timestamp;
+            request.flags = frame.frame.flags;
+            if let Err(error) = write_user_value(arg, &request) {
+                task.handle_table.remove(handle);
+                return Err(error);
+            }
+            Ok(1)
         }
-        Ok(1)
     }
 
     fn handle_get_buffer(&self, arg: usize) -> Result<i32, &'static str> {

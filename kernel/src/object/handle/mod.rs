@@ -297,9 +297,10 @@ impl HandleTable {
             | KernelObject::MountNamespace(_)
             | KernelObject::ShieldPolicy(_)
             | KernelObject::ShieldPolicyFactory(_)
-            | KernelObject::Gpu(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => HandleType::Regular,
+            #[cfg(feature = "gpu")]
+            KernelObject::Gpu(_) => HandleType::Regular,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => HandleType::Regular,
             #[cfg(feature = "hypervisor")]
@@ -772,6 +773,7 @@ impl HandleTable {
                 readable,
                 writable,
             )),
+            #[cfg(feature = "gpu")]
             KernelObject::Gpu(gpu) => Some(introspection::KernelObjectInfo::for_gpu(
                 handle_role,
                 readable,
