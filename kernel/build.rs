@@ -42,4 +42,16 @@ fn main() {
     if !feature("UNIKERNEL") || feature("UNIKERNEL_LOCAL_SOCKETS") {
         println!("cargo:rustc-cfg=local_sockets");
     }
+
+    // File systems on a device. The full kernel registers every driver; a
+    // unikernel image names the ones its disks hold, since nothing in the
+    // application says which.
+    println!("cargo::rustc-check-cfg=cfg(fs_ext2)");
+    if !feature("UNIKERNEL") || feature("UNIKERNEL_EXT2") {
+        println!("cargo:rustc-cfg=fs_ext2");
+    }
+    println!("cargo::rustc-check-cfg=cfg(fs_fat32)");
+    if !feature("UNIKERNEL") || feature("UNIKERNEL_FAT32") {
+        println!("cargo:rustc-cfg=fs_fat32");
+    }
 }

@@ -13,8 +13,9 @@ package = "scarlet"
 # scarlet.local.toml.
 [bsp.kernel]
 source = { path = "../../kernel" }
-# The BSP mounts a disk, so it names the file component itself.
-features = { linux-boot = true, unikernel = true, abi-linux = true, unikernel-fs = true }
+# The disk holds ext2, which nothing in the application can tell, so the
+# project names it. The boot command line mounts it.
+features = { linux-boot = true, unikernel = true, abi-linux = true, unikernel-ext2 = true }
 
 [modules]
 

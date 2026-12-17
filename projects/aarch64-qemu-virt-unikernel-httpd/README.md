@@ -11,19 +11,20 @@ The image uses three of the kernel's
 
 - Files. The runner packs `rootfs/` into an initramfs, which the kernel unpacks
   into the root file system in memory, and `disk/` into an ext2 image, which
-  the BSP mounts at `/www/disk`. The server keeps its log on the disk.
-  `scarlet.toml` names the component because the BSP mounts the disk.
+  the boot command line mounts at `/www/disk` (`mount=vblk0:ext2:/www/disk`).
+  The server keeps its log on the disk. Which file system a disk holds is not
+  something the program shows, so `scarlet.toml` names `unikernel-ext2`.
 - The network. `cargo scarlet` selects it because the program links `socket`.
 - Devices. `scarlet_unikernel_platform_init` in `bsp/src/main.rs` registers the
   virtio-net, virtio-rng and virtio-blk drivers and the PL031 clock, and no
-  others.
+  others. The disk is `vblk0`.
 
 The scheduler stays off: the server handles one connection at a time, and the
 network stack's receive work runs when the server waits.
 
-The boot command line configures the interface and passes the program its
-arguments (port, directory, log file):
-`ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 -- 80 /www /www/disk/requests.log`.
+The boot command line configures the interface, mounts the disk and passes the
+program its arguments (port, directory, log file):
+`ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 mount=vblk0:ext2:/www/disk -- 80 /www /www/disk/requests.log`.
 
 The rest of the board setup, the linker script and the accelerator choice are
 those of

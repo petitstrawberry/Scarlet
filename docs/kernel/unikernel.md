@@ -14,6 +14,7 @@ off unless the image selects it.
 | `unikernel-terminal` | Terminal ioctls, controlling terminals, job control; turns the scheduler on | by name only |
 | `unikernel-fs` | A root file system in memory, the boot initramfs, and the calls that take a path | `openat` (`open`, `fopen`) |
 | `unikernel-procfs` | The synthesized files of `/proc` and `/sys`; turns the file component on | by name only |
+| `unikernel-ext2`, `unikernel-fat32` | That file system on a block device; turns the file component on | by name only |
 | `unikernel-network` | The Internet protocols (TCP, UDP, ICMP over IPv4) and the socket calls | `socket` |
 | `unikernel-local-sockets` | AF_UNIX sockets and socket pairs; turns the network component on | `socketpair` |
 
@@ -65,6 +66,8 @@ sets the wall clock.
 The bootloader's command line (`-append` in QEMU) is split at spaces, with no
 quoting:
 
+- `mount=<device>:<type>:<path>` mounts a file system on a block device (see
+  [Files](#files)).
 - `ip=<address> mask=<mask> gw=<gateway>` configure the first network
   interface. `ip=dhcp` asks a DHCP server for them once, before the
   application starts; the lease is not renewed. The messages are built and
@@ -82,18 +85,19 @@ starts; device nodes in the archive are skipped. `mount` can add further tmpfs
 mounts. `scarlet::unikernel::fs::unpack_cpio` unpacks an archive the BSP
 embedded itself.
 
-The BSP mounts a file system from a block device after `probe_devices`, naming
-the driver so that only that file system is linked:
+A file system on a block device is the one component the application cannot
+select: nothing in its code says what a disk holds. The project names it
+(`unikernel-ext2 = true`), and the boot command line mounts it once the BSP has
+probed the devices:
 
-```rust
-use scarlet::fs::vfs_v2::drivers::ext2::Ext2Driver;
-
-scarlet::unikernel::mount_block_device(&Ext2Driver, 0, "/data")?;
+```
+mount=vblk0:ext2:/data
 ```
 
-`Ext2Driver` and `Fat32Driver` exist. A project whose BSP mounts a device names
-`unikernel-fs` in its `scarlet.toml`, because the call does not make the image
-link `openat`.
+Block devices are named `vblk0`, `vblk1`, ... in the order they are found. A type
+the image does not link fails to mount with a message on the console, and the
+application starts anyway. A BSP that decides for itself calls
+`scarlet::unikernel::mount_block_device("vblk0", "ext2", "/data")`.
 
 Standard input, output and error are the boot console. Reading returns a line
 at a time.

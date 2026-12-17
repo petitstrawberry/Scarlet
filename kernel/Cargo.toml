@@ -79,6 +79,11 @@ unikernel-fs = ["unikernel"]
 # directories, mounts, memory and pressure reports) for a program that reads
 # them. Without it those paths are ordinary names in the file system.
 unikernel-procfs = ["unikernel-fs"]
+# Unikernel components: file systems on a block device. Nothing in the
+# application says which file system a disk holds, so a project names the ones
+# it uses; the boot command line's `mount=` or the BSP mounts them.
+unikernel-ext2 = ["unikernel-fs"]
+unikernel-fat32 = ["unikernel-fs"]
 # Unikernel component: the network stack and the socket calls. Without it they
 # fail with ENOSYS. `cargo scarlet` selects it for an application that creates
 # a socket. The BSP names the network device drivers.

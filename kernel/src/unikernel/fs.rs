@@ -2,8 +2,9 @@
 //!
 //! The root is a file system in memory. An image brings its files as a cpio
 //! archive, either the initramfs the boot loader passes or one the BSP links in
-//! and hands to [`unpack_cpio`], or on a block device the BSP mounts with
-//! [`mount_block_device`](super::mount_block_device).
+//! and hands to [`unpack_cpio`], or on a block device: the boot command line's
+//! `mount=` or the BSP ([`mount_block_device`](super::mount_block_device))
+//! mounts one with a file system the image selected.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -21,8 +22,19 @@ const O_WRONLY: u32 = 0o1;
 pub(super) fn init(application: &Task, initramfs: Option<MemoryArea>) {
     let manager = init_global_vfs_manager();
     // `mount(2)` creates a file system by its driver's name.
-    crate::fs::get_fs_driver_manager()
-        .register_driver(alloc::boxed::Box::new(crate::fs::vfs_v2::drivers::tmpfs::TmpFSDriver));
+    let drivers = crate::fs::get_fs_driver_manager();
+    drivers.register_driver(alloc::boxed::Box::new(
+        crate::fs::vfs_v2::drivers::tmpfs::TmpFSDriver,
+    ));
+    // The file systems on a device the image selected (`unikernel-ext2`, ...).
+    #[cfg(fs_ext2)]
+    drivers.register_driver(alloc::boxed::Box::new(
+        crate::fs::vfs_v2::drivers::ext2::Ext2Driver,
+    ));
+    #[cfg(fs_fat32)]
+    drivers.register_driver(alloc::boxed::Box::new(
+        crate::fs::vfs_v2::drivers::fat32::Fat32Driver,
+    ));
     application.set_vfs(manager.clone());
     manager
         .set_cwd_by_path("/")
@@ -38,13 +50,12 @@ pub(super) fn init(application: &Task, initramfs: Option<MemoryArea>) {
     }
 }
 
-/// Mount the file system `driver` finds on the `index`th block device.
+/// Mount the `fstype` file system on the block device `device` at `target`.
 pub(super) fn mount_block_device(
-    driver: &dyn crate::fs::FileSystemDriver,
-    index: usize,
+    device: &str,
+    fstype: &str,
     target: &str,
 ) -> Result<(), crate::fs::FileSystemError> {
-    use crate::device::DeviceType;
     use crate::fs::FileSystemError;
 
     let manager = crate::fs::vfs_v2::manager::get_global_vfs_manager_safe().ok_or_else(|| {
@@ -53,21 +64,53 @@ pub(super) fn mount_block_device(
             "the file system component has not started",
         )
     })?;
-    let device = crate::device::manager::DeviceManager::get_manager()
-        .get_devices_with_ids()
-        .into_iter()
-        .map(|(_, device)| device)
-        .filter(|device| device.device_type() == DeviceType::Block)
-        .nth(index)
+    let block_device = crate::device::manager::DeviceManager::get_manager()
+        .get_device_by_name(device)
         .and_then(|device| device.into_block_device())
-        .ok_or_else(|| FileSystemError::new(FileSystemErrorKind::DeviceError, "no such block device"))?;
-    let filesystem = driver.create_from_block(device, 512)?;
+        .ok_or_else(|| {
+            FileSystemError::new(FileSystemErrorKind::DeviceError, "no such block device")
+        })?;
+    // Only the drivers this image links are registered.
+    let filesystem =
+        crate::fs::get_fs_driver_manager().create_from_block(fstype, block_device, 512)?;
     match manager.create_dir(target) {
         Ok(()) => {}
         Err(error) if error.kind == FileSystemErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     manager.mount(filesystem, target, 0)
+}
+
+/// Mount what the boot command line names: `mount=<device>:<type>:<path>`,
+/// for example `mount=vblk0:ext2:/data`, once the BSP has probed the devices.
+pub(super) fn mount_from_cmdline(cmdline: &str) {
+    for word in cmdline.split_whitespace() {
+        if word == "--" {
+            break;
+        }
+        let Some(spec) = word.strip_prefix("mount=") else {
+            continue;
+        };
+        let mut parts = spec.splitn(3, ':');
+        let (Some(device), Some(fstype), Some(target)) = (parts.next(), parts.next(), parts.next())
+        else {
+            crate::println!(
+                "[unikernel] mount={}: expected <device>:<type>:<path>",
+                spec
+            );
+            continue;
+        };
+        match mount_block_device(device, fstype, target) {
+            Ok(()) => crate::println!("[unikernel] mounted {} ({}) at {}", device, fstype, target),
+            Err(error) => crate::println!(
+                "[unikernel] mount {} ({}) at {}: {}",
+                device,
+                fstype,
+                target,
+                error.message
+            ),
+        }
+    }
 }
 
 /// Unpack a cpio archive ("newc" format) into the root file system.
@@ -136,8 +179,7 @@ fn unpack(manager: &Arc<VfsManager>, archive: &[u8]) -> Result<usize, &'static s
                 write_file(manager, &path, data)?;
             }
             MODE_SYMLINK => {
-                let target =
-                    core::str::from_utf8(data).map_err(|_| "cpio: a link is not UTF-8")?;
+                let target = core::str::from_utf8(data).map_err(|_| "cpio: a link is not UTF-8")?;
                 manager
                     .create_symlink(&path, target)
                     .map_err(|_| "cpio: cannot create a symbolic link")?;

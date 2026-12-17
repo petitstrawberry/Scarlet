@@ -55,7 +55,7 @@ qemu() {
     -drive "file=$WORK/disk.img,format=raw,if=none,id=disk0" \
     -device virtio-blk-device,drive=disk0 \
     -kernel "$WORK/Image" -initrd "$WORK/initramfs" \
-    -append "$ADDRESS -- 80 /www /www/disk/requests.log" "$@"
+    -append "$ADDRESS mount=vblk0:ext2:/www/disk -- 80 /www /www/disk/requests.log" "$@"
 }
 if [ "${SCARLET_HTTPD_SERVE:-0}" = 1 ]; then
   echo "serving on http://127.0.0.1:$PORT/ (Ctrl-A X stops QEMU)" >&2

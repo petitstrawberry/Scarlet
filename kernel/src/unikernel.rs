@@ -121,26 +121,23 @@ pub fn probe_devices() {
         .populate_devices_from_source(&context().device_source, None);
 }
 
-/// Mount the file system on a block device at `target`.
+/// Mount the `fstype` file system on the block device `device` (such as
+/// `vblk0`) at `target`, creating `target` if it does not exist.
 ///
-/// The BSP calls this after [`probe_devices`], naming the driver so that only
-/// that file system is linked, for example
-/// [`Ext2Driver`](crate::fs::vfs_v2::drivers::ext2::Ext2Driver). `index`
-/// counts the block devices in the order they were found. `target` is created
-/// if it does not exist.
-///
-/// Fails without the file component (`unikernel-fs`), which a project whose
-/// BSP mounts a device names in its `scarlet.toml`.
+/// For a BSP that decides what to mount itself; usually the boot command
+/// line's `mount=<device>:<type>:<path>` does it. Only the file systems the
+/// image selects (`unikernel-ext2`, `unikernel-fat32`) are available, and
+/// without the file component (`unikernel-fs`) this fails.
 pub fn mount_block_device(
-    driver: &dyn crate::fs::FileSystemDriver,
-    index: usize,
+    device: &str,
+    fstype: &str,
     target: &str,
 ) -> Result<(), crate::fs::FileSystemError> {
     #[cfg(feature = "unikernel-fs")]
-    return fs::mount_block_device(driver, index, target);
+    return fs::mount_block_device(device, fstype, target);
     #[cfg(not(feature = "unikernel-fs"))]
     {
-        let _ = (driver, index, target);
+        let _ = (device, fstype, target);
         Err(crate::fs::FileSystemError::new(
             crate::fs::FileSystemErrorKind::NotSupported,
             "the file component is off",
@@ -210,6 +207,8 @@ pub fn unikernel_entry(boot_info: &BootInfo, heap_paddr: PhysicalMemoryArea) -> 
     // SAFETY: Unikernel mode requires the linked BSP to provide this symbol.
     // The kernel heap and page table are ready and interrupts are disabled.
     unsafe { scarlet_unikernel_platform_init() };
+    #[cfg(feature = "unikernel-fs")]
+    fs::mount_from_cmdline(context().cmdline);
     #[cfg(feature = "network")]
     crate::network::config::apply_cmdline_config(context().cmdline);
     run(application, cpu_id)
