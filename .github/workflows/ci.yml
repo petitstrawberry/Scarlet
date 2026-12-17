@@ -283,3 +283,23 @@ jobs:
         name: ${{ env.CACHIX_CACHE_NAME }}
     - name: Test Native Wi-Fi in QEMU
       run: nix develop .#default --command python3 tools/test-${{ matrix.suite }}.py
+    - name: Show guest log tail on failure
+      if: failure()
+      run: |
+        for log in .build/${{ matrix.suite }}/*.log; do
+          [ -f "$log" ] || continue
+          echo "::group::$log (last 200 lines)"
+          tail -n 200 "$log"
+          echo "::endgroup::"
+        done
+    - name: Upload wireless test evidence on failure
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-wireless-${{ matrix.suite }}-${{ github.run_attempt }}
+        path: |
+          .build/${{ matrix.suite }}/*.log
+          .build/${{ matrix.suite }}/*.pcap
+          .build/${{ matrix.suite }}/*.json
+        if-no-files-found: warn
+        retention-days: 14
