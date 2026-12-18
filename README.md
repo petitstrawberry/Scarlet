@@ -1,6 +1,6 @@
-# Scarlet
-
 <div align="center">
+
+<h1><img src="docs/assets/logo/scarlet-logo.svg" alt="Scarlet" height="120"></h1>
 
 **A Rust operating system kernel and reference distribution for multi-ABI systems.**
 
