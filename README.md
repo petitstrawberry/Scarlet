@@ -122,10 +122,10 @@ This follows the `dev` branch. The latest release, **Scarlet 1.0.1 "Akane"**,
 is the `distro-v1.0.1` tag; it predates much of what is described above.
 
 On desktop hosts, full images open a GL-enabled QEMU window automatically
-(Cocoa with Retina on macOS; GTK or SDL on Linux). The CPU runs on HVF on
-Apple Silicon Macs and on TCG elsewhere by default, and serial logs remain in the terminal. For KVM/HVF setup, headless/VNC
-options, builds, and development commands, see the
-[development guide](docs/development/README.md).
+(Cocoa with Retina on macOS; GTK or SDL on Linux). By default the CPU runs on
+HVF on Apple Silicon Macs and on TCG elsewhere, and serial logs remain in the
+terminal. For KVM/HVF setup, headless/VNC options, builds, and development
+commands, see the [development guide](docs/development/README.md).
 For physical devices, follow the relevant [hardware project](#hardware-support).
 
 ## Documentation
