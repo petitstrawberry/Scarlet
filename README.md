@@ -101,25 +101,25 @@ instructions.
 
 ## Quick Start
 
-Everything is built with Nix. Clone the repository, enter the development
-shell, make a disk once, and boot the image in QEMU:
-
-AArch64 is the recommended starting point, with more runtime validation at
-present. RISC-V 64 is also available.
+All it takes is Nix. Clone the repository, make a disk once, and boot the
+AArch64 full image in QEMU:
 
 ```bash
 git clone https://github.com/petitstrawberry/Scarlet.git
 cd Scarlet
-nix develop
 
-# Make a disk once, then boot the AArch64 full image. The disk keeps the
-# guest's writes across runs.
-cargo make new-disk-aarch64
-cargo make run-aarch64
+# Make a disk once, then boot with it. The disk keeps the guest's writes
+# across runs.
+nix run .#new-disk-aarch64-limine-full
+nix run .#run-aarch64-limine-full
 
-# Or build and run the RISC-V full image.
-cargo make run-riscv64
+# On Apple Silicon macOS, use hardware acceleration.
+SCARLET_QEMU_ACCEL=hvf nix run .#run-aarch64-limine-full
 ```
+
+AArch64 is the recommended starting point, with more runtime validation at
+present. RISC-V 64 and the other projects are run from the Nix development
+shell; see the [development guide](docs/development/README.md).
 
 This follows the `dev` branch. The latest release, **Scarlet 1.0.1 "Akane"**,
 is the `distro-v1.0.1` tag; it predates much of what is described above.
