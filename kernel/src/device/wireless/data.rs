@@ -493,9 +493,9 @@ impl NetworkInterface for WirelessInterface {
                 let link_id = s.gate.link_id;
                 if control
                     && s.association.is_some()
-                    && packet.link_token.is_some_and(|(link, epoch)| {
-                        link == link_id && epoch >= association_epoch
-                    })
+                    && packet
+                        .link_token
+                        .is_some_and(|(link, epoch)| link == link_id && epoch >= association_epoch)
                 {
                     let own = *self.transport.mac_address().as_bytes();
                     admit_control_only(&mut s, own, packet);
