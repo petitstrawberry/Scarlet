@@ -85,6 +85,7 @@ let
           "/modules"
           # Userspace crates the kernel and its hosted runtime depend on.
           "/user/lib/scarlet-abi"
+          "/user/lib/scarlet-dhcp"
           "/user/lib/scarlet-loader-core"
         ]
         ++ paths
