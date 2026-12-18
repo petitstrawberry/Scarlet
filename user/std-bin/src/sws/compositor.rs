@@ -9443,10 +9443,21 @@ impl Compositor {
                                 state.last_width,
                                 state.last_height,
                             );
-                            if let Some(window) =
-                                self.window_manager.get_window_mut(state.window_id)
-                            {
-                                window.set_scene_extent(width, height);
+                            // The surface rectangle changes here, before the
+                            // client's ResizeWindow arrives. That later event
+                            // sees only the new extent, so damage the area the
+                            // window covered before the drag now.
+                            let resized =
+                                self.window_manager
+                                    .get_window_mut(state.window_id)
+                                    .map(|window| {
+                                        let old_surface = window.surface_geometry();
+                                        window.set_scene_extent(width, height);
+                                        (old_surface, window.surface_geometry())
+                                    });
+                            if let Some((old_surface, new_surface)) = resized {
+                                self.add_pending_damage(old_surface);
+                                self.add_pending_damage(new_surface);
                             }
                             self.send_current_window_configure(state.window_id);
                         }
