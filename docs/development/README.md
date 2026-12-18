@@ -84,20 +84,22 @@ Full projects use 4 vCPUs by default; microvm uses 1. `SCARLET_QEMU_SMP`
 overrides either default. These are fixed defaults, not based on the host's
 CPU count.
 
-CPU acceleration defaults to TCG on every host. Select KVM or HVF explicitly
-when your host supports running the guest architecture:
+The AArch64 full runner uses HVF by default on an Apple Silicon Mac that can
+run Hypervisor.framework guests, and TCG everywhere else. The RISC-V full and
+microvm runners default to TCG on every host. Select another accelerator with
+`SCARLET_QEMU_ACCEL`:
 
 ```sh
-# Apple Silicon macOS, AArch64 guest.
-SCARLET_QEMU_ACCEL=hvf cargo make run-aarch64
-
 # AArch64 Linux host with usable KVM, AArch64 guest.
 SCARLET_QEMU_ACCEL=kvm cargo make run-aarch64
+
+# Apple Silicon macOS, without HVF.
+SCARLET_QEMU_ACCEL=tcg cargo make run-aarch64
 ```
 
-Use TCG for AArch64 or RISC-V guests on x86 hosts. There is no automatic
-accelerator detection or fallback after an explicitly selected accelerator
-fails. The microvm project's nested-guest workflow also defaults to TCG.
+Use TCG for AArch64 or RISC-V guests on x86 hosts. An accelerator that fails,
+the default included, is not retried with another. The microvm project's
+nested-guest workflow also defaults to TCG.
 
 See [QEMU runner configuration](qemu.md) for KVM/HVF prerequisites, display
 examples, and the environment-variable reference, including per-project
