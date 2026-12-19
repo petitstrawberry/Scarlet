@@ -59,6 +59,12 @@ if ! $probe; then
     mkdir "$app/Frameworks"
     cp -R "$network_dir/Frameworks/." "$app/Frameworks/"
     cp -R "$network_dir/Resources/." "$app/"
+    # The Home screen icon, with a dark appearance; its Info.plist keys are
+    # merged below.
+    /usr/bin/xcrun actool "$project/bsp/Assets.xcassets" --compile "$app" \
+        --platform "$sdk" --minimum-deployment-target 16.0 --app-icon AppIcon \
+        --target-device iphone --target-device ipad \
+        --output-partial-info-plist "$out/assets-info.plist" > /dev/null
 fi
 
 package_guest() {
@@ -163,6 +169,9 @@ for directory, name, kind, ident in bundles:
                 "UIApplicationSupportsMultipleScenes": False,
             },
         )
+        assets = Path(build) / "assets-info.plist"
+        if assets.exists():
+            info.update(plistlib.loads(assets.read_bytes()))
         if (Path(app) / "Frameworks/ScarletSlirp.framework").is_dir():
             info["NSLocalNetworkUsageDescription"] = (
                 "Allows Scarlet apps to connect to devices on your local network."
