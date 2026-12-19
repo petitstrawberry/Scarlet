@@ -442,10 +442,9 @@ fn poll(zone: &ThermalZone) -> Result<(), &'static str> {
                 error
             );
         }
-    } else if sample_count == 1
-        || sample_count % 30 == 0
-        || sample_count <= 600 && sample_count % 5 == 0
-    {
+    } else if sample_count == 1 {
+        // Later samples are read from /dev/thermal; the console only reports
+        // faults and cooling changes.
         for (sensor, temperature) in readings {
             crate::println!(
                 "thermal: {} {}={}mC",
