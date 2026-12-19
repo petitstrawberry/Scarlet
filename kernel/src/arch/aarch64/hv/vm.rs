@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use super::guest_vcpu::GuestVcpu;
 use super::mmu::{
-    STAGE2_MAX_PAGE_LEVEL, alloc_vmid, free_stage2, get_stage2_root, init_stage2,
-    map_stage2_page_at_level_no_flush, set_guest_root_stage2, verify_hgatp_stage2,
+    STAGE2_MAX_PAGE_LEVEL, alloc_vmid, flush_local_stage2_tlb, free_stage2, get_stage2_root,
+    init_stage2, map_stage2_page_at_level, set_guest_root_stage2,
 };
 use super::switch::{
     HostHvContext, arch_run_guest_loop, current_host_hv_context, save_current_host_hv_context,
@@ -18,6 +18,7 @@ use super::sysreg::GuestSystemRegs;
 use super::trap::arch_guest_trap_handler;
 use super::vgic::VgicState;
 use crate::arch::{Mode, Trapframe};
+use crate::environment::MAX_NUM_CPUS;
 use crate::hypervisor::memory::{MemorySlot, MemorySlotFlags, MemorySlotManager};
 use crate::hypervisor::mmio::VirtualMmioDeviceRef;
 use crate::hypervisor::types::{InterruptType, VmExit};
@@ -208,6 +209,12 @@ fn restore_host_user_fpu(task: &crate::task::Task) {
 struct VcpuInternalState {
     guest: GuestVcpu,
     vgic: VgicState,
+    /// Some external interrupt may be in a list register, so its completion
+    /// has to be folded back after an exit.
+    external_injected: bool,
+    /// Some pending external interrupt may still need a list register, even
+    /// if no line changes before the next entry.
+    external_waiting: bool,
 }
 
 pub struct Aarch64VcpuObject {
@@ -234,6 +241,8 @@ impl Aarch64VcpuObject {
             state: IrqSpinLock::new(VcpuInternalState {
                 guest: GuestVcpu::new(vm.id(), id),
                 vgic: VgicState::new(num_lrs),
+                external_injected: false,
+                external_waiting: false,
             }),
             irqs_pending: AtomicU64::new(0),
             irqs_pending_mask: AtomicU64::new(0),
@@ -257,7 +266,7 @@ impl Aarch64VcpuObject {
         vcpu: &mut GuestVcpu,
         vgic: &mut VgicState,
         vm: &Aarch64VmObject,
-        invalidate_stage2: bool,
+        install_stage2: bool,
     ) {
         // Step 1: Save host EL2 state
         enable_guest_timer_ppi_for_current_cpu();
@@ -332,8 +341,8 @@ impl Aarch64VcpuObject {
         });
 
         // Step 2: Set VTTBR_EL2 to guest stage-2 page table
-        if invalidate_stage2 {
-            vm.set_guest_root_pagetable();
+        if install_stage2 {
+            vm.set_guest_root_pagetable(self.id);
         }
 
         // Step 3: Restore guest VGIC state while still using the host VHE
@@ -392,14 +401,19 @@ impl Aarch64VcpuObject {
             .fetch_or(IRQ_BIT_TIMER, Ordering::Release);
     }
 
-    fn sync_interrupts(&self, vgic: &mut VgicState) {
-        if let Some(vm) = self.vm.upgrade() {
+    fn sync_interrupts(&self, state: &mut VcpuInternalState) {
+        let vgic = &mut state.vgic;
+        if vgic.resample_generation.iter().any(|token| *token != 0)
+            && let Some(vm) = self.vm.upgrade()
+        {
             for (interrupt, generation) in super::vgic::take_resample_completions(vgic) {
                 if generation != 0 {
                     let index = interrupt as usize / 64;
                     if index < EXTERNAL_IRQ_BITMAP_WORDS {
                         self.external_irqs_injected.lock()[index] &= !(1u64 << (interrupt % 64));
                     }
+                    // A line that is still high is delivered again.
+                    state.external_waiting = true;
                     vm.irq_events.complete(
                         crate::hypervisor::irq::IrqRoute {
                             vcpu: self.id,
@@ -424,8 +438,15 @@ impl Aarch64VcpuObject {
             }
         }
 
+        if !state.external_injected {
+            return;
+        }
         let edge_snapshot = *self.external_irqs_edge.lock();
         let injected_snapshot = *self.external_irqs_injected.lock();
+        if injected_snapshot.iter().all(|word| *word == 0) {
+            state.external_injected = false;
+            return;
+        }
         let mut completed = [0u64; EXTERNAL_IRQ_BITMAP_WORDS];
         for (word_index, word) in edge_snapshot.iter().enumerate() {
             let mut bits = *word & injected_snapshot[word_index];
@@ -449,6 +470,7 @@ impl Aarch64VcpuObject {
                     edge[i] &= !completed[i];
                     injected[i] &= !completed[i];
                 }
+                state.external_injected = injected.iter().any(|word| *word != 0);
             }
             {
                 let mut changed = self.external_irqs_changed.lock();
@@ -461,7 +483,8 @@ impl Aarch64VcpuObject {
         }
     }
 
-    fn inject_pending_interrupts(&self, vgic: &mut VgicState) {
+    fn inject_pending_interrupts(&self, state: &mut VcpuInternalState) {
+        let vgic = &mut state.vgic;
         let mask = self.irqs_pending_mask.swap(0, Ordering::AcqRel);
         let pending = self.irqs_pending.load(Ordering::Acquire);
         let val = pending & mask;
@@ -524,12 +547,22 @@ impl Aarch64VcpuObject {
             }
         }
 
+        if (mask & IRQ_BIT_EXTERNAL_LINE) == 0 && !state.external_waiting {
+            return;
+        }
+        state.external_waiting = false;
         let external = *self.external_irqs_pending.lock();
         let injected_snapshot = *self.external_irqs_injected.lock();
         for (word_index, word) in external.iter().enumerate() {
             // Edge IRQs remain pending until the LR is consumed, but must not be
             // re-injected on every VM exit while the previous LR is still live.
             let mut bits = *word & !injected_snapshot[word_index];
+            if bits != 0 {
+                // Delivery can fail for want of a list register; look again
+                // on the next entry.
+                state.external_waiting = true;
+                state.external_injected = true;
+            }
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 let virq = (word_index * 64 + bit) as u32;
@@ -752,8 +785,8 @@ impl VcpuObject for Aarch64VcpuObject {
         {
             let vcpu_state = &mut *vcpu;
             self.update_virtual_timer_irq(&mut vcpu_state.guest);
-            self.sync_interrupts(&mut vcpu_state.vgic);
-            self.inject_pending_interrupts(&mut vcpu_state.vgic);
+            self.sync_interrupts(vcpu_state);
+            self.inject_pending_interrupts(vcpu_state);
         }
 
         {
@@ -771,12 +804,11 @@ impl VcpuObject for Aarch64VcpuObject {
         unsafe { arch_run_guest_loop(&mut guest_tf, &vcpu.guest, arch) };
 
         loop {
-            vcpu.guest.save_fpu();
             self.save_guest_vgic_state(&mut vcpu.vgic);
             self.restore_host_vgic_state();
             // Fold completions before returning WFI to userspace, otherwise
             // the device waiting on resample could never wake the guest again.
-            self.sync_interrupts(&mut vcpu.vgic);
+            self.sync_interrupts(&mut vcpu);
             vcpu.guest.save(&guest_tf);
 
             match arch_guest_trap_handler(&mut guest_tf, &vm, &mut vcpu.guest) {
@@ -785,35 +817,31 @@ impl VcpuObject for Aarch64VcpuObject {
                     // for host Rust code. Retire it before releasing the IRQ lock
                     // and returning to a caller that can schedule or run another VM.
                     super::trap::clear_guest_mode();
+                    // The kernel is built without FP/SIMD, so the guest's
+                    // registers stay live until something else may run.
+                    vcpu.guest.save_fpu();
                     self.prepare_normal_task_and_save_guest(&task, &mut vcpu.guest, &mut guest_tf);
                     restore_host_user_fpu(&task);
                     return Ok(exit);
                 }
                 None => {
                     vcpu.guest.save(&guest_tf);
-                    // Save the actual guest EL12 system register state before re-entry.
-                    // Without this, setup_for_guest() would restore stale sysregs from
-                    // before the guest ran, clobbering any EL1 sysreg changes the guest
-                    // made during its last execution phase.
-                    vcpu.guest.sysregs.take_pending_into();
                     {
                         let vcpu_state = &mut *vcpu;
                         self.update_virtual_timer_irq(&mut vcpu_state.guest);
-                        self.sync_interrupts(&mut vcpu_state.vgic);
-                        self.inject_pending_interrupts(&mut vcpu_state.vgic);
+                        // Completions were folded right after the exit.
+                        self.inject_pending_interrupts(vcpu_state);
                         self.setup_for_guest(
                             &task,
                             &mut vcpu_state.guest,
                             &mut vcpu_state.vgic,
                             &vm,
                             // No scheduler switch is possible while the vCPU
-                            // IRQ lock is held. Stage-2 faults already invalidate
-                            // after updating their mappings. The world switch
-                            // retains VTTBR until this KVM_RUN returns.
+                            // IRQ lock is held, and the world switch retains
+                            // VTTBR until this KVM_RUN returns.
                             false,
                         );
                     }
-                    vcpu.guest.restore_fpu();
                     // SAFETY: same contract as the initial guest entry above.
                     unsafe { arch_run_guest_loop(&mut guest_tf, &vcpu.guest, arch) };
                 }
@@ -842,6 +870,10 @@ pub struct Aarch64VmObject {
     owner_mm: VirtualMemoryManager,
     state: IrqSpinLock<VmInternalState>,
     irq_events: Arc<crate::hypervisor::irq::InterruptEvents>,
+    /// Generation and number in the hardware VMID space; 0 before first entry.
+    hardware_vmid: AtomicU64,
+    /// The vCPU each CPU last ran for this VM.
+    last_vcpu: [AtomicU32; MAX_NUM_CPUS],
 }
 
 impl Drop for Aarch64VmObject {
@@ -860,6 +892,8 @@ impl Aarch64VmObject {
             id,
             owner_mm,
             irq_events: crate::hypervisor::irq::InterruptEvents::new(),
+            hardware_vmid: AtomicU64::new(0),
+            last_vcpu: [const { AtomicU32::new(VcpuId::MAX) }; MAX_NUM_CPUS],
             state: IrqSpinLock::new(VmInternalState {
                 vcpus: Vec::new(),
                 memory_slots: MemorySlotManager::new(),
@@ -996,7 +1030,7 @@ impl Aarch64VmObject {
         for level in (0..=level).rev() {
             let page_size = stage2_page_size(level);
             let page_mask = page_size - 1;
-            match map_stage2_page_at_level_no_flush(
+            match map_stage2_page_at_level(
                 root,
                 gpa & !page_mask,
                 hpa & !page_mask,
@@ -1004,10 +1038,7 @@ impl Aarch64VmObject {
                 state.vmid,
                 level,
             ) {
-                Ok(()) => {
-                    set_guest_root_stage2(root, state.vmid);
-                    return Ok(());
-                }
+                Ok(()) => return Ok(()),
                 Err("Cannot replace existing stage2 page table with a leaf") if level > 0 => {}
                 Err(e) => return Err(e),
             }
@@ -1016,23 +1047,21 @@ impl Aarch64VmObject {
         Err("Cannot replace existing stage2 page table with a leaf")
     }
 
-    fn set_guest_root_pagetable(&self) {
-        let state = self.state.lock();
-        if let Some(root) = get_stage2_root(state.vmid) {
-            // SAFETY: get_stage2_root returns a valid raw pointer to this VM's
-            // stage-2 root page table while the VM exists.
-            let root = unsafe { &*root };
-            set_guest_root_stage2(root, state.vmid);
-        }
-    }
-
-    pub fn verify_guest_root_pagetable(&self) {
-        let state = self.state.lock();
-        if let Some(root) = get_stage2_root(state.vmid) {
-            // SAFETY: get_stage2_root returns a valid raw pointer to this VM's
-            // stage-2 root page table while the VM exists.
-            let root = unsafe { &*root };
-            verify_hgatp_stage2(root, state.vmid);
+    /// Install this VM's stage-2 tables to run `vcpu` on this CPU, which the
+    /// caller must not leave until it retires them.
+    fn set_guest_root_pagetable(&self, vcpu: VcpuId) {
+        let cpu = crate::arch::get_cpu().get_cpuid();
+        let vmid = self.state.lock().vmid;
+        let Some(root) = get_stage2_root(vmid) else {
+            return;
+        };
+        // SAFETY: get_stage2_root returns a valid raw pointer to this VM's
+        // stage-2 root page table while the VM exists.
+        set_guest_root_stage2(unsafe { &*root }, cpu, &self.hardware_vmid);
+        // vCPUs share the VMID, but each may use the same ASID for a different
+        // address space. Drop what another one left on this CPU.
+        if self.last_vcpu[cpu].swap(vcpu, Ordering::Relaxed) != vcpu {
+            flush_local_stage2_tlb();
         }
     }
 
