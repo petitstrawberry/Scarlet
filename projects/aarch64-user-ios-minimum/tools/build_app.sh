@@ -59,9 +59,10 @@ if ! $probe; then
     mkdir "$app/Frameworks"
     cp -R "$network_dir/Frameworks/." "$app/Frameworks/"
     cp -R "$network_dir/Resources/." "$app/"
-    # The Home screen icon, with a dark appearance; its Info.plist keys are
-    # merged below.
-    /usr/bin/xcrun actool "$project/bsp/Assets.xcassets" --compile "$app" \
+    # The Home screen icon, an Icon Composer document with its layers cut
+    # from docs/assets/logo/scarlet-bird.svg; actool also renders the
+    # bitmaps older iOS releases use. Its Info.plist keys are merged below.
+    /usr/bin/xcrun actool "$project/bsp/AppIcon.icon" --compile "$app" \
         --platform "$sdk" --minimum-deployment-target 16.0 --app-icon AppIcon \
         --target-device iphone --target-device ipad \
         --output-partial-info-plist "$out/assets-info.plist" > /dev/null
