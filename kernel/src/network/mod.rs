@@ -191,10 +191,11 @@ pub trait NetworkInterface: Send + Sync {
     }
 
     /// Close ordinary data queues during a key change within one association.
-    /// Transports with a separate uncontrolled port may retain its EAPOL frames;
-    /// connection teardown must still use `retire_packets` to retire everything.
-    fn retire_data_packets(&self) -> Result<(), &'static str> {
-        self.retire_packets()
+    /// Completed RX frames are handed back rather than discarded: the caller
+    /// keeps its uncontrolled-port (EAPOL) frames and must drop everything else.
+    /// Connection teardown must still use `retire_packets` to retire everything.
+    fn retire_data_packets(&self) -> Result<Vec<DevicePacket>, &'static str> {
+        self.retire_packets().map(|()| Vec::new())
     }
 
     /// Get the configured primary IPv4 address.

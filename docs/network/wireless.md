@@ -299,7 +299,12 @@ not a radio ACK or a verified handshake. RX validates source peer, local or
 Unrelated peers and normal traffic cannot enter the authentication inbox.
 
 Ingress packets retain the current link token before deferred processing, even
-while only the uncontrolled port is available. The EAPOL inbox is bounded to 32
+while only the uncontrolled port is available. Closing the controlled port within
+one association (SetControlledPort(false), InstallKey, DeleteKey) retires ordinary
+data only: EAPOL already received for that association, whether still in the
+transport RX ring or stamped and awaiting deferred delivery, still reaches the
+inbox, and everything else from before the closure is dropped. Only association
+or transport changes retire the uncontrolled port. The EAPOL inbox is bounded to 32
 PDUs and has monotonic sequence IDs. Only the controller can read its contents.
 RxEapol peeks and commits consumption after successful usercopy, so short buffers
 and failed output do not discard authentication data. `EVENT_EAPOL` makes a

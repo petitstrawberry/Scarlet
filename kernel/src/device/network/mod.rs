@@ -271,6 +271,12 @@ pub trait NetworkDevice: Device {
     fn retire_packets(&self) -> Result<(), &'static str> {
         Err("Packet retirement unsupported")
     }
+    /// Like `retire_packets`, but hand completed RX frames back instead of
+    /// discarding them, so a controlled-port owner can keep the frames of its
+    /// uncontrolled port (EAPOL) and drop the rest itself.
+    fn retire_packets_returning_rx(&self) -> Result<Vec<DevicePacket>, &'static str> {
+        self.retire_packets().map(|()| Vec::new())
+    }
 
     /// Get network device statistics
     fn get_stats(&self) -> NetworkStats;

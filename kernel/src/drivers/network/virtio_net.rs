@@ -1048,6 +1048,11 @@ impl NetworkDevice for VirtioNetDevice {
         true
     }
     fn retire_packets(&self) -> Result<(), &'static str> {
+        let discarded = self.retire_packets_returning_rx()?;
+        self.stats.lock().dropped += discarded.len() as u64;
+        Ok(())
+    }
+    fn retire_packets_returning_rx(&self) -> Result<Vec<DevicePacket>, &'static str> {
         {
             // Same queue -> TX lock order as send/completion. Submitted DMA is
             // retained; only the not-yet-published software FIFO is discarded.
@@ -1058,9 +1063,7 @@ impl NetworkDevice for VirtioNetDevice {
                 state.reclaim(&mut queues[1])?;
             }
         }
-        let discarded = self.process_received_packets()?;
-        self.stats.lock().dropped += discarded.len() as u64;
-        Ok(())
+        self.process_received_packets()
     }
 
     fn get_stats(&self) -> NetworkStats {
