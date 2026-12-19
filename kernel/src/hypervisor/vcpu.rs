@@ -31,6 +31,11 @@ pub struct VcpuOneReg {
 pub fn mark_current_task_running_hv_vcpu() {
     let cpu_id = crate::arch::get_cpu().get_cpuid();
     if let Some(task) = crate::sched::scheduler::current_task(cpu_id) {
+        // Renewing the slice on every entry would reprogram the timer each
+        // time and let a vCPU that exits often hold its CPU indefinitely.
+        if task.time_slice_duration_ns() == HV_VCPU_TIME_SLICE_NS {
+            return;
+        }
         task.set_time_slice_duration_ns(HV_VCPU_TIME_SLICE_NS);
         crate::sched::scheduler::refresh_current_task_slice(cpu_id);
     }
