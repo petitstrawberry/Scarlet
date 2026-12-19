@@ -1,6 +1,11 @@
 <div align="center">
 
-<h1><img src="docs/assets/logo/scarlet-logo.svg" alt="Scarlet" height="120"></h1>
+<h1>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo/scarlet-logo-dark.svg">
+  <img src="docs/assets/logo/scarlet-logo.svg" alt="Scarlet" height="120">
+</picture>
+</h1>
 
 **A Rust operating system kernel and its reference distribution: one kernel, from full desktop to unikernel, on hardware or on another OS.**
 
