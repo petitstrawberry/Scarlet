@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use super::guest_vcpu::GuestVcpu;
 use super::mmu::{
-    STAGE2_MAX_PAGE_LEVEL, alloc_vmid, free_stage2, get_stage2_root, init_stage2,
-    map_stage2_page_at_level_no_flush, set_guest_root_stage2, verify_hgatp_stage2,
+    STAGE2_MAX_PAGE_LEVEL, alloc_vmid, flush_local_stage2_tlb, free_stage2, get_stage2_root,
+    init_stage2, map_stage2_page_at_level, set_guest_root_stage2,
 };
 use super::switch::{
     HostHvContext, arch_run_guest_loop, current_host_hv_context, save_current_host_hv_context,
@@ -18,6 +18,7 @@ use super::sysreg::GuestSystemRegs;
 use super::trap::arch_guest_trap_handler;
 use super::vgic::VgicState;
 use crate::arch::{Mode, Trapframe};
+use crate::environment::MAX_NUM_CPUS;
 use crate::hypervisor::memory::{MemorySlot, MemorySlotFlags, MemorySlotManager};
 use crate::hypervisor::mmio::VirtualMmioDeviceRef;
 use crate::hypervisor::types::{InterruptType, VmExit};
@@ -257,7 +258,7 @@ impl Aarch64VcpuObject {
         vcpu: &mut GuestVcpu,
         vgic: &mut VgicState,
         vm: &Aarch64VmObject,
-        invalidate_stage2: bool,
+        install_stage2: bool,
     ) {
         // Step 1: Save host EL2 state
         enable_guest_timer_ppi_for_current_cpu();
@@ -332,8 +333,8 @@ impl Aarch64VcpuObject {
         });
 
         // Step 2: Set VTTBR_EL2 to guest stage-2 page table
-        if invalidate_stage2 {
-            vm.set_guest_root_pagetable();
+        if install_stage2 {
+            vm.set_guest_root_pagetable(self.id);
         }
 
         // Step 3: Restore guest VGIC state while still using the host VHE
@@ -807,9 +808,8 @@ impl VcpuObject for Aarch64VcpuObject {
                             &mut vcpu_state.vgic,
                             &vm,
                             // No scheduler switch is possible while the vCPU
-                            // IRQ lock is held. Stage-2 faults already invalidate
-                            // after updating their mappings. The world switch
-                            // retains VTTBR until this KVM_RUN returns.
+                            // IRQ lock is held, and the world switch retains
+                            // VTTBR until this KVM_RUN returns.
                             false,
                         );
                     }
@@ -842,6 +842,10 @@ pub struct Aarch64VmObject {
     owner_mm: VirtualMemoryManager,
     state: IrqSpinLock<VmInternalState>,
     irq_events: Arc<crate::hypervisor::irq::InterruptEvents>,
+    /// Generation and number in the hardware VMID space; 0 before first entry.
+    hardware_vmid: AtomicU64,
+    /// The vCPU each CPU last ran for this VM.
+    last_vcpu: [AtomicU32; MAX_NUM_CPUS],
 }
 
 impl Drop for Aarch64VmObject {
@@ -860,6 +864,8 @@ impl Aarch64VmObject {
             id,
             owner_mm,
             irq_events: crate::hypervisor::irq::InterruptEvents::new(),
+            hardware_vmid: AtomicU64::new(0),
+            last_vcpu: [const { AtomicU32::new(VcpuId::MAX) }; MAX_NUM_CPUS],
             state: IrqSpinLock::new(VmInternalState {
                 vcpus: Vec::new(),
                 memory_slots: MemorySlotManager::new(),
@@ -996,7 +1002,7 @@ impl Aarch64VmObject {
         for level in (0..=level).rev() {
             let page_size = stage2_page_size(level);
             let page_mask = page_size - 1;
-            match map_stage2_page_at_level_no_flush(
+            match map_stage2_page_at_level(
                 root,
                 gpa & !page_mask,
                 hpa & !page_mask,
@@ -1004,10 +1010,7 @@ impl Aarch64VmObject {
                 state.vmid,
                 level,
             ) {
-                Ok(()) => {
-                    set_guest_root_stage2(root, state.vmid);
-                    return Ok(());
-                }
+                Ok(()) => return Ok(()),
                 Err("Cannot replace existing stage2 page table with a leaf") if level > 0 => {}
                 Err(e) => return Err(e),
             }
@@ -1016,23 +1019,21 @@ impl Aarch64VmObject {
         Err("Cannot replace existing stage2 page table with a leaf")
     }
 
-    fn set_guest_root_pagetable(&self) {
-        let state = self.state.lock();
-        if let Some(root) = get_stage2_root(state.vmid) {
-            // SAFETY: get_stage2_root returns a valid raw pointer to this VM's
-            // stage-2 root page table while the VM exists.
-            let root = unsafe { &*root };
-            set_guest_root_stage2(root, state.vmid);
-        }
-    }
-
-    pub fn verify_guest_root_pagetable(&self) {
-        let state = self.state.lock();
-        if let Some(root) = get_stage2_root(state.vmid) {
-            // SAFETY: get_stage2_root returns a valid raw pointer to this VM's
-            // stage-2 root page table while the VM exists.
-            let root = unsafe { &*root };
-            verify_hgatp_stage2(root, state.vmid);
+    /// Install this VM's stage-2 tables to run `vcpu` on this CPU, which the
+    /// caller must not leave until it retires them.
+    fn set_guest_root_pagetable(&self, vcpu: VcpuId) {
+        let cpu = crate::arch::get_cpu().get_cpuid();
+        let vmid = self.state.lock().vmid;
+        let Some(root) = get_stage2_root(vmid) else {
+            return;
+        };
+        // SAFETY: get_stage2_root returns a valid raw pointer to this VM's
+        // stage-2 root page table while the VM exists.
+        set_guest_root_stage2(unsafe { &*root }, cpu, &self.hardware_vmid);
+        // vCPUs share the VMID, but each may use the same ASID for a different
+        // address space. Drop what another one left on this CPU.
+        if self.last_vcpu[cpu].swap(vcpu, Ordering::Relaxed) != vcpu {
+            flush_local_stage2_tlb();
         }
     }
 
