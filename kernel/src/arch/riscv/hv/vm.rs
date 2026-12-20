@@ -9,7 +9,7 @@ use super::csr;
 use super::guest_vcpu::GuestVcpu;
 use super::mmu::{
     TranslationOwner, alloc_vmid, free_stage2, get_stage2_root, init_stage2,
-    load_guest_root_stage2, map_stage2_page_at_level, verify_hgatp_stage2,
+    load_guest_root_stage2, map_stage2_page_at_level, unmap_stage2_range, verify_hgatp_stage2,
 };
 use super::reg_index::reg;
 use super::switch::arch_run_guest_loop;
@@ -405,12 +405,32 @@ impl Riscv64VmObject {
         self.state.lock().memory_slots.find_slot(gpa).cloned()
     }
 
+    /// The slot of `gpa`, and the generation that `map_stage2_page` needs for a
+    /// host address found through it.
+    pub fn memory_slot_for_mapping(&self, gpa: u64) -> Option<(MemorySlot, u64)> {
+        let state = self.state.lock();
+        let slot = state.memory_slots.find_slot(gpa)?.clone();
+        Some((slot, state.memory_slots.generation()))
+    }
+
     /// Map the guest page of `gpa` to the host page of `hpa`.
+    ///
+    /// Does nothing if slots have changed since `generation`, as `hpa` may no
+    /// longer back the guest page. The guest faults again then.
     ///
     /// Always one 4 KiB page: a larger block needs host memory known to be
     /// physically contiguous, and a slot only describes its virtual range.
-    pub fn map_stage2_page(&self, gpa: u64, hpa: u64, writable: bool) -> Result<(), &'static str> {
+    pub fn map_stage2_page(
+        &self,
+        gpa: u64,
+        hpa: u64,
+        writable: bool,
+        generation: u64,
+    ) -> Result<(), &'static str> {
         let state = self.state.lock();
+        if state.memory_slots.generation() != generation {
+            return Ok(());
+        }
         let root = get_stage2_root(state.vmid).ok_or("No Stage2 root")?;
         // SAFETY: get_stage2_root returns a valid raw pointer to a stage-2 page
         // table root owned by the hypervisor MMU subsystem for this vmid.
@@ -456,13 +476,23 @@ impl Riscv64VmObject {
         host_vaddr: u64,
         flags: MemorySlotFlags,
     ) -> Result<(), &'static str> {
-        self.state.lock().memory_slots.set_slot(MemorySlot {
+        let mut state = self.state.lock();
+        let old = state.memory_slots.set_slot(MemorySlot {
             slot_id,
             guest_phys_addr,
             memory_size,
             userspace_addr: host_vaddr,
             flags,
-        })
+        });
+        // The caller may reuse the old memory as soon as this returns. Keep the
+        // lock until then, so that no vCPU maps the range again too early.
+        if let Some(old) = old
+            && let Some(root) = get_stage2_root(state.vmid)
+        {
+            // SAFETY: same as map_stage2_page; the lock is held.
+            unmap_stage2_range(unsafe { &mut *root }, old.guest_phys_addr, old.memory_size);
+        }
+        Ok(())
     }
 }
 

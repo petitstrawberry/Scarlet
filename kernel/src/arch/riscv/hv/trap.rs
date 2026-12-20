@@ -126,14 +126,6 @@ fn resolve_guest_kva(gpa: u64, vm: &Riscv64VmObject) -> Option<usize> {
     vm.owner_mm().translate_to_kva(userspace_addr)
 }
 
-fn resolve_guest_hpa(gpa: u64, vm: &Riscv64VmObject) -> Option<u64> {
-    let slot = vm.find_memory_slot(gpa)?;
-    let userspace_addr = slot.gpa_to_userspace_addr(gpa) as usize;
-    vm.owner_mm()
-        .translate_to_phys(userspace_addr)
-        .map(|p| p as u64)
-}
-
 fn read_guest_halfword(kva: usize) -> Option<u16> {
     if kva & 1 != 0 {
         return None;
@@ -294,15 +286,16 @@ fn arch_guest_trap_handler_inner(
         | CAUSE_STORE_GUEST_PAGE_FAULT => {
             let gpa = get_gpa();
 
-            match vm.find_memory_slot(gpa) {
-                Some(slot) => {
-                    let Some(hpa) = resolve_guest_hpa(gpa, vm) else {
+            match vm.memory_slot_for_mapping(gpa) {
+                Some((slot, generation)) => {
+                    let userspace_addr = slot.gpa_to_userspace_addr(gpa) as usize;
+                    let Some(hpa) = vm.owner_mm().translate_to_phys(userspace_addr) else {
                         return Some(VmExit::FailEntry {
                             hardware_entry_failure_reason: 0,
                         });
                     };
                     let writable = !slot.flags.readonly;
-                    if vm.map_stage2_page(gpa, hpa, writable).is_err() {
+                    if vm.map_stage2_page(gpa, hpa, writable, generation).is_err() {
                         return Some(VmExit::FailEntry {
                             hardware_entry_failure_reason: 0,
                         });

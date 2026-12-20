@@ -283,25 +283,18 @@ fn guest_fault_ipa() -> u64 {
     ((hpfar & !0xf) << 8) | (far & 0xfff)
 }
 
-fn resolve_guest_hpa(gpa: u64, vm: &Vm) -> Option<u64> {
-    let slot = vm.find_memory_slot(gpa)?;
-    let userspace_addr = slot.gpa_to_userspace_addr(gpa) as usize;
-    vm.owner_mm()
-        .translate_to_phys(userspace_addr)
-        .map(|p| p as u64)
-}
-
 fn handle_guest_stage2_fault(vm: &Vm, ipa: u64, writable: bool) -> Option<VmExit> {
-    let Some(slot) = vm.find_memory_slot(ipa) else {
+    let Some((slot, generation)) = vm.memory_slot_for_mapping(ipa) else {
         return Some(VmExit::Unknown(ipa));
     };
-    let Some(hpa) = resolve_guest_hpa(ipa, vm) else {
+    let userspace_addr = slot.gpa_to_userspace_addr(ipa) as usize;
+    let Some(hpa) = vm.owner_mm().translate_to_phys(userspace_addr) else {
         return Some(VmExit::FailEntry {
             hardware_entry_failure_reason: 0,
         });
     };
 
-    match vm.map_stage2_page(ipa, hpa, writable && !slot.flags.readonly) {
+    match vm.map_stage2_page(ipa, hpa, writable && !slot.flags.readonly, generation) {
         Ok(()) => None,
         Err(_) => Some(VmExit::FailEntry {
             hardware_entry_failure_reason: 0,
