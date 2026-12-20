@@ -138,8 +138,7 @@ fn emulate_timer_sysreg(
     reg: usize,
     is_read: bool,
 ) -> bool {
-    let mut sysregs = guest.sysregs.clone();
-    sysregs.take_pending_into();
+    let sysregs = &mut guest.sysregs;
     // Rt == 31 names XZR in MSR/MRS, never SP or an absent write.
     let source = if reg < 31 {
         trapframe.regs.reg[reg] as u64
@@ -155,12 +154,12 @@ fn emulate_timer_sysreg(
         }
         SYS_CNTPCT_EL0 | SYS_CNTVCT_EL0 if is_read => {
             if reg < 31 {
-                trapframe.regs.reg[reg as usize] = guest_virtual_count(&sysregs) as usize;
+                trapframe.regs.reg[reg as usize] = guest_virtual_count(sysregs) as usize;
             }
         }
         SYS_CNTP_CTL_EL0 | SYS_CNTV_CTL_EL0 if is_read => {
             if reg < 31 {
-                trapframe.regs.reg[reg as usize] = timer_ctl_with_status(&sysregs) as usize;
+                trapframe.regs.reg[reg as usize] = timer_ctl_with_status(sysregs) as usize;
             }
         }
         SYS_CNTP_CTL_EL0 | SYS_CNTV_CTL_EL0 => {
@@ -178,19 +177,18 @@ fn emulate_timer_sysreg(
             if reg < 31 {
                 trapframe.regs.reg[reg as usize] = sysregs
                     .cntv_cval_el0
-                    .wrapping_sub(guest_virtual_count(&sysregs))
+                    .wrapping_sub(guest_virtual_count(sysregs))
                     as u32 as usize;
             }
         }
         SYS_CNTP_TVAL_EL0 | SYS_CNTV_TVAL_EL0 => {
             // TVAL is signed 32-bit, including when the MSR source is 64-bit.
             sysregs.cntv_cval_el0 =
-                guest_virtual_count(&sysregs).wrapping_add(source as u32 as i32 as i64 as u64);
+                guest_virtual_count(sysregs).wrapping_add(source as u32 as i32 as i64 as u64);
         }
         _ => return false,
     }
 
-    guest.sysregs = sysregs;
     trapframe.elr = trapframe.elr.wrapping_add(4);
     true
 }
@@ -234,8 +232,7 @@ fn emulate_el1_sysreg(
     reg: usize,
     is_read: bool,
 ) -> bool {
-    let mut sysregs = guest.sysregs.clone();
-    sysregs.take_pending_into();
+    let sysregs = &mut guest.sysregs;
     let value = match sysreg {
         SYS_TCR2_EL1 => &mut sysregs.tcr2_el1,
         SYS_PIRE0_EL1 => &mut sysregs.pire0_el1,
@@ -255,7 +252,6 @@ fn emulate_el1_sysreg(
         };
     }
 
-    guest.sysregs = sysregs;
     trapframe.elr = trapframe.elr.wrapping_add(4);
     true
 }

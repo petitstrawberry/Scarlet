@@ -1,9 +1,11 @@
 use core::arch::asm;
+use core::sync::atomic::AtomicU64;
 
 use crate::sync::{IrqRwSpinLock, Once};
 use alloc::vec::Vec;
 use hashbrown::HashMap;
 
+use crate::arch::vm::hw_asid::HardwareIds;
 use crate::arch::vm::mmu::{PageTable, PageTableEntry};
 use crate::mem::page::{allocate_raw_pages, allocate_raw_pages_aligned, free_raw_pages};
 use crate::vm::addr::{phys_to_virt, virt_to_phys};
@@ -168,53 +170,53 @@ fn descriptor_output_pa(entry: u64) -> u64 {
     entry & S2_ADDR_MASK
 }
 
-pub fn verify_hgatp_stage2(expected_pagetable: &Stage2PageTable, vmid: u16) {
-    let vttbr_el2: u64;
+static VMIDS: HardwareIds = HardwareIds::new();
 
-    // SAFETY: reading VTTBR_EL2 is valid while running at EL2 in VHE mode.
-    unsafe {
-        asm!("mrs {vttbr_el2}, vttbr_el2", vttbr_el2 = out(reg) vttbr_el2, options(nostack));
-    }
-
-    let expected_root =
-        (virt_to_phys(expected_pagetable as *const _ as usize) as u64) & S2_ADDR_MASK;
-    let actual_root = vttbr_el2 & S2_ADDR_MASK;
-    let actual_vmid = ((vttbr_el2 >> S2_VTTBR_VMID_SHIFT) & S2_VTTBR_VMID_MASK) as u16;
-
-    let expected_vmid = vmid & S2_VTTBR_VMID_MASK as u16;
-    if actual_root == expected_root && actual_vmid == expected_vmid {
-        crate::println!(
-            "[verify_hgatp_stage2] verified root={:#x} vmid={}",
-            actual_root,
-            actual_vmid
-        );
-    } else {
-        crate::println!(
-            "[verify_hgatp_stage2] mismatch expected_root={:#x} actual_root={:#x} expected_vmid={} actual_vmid={}",
-            expected_root,
-            actual_root,
-            expected_vmid,
-            actual_vmid
-        );
-    }
-}
-
-pub fn set_guest_root_stage2(pagetable: &Stage2PageTable, vmid: u16) {
+/// Install a VM's stage-2 tables on CPU `cpu`. `context` is the VM's place in
+/// the hardware VMID space. Its translations stay valid in the TLB from one
+/// entry to the next, so nothing is invalidated unless VMIDs are being reused.
+pub fn set_guest_root_stage2(pagetable: &Stage2PageTable, cpu: usize, context: &AtomicU64) {
+    let vmid = VMIDS.activate(cpu, context, flush_local_all_guests);
     let root_pa = (virt_to_phys(pagetable as *const _ as usize) as u64) & S2_ADDR_MASK;
     let vttbr_el2 = (((vmid as u64) & S2_VTTBR_VMID_MASK) << S2_VTTBR_VMID_SHIFT) | root_pa;
 
-    // SAFETY: writing VTTBR_EL2 and issuing TLB maintenance is valid while the
-    // host kernel executes at EL2 in VHE mode.
+    // SAFETY: writing VTTBR_EL2 is valid while the host kernel executes at EL2
+    // in VHE mode, where HCR_EL2.VM is clear.
     unsafe {
         asm!(
             "msr vttbr_el2, {vttbr_el2}",
             "isb",
-            "dsb ish",
-            "tlbi vmalls12e1is",
-            "dsb ish",
-            "isb",
             vttbr_el2 = in(reg) vttbr_el2,
             options(nostack),
+        );
+    }
+}
+
+/// Invalidate every guest's translations on this CPU.
+fn flush_local_all_guests() {
+    // SAFETY: EL1&0 translations belong to guests only; the host runs in the
+    // EL2&0 regime.
+    unsafe {
+        asm!(
+            "dsb nshst",
+            "tlbi alle1",
+            "dsb nsh",
+            "isb",
+            options(nostack)
+        );
+    }
+}
+
+/// Invalidate the installed VM's translations on this CPU.
+pub fn flush_local_stage2_tlb() {
+    // SAFETY: only drops cached translations of the VMID in VTTBR_EL2.
+    unsafe {
+        asm!(
+            "dsb nshst",
+            "tlbi vmalls12e1",
+            "dsb nsh",
+            "isb",
+            options(nostack)
         );
     }
 }
@@ -293,20 +295,11 @@ pub fn create_stage2_page_mapping(
 ///
 /// Level 0 maps a 4 KiB page, level 1 maps a 2 MiB block, and level 2 maps a
 /// 1 GiB block. Intermediate tables are allocated as needed.
+///
+/// The VM's tables must be installed on this CPU: replacing a valid entry
+/// invalidates the translations of the VMID in VTTBR_EL2 on every CPU. The
+/// TLB never holds an invalid entry, so filling one invalidates nothing.
 pub fn map_stage2_page_at_level(
-    pagetable: &mut Stage2PageTable,
-    gpa: u64,
-    hpa: u64,
-    writable: bool,
-    vmid: u16,
-    level: usize,
-) -> Result<(), &'static str> {
-    map_stage2_page_at_level_no_flush(pagetable, gpa, hpa, writable, vmid, level)?;
-    flush_stage2_tlb();
-    Ok(())
-}
-
-pub fn map_stage2_page_at_level_no_flush(
     pagetable: &mut Stage2PageTable,
     gpa: u64,
     hpa: u64,
@@ -330,15 +323,39 @@ pub fn map_stage2_page_at_level_no_flush(
         if level > 0 && ((*pte).entry & (S2_VALID | S2_TABLE)) == (S2_VALID | S2_TABLE) {
             return Err("Cannot replace existing stage2 page table with a leaf");
         }
-        (*pte).entry = stage2_leaf_descriptor(hpa, writable, level);
     }
+    // SAFETY: as above; the caller holds the VM lock, which serializes updates.
+    let pte = unsafe { &mut *pte };
+    let old = pte.entry;
+    let new = stage2_leaf_descriptor(hpa, writable, level);
+    if old == new {
+        // Another vCPU faulted on the same page first.
+        return Ok(());
+    }
+    let replaces = old & S2_VALID != 0;
+    if replaces && descriptor_output_pa(old) != descriptor_output_pa(new) {
+        // Break before make: no CPU may see both output addresses.
+        write_stage2_entry(pte, 0);
+        flush_stage2_tlb();
+        write_stage2_entry(pte, new);
+    } else {
+        write_stage2_entry(pte, new);
+        if replaces {
+            flush_stage2_tlb();
+        }
+    }
+    Ok(())
+}
 
+/// Store an entry and make it visible to the table walkers of every CPU; the
+/// clean ends with the barrier that orders it before later walks and TLBIs.
+fn write_stage2_entry(pte: &mut PageTableEntry, entry: u64) {
+    // SAFETY: an exclusive, aligned entry; hardware walkers read it whole.
+    unsafe { core::ptr::write_volatile(&mut pte.entry, entry) };
     crate::arch::aarch64::clean_dcache_to_poc_range(
-        pte as usize,
+        pte as *const PageTableEntry as usize,
         core::mem::size_of::<PageTableEntry>(),
     );
-
-    Ok(())
 }
 
 pub fn flush_stage2_tlb() {

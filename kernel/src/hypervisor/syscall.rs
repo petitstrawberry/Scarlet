@@ -3,7 +3,7 @@
 use core::sync::atomic::compiler_fence;
 
 use crate::arch::Trapframe;
-use crate::hypervisor::types::VcpuExit;
+use crate::hypervisor::types::{VcpuExit, VmExit};
 use crate::hypervisor::vm::{GLOBAL_VM_MANAGER, VmObject};
 use crate::object::KernelObject;
 use crate::object::handle::HandleMetadata;
@@ -124,12 +124,6 @@ pub fn sys_shv_vcpu_run(trapframe: &mut Trapframe) -> usize {
         return usize::MAX;
     }
 
-    // Translate the exit pointer to kernel address
-    let exit_kaddr = match task.vm_manager.translate_to_kva(exit_ptr) {
-        Some(addr) => addr,
-        None => return usize::MAX,
-    };
-
     // Get the vCPU object from the handle table
     let vcpu = match task
         .handle_table
@@ -147,11 +141,21 @@ pub fn sys_shv_vcpu_run(trapframe: &mut Trapframe) -> usize {
     crate::hypervisor::vcpu::mark_current_task_running_hv_vcpu();
 
     // Run the vCPU
-    let vm_exit = match vcpu.run() {
-        Ok(exit) => exit,
-        Err(e) => {
-            crate::println!("[sys_shv_vcpu_run] vcpu.run() failed: {}", e);
-            return usize::MAX;
+    let vm_exit = loop {
+        match vcpu.run() {
+            // The guest only gave way to the host; that is no exit for the VMM,
+            // unless an event such as a kill waits for the return to it.
+            Ok(VmExit::HostInterrupt) => {
+                crate::sched::scheduler::schedule(trapframe);
+                if !task.event_queue.lock().is_empty() {
+                    break VmExit::HostInterrupt;
+                }
+            }
+            Ok(exit) => break exit,
+            Err(e) => {
+                crate::println!("[sys_shv_vcpu_run] vcpu.run() failed: {}", e);
+                return usize::MAX;
+            }
         }
     };
 
@@ -160,6 +164,11 @@ pub fn sys_shv_vcpu_run(trapframe: &mut Trapframe) -> usize {
 
     // Convert VmExit to VcpuExit and write to user space
     let vcpu_exit = VcpuExit::from_vmexit(&vm_exit);
+    // Translate only now: the mapping may have changed while this task slept.
+    let exit_kaddr = match task.vm_manager.translate_to_kva(exit_ptr) {
+        Some(addr) => addr,
+        None => return usize::MAX,
+    };
     unsafe {
         core::ptr::write(exit_kaddr as *mut VcpuExit, vcpu_exit);
     }
