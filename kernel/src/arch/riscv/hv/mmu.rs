@@ -360,9 +360,98 @@ pub fn map_stage2_page_at_level(
     Ok(())
 }
 
+/// Removes the guest pages of `[gpa, gpa + size)` and discards their cached
+/// translations on every CPU. The caller holds the VM's lock.
+///
+/// Tables stay linked, as other CPUs may be walking them.
+pub fn unmap_stage2_range(pagetable: &mut Stage2PageTable, gpa: u64, size: u64) {
+    let end = gpa.saturating_add(size);
+    let root = pagetable.entries.as_mut_ptr();
+    if clear_stage2_leaves(root, STAGE2_MAX_PAGE_LEVEL, 0, gpa, end) {
+        fence(Ordering::SeqCst);
+        remote_hfence_gvma_all_harts()
+            .unwrap_or_else(|error| panic!("SBI remote HFENCE.GVMA failed: {:?}", error));
+    }
+}
+
+/// Clears the leaves of one table, which starts at guest address `base`, that
+/// map part of `[start, end)`. Returns whether there were any.
+fn clear_stage2_leaves(
+    table: *mut PageTableEntry,
+    level: usize,
+    base: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    let shift = 12 + 9 * level;
+    let entries = if level == STAGE2_MAX_PAGE_LEVEL {
+        2048
+    } else {
+        512
+    };
+    let first = start.saturating_sub(base) >> shift;
+    let last = end
+        .saturating_sub(base)
+        .div_ceil(1 << shift)
+        .min(entries as u64);
+    let mut cleared = false;
+    for index in first..last {
+        // SAFETY: the index is within the table, which the VM's lock protects.
+        let pte = unsafe { &mut *table.add(index as usize) };
+        if !pte.is_valid() {
+            continue;
+        }
+        if pte.is_leaf() {
+            // SAFETY: an exclusive, aligned entry. Harts may walk it at any
+            // time, so it changes in one store.
+            unsafe { core::ptr::write_volatile(&mut pte.entry, 0) };
+            cleared = true;
+        } else {
+            let next = phys_to_virt(pte.get_ppn() << 12) as *mut PageTableEntry;
+            let base = base + (index << shift);
+            cleared |= clear_stage2_leaves(next, level - 1, base, start, end);
+        }
+    }
+    cleared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn test_clear_stage2_leaves_clears_only_the_range() {
+        const PAGE: u64 = PAGE_SIZE as u64;
+        let vmid = alloc_vmid();
+        init_stage2(vmid).unwrap();
+        // SAFETY: this test owns the tables, and no vCPU uses them.
+        let root = unsafe { &mut *get_stage2_root(vmid).unwrap() };
+        // The pages cross into another last-level table.
+        let start = 0x4000_0000 + 510 * PAGE;
+        let pages = [0, 1, 2, 3, 4].map(|page| start + page * PAGE);
+        let far = start + (1 << 32);
+        for gpa in pages.into_iter().chain([far]) {
+            map_stage2_page_new(root, gpa, gpa + 0x1000_0000, true, vmid).unwrap();
+        }
+        let tables = || get_stage2_tables().read()[&vmid].len();
+        let before = tables();
+
+        let table = root.entries.as_mut_ptr();
+        let clear = |start, end| clear_stage2_leaves(table, STAGE2_MAX_PAGE_LEVEL, 0, start, end);
+        assert!(clear(pages[1], pages[4]));
+        assert!(!clear(pages[1], pages[4]));
+        assert!(!clear(1 << 34, 1 << 35));
+        assert!(clear(far, u64::MAX));
+        assert_eq!(tables(), before);
+
+        let mut valid = |gpa: u64| {
+            // SAFETY: the walk returns an entry of the live tables above.
+            unsafe { (*walk_stage2(root, gpa as usize, vmid).unwrap()).is_valid() }
+        };
+        assert_eq!(pages.map(&mut valid), [true, false, false, false, true]);
+        assert!(!valid(far));
+        free_stage2(vmid);
+    }
 
     #[test_case]
     fn test_translation_owner_notices_other_vcpus_and_harts() {
