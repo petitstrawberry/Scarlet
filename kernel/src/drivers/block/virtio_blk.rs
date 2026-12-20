@@ -691,6 +691,18 @@ impl VirtioBlockDevice {
     }
 }
 
+impl Drop for VirtioBlockDevice {
+    fn drop(&mut self) {
+        // The device may still write the ring after the last completion, for
+        // example the event index. Reset must complete before the ring is freed.
+        if self.reset().is_err() {
+            crate::println!("[virtio-blk] reset failed; retaining device-owned DMA storage");
+            let queues = mem::replace(&mut *self.virtqueues.lock(), [VirtQueue::new(1)]);
+            mem::forget(queues);
+        }
+    }
+}
+
 impl MemoryMappingOps for VirtioBlockDevice {
     fn get_mapping_info(
         &self,
@@ -907,6 +919,7 @@ pub mod tests {
             device.get_disk_size(),
             (*device.capacity.read() * *device.sector_size.read() as u64) as usize
         );
+        drop(device);
         crate::vm::iounmap(vaddr);
     }
 
@@ -949,6 +962,7 @@ pub mod tests {
             assert_eq!(buffer[510], 0x55);
             assert_eq!(buffer[511], 0xAA);
         }
+        drop(device);
         crate::vm::iounmap(vaddr);
     }
 }
