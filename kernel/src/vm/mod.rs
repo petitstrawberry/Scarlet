@@ -11,6 +11,7 @@ pub mod fault;
 pub mod ioremap;
 pub mod layout;
 pub mod manager;
+pub mod observer;
 pub mod vmem;
 
 pub use addr::{

@@ -288,11 +288,9 @@ fn arch_guest_trap_handler_inner(
 
             match vm.memory_slot_for_mapping(gpa) {
                 Some((slot, generation)) => {
-                    let userspace_addr = slot.gpa_to_userspace_addr(gpa) as usize;
-                    let Some(hpa) = vm.owner_mm().translate_to_phys(userspace_addr) else {
-                        return Some(VmExit::FailEntry {
-                            hardware_entry_failure_reason: 0,
-                        });
+                    let hpa = match vm.resolve_slot_page(&slot, gpa, generation) {
+                        Ok(hpa) => hpa,
+                        Err(exit) => return Some(exit),
                     };
                     let writable = !slot.flags.readonly;
                     if vm.map_stage2_page(gpa, hpa, writable, generation).is_err() {

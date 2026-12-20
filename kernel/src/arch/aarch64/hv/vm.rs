@@ -27,7 +27,8 @@ use crate::hypervisor::vm::{ScarletVmMemoryRegion, VmId, VmObject, vm_ctl};
 use crate::object::capability::ControlOps;
 use crate::sync::Waker;
 use crate::task::mytask;
-use crate::vm::manager::VirtualMemoryManager;
+use crate::vm::manager::{MappingBusy, VirtualMemoryManager};
+use crate::vm::observer::HostMappingObserver;
 
 const IRQ_BIT_SOFTWARE: u64 = 1 << 0;
 const IRQ_BIT_TIMER: u64 = 1 << 1;
@@ -990,10 +991,39 @@ impl Aarch64VmObject {
         Some((slot, state.memory_slots.generation()))
     }
 
+    /// The host page behind `gpa` in a slot from `memory_slot_for_mapping`.
+    ///
+    /// `Err` is the exit to make without one.
+    pub fn resolve_slot_page(
+        &self,
+        slot: &MemorySlot,
+        gpa: u64,
+        generation: u64,
+    ) -> Result<u64, VmExit> {
+        let address = slot.gpa_to_userspace_addr(gpa) as usize;
+        match self.owner_mm.try_translate_to_phys(address) {
+            Ok(Some(hpa)) => Ok(hpa),
+            // The memory may be gone because its slot went away first.
+            Ok(None)
+                if self
+                    .memory_slot_for_mapping(gpa)
+                    .is_some_and(|(_, now)| now == generation) =>
+            {
+                Err(VmExit::FailEntry {
+                    hardware_entry_failure_reason: 0,
+                })
+            }
+            // The guest faults again after the host had a chance to run the
+            // thread that is in the way.
+            Ok(None) | Err(MappingBusy) => Err(VmExit::HostInterrupt),
+        }
+    }
+
     /// Map the guest page of `gpa` to the host page of `hpa`.
     ///
-    /// Does nothing if slots have changed since `generation`, as `hpa` may no
-    /// longer back the guest page. The guest faults again then.
+    /// Does nothing if slots or the owner's pages have changed since
+    /// `generation`, as `hpa` may no longer back the guest page. The guest
+    /// faults again then.
     ///
     /// Always one 4 KiB page: a larger block needs host memory known to be
     /// physically contiguous, and a slot only describes its virtual range.
@@ -1077,7 +1107,7 @@ impl Aarch64VmObject {
             memory_size,
             userspace_addr: host_vaddr,
             flags,
-        });
+        })?;
         // The caller may reuse the old memory as soon as this returns. Keep the
         // lock until then, so that no vCPU maps the range again too early.
         if let Some(old) = old
@@ -1087,6 +1117,24 @@ impl Aarch64VmObject {
             unmap_stage2_range(unsafe { &mut *root }, old.guest_phys_addr, old.memory_size);
         }
         Ok(())
+    }
+}
+
+// The owner's address space frees pages that a guest may have mapped only after
+// this returns, and the guest cannot map them again: see `map_stage2_page`.
+impl HostMappingObserver for Aarch64VmObject {
+    fn host_range_changed(&self, start: usize, end: usize) {
+        let mut state = self.state.lock();
+        let ranges = state
+            .memory_slots
+            .host_range_changed(start as u64, end as u64);
+        let Some(root) = get_stage2_root(state.vmid) else {
+            return;
+        };
+        for (gpa, size) in ranges {
+            // SAFETY: same as map_stage2_page; the lock is held.
+            unmap_stage2_range(unsafe { &mut *root }, gpa, size);
+        }
     }
 }
 
