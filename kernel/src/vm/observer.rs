@@ -172,6 +172,7 @@ mod tests {
     struct OnePage {
         page: ContiguousPages,
         shared_on_read: bool,
+        stores: AtomicUsize,
     }
 
     impl MemoryMappingOps for OnePage {
@@ -183,10 +184,13 @@ mod tests {
         }
         fn resolve_fault(
             &self,
-            _: &AccessKind,
+            access: &AccessKind,
             _: usize,
             _: usize,
         ) -> Result<ResolveFaultResult, ResolveFaultError> {
+            if access.op == AccessOp::Store {
+                self.stores.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(ResolveFaultResult {
                 paddr_page_base: self.page.as_paddr(),
                 is_tail: false,
@@ -206,6 +210,7 @@ mod tests {
             let owner = Arc::new(OnePage {
                 page: ContiguousPages::new(1).unwrap(),
                 shared_on_read,
+                stores: AtomicUsize::new(0),
             });
             let vaddr = BASE + 8 * PAGE_SIZE;
             let mut map = anonymous(vaddr, 1);
@@ -229,6 +234,71 @@ mod tests {
             } else {
                 assert!(reported.is_empty());
             }
+        }
+    }
+
+    #[test_case]
+    fn user_page_follows_permissions_and_copies() {
+        let (vm, _) = observed();
+        // Private memory that nobody shares is writable at once.
+        let page = vm.try_user_page(BASE, false).unwrap().unwrap();
+        assert!(page.writable);
+        assert_eq!(vm.try_user_page(BASE, true), Ok(Some(page)));
+
+        for (permissions, read, write) in [(0, false, false), (1, true, false)] {
+            vm.protect_linux_memory_map_range(range(BASE, 1), permissions)
+                .unwrap();
+            let found = vm.try_user_page(BASE, false).unwrap();
+            assert_eq!(found.is_some(), read);
+            assert!(found.is_none_or(|page| !page.writable));
+            assert_eq!(vm.try_user_page(BASE, true).unwrap().is_some(), write);
+        }
+
+        // A read of a page shared after a fork leaves it shared.
+        let second = BASE + PAGE_SIZE;
+        store(&vm, second);
+        let shared = vm.translate_to_phys(second).unwrap();
+        let child = VirtualMemoryManager::new();
+        let _maps = vm.fork_snapshot(&child).unwrap();
+        let page = vm.try_user_page(second, false).unwrap().unwrap();
+        assert_eq!((page.paddr, page.writable), (shared, false));
+        let copy = vm.try_user_page(second + 8, true).unwrap().unwrap();
+        assert_ne!(copy.paddr, shared + 8);
+        assert!(copy.writable);
+        assert_eq!(vm.try_user_page(second + 8, false), Ok(Some(copy)));
+    }
+
+    #[test_case]
+    fn user_page_leaves_an_owners_page_to_the_owner() {
+        let (vm, _) = observed();
+        for (index, (shared, overlay)) in [(false, false), (false, true), (true, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let owner = Arc::new(OnePage {
+                page: ContiguousPages::new(1).unwrap(),
+                shared_on_read: true,
+                stores: AtomicUsize::new(0),
+            });
+            let vaddr = BASE + (8 + 2 * index) * PAGE_SIZE;
+            let mut map = anonymous(vaddr, 1);
+            map.mapping_origin = MappingOrigin::new();
+            map.is_shared = shared;
+            map.owner = Some(if overlay {
+                Arc::new(PrivateOverlay::new(Some(owner.clone())))
+            } else {
+                owner.clone()
+            });
+            vm.add_memory_map(map).unwrap();
+
+            let read = vm.try_user_page(vaddr, false).unwrap().unwrap();
+            assert_eq!((read.paddr, read.writable), (owner.page.as_paddr(), false));
+            assert_eq!(owner.stores.load(Ordering::Relaxed), 0);
+            // A private mapping gets a copy. The owner of a shared one is told.
+            let write = vm.try_user_page(vaddr, true).unwrap().unwrap();
+            assert!(write.writable);
+            assert_eq!(write.paddr == owner.page.as_paddr(), shared);
+            assert_eq!(owner.stores.load(Ordering::Relaxed) != 0, shared);
         }
     }
 

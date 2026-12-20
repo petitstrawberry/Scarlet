@@ -141,6 +141,14 @@ pub struct VirtualMemoryManager {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MappingBusy;
 
+/// A user page that is about to be mapped outside the address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserPage {
+    pub paddr: u64,
+    /// Whether the user may write the page without another fault.
+    pub writable: bool,
+}
+
 /// The address space's mapping transaction, held shared or alone.
 enum TransactionGuard<'a> {
     Shared(#[allow(dead_code)] RwMutexReadGuard<'a, ()>),
@@ -3251,6 +3259,83 @@ impl VirtualMemoryManager {
             return Ok(transaction.raw_physical(vaddr));
         }
         Ok(Self::resolve_alias(&map, &access))
+    }
+
+    /// The page that the user gets for a read or a write of `vaddr`, or `None`
+    /// if the access is not allowed or has no page.
+    ///
+    /// A write resolves like a store of the user: it gets a copy of a page that
+    /// others share, and the owner learns that the page changes. A page found
+    /// for a read is writable only if a write needs neither.
+    pub fn try_user_page(
+        &self,
+        vaddr: usize,
+        write: bool,
+    ) -> Result<Option<UserPage>, MappingBusy> {
+        let Some(map) = self.search_memory_map(vaddr) else {
+            return Ok(None);
+        };
+        let permissions = map.permissions & map.maximum_permissions;
+        let required = if write {
+            VirtualMemoryPermission::Write
+        } else {
+            VirtualMemoryPermission::Read
+        };
+        if !required.contained_in(permissions)
+            || !VirtualMemoryPermission::User.contained_in(permissions)
+        {
+            return Ok(None);
+        }
+        let writable = VirtualMemoryPermission::Write.contained_in(permissions);
+        if let Some(paddr) = Self::own_page(&map, vaddr) {
+            return Ok(Some(UserPage { paddr, writable }));
+        }
+        if write {
+            let transaction = self.legacy_mapping_transaction().ok_or(MappingBusy)?;
+            let access = AccessKind {
+                op: AccessOp::Store,
+                vaddr,
+                size: Some(1),
+            };
+            if transaction.fault(access).is_err() {
+                return Ok(None);
+            }
+            let paddr = self
+                .get_root_page_table()
+                .and_then(|mut root| root.translate(vaddr));
+            return Ok(paddr.map(|paddr| UserPage {
+                paddr,
+                writable: true,
+            }));
+        }
+        let Some(paddr) = self.try_translate_to_phys(vaddr)? else {
+            return Ok(None);
+        };
+        // The lookup may just have given the mapping a page of its own.
+        let own = self
+            .search_memory_map(vaddr)
+            .and_then(|map| Self::own_page(&map, vaddr));
+        Ok(Some(UserPage {
+            paddr,
+            writable: writable && own == Some(paddr),
+        }))
+    }
+
+    /// The page at `vaddr` if a store needs no copy and no owner to be told.
+    fn own_page(map: &VirtualMemoryMap, vaddr: usize) -> Option<u64> {
+        use crate::object::capability::memory_mapping::private_overlay::Backing;
+        let Some(owner) = &map.owner else {
+            return (map.pmarea.start != 0)
+                .then(|| map.pmarea.start + (vaddr - map.vmarea.start) as u64);
+        };
+        if map.is_shared {
+            return None;
+        }
+        let overlay = owner.as_private_overlay()?;
+        match overlay.lookup((vaddr - map.vm_start) / PAGE_SIZE) {
+            Backing::Own(paddr) => Some(paddr + (vaddr % PAGE_SIZE) as u64),
+            _ => None,
+        }
     }
 
     fn raw_alias_requires_page(map: &VirtualMemoryMap, access: &AccessKind) -> bool {

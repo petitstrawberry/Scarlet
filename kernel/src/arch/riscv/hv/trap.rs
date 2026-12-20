@@ -84,6 +84,21 @@ fn get_gpa() -> u64 {
     (htval << 2) | (stval & 0x3)
 }
 
+/// Whether the guest page fault was on the guest's own table walk, and if so
+/// whether the walk was writing. `htinst` then holds a pseudoinstruction.
+fn implicit_access() -> Option<bool> {
+    match csr::read_htinst() {
+        0x2000 | 0x3000 => Some(false),
+        0x2020 | 0x3020 => Some(true),
+        _ => None,
+    }
+}
+
+/// The exit for an access that neither memory nor the VMM can complete.
+const FAILED_ACCESS: VmExit = VmExit::FailEntry {
+    hardware_entry_failure_reason: 0,
+};
+
 struct MmioDecode {
     inst_len: u32,
     size: u8,
@@ -285,74 +300,76 @@ fn arch_guest_trap_handler_inner(
         | CAUSE_LOAD_GUEST_PAGE_FAULT
         | CAUSE_STORE_GUEST_PAGE_FAULT => {
             let gpa = get_gpa();
+            let walk = implicit_access();
+            let is_write = match walk {
+                Some(write) => write,
+                None => cause == CAUSE_STORE_GUEST_PAGE_FAULT,
+            };
 
-            match vm.memory_slot_for_mapping(gpa) {
-                Some((slot, generation)) => {
-                    let hpa = match vm.resolve_slot_page(&slot, gpa, generation) {
-                        Ok(hpa) => hpa,
-                        Err(exit) => return Some(exit),
-                    };
-                    let writable = !slot.flags.readonly;
-                    if vm.map_stage2_page(gpa, hpa, writable, generation).is_err() {
-                        return Some(VmExit::FailEntry {
-                            hardware_entry_failure_reason: 0,
-                        });
-                    }
-                    let c = PF_COUNT.fetch_add(1, Ordering::Relaxed);
-                    if c % 10000 == 0 {
-                        let sepc = csr::read_sepc();
-                        crate::println!("[PF] #{} gpa={:#x} sepc={:#x}", c, gpa, sepc);
-                    }
-                    None
+            if let Some((slot, generation)) = vm.memory_slot_for_mapping(gpa)
+                && !(is_write && slot.flags.readonly)
+            {
+                let page = match vm.resolve_slot_page(&slot, gpa, is_write, generation) {
+                    Ok(page) => page,
+                    Err(exit) => return Some(exit),
+                };
+                if vm.map_stage2_page(gpa, page, generation).is_err() {
+                    return Some(FAILED_ACCESS);
                 }
-                None => {
-                    let is_write = cause == CAUSE_STORE_GUEST_PAGE_FAULT;
-
-                    let (inst_len, size, reg, data) = if let Some(m) = decode_mmio() {
-                        let data = if is_write && m.rs2 != 0 {
-                            trapframe.regs.reg[m.rs2 as usize] as u64
-                        } else {
-                            0
-                        };
-                        (m.inst_len, m.size, m.rd, data)
-                    } else {
-                        let sepc = csr::read_sepc();
-                        let inst = fetch_guest_inst(sepc, vm);
-                        if let Some((sz, rd, is_st, data_reg, inst_len)) =
-                            decode_load_store_inst(inst)
-                        {
-                            let data = if is_st && data_reg != 0 {
-                                trapframe.regs.reg[data_reg as usize] as u64
-                            } else {
-                                0
-                            };
-                            (inst_len, sz, rd, data)
-                        } else {
-                            (4, 1, 10, 0)
-                        }
-                    };
-
-                    let epc = csr::read_sepc();
-                    trapframe.set_pc(epc.wrapping_add(inst_len as u64));
-
-                    Some(if is_write {
-                        VmExit::MmioWrite {
-                            epc,
-                            addr: gpa,
-                            size,
-                            reg: 0,
-                            data,
-                        }
-                    } else {
-                        VmExit::MmioRead {
-                            epc,
-                            addr: gpa,
-                            size,
-                            reg,
-                        }
-                    })
+                let c = PF_COUNT.fetch_add(1, Ordering::Relaxed);
+                if c % 10000 == 0 {
+                    let sepc = csr::read_sepc();
+                    crate::println!("[PF] #{} gpa={:#x} sepc={:#x}", c, gpa, sepc);
                 }
+                return None;
             }
+            // The VMM completes loads and stores outside of slots and stores to
+            // read-only ones, but no fetches or table walks.
+            if walk.is_some() || cause == CAUSE_INST_GUEST_PAGE_FAULT {
+                return Some(FAILED_ACCESS);
+            }
+
+            let (inst_len, size, reg, data) = if let Some(m) = decode_mmio() {
+                let data = if is_write && m.rs2 != 0 {
+                    trapframe.regs.reg[m.rs2 as usize] as u64
+                } else {
+                    0
+                };
+                (m.inst_len, m.size, m.rd, data)
+            } else {
+                let sepc = csr::read_sepc();
+                let inst = fetch_guest_inst(sepc, vm);
+                if let Some((sz, rd, is_st, data_reg, inst_len)) = decode_load_store_inst(inst) {
+                    let data = if is_st && data_reg != 0 {
+                        trapframe.regs.reg[data_reg as usize] as u64
+                    } else {
+                        0
+                    };
+                    (inst_len, sz, rd, data)
+                } else {
+                    (4, 1, 10, 0)
+                }
+            };
+
+            let epc = csr::read_sepc();
+            trapframe.set_pc(epc.wrapping_add(inst_len as u64));
+
+            Some(if is_write {
+                VmExit::MmioWrite {
+                    epc,
+                    addr: gpa,
+                    size,
+                    reg: 0,
+                    data,
+                }
+            } else {
+                VmExit::MmioRead {
+                    epc,
+                    addr: gpa,
+                    size,
+                    reg,
+                }
+            })
         }
         CAUSE_ECALL_FROM_VS => {
             let epc = csr::read_sepc();
