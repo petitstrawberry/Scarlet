@@ -121,7 +121,6 @@ pub struct GuestCsrState {
     pub satp: u64,
     pub sstatus: u64,
     pub sie: u64,
-    pub sip: u64,
 }
 
 impl GuestCsrState {
@@ -135,7 +134,6 @@ impl GuestCsrState {
             satp: read_vsatp(),
             sstatus: read_vsstatus(),
             sie: read_vsie(),
-            sip: read_vsip(),
         }
     }
 
@@ -148,7 +146,6 @@ impl GuestCsrState {
         write_vsatp(self.satp);
         write_vsstatus(self.sstatus);
         write_vsie(self.sie);
-        write_vsip(self.sip);
     }
 }
 

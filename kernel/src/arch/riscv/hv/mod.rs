@@ -14,13 +14,13 @@ use alloc::sync::Arc;
 pub use guest_vcpu::GuestVcpu;
 pub use switch::{arch_guest_trap_exit, arch_run_guest_loop};
 pub use trap::{arch_guest_trap_handler, clear_guest_mode, is_from_guest};
-pub use vm::{Riscv64VmObject, RiscvVmState, Vm};
+pub use vm::{Riscv64VmObject, Vm};
 
 use crate::{
     arch::hv::csr::{
-        read_hvip, write_hcounteren, write_hedeleg, write_hgatp, write_hgeie, write_hideleg,
-        write_hie, write_hstatus, write_hvip, write_vsatp, write_vsepc, write_vsie, write_vsip,
-        write_vsscratch, write_vstval, write_vstvec,
+        write_hcounteren, write_hedeleg, write_hgatp, write_hgeie, write_hideleg, write_hie,
+        write_hstatus, write_htimedelta, write_hvip, write_vsatp, write_vsepc, write_vsie,
+        write_vsip, write_vsscratch, write_vstval, write_vstvec,
     },
     hypervisor::vm::VmId,
     vm::manager::VirtualMemoryManager,
@@ -46,6 +46,7 @@ pub fn init_hv_per_cpu(cpu_id: usize) {
     write_hstatus(0x0);
     write_hcounteren(0x2); // Enable guest access to the time register (rdtime)
     write_hgatp(0); // Start with no guest page tables mapped
+    write_htimedelta(0); // Guests see the host's time
 
     // Delegate virtual supervisor software, timer, and external interrupts to guest mode by default
     write_hideleg(

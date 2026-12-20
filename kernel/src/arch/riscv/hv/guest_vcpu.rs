@@ -69,9 +69,15 @@ impl GuestVcpu {
         trapframe.set_pc(self.pc);
     }
 
-    pub fn save(&mut self, trapframe: &Trapframe) {
+    /// Takes over the registers of a trapframe, which the handling of an exit
+    /// may have changed after `save`.
+    pub fn save_trapframe(&mut self, trapframe: &Trapframe) {
         self.iregs = trapframe.regs;
         self.pc = trapframe.get_current_pc();
+    }
+
+    pub fn save(&mut self, trapframe: &Trapframe) {
+        self.save_trapframe(trapframe);
         self.csrs = GuestCsrState::save();
         // TODO: Refactor SPP handling to avoid this hack. We need to determine the guest mode based on the SPP bit in sstatus, but we can't read sstatus until we've saved the guest CSRs. For now, we'll just set the mode based on the previous mode before trap entry, which should be correct for most cases. (Issue #383)
         self.mode = match crate::arch::riscv::trap::prev_mode() {
@@ -128,6 +134,11 @@ impl GuestVcpu {
         self.mode = mode;
     }
 
+    /// The guest's `sie`, as of its last exit.
+    pub fn sie(&self) -> u64 {
+        self.csrs.sie
+    }
+
     pub fn sbi_timer_next_event(&self) -> u64 {
         self.sbi_timer_next_event
     }
@@ -166,7 +177,6 @@ impl GuestVcpu {
             reg::SATP => Ok(self.csrs.satp),
             reg::SSCRATCH => Ok(self.csrs.sscratch),
             reg::SIE => Ok(self.csrs.sie),
-            reg::SIP => Ok(self.csrs.sip),
             i if reg::IS_FREG(i) => {
                 let fidx = (i - reg::FREG_BASE) as usize;
                 if fidx < 32 {
@@ -229,10 +239,6 @@ impl GuestVcpu {
                 self.csrs.sie = value;
                 Ok(())
             }
-            reg::SIP => {
-                self.csrs.sip = value;
-                Ok(())
-            }
             i if reg::IS_FREG(i) => {
                 let fidx = (i - reg::FREG_BASE) as usize;
                 if fidx < 32 {
@@ -249,10 +255,6 @@ impl GuestVcpu {
             }
             _ => Err("Invalid register index"),
         }
-    }
-
-    pub fn init_csrs(&self) {
-        self.csrs.restore();
     }
 
     pub fn clone_to(&self, other: &mut GuestVcpu) {

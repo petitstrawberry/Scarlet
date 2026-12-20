@@ -21,8 +21,7 @@ mod offset {
     pub const CSRS_SATP: usize = CSRS + 40;
     pub const CSRS_SSTATUS: usize = CSRS + 48;
     pub const CSRS_SIE: usize = CSRS + 56;
-    pub const CSRS_SIP: usize = CSRS + 64;
-    pub const PC: usize = CSRS + 72;
+    pub const PC: usize = CSRS + 64;
     pub const RISCV64_KERNEL_STACK: usize = 24;
     pub const GUEST_TRAPFRAME_PTR: usize = 40;
 }
@@ -81,8 +80,6 @@ pub unsafe extern "C" fn arch_run_guest_loop(
         "csrw vsstatus, t0",
         "ld t0, {csrs_sie}(t2)",
         "csrw vsie, t0",
-        "ld t0, {csrs_sip}(t2)",
-        "csrw vsip, t0",
 
         "ld x1, 8(t2)",
         "ld x2, 16(t2)",
@@ -114,7 +111,7 @@ pub unsafe extern "C" fn arch_run_guest_loop(
         "ld x30, 240(t2)",
         "ld x31, 248(t2)",
 
-        "ld t0, 328(t2)",
+        "ld t0, {pc}(t2)",
         "csrw sepc, t0",
 
         "li t0, 0x80",
@@ -135,7 +132,7 @@ pub unsafe extern "C" fn arch_run_guest_loop(
         csrs_satp = const offset::CSRS_SATP,
         csrs_sstatus = const offset::CSRS_SSTATUS,
         csrs_sie = const offset::CSRS_SIE,
-        csrs_sip = const offset::CSRS_SIP,
+        pc = const offset::PC,
     );
 }
 
