@@ -2,13 +2,7 @@
 
 use core::arch::naked_asm;
 
-use crate::arch::{
-    Arch, Trapframe,
-    hv::{
-        csr::{GuestCsrState, HypervisorCsrState},
-        guest_vcpu::GuestVcpu,
-    },
-};
+use crate::arch::{Arch, Trapframe, hv::guest_vcpu::GuestVcpu};
 
 mod offset {
     pub const IREGS: usize = 0;
@@ -162,34 +156,25 @@ pub unsafe extern "C" fn arch_guest_trap_exit() {
     );
 }
 
-pub struct VcpuSwitchData {
-    guest_csrs: GuestCsrState,
-}
+/// Nothing: a task never loses its hart while it runs a guest, and every guest
+/// entry loads all CSRs a guest depends on.
+pub struct VcpuSwitchData;
 
-pub struct HypervisorSwitchData {
-    hypervisor_csrs: HypervisorCsrState,
-}
+/// Nothing, for the same reason as [`VcpuSwitchData`].
+pub struct HypervisorSwitchData;
 
 impl HypervisorSwitchData {
     pub fn save() -> Self {
-        HypervisorSwitchData {
-            hypervisor_csrs: HypervisorCsrState::save(),
-        }
+        Self
     }
 
-    pub fn restore(&self) {
-        self.hypervisor_csrs.restore();
-    }
+    pub fn restore(&self) {}
 }
 
 impl VcpuSwitchData {
     pub fn save() -> Self {
-        VcpuSwitchData {
-            guest_csrs: GuestCsrState::save(),
-        }
+        Self
     }
 
-    pub fn restore(&self) {
-        self.guest_csrs.restore();
-    }
+    pub fn restore(&self) {}
 }

@@ -220,6 +220,9 @@ impl Riscv64VcpuObject {
     /// user mode.
     fn prepare_normal_task(&self, task: &crate::task::Task) {
         csr::write_hgatp(0);
+        // A pending interrupt that the guest enabled would end every WFI of the
+        // host on this hart.
+        csr::write_hvip(0);
         let mut task_vcpu = task.vcpu.lock();
         task_vcpu.set_mode(crate::arch::Mode::User);
         set_next_mode(task_vcpu.get_mode());
@@ -664,6 +667,17 @@ mod tests {
         irqs.raise(InterruptType::Software);
         irqs.exit(hvip, 0);
         assert_eq!(irqs.enter(), VSSIP);
+    }
+
+    #[test_case]
+    fn test_kernel_timer_raises_and_clears_the_timer_interrupt() {
+        let vm = Riscv64VmObject::new(1, VirtualMemoryManager::new()).unwrap();
+        let vcpu = Riscv64VcpuObject::new(0, &Arc::new(vm));
+        assert_eq!(vcpu.get_reg(reg::SIP), Ok(0));
+        vcpu.set_virtual_timer_next_event(0).unwrap();
+        assert_eq!(vcpu.get_reg(reg::SIP), Ok(1 << 5));
+        vcpu.set_virtual_timer_next_event(u64::MAX).unwrap();
+        assert_eq!(vcpu.get_reg(reg::SIP), Ok(0));
     }
 
     #[test_case]
