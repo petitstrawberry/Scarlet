@@ -67,6 +67,8 @@ impl SbiError {
 const SBI_BASE_PROBE_FID: usize = 3;
 const SBI_RFENCE_REMOTE_SFENCE_VMA_FID: usize = 1;
 const SBI_RFENCE_REMOTE_SFENCE_VMA_ASID_FID: usize = 2;
+#[cfg(feature = "hypervisor")]
+const SBI_RFENCE_REMOTE_HFENCE_GVMA_FID: usize = 4;
 
 /// Invokes an SBI function that accepts up to two arguments.
 ///
@@ -229,6 +231,22 @@ pub(crate) fn remote_sfence_vma_asid_all_harts(
 ) -> Result<(), SbiError> {
     let (hart_mask, hart_mask_base) = all_harts_sentinel();
     remote_sfence_vma_asid(hart_mask, hart_mask_base, start, size, asid)
+}
+
+/// Flushes the G-stage translations of all VMs on all harts.
+///
+/// # Returns
+///
+/// `Ok(())` only after SBI reports that every available hart completed the request.
+#[cfg(feature = "hypervisor")]
+pub(crate) fn remote_hfence_gvma_all_harts() -> Result<(), SbiError> {
+    require_rfence()?;
+    let (hart_mask, hart_mask_base) = all_harts_sentinel();
+    sbi_result_unit(sbi_call_v02_raw(
+        Extension::Rfence,
+        SBI_RFENCE_REMOTE_HFENCE_GVMA_FID,
+        remote_sfence_vma_request_args(hart_mask, hart_mask_base, 0, 0),
+    ))
 }
 
 /// Writes one character through the legacy SBI console extension.

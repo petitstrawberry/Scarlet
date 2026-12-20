@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::csr;
 use super::guest_vcpu::GuestVcpu;
 use super::mmu::{
-    alloc_vmid, free_stage2, get_stage2_root, init_stage2, map_stage2_page_at_level,
-    set_guest_root_stage2, verify_hgatp_stage2,
+    TranslationOwner, alloc_vmid, free_stage2, get_stage2_root, init_stage2,
+    load_guest_root_stage2, map_stage2_page_at_level, verify_hgatp_stage2,
 };
 use super::reg_index::reg;
 use super::switch::arch_run_guest_loop;
@@ -141,6 +141,7 @@ fn restore_host_user_fp(_task: &crate::task::Task) {
 
 struct VcpuInternalState {
     guest: GuestVcpu,
+    translations: TranslationOwner,
 }
 
 impl Riscv64VcpuObject {
@@ -150,6 +151,7 @@ impl Riscv64VcpuObject {
             vm: Arc::clone(vm),
             state: IrqSpinLock::new(VcpuInternalState {
                 guest: GuestVcpu::new(vm.id(), id),
+                translations: TranslationOwner::new(),
             }),
             irqs: VirtualInterrupts::new(),
             wfi_waker: Waker::new_interruptible("riscv64-vcpu-wfi"),
@@ -161,20 +163,13 @@ impl Riscv64VcpuObject {
         self.vm.id()
     }
 
-    fn setup_for_guest(
-        &self,
-        task: &crate::task::Task,
-        vcpu: &mut GuestVcpu,
-        vm: &Riscv64VmObject,
-    ) {
+    fn setup_for_guest(&self, task: &crate::task::Task, vcpu: &mut GuestVcpu) {
         let mode = vcpu.get_mode();
         set_next_mode(mode);
 
         let guest_tv = get_guest_trapvector_trampoline();
         set_trapvector(guest_tv);
         task.vcpu.lock().set_mode(mode);
-
-        vm.set_guest_root_pagetable();
     }
 
     /// Raises the timer interrupt if the guest's timer has expired.
@@ -198,7 +193,7 @@ impl Riscv64VcpuObject {
         self.poll_timer(guest);
         let hvip = self.irqs.enter();
         csr::write_hvip(hvip);
-        self.setup_for_guest(task, guest, &self.vm);
+        self.setup_for_guest(task, guest);
         // SAFETY: arch_run_guest_loop switches to guest mode and back;
         // it restores host state before returning. guest_tf is a stack-
         // allocated Trapframe that survives the guest entry/exit cycle.
@@ -324,6 +319,9 @@ impl VcpuObject for Riscv64VcpuObject {
         save_host_user_fp(&task, arch.get_cpuid());
         vcpu.guest.load_fp();
         self.running_cpu.enter(arch.get_cpuid());
+        // Stays loaded across exits that are handled here: no other guest runs
+        // on this hart before run() returns.
+        vm.load_stage2(&mut vcpu.translations, arch.get_cpuid());
         loop {
             self.enter_guest(&task, &mut vcpu.guest, &mut guest_tf, arch);
             let exit = arch_guest_trap_handler(&mut guest_tf, vm);
@@ -359,7 +357,8 @@ pub struct Riscv64VmObject {
 }
 
 // No hart runs this VM: a vCPU holds it, and run() retires hgatp before it
-// returns. Every guest entry flushes what TLBs still hold for the VM.
+// returns. What TLBs still hold for the VM belongs to its vCPUs, and a hart
+// discards it before another vCPU enters.
 impl Drop for Riscv64VmObject {
     fn drop(&mut self) {
         #[cfg(feature = "abi-linux")]
@@ -416,12 +415,12 @@ impl Riscv64VmObject {
         map_stage2_page_at_level(root, gpa, hpa, writable, state.vmid, 0)
     }
 
-    pub fn set_guest_root_pagetable(&self) {
+    fn load_stage2(&self, owner: &mut TranslationOwner, hart: usize) {
         let state = self.state.lock();
         if let Some(root) = get_stage2_root(state.vmid) {
             // SAFETY: same as map_stage2_page — root is a valid stage2 page table pointer.
             let root = unsafe { &*root };
-            set_guest_root_stage2(root, state.vmid);
+            load_guest_root_stage2(root, state.vmid, owner, hart);
         }
     }
 

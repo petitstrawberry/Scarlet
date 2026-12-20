@@ -1,10 +1,14 @@
 //! Guest MMU management for RISC-V H-extension
 
+use super::csr::write_hgatp;
+use crate::environment::MAX_NUM_CPUS;
 use crate::sync::{IrqRwSpinLock, Once};
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 use hashbrown::HashMap;
 
+use crate::arch::riscv::instruction::sbi::remote_hfence_gvma_all_harts;
 use crate::arch::vm::mmu::{PageTable, PageTableEntry};
 use crate::mem::page::{allocate_raw_pages, allocate_raw_pages_aligned, free_raw_pages};
 use crate::vm::addr::{phys_to_virt, virt_to_phys};
@@ -12,6 +16,8 @@ use crate::vm::addr::{phys_to_virt, virt_to_phys};
 const PAGE_SIZE: usize = 4096;
 const STAGE2_ROOT_SIZE: usize = 16384;
 const STAGE2_PPN_MASK: u64 = 0x0fff_ffff_ffff;
+const HGATP_VMID_SHIFT: u32 = 44;
+const HGATP_VMID_MASK: u64 = 0x3fff;
 pub const STAGE2_MAX_PAGE_LEVEL: usize = 3;
 
 static STAGE2_ROOTS: Once<IrqRwSpinLock<HashMap<u16, usize>>> = Once::new();
@@ -112,10 +118,16 @@ fn allocate_stage2_table(vmid: u16) -> *mut PageTable {
     ptr
 }
 
-pub fn hfence_gvma_all() {
-    unsafe {
-        asm!("hfence.gvma zero, zero");
-    }
+/// Discards the G-stage translations of all VMs on this hart.
+fn hfence_gvma_all() {
+    // SAFETY: the fence only discards cached translations.
+    unsafe { asm!("hfence.gvma zero, zero", options(nostack)) };
+}
+
+/// Discards the VS-stage translations of the VMID in `hgatp` on this hart.
+fn hfence_vvma_all() {
+    // SAFETY: the fence only discards cached translations.
+    unsafe { asm!("hfence.vvma zero, zero", options(nostack)) };
 }
 
 pub fn read_hgatp() -> u64 {
@@ -140,18 +152,55 @@ pub fn verify_hgatp_stage2(expected_pagetable: &Stage2PageTable, vmid: u16) {
     );
 }
 
-pub fn set_guest_root_stage2(pagetable: &Stage2PageTable, vmid: u16) {
+/// Where a vCPU ran last, which decides whether a hart may keep what its TLB
+/// holds when the vCPU enters again.
+///
+/// A hart keeps translations only while one vCPU uses it. This makes no demands
+/// on VMIDs: they may be reused, and may be wider than what the hart implements.
+pub struct TranslationOwner {
+    /// Identifies the vCPU; never reused.
+    id: u64,
+    hart: Option<usize>,
+}
+
+impl TranslationOwner {
+    pub fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            hart: None,
+        }
+    }
+
+    /// Makes the vCPU the owner of the TLB of `hart`, which must be the current
+    /// one. Returns whether it has been all along: no other vCPU ran on the
+    /// hart meanwhile, and this one ran nowhere else, where fences it executed
+    /// would not have reached the hart.
+    fn claim(&mut self, hart: usize) -> bool {
+        static OWNERS: [AtomicU64; MAX_NUM_CPUS] = [const { AtomicU64::new(0) }; MAX_NUM_CPUS];
+        let unchanged = OWNERS[hart].swap(self.id, Ordering::Relaxed) == self.id;
+        self.hart.replace(hart) == Some(hart) && unchanged
+    }
+}
+
+/// Loads a VM's stage-2 table into `hgatp` for a vCPU about to run on `hart`,
+/// the current one, and discards translations that may not be the vCPU's.
+pub fn load_guest_root_stage2(
+    pagetable: &Stage2PageTable,
+    vmid: u16,
+    owner: &mut TranslationOwner,
+    hart: usize,
+) {
     let ppn = virt_to_phys(pagetable as *const _ as usize) >> 12;
-    let token = (9u64 << 60) | ((vmid as u64) << 44) | (ppn as u64);
-    // crate::println!(
-    //     "[set_guest_root_stage2] ppn={:#x} vmid={} token={:#x}",
-    //     ppn,
-    //     vmid,
-    //     token
-    // );
-    unsafe {
-        asm!("csrw hgatp, {0}", in(reg) token);
-        asm!("hfence.gvma zero, zero");
+    let vmid = vmid as u64 & HGATP_VMID_MASK;
+    write_hgatp((9u64 << 60) | (vmid << HGATP_VMID_SHIFT) | (ppn as u64));
+    // With VMID 0, the one hgatp holds while no guest is loaded, the write also
+    // changed the translation mode of a VMID. That needs a fence as well.
+    let vmid = (read_hgatp() >> HGATP_VMID_SHIFT) & HGATP_VMID_MASK;
+    if !owner.claim(hart) || vmid == 0 {
+        hfence_gvma_all();
+        // Guests may use an ASID differently on each vCPU.
+        hfence_vvma_all();
     }
 }
 
@@ -199,6 +248,8 @@ fn walk_stage2_to_level(
             return None;
         }
         pte.set_ppn(virt_to_phys(new_table as usize) >> 12);
+        // Other harts may walk the table as soon as it is linked.
+        fence(Ordering::Release);
         pte.validate();
     }
     current_table = phys_to_virt(pte.get_ppn() << 12) as *mut PageTableEntry;
@@ -225,6 +276,8 @@ fn walk_stage2_to_level(
                 return None;
             }
             pte.set_ppn(virt_to_phys(new_table as usize) >> 12);
+            // Other harts may walk the table as soon as it is linked.
+            fence(Ordering::Release);
             pte.validate();
         }
         current_table = phys_to_virt(pte.get_ppn() << 12) as *mut PageTableEntry;
@@ -269,29 +322,63 @@ pub fn map_stage2_page_at_level(
     let gpa = gpa as usize & !(page_size - 1);
     let hpa = hpa as usize & !(page_size - 1);
 
-    // crate::println!("[map_stage2_new] gpa={:#x} hpa={:#x}", gpa, hpa);
-
     let pte = walk_stage2_to_level(pagetable, gpa, level, vmid).ok_or("walk failed")?;
 
+    // A leaf with R, X and U set. A and D are set as well, because the hart may
+    // fault instead of setting them itself.
+    const VALID: u64 = 1 << 0;
+    const WRITABLE_DIRTY: u64 = 1 << 2 | 1 << 7;
+    const LEAF: u64 = VALID | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 6;
     // Keep only the 44-bit PPN field accepted by Sv48x4 Stage-2 PTEs.
     let ppn = ((hpa >> 12) as u64) & STAGE2_PPN_MASK;
-    unsafe {
+    let new = ppn << 10 | LEAF | if writable { WRITABLE_DIRTY } else { 0 };
+
+    // SAFETY: the walk returned an entry of this VM's table, and the caller
+    // holds the VM's lock. Harts may walk the table at any time, so the entry
+    // changes in one store.
+    let old = unsafe {
         if (*pte).is_valid() && !(*pte).is_leaf() {
             return Err("Cannot replace existing stage2 page table with a leaf");
         }
-        (*pte).entry = 0;
-        (*pte).entry |= 1;
-        (*pte).entry |= 2;
-        if writable {
-            (*pte).entry |= 4;
-        }
-        (*pte).entry |= 8;
-        (*pte).entry |= 0x10;
-        (*pte).entry |= 0x40;
-        (*pte).set_ppn(ppn);
-    }
+        let entry = core::ptr::addr_of_mut!((*pte).entry) as *mut u64;
+        let old = core::ptr::read_volatile(entry);
+        core::ptr::write_volatile(entry, new);
+        old
+    };
 
-    // crate::println!("[map_stage2_new] pte={:#x}", unsafe { *pte }.entry);
-    hfence_gvma_all();
+    if old & VALID == 0 {
+        // Nothing to discard. If the hart cached the invalid entry, the guest
+        // faults once more and gets here with an unchanged entry.
+    } else if old == new {
+        hfence_gvma_all();
+    } else {
+        // Other vCPUs may be running with the old entry.
+        fence(Ordering::SeqCst);
+        remote_hfence_gvma_all_harts()
+            .unwrap_or_else(|error| panic!("SBI remote HFENCE.GVMA failed: {:?}", error));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test_case]
+    fn test_translation_owner_notices_other_vcpus_and_harts() {
+        // Harts past the test machine's, which no vCPU claims.
+        let (a, b) = (MAX_NUM_CPUS - 1, MAX_NUM_CPUS - 2);
+        let mut first = TranslationOwner::new();
+        let mut second = TranslationOwner::new();
+
+        assert!(!first.claim(a));
+        assert!(first.claim(a));
+        // Another vCPU used the hart meanwhile.
+        assert!(!second.claim(a));
+        assert!(!first.claim(a));
+        // The vCPU itself ran elsewhere meanwhile.
+        assert!(!first.claim(b));
+        assert!(!first.claim(a));
+        assert!(first.claim(a));
+    }
 }
