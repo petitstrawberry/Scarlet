@@ -3082,6 +3082,8 @@ impl DeviceManager {
         }
         let fdt = fdt.unwrap();
 
+        self.register_cache_controllers(fdt);
+
         let priority_list = priorities.unwrap_or(DriverPriority::all());
 
         // Process each priority level separately to reduce stack depth
@@ -3091,6 +3093,60 @@ impl DeviceManager {
         }
 
         self.retry_deferred_devices(DriverPriority::Late);
+    }
+
+    /// Register every composable cache controller the firmware describes.
+    ///
+    /// DMA needs this before the first descriptor is written, so it runs ahead
+    /// of probing rather than as a driver. A controller that cannot be
+    /// registered is ignored: the range operations stay as they were.
+    fn register_cache_controllers(&self, fdt: &fdt::Fdt) {
+        #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+        {
+            let _ = fdt;
+        }
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+        {
+            for node in self.cache_controller_nodes(fdt) {
+                let mut regions = node.raw_reg().into_iter().flatten();
+                let Some(region) = regions
+                    .next()
+                    .and_then(|region| Self::mem_resource_from_region(region))
+                else {
+                    continue;
+                };
+                let line_size =
+                    Self::get_u32_prop(&node, "cache-block-size").unwrap_or(64) as usize;
+                crate::arch::register_ccache_flush(region.start, 0x200, line_size);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+    fn cache_controller_nodes<'a, 'b>(
+        &self,
+        fdt: &'b fdt::Fdt<'a>,
+    ) -> alloc::vec::Vec<fdt::node::FdtNode<'b, 'a>> {
+        fn visit<'a, 'b>(
+            node: fdt::node::FdtNode<'b, 'a>,
+            found: &mut alloc::vec::Vec<fdt::node::FdtNode<'b, 'a>>,
+        ) {
+            let cache = node
+                .compatible()
+                .is_some_and(|list| list.all().any(|compatible| compatible == "sifive,ccache0"));
+            if cache {
+                found.push(node);
+            }
+            for child in node.children() {
+                visit(child, found);
+            }
+        }
+
+        let mut found = alloc::vec::Vec::new();
+        if let Some(root) = fdt.find_node("/") {
+            visit(root, &mut found);
+        }
+        found
     }
 
     /// Process devices for a single priority level - reduces stack nesting
