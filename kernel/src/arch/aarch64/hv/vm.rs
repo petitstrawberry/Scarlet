@@ -22,7 +22,7 @@ use crate::environment::MAX_NUM_CPUS;
 use crate::hypervisor::memory::{MemorySlot, MemorySlotFlags, MemorySlotManager};
 use crate::hypervisor::mmio::VirtualMmioDeviceRef;
 use crate::hypervisor::types::{InterruptType, VmExit};
-use crate::hypervisor::vcpu::{VcpuId, VcpuObject};
+use crate::hypervisor::vcpu::{RunningCpu, VcpuId, VcpuObject};
 use crate::hypervisor::vm::{ScarletVmMemoryRegion, VmId, VmObject, vm_ctl};
 use crate::object::capability::ControlOps;
 use crate::sync::Waker;
@@ -191,6 +191,7 @@ pub struct Aarch64VcpuObject {
     external_irqs_edge: IrqSpinLock<[u64; EXTERNAL_IRQ_BITMAP_WORDS]>,
     external_irqs_injected: IrqSpinLock<[u64; EXTERNAL_IRQ_BITMAP_WORDS]>,
     wfi_waker: Waker,
+    running_cpu: RunningCpu,
     last_irq_state: AtomicU64,
     vgic_num_lrs: usize,
 }
@@ -214,6 +215,7 @@ impl Aarch64VcpuObject {
             external_irqs_edge: IrqSpinLock::new([0; EXTERNAL_IRQ_BITMAP_WORDS]),
             external_irqs_injected: IrqSpinLock::new([0; EXTERNAL_IRQ_BITMAP_WORDS]),
             wfi_waker: Waker::new_interruptible("aarch64-vcpu-wfi"),
+            running_cpu: RunningCpu::new(),
             last_irq_state: AtomicU64::new(0),
             vgic_num_lrs: num_lrs,
         })
@@ -603,7 +605,7 @@ impl Aarch64VcpuObject {
         self.irqs_pending_mask
             .fetch_or(IRQ_BIT_EXTERNAL_LINE, Ordering::Release);
         if level {
-            self.wake_wfi_waiters();
+            self.notify_interrupt();
         }
     }
 
@@ -646,8 +648,11 @@ impl Aarch64VcpuObject {
         Some(cycles_to_timeout_ns(sysregs.cntv_cval_el0 - count, freq))
     }
 
-    fn wake_wfi_waiters(&self) {
+    /// Have the vCPU notice an interrupt that was just recorded, whether it
+    /// sleeps in WFI or runs.
+    fn notify_interrupt(&self) {
         self.wfi_waker.wake_all();
+        self.running_cpu.kick();
     }
 
     fn prepare_normal_task_and_save_guest(
@@ -685,7 +690,7 @@ impl VcpuObject for Aarch64VcpuObject {
 
         self.irqs_pending.fetch_or(bit, Ordering::Release);
         self.irqs_pending_mask.fetch_or(bit, Ordering::Release);
-        self.wake_wfi_waiters();
+        self.notify_interrupt();
     }
 
     fn clear_interrupt(&self, irq_type: InterruptType) {
@@ -744,6 +749,7 @@ impl VcpuObject for Aarch64VcpuObject {
         let mut guest_tf = Trapframe::new();
 
         save_host_user_fpu(&task);
+        self.running_cpu.enter(arch.get_cpuid());
 
         {
             let vcpu_state = &mut *vcpu;
@@ -776,6 +782,7 @@ impl VcpuObject for Aarch64VcpuObject {
 
             match arch_guest_trap_handler(&mut guest_tf, &vm, &mut vcpu.guest) {
                 Some(exit) => {
+                    self.running_cpu.leave();
                     // Internal re-entry retains VTTBR while HCR disables stage-2
                     // for host Rust code. Retire it before releasing the IRQ lock
                     // and returning to a caller that can schedule or run another VM.

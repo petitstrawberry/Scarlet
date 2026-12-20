@@ -2134,6 +2134,12 @@ fn request_remote_reschedule(target_cpu: usize) {
     }
 }
 
+/// Interrupt `target_cpu`, if it is another CPU, so that it leaves a guest.
+#[cfg(feature = "hypervisor")]
+pub fn kick_guest_cpu(target_cpu: usize) {
+    request_remote_reschedule(target_cpu);
+}
+
 /// Return whether a CPU has completed its initial scheduler task publication.
 ///
 /// A CPU becomes ready only after `start_scheduler()` returns from its first

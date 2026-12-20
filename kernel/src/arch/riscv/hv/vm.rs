@@ -19,7 +19,7 @@ use crate::arch::hv::csr::{self, HypervisorCsrState};
 use crate::arch::{Arch, Trapframe, set_next_mode, set_trapvector};
 use crate::hypervisor::memory::{MemorySlot, MemorySlotFlags, MemorySlotManager};
 use crate::hypervisor::types::{InterruptType, VmExit};
-use crate::hypervisor::vcpu::{VcpuId, VcpuObject};
+use crate::hypervisor::vcpu::{RunningCpu, VcpuId, VcpuObject};
 use crate::hypervisor::vm::{ScarletVmMemoryRegion, VmId, VmObject, vm_ctl};
 use crate::library::std::print;
 use crate::object::capability::ControlOps;
@@ -42,6 +42,7 @@ pub struct Riscv64VcpuObject {
     last_hvip: AtomicU64,
     first_run: AtomicBool,
     wfi_waker: Waker,
+    running_cpu: RunningCpu,
 }
 
 struct VcpuInternalState {
@@ -61,6 +62,7 @@ impl Riscv64VcpuObject {
             last_hvip: AtomicU64::new(0),
             first_run: AtomicBool::new(true),
             wfi_waker: Waker::new_interruptible("riscv64-vcpu-wfi"),
+            running_cpu: RunningCpu::new(),
         })
     }
 
@@ -149,8 +151,11 @@ impl Riscv64VcpuObject {
         (super::csr::read_hvip() & VS_INTERRUPT_BITS) != 0
     }
 
-    fn wake_wfi_waiters(&self) {
+    /// Have the vCPU notice an interrupt that was just recorded, whether it
+    /// sleeps in WFI or runs.
+    fn notify_interrupt(&self) {
         self.wfi_waker.wake_all();
+        self.running_cpu.kick();
     }
 
     /// Prepares the current task to run the guest and saves the guest state back to the vCPU object.
@@ -189,7 +194,7 @@ impl VcpuObject for Riscv64VcpuObject {
 
         self.irqs_pending.fetch_or(bit, Ordering::Release);
         self.irqs_pending_mask.fetch_or(bit, Ordering::Release);
-        self.wake_wfi_waiters();
+        self.notify_interrupt();
     }
 
     fn clear_interrupt(&self, irq_type: InterruptType) {
@@ -251,7 +256,7 @@ impl VcpuObject for Riscv64VcpuObject {
             super::trap::check_sbi_timer_expired(&mut state.guest)
         };
         if expired {
-            self.wake_wfi_waiters();
+            self.notify_interrupt();
         }
         Ok(())
     }
@@ -265,6 +270,7 @@ impl VcpuObject for Riscv64VcpuObject {
 
         let mut guest_tf = Trapframe::new();
 
+        self.running_cpu.enter(arch.get_cpuid());
         self.sync_interrupts();
         self.inject_pending_interrupts();
 
@@ -283,6 +289,7 @@ impl VcpuObject for Riscv64VcpuObject {
 
             match arch_guest_trap_handler(&mut guest_tf, &vm, &mut vcpu.guest) {
                 Some(exit) => {
+                    self.running_cpu.leave();
                     self.prepare_normal_task_and_save_guest(&task, &mut vcpu.guest, &mut guest_tf);
                     return Ok(exit);
                 }

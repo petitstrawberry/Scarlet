@@ -3,6 +3,7 @@ extern crate alloc;
 use crate::sync::IrqSpinLock;
 use alloc::sync::Arc;
 use alloc::sync::Weak;
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
 
 #[cfg(feature = "hypervisor")]
 use crate::arch::hv::guest_vcpu::GuestVcpu;
@@ -10,6 +11,43 @@ use crate::hypervisor::types::InterruptType;
 use crate::object::capability::ControlOps;
 
 pub type VcpuId = u32;
+
+/// The CPU a vCPU runs on, for interrupts raised meanwhile.
+///
+/// The runner publishes its CPU before it looks for pending interrupts, and a
+/// producer records its interrupt before it looks for the CPU. So either the
+/// runner sees the interrupt, or the producer sees the CPU and interrupts it.
+/// The runner keeps host interrupts masked until it enters the guest, so one
+/// sent in between makes the guest exit at once.
+pub struct RunningCpu(AtomicUsize);
+
+impl RunningCpu {
+    const NONE: usize = usize::MAX;
+
+    pub const fn new() -> Self {
+        Self(AtomicUsize::new(Self::NONE))
+    }
+
+    /// Publish that `cpu` is about to inject interrupts and enter the guest.
+    pub fn enter(&self, cpu: usize) {
+        self.0.store(cpu, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+    }
+
+    /// The vCPU will not enter the guest again without another `enter`.
+    pub fn leave(&self) {
+        self.0.store(Self::NONE, Ordering::Relaxed);
+    }
+
+    /// Make the guest exit, after an interrupt has been recorded for it.
+    pub fn kick(&self) {
+        fence(Ordering::SeqCst);
+        let cpu = self.0.load(Ordering::Relaxed);
+        if cpu != Self::NONE {
+            crate::sched::scheduler::kick_guest_cpu(cpu);
+        }
+    }
+}
 
 const HV_VCPU_TIME_SLICE_NS: u64 = 100_000_000;
 
