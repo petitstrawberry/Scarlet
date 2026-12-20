@@ -138,6 +138,7 @@ pub const KVM_EXIT_HLT: u32 = 5;
 pub const KVM_EXIT_MMIO: u32 = 6;
 pub const KVM_EXIT_SHUTDOWN: u32 = 8;
 pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
+pub const KVM_EXIT_INTR: u32 = 10;
 pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
 pub const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
 #[allow(dead_code)]
@@ -425,7 +426,12 @@ struct KvmRunPageEntry {
     vcpu_key: usize,
     vm_key: usize,
     page: KvmRunPage,
+    /// Destination register of an MMIO read that userspace still has to
+    /// complete, or `NO_PENDING_READ`.
+    pending_read: AtomicUsize,
 }
+
+const NO_PENDING_READ: usize = usize::MAX;
 
 static KVM_RUN_PAGES: Once<IrqRwSpinLock<Vec<KvmRunPageEntry>>> = Once::new();
 static KVM_IOEVENTS: Once<IrqRwSpinLock<Vec<KvmIoEvent>>> = Once::new();
@@ -462,8 +468,25 @@ pub fn register_vcpu_run_page(vcpu: &dyn VcpuObject, vm: &VmRef) -> Result<(), (
         vcpu_key: vcpu_key(vcpu),
         vm_key: vm_key(vm),
         page: KvmRunPage { vaddr, paddr },
+        pending_read: AtomicUsize::new(NO_PENDING_READ),
     });
     Ok(())
+}
+
+fn set_pending_mmio_read(vcpu: &dyn VcpuObject, reg: usize) -> Result<(), ()> {
+    let key = vcpu_key(vcpu);
+    let pages = get_run_pages().read();
+    let entry = pages.iter().find(|entry| entry.vcpu_key == key).ok_or(())?;
+    entry.pending_read.store(reg, Ordering::Release);
+    Ok(())
+}
+
+fn take_pending_mmio_read(vcpu: &dyn VcpuObject) -> Option<usize> {
+    let key = vcpu_key(vcpu);
+    let pages = get_run_pages().read();
+    let entry = pages.iter().find(|entry| entry.vcpu_key == key)?;
+    let reg = entry.pending_read.swap(NO_PENDING_READ, Ordering::AcqRel);
+    (reg != NO_PENDING_READ).then_some(reg)
 }
 
 fn get_vcpu_vm_key(vcpu: &dyn VcpuObject) -> Option<usize> {
@@ -993,10 +1016,8 @@ fn handle_device_ioctl(
 // VCPU-level ioctl dispatcher
 // ---------------------------------------------------------------------------
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-static MMIO_PENDING_READ_REG: AtomicUsize = AtomicUsize::new(usize::MAX);
-static MMIO_PENDING_VALID: AtomicBool = AtomicBool::new(false);
 static VM_EXIT_DEBUG_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[inline(always)]
@@ -1093,45 +1114,62 @@ fn log_vm_exit(exit: &crate::hypervisor::VmExit) {
     }
 }
 
+/// Whether the calling task has a signal or another event to act on.
+fn run_interrupted(abi: &LinuxAbi) -> bool {
+    abi.has_pending_signals()
+        || mytask().is_some_and(|task| {
+            task.has_pending_process_control() || task.termination_signal().is_some()
+        })
+}
+
+fn write_interrupted_exit(vcpu: &dyn VcpuObject, arg: usize) -> Result<(), ()> {
+    let vaddr = if arg != 0 {
+        let task = mytask().ok_or(())?;
+        task.vm_manager.translate_to_kva(arg).ok_or(())?
+    } else {
+        let key = vcpu_key(vcpu);
+        let pages = get_run_pages().read();
+        let entry = pages.iter().find(|entry| entry.vcpu_key == key);
+        entry.ok_or(())?.page.vaddr
+    };
+    let reason = vaddr + core::mem::offset_of!(KvmRun, exit_reason);
+    // SAFETY: vaddr is this vCPU's run page, which outlives the running vCPU,
+    // or the caller's translated image.
+    unsafe { core::ptr::write_volatile(reason as *mut u32, KVM_EXIT_INTR) };
+    clean_run_page_to_poc(vaddr);
+    Ok(())
+}
+
 pub fn handle_vcpu_ioctl(
     request: u32,
     arg: usize,
     vcpu: &dyn VcpuObject,
+    abi: &LinuxAbi,
     trapframe: &mut crate::arch::Trapframe,
 ) -> Result<Option<usize>, ()> {
     match request {
         KVM_RUN => {
             crate::hypervisor::vcpu::mark_current_task_running_hv_vcpu();
 
-            if MMIO_PENDING_VALID.load(Ordering::Acquire) {
-                let reg = MMIO_PENDING_READ_REG.load(Ordering::Acquire);
-                if reg != usize::MAX {
-                    let result = if arg != 0 {
-                        let task = mytask().ok_or(())?;
-                        let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-                        refresh_run_page_from_poc(kva);
-                        // SAFETY: caller guarantees arg points to a valid KvmRun
-                        let kvm_run = unsafe { &*(kva as *const KvmRun) };
-                        if kvm_run.exit_reason == KVM_EXIT_MMIO {
-                            let mmio = unsafe { &kvm_run.exit_data.mmio };
-                            decode_mmio_read_data(mmio)
-                        } else {
-                            None
-                        }
+            if let Some(reg) = take_pending_mmio_read(vcpu) {
+                let result = if arg != 0 {
+                    let task = mytask().ok_or(())?;
+                    let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
+                    refresh_run_page_from_poc(kva);
+                    // SAFETY: caller guarantees arg points to a valid KvmRun
+                    let kvm_run = unsafe { &*(kva as *const KvmRun) };
+                    if kvm_run.exit_reason == KVM_EXIT_MMIO {
+                        let mmio = unsafe { &kvm_run.exit_data.mmio };
+                        decode_mmio_read_data(mmio)
                     } else {
-                        read_vcpu_run_mmio_data(vcpu)
-                    };
-                    if let Some((size, val)) = result {
-                        // crate::println!(
-                        //     "[KVM-RUN] complete MMIO_READ reg={} size={} value={:#x}",
-                        //     reg,
-                        //     size,
-                        //     val
-                        // );
-                        arch::complete_mmio_read(vcpu, reg, size, val);
+                        None
                     }
+                } else {
+                    read_vcpu_run_mmio_data(vcpu)
+                };
+                if let Some((size, val)) = result {
+                    arch::complete_mmio_read(vcpu, reg, size, val);
                 }
-                MMIO_PENDING_VALID.store(false, Ordering::Release);
             }
 
             // Complete an outstanding userspace MMIO read before honoring the
@@ -1143,6 +1181,15 @@ pub fn handle_vcpu_ioctl(
             }
             let mut sbi_count = 0u32;
             loop {
+                // Exits handled below re-enter the guest without passing
+                // through signal delivery, which only a return can reach.
+                if run_interrupted(abi) {
+                    write_interrupted_exit(vcpu, arg)?;
+                    return Ok(Some(crate::abi::linux::generic::errno::to_result(
+                        crate::abi::linux::generic::errno::EINTR,
+                    )));
+                }
+
                 let exit = vcpu.run().map_err(|_| ())?;
                 // log_vm_exit(&exit);
 
@@ -1179,8 +1226,7 @@ pub fn handle_vcpu_ioctl(
                 }
 
                 if let crate::hypervisor::VmExit::MmioRead { reg, .. } = &exit {
-                    MMIO_PENDING_READ_REG.store(*reg, Ordering::Release);
-                    MMIO_PENDING_VALID.store(true, Ordering::Release);
+                    set_pending_mmio_read(vcpu, *reg)?;
                 }
 
                 if let crate::hypervisor::VmExit::MmioWrite {
@@ -1516,12 +1562,135 @@ mod irqfd_tests {
         clean_run_page_to_poc(address);
         let mut tf = crate::arch::Trapframe::new();
         assert_eq!(
-            handle_vcpu_ioctl(KVM_RUN, 0, vcpu.as_ref(), &mut tf),
+            handle_vcpu_ioctl(KVM_RUN, 0, vcpu.as_ref(), &abi, &mut tf),
             Ok(Some(crate::abi::linux::generic::errno::to_result(
                 crate::abi::linux::generic::errno::EINTR
             )))
         );
         assert!(run_immediate_exit(vcpu.as_ref(), 0).unwrap());
+        free_vcpu_run_page(vcpu.as_ref());
+        clear_mock_current_task();
+    }
+
+    /// Replays a list of exits and records what is written to its registers.
+    #[cfg(target_arch = "aarch64")]
+    struct ScriptedVcpu {
+        id: u32,
+        exits: crate::sync::IrqSpinLock<Vec<crate::hypervisor::VmExit>>,
+        writes: crate::sync::IrqSpinLock<Vec<(usize, u64)>>,
+        on_run: fn(),
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    impl ScriptedVcpu {
+        fn new(id: u32, exit: crate::hypervisor::VmExit, on_run: fn()) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                exits: crate::sync::IrqSpinLock::new(alloc::vec![exit]),
+                writes: crate::sync::IrqSpinLock::new(Vec::new()),
+                on_run,
+            })
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    impl ControlOps for ScriptedVcpu {}
+    #[cfg(target_arch = "aarch64")]
+    impl VcpuObject for ScriptedVcpu {
+        fn id(&self) -> u32 {
+            self.id
+        }
+        fn inject_interrupt(&self, _: InterruptType) {}
+        fn clear_interrupt(&self, _: InterruptType) {}
+        fn get_reg(&self, _: usize) -> Result<u64, &'static str> {
+            Ok(0)
+        }
+        fn set_reg(&self, index: usize, value: u64) -> Result<(), &'static str> {
+            self.writes.lock().push((index, value));
+            Ok(())
+        }
+        fn wait_for_interrupt(&self, _: &mut crate::arch::Trapframe) {}
+        fn run(&self) -> Result<crate::hypervisor::VmExit, &'static str> {
+            (self.on_run)();
+            Ok(self.exits.lock().pop().expect("unexpected guest entry"))
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn run_page(vcpu: &dyn VcpuObject) -> *mut KvmRun {
+        crate::vm::addr::phys_to_virt(get_vcpu_run_paddr(vcpu).unwrap()) as *mut KvmRun
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test_case]
+    fn pending_mmio_reads_belong_to_their_vcpu() {
+        let task = Arc::new(Task::new("kvm-mmio-read".into(), 1, TaskType::Kernel));
+        set_mock_current_task(task.clone());
+        let vm: VmRef = Arc::new(crate::arch::hv::Vm::new(0, task.vm_manager.clone()).unwrap());
+        let abi = LinuxAbi::default();
+        let mut tf = crate::arch::Trapframe::new();
+        let vcpus = [1usize, 5].map(|reg| {
+            let exit = crate::hypervisor::VmExit::MmioRead {
+                epc: 0,
+                addr: 0x900_0000,
+                size: 4,
+                reg,
+            };
+            let vcpu = ScriptedVcpu::new(reg as u32, exit, || {});
+            register_vcpu_run_page(vcpu.as_ref(), &vm).unwrap();
+            vcpu
+        });
+
+        // Both reads are outstanding before either one is completed.
+        for vcpu in &vcpus {
+            let result = handle_vcpu_ioctl(KVM_RUN, 0, vcpu.as_ref(), &abi, &mut tf);
+            assert_eq!(result, Ok(Some(0)));
+        }
+        for (vcpu, value) in vcpus.iter().zip([0x11u8, 0x55]) {
+            let run = run_page(vcpu.as_ref());
+            // SAFETY: the registered run page is owned by this test vCPU.
+            unsafe {
+                (*run).exit_data.mmio.data[0] = value;
+                (*run).immediate_exit = 1;
+            }
+            clean_run_page_to_poc(run as usize);
+            let _ = handle_vcpu_ioctl(KVM_RUN, 0, vcpu.as_ref(), &abi, &mut tf);
+        }
+        assert_eq!(*vcpus[0].writes.lock(), [(1, 0x11)]);
+        assert_eq!(*vcpus[1].writes.lock(), [(5, 0x55)]);
+
+        for vcpu in &vcpus {
+            free_vcpu_run_page(vcpu.as_ref());
+        }
+        clear_mock_current_task();
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test_case]
+    fn signal_during_kernel_handled_exit_ends_kvm_run() {
+        let task = Arc::new(Task::new("kvm-signal".into(), 1, TaskType::Kernel));
+        set_mock_current_task(task.clone());
+        let vm: VmRef = Arc::new(crate::arch::hv::Vm::new(0, task.vm_manager.clone()).unwrap());
+        // The only scripted exit stays in the kernel, so another entry panics.
+        let vcpu = ScriptedVcpu::new(0, crate::hypervisor::VmExit::Wfi, || {
+            let task = mytask().unwrap();
+            let event = crate::ipc::event::Event::immediate_process_control(
+                1,
+                crate::ipc::event::ProcessControlType::User(0),
+            );
+            task.event_queue.lock().enqueue(event);
+        });
+        register_vcpu_run_page(vcpu.as_ref(), &vm).unwrap();
+        let mut tf = crate::arch::Trapframe::new();
+        assert_eq!(
+            handle_vcpu_ioctl(KVM_RUN, 0, vcpu.as_ref(), &LinuxAbi::default(), &mut tf),
+            Ok(Some(crate::abi::linux::generic::errno::to_result(
+                crate::abi::linux::generic::errno::EINTR
+            )))
+        );
+        // SAFETY: the registered run page is owned by this test vCPU.
+        let reason = unsafe { (*run_page(vcpu.as_ref())).exit_reason };
+        assert_eq!(reason, KVM_EXIT_INTR);
         free_vcpu_run_page(vcpu.as_ref());
         clear_mock_current_task();
     }

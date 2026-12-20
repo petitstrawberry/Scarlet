@@ -3667,8 +3667,9 @@ fn ioctl_for_task(
             };
         }
         if let Some(vcpu) = kernel_object.as_hypervisor_vcpu() {
-            let result =
-                crate::abi::linux::device::kvm::handle_vcpu_ioctl(request, arg, vcpu, trapframe);
+            let result = crate::abi::linux::device::kvm::handle_vcpu_ioctl(
+                request, arg, vcpu, abi, trapframe,
+            );
             return match result {
                 Ok(Some(ret)) => ret,
                 Ok(None) => errno::to_result(errno::ENOTTY),
