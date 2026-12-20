@@ -35,7 +35,8 @@ const VS_INTERRUPT_BITS: u64 = (1 << 2) | (1 << 6) | (1 << 10);
 
 pub struct Riscv64VcpuObject {
     id: VcpuId,
-    vm: Weak<Riscv64VmObject>,
+    /// Keeps the VM alive as long as the vCPU; the VM refers back weakly.
+    vm: Arc<Riscv64VmObject>,
     state: IrqSpinLock<VcpuInternalState>,
     irqs_pending: AtomicU64,
     irqs_pending_mask: AtomicU64,
@@ -53,7 +54,7 @@ impl Riscv64VcpuObject {
     pub fn new(id: VcpuId, vm: &Arc<Riscv64VmObject>) -> Arc<Self> {
         Arc::new(Self {
             id,
-            vm: Arc::downgrade(vm),
+            vm: Arc::clone(vm),
             state: IrqSpinLock::new(VcpuInternalState {
                 guest: GuestVcpu::new(vm.id(), id),
             }),
@@ -76,7 +77,7 @@ impl Riscv64VcpuObject {
     }
 
     pub fn vm_id(&self) -> VmId {
-        self.vm.upgrade().map(|v| v.id()).unwrap_or(0)
+        self.vm.id()
     }
 
     fn setup_for_guest(
@@ -165,6 +166,7 @@ impl Riscv64VcpuObject {
         vcpu: &mut GuestVcpu,
         guest_tf: &Trapframe,
     ) {
+        super::csr::write_hgatp(0);
         let mut task_vcpu = task.vcpu.lock();
         vcpu.save(guest_tf);
         task_vcpu.set_mode(crate::arch::Mode::User);
@@ -262,7 +264,7 @@ impl VcpuObject for Riscv64VcpuObject {
     }
 
     fn run(&self) -> Result<VmExit, &'static str> {
-        let vm = self.vm.upgrade().ok_or("VM no longer exists")?;
+        let vm = &self.vm;
         let mut vcpu = self.state.lock();
 
         let arch = crate::arch::get_cpu();
@@ -305,7 +307,7 @@ impl VcpuObject for Riscv64VcpuObject {
 }
 
 struct VmInternalState {
-    vcpus: Vec<Arc<dyn VcpuObject>>,
+    vcpus: Vec<(VcpuId, Weak<dyn VcpuObject>)>,
     memory_slots: MemorySlotManager,
     vmid: u16,
     fast_path_flags: u32,
@@ -324,8 +326,12 @@ pub struct Riscv64VmObject {
     irq_events: Arc<crate::hypervisor::irq::InterruptEvents>,
 }
 
+// No hart runs this VM: a vCPU holds it, and run() retires hgatp before it
+// returns. Every guest entry flushes what TLBs still hold for the VM.
 impl Drop for Riscv64VmObject {
     fn drop(&mut self) {
+        #[cfg(feature = "abi-linux")]
+        crate::abi::linux::device::kvm::free_vm_state(self);
         let vmid = self.state.lock().vmid;
         free_stage2(vmid);
     }
@@ -398,16 +404,15 @@ impl Riscv64VmObject {
     }
 
     pub fn vcpu_count(&self) -> usize {
-        self.state.lock().vcpus.len()
+        let state = self.state.lock();
+        let alive = |vcpu: &&(VcpuId, Weak<dyn VcpuObject>)| vcpu.1.strong_count() != 0;
+        state.vcpus.iter().filter(alive).count()
     }
 
     pub fn get_vcpu(&self, vcpu_id: VcpuId) -> Option<Arc<dyn VcpuObject>> {
-        self.state
-            .lock()
-            .vcpus
-            .iter()
-            .find(|v| v.id() == vcpu_id)
-            .cloned()
+        let state = self.state.lock();
+        let (_, vcpu) = state.vcpus.iter().find(|(id, _)| *id == vcpu_id)?;
+        vcpu.upgrade()
     }
 
     fn set_memory_region_impl(
@@ -441,16 +446,15 @@ impl VmObject for Riscv64VmObject {
     }
 
     fn create_vcpu(self: &Arc<Self>, vcpu_id: VcpuId) -> Result<Arc<dyn VcpuObject>, &'static str> {
+        let vcpu: Arc<dyn VcpuObject> = Riscv64VcpuObject::new(vcpu_id, self);
         {
-            let state = self.state.lock();
-            for existing in &state.vcpus {
-                if existing.id() == vcpu_id {
-                    return Err("vCPU ID already exists");
-                }
+            let mut state = self.state.lock();
+            state.vcpus.retain(|(_, vcpu)| vcpu.strong_count() != 0);
+            if state.vcpus.iter().any(|(id, _)| *id == vcpu_id) {
+                return Err("vCPU ID already exists");
             }
+            state.vcpus.push((vcpu_id, Arc::downgrade(&vcpu)));
         }
-        let vcpu = Riscv64VcpuObject::new(vcpu_id, self);
-        self.state.lock().vcpus.push(vcpu.clone());
         self.irq_events.replay_levels(vcpu_id);
         Ok(vcpu)
     }

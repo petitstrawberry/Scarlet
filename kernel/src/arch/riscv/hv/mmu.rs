@@ -27,7 +27,13 @@ fn get_stage2_tables() -> &'static IrqRwSpinLock<HashMap<u16, Vec<usize>>> {
 
 pub fn alloc_vmid() -> u16 {
     static VMID_COUNTER: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
-    VMID_COUNTER.fetch_add(1, core::sync::atomic::Ordering::SeqCst)
+    // The counter wraps, so skip what a VM still holds.
+    loop {
+        let vmid = VMID_COUNTER.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        if vmid != 0 && !get_stage2_roots().read().contains_key(&vmid) {
+            return vmid;
+        }
+    }
 }
 
 pub fn init_stage2(vmid: u16) -> Result<(), &'static str> {

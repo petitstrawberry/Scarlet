@@ -417,15 +417,42 @@ pub struct KvmRunFailEntry {
 // Per-vCPU shared kvm_run page management
 // ---------------------------------------------------------------------------
 
-struct KvmRunPage {
+/// A vCPU's kvm_run page. User mappings hold it too, as they may outlive the
+/// vCPU; it must not refer to the vCPU, whose VM holds the address space.
+pub struct KvmRunPage {
     vaddr: usize,
     paddr: u64,
+}
+
+impl KvmRunPage {
+    pub fn paddr(&self) -> u64 {
+        self.paddr
+    }
+}
+
+impl Drop for KvmRunPage {
+    fn drop(&mut self) {
+        use crate::mem::page::{Page, free_raw_pages};
+        // SAFETY: neither the vCPU nor a mapping refers to this page any more,
+        // and it was allocated as one raw page.
+        unsafe { free_raw_pages(self.vaddr as *mut Page, 1) };
+    }
+}
+
+impl MemoryMappingOps for KvmRunPage {
+    fn get_mapping_info(
+        &self,
+        _offset: usize,
+        _length: usize,
+    ) -> Result<crate::object::capability::MemoryMappingInfo, &'static str> {
+        Err("kvm_run is mapped through its vCPU")
+    }
 }
 
 struct KvmRunPageEntry {
     vcpu_key: usize,
     vm_key: usize,
-    page: KvmRunPage,
+    page: Arc<KvmRunPage>,
     /// Destination register of an MMIO read that userspace still has to
     /// complete, or `NO_PENDING_READ`.
     pending_read: AtomicUsize,
@@ -467,7 +494,7 @@ pub fn register_vcpu_run_page(vcpu: &dyn VcpuObject, vm: &VmRef) -> Result<(), (
     get_run_pages().write().push(KvmRunPageEntry {
         vcpu_key: vcpu_key(vcpu),
         vm_key: vm_key(vm),
-        page: KvmRunPage { vaddr, paddr },
+        page: Arc::new(KvmRunPage { vaddr, paddr }),
         pending_read: AtomicUsize::new(NO_PENDING_READ),
     });
     Ok(())
@@ -500,15 +527,15 @@ fn get_vcpu_vm_key(vcpu: &dyn VcpuObject) -> Option<usize> {
     None
 }
 
-/// Look up the physical address of a vCPU's shared kvm_run page.
+/// Look up a vCPU's shared kvm_run page.
 /// Returns `None` if the vCPU was not created through the KVM compat layer
 /// (e.g., U-SHV vcpus created via sys_shv_vcpu_create).
-pub fn get_vcpu_run_paddr(vcpu: &dyn VcpuObject) -> Option<u64> {
+pub fn get_vcpu_run_page(vcpu: &dyn VcpuObject) -> Option<Arc<KvmRunPage>> {
     let key = vcpu_key(vcpu);
     let pages = get_run_pages().read();
     for entry in pages.iter() {
         if entry.vcpu_key == key {
-            return Some(entry.page.paddr);
+            return Some(entry.page.clone());
         }
     }
     None
@@ -603,22 +630,24 @@ fn handle_ioeventfd_mmio(
         return Ok(false);
     };
 
+    let matches = |event: &&KvmIoEvent| {
+        let mask = mmio_data_mask(size);
+        event.vm_key == vm_key
+            && event.addr == addr
+            && (event.len == 0 || event.len == size as u32)
+            && (event.flags & KVM_IOEVENTFD_FLAG_DATAMATCH == 0
+                || (event.datamatch & mask) == (data & mask))
+    };
     let events = get_ioevents().read();
-    for event in events.iter() {
-        if event.vm_key != vm_key || event.addr != addr {
-            continue;
-        }
-        if event.len != 0 && event.len != size as u32 {
-            continue;
-        }
-        if event.flags & KVM_IOEVENTFD_FLAG_DATAMATCH != 0 {
-            let mask = mmio_data_mask(size);
-            if (event.datamatch & mask) != (data & mask) {
-                continue;
-            }
-        }
-
-        signal_counter(event.counter.as_ref())?;
+    let counter = events
+        .iter()
+        .find(matches)
+        .map(|event| event.counter.clone());
+    // Observers run inside the notification and may drop a VM, which takes
+    // the registry lock.
+    drop(events);
+    if let Some(counter) = counter {
+        signal_counter(counter.as_ref())?;
         return Ok(true);
     }
 
@@ -647,20 +676,21 @@ pub fn write_vcpu_run_exit(vcpu: &dyn VcpuObject, exit: &crate::hypervisor::VmEx
     false
 }
 
-/// Free a vCPU's shared kvm_run page. Called when the vCPU kernel object
+/// Forget what is registered for a VM. Called when the VM is dropped, as a
+/// later VM may get the same address and with it the same key.
+pub fn free_vm_state(vm: &crate::arch::hv::Vm) {
+    let key = vm as *const crate::arch::hv::Vm as *const () as usize;
+    get_ioevents().write().retain(|event| event.vm_key != key);
+}
+
+/// Give up a vCPU's shared kvm_run page. Called when the vCPU kernel object
 /// is dropped.
 pub fn free_vcpu_run_page(vcpu: &dyn VcpuObject) {
     arch::free_vcpu_state(vcpu);
     let key = vcpu_key(vcpu);
-    let mut pages = get_run_pages().write();
-    let idx = pages.iter().position(|e| e.vcpu_key == key);
-    if let Some(i) = idx {
-        use crate::mem::page::free_raw_pages;
-        let entry = pages.remove(i);
-        // SAFETY: vCPU teardown owns this run page, removed from the registry
-        // under its write lock, and releases the original one-page allocation.
-        unsafe { free_raw_pages(entry.page.vaddr as *mut crate::mem::page::Page, 1) };
-    }
+    get_run_pages()
+        .write()
+        .retain(|entry| entry.vcpu_key != key);
 }
 
 // ---------------------------------------------------------------------------
@@ -1554,7 +1584,7 @@ mod irqfd_tests {
             Ok(Some(1))
         );
         assert!(!run_immediate_exit(vcpu.as_ref(), 0).unwrap());
-        let address = crate::vm::addr::phys_to_virt(get_vcpu_run_paddr(vcpu.as_ref()).unwrap());
+        let address = get_vcpu_run_page(vcpu.as_ref()).unwrap().vaddr;
         // SAFETY: the registered run page is owned by this test vCPU.
         unsafe {
             core::ptr::write_volatile((address + 1) as *mut u8, 1);
@@ -1618,7 +1648,7 @@ mod irqfd_tests {
 
     #[cfg(target_arch = "aarch64")]
     fn run_page(vcpu: &dyn VcpuObject) -> *mut KvmRun {
-        crate::vm::addr::phys_to_virt(get_vcpu_run_paddr(vcpu).unwrap()) as *mut KvmRun
+        get_vcpu_run_page(vcpu).unwrap().vaddr as *mut KvmRun
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1663,6 +1693,49 @@ mod irqfd_tests {
             free_vcpu_run_page(vcpu.as_ref());
         }
         clear_mock_current_task();
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test_case]
+    fn dropping_a_vm_forgets_it_but_keeps_mapped_run_pages() {
+        use crate::hypervisor::vm::GLOBAL_VM_MANAGER;
+
+        let task = Task::new("kvm-vm-lifetime".into(), 1, TaskType::Kernel);
+        let vm = GLOBAL_VM_MANAGER
+            .create_vm(task.vm_manager.clone())
+            .unwrap();
+        let id = vm.id();
+        let key = vm_key(&vm);
+        let registered = || {
+            get_ioevents()
+                .read()
+                .iter()
+                .any(|event| event.vm_key == key)
+        };
+        get_ioevents().write().push(KvmIoEvent {
+            vm_key: key,
+            addr: 0,
+            len: 0,
+            datamatch: 0,
+            flags: 0,
+            counter: Arc::new(Counter::new(0, false)),
+        });
+        let vcpu = ScriptedVcpu::new(0, crate::hypervisor::VmExit::Wfi, || {});
+        register_vcpu_run_page(vcpu.as_ref(), &vm).unwrap();
+
+        // As user mappings do, keep the run page beyond its vCPU.
+        let page = get_vcpu_run_page(vcpu.as_ref()).unwrap();
+        free_vcpu_run_page(vcpu.as_ref());
+        assert!(get_vcpu_run_page(vcpu.as_ref()).is_none());
+        assert_eq!(Arc::strong_count(&page), 1);
+
+        assert!(registered());
+        assert!(GLOBAL_VM_MANAGER.get_vm_by_id(id).is_some());
+        let alive = Arc::downgrade(&vm);
+        drop(vm);
+        assert!(alive.upgrade().is_none());
+        assert!(GLOBAL_VM_MANAGER.get_vm_by_id(id).is_none());
+        assert!(!registered());
     }
 
     #[cfg(target_arch = "aarch64")]

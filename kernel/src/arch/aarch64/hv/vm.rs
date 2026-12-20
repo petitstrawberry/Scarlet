@@ -182,7 +182,8 @@ struct VcpuInternalState {
 
 pub struct Aarch64VcpuObject {
     id: VcpuId,
-    vm: Weak<Aarch64VmObject>,
+    /// Keeps the VM alive as long as the vCPU; the VM refers back weakly.
+    vm: Arc<Aarch64VmObject>,
     state: IrqSpinLock<VcpuInternalState>,
     irqs_pending: AtomicU64,
     irqs_pending_mask: AtomicU64,
@@ -201,7 +202,7 @@ impl Aarch64VcpuObject {
         let num_lrs = super::vgic::probe_vgic();
         Arc::new(Self {
             id,
-            vm: Arc::downgrade(vm),
+            vm: Arc::clone(vm),
             state: IrqSpinLock::new(VcpuInternalState {
                 guest: GuestVcpu::new(vm.id(), id),
                 vgic: VgicState::new(num_lrs),
@@ -222,7 +223,7 @@ impl Aarch64VcpuObject {
     }
 
     pub fn vm_id(&self) -> VmId {
-        self.vm.upgrade().map(|v| v.id()).unwrap_or(0)
+        self.vm.id()
     }
 
     fn setup_for_guest(
@@ -368,9 +369,7 @@ impl Aarch64VcpuObject {
 
     fn sync_interrupts(&self, state: &mut VcpuInternalState) {
         let vgic = &mut state.vgic;
-        if vgic.resample_generation.iter().any(|token| *token != 0)
-            && let Some(vm) = self.vm.upgrade()
-        {
+        if vgic.resample_generation.iter().any(|token| *token != 0) {
             for (interrupt, generation) in super::vgic::take_resample_completions(vgic) {
                 if generation != 0 {
                     let index = interrupt as usize / 64;
@@ -379,7 +378,7 @@ impl Aarch64VcpuObject {
                     }
                     // A line that is still high is delivered again.
                     state.external_waiting = true;
-                    vm.irq_events.complete(
+                    self.vm.irq_events.complete(
                         crate::hypervisor::irq::IrqRoute {
                             vcpu: self.id,
                             interrupt,
@@ -531,30 +530,23 @@ impl Aarch64VcpuObject {
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 let virq = (word_index * 64 + bit) as u32;
-                if let Some(vm) = self.vm.upgrade() {
-                    vm.irq_events.with_delivery(
-                        crate::hypervisor::irq::IrqRoute {
-                            vcpu: self.id,
-                            interrupt: virq,
-                        },
-                        |generation| {
-                            // A disconnect may have invalidated our earlier
-                            // snapshot. Publish LR, token and injected bit
-                            // together before another registry update runs.
-                            if self.external_irqs_pending.lock()[word_index] & (1u64 << bit) != 0
-                                && super::vgic::inject_shadow_virq(
-                                    vgic,
-                                    virq,
-                                    GUEST_IRQ_PRIORITY,
-                                    true,
-                                )
-                            {
-                                self.external_irqs_injected.lock()[word_index] |= 1u64 << bit;
-                                super::vgic::arm_resample(vgic, virq, generation);
-                            }
-                        },
-                    );
-                }
+                self.vm.irq_events.with_delivery(
+                    crate::hypervisor::irq::IrqRoute {
+                        vcpu: self.id,
+                        interrupt: virq,
+                    },
+                    |generation| {
+                        // A disconnect may have invalidated our earlier
+                        // snapshot. Publish LR, token and injected bit
+                        // together before another registry update runs.
+                        if self.external_irqs_pending.lock()[word_index] & (1u64 << bit) != 0
+                            && super::vgic::inject_shadow_virq(vgic, virq, GUEST_IRQ_PRIORITY, true)
+                        {
+                            self.external_irqs_injected.lock()[word_index] |= 1u64 << bit;
+                            super::vgic::arm_resample(vgic, virq, generation);
+                        }
+                    },
+                );
                 bits &= !(1u64 << bit);
             }
         }
@@ -742,7 +734,7 @@ impl VcpuObject for Aarch64VcpuObject {
     }
 
     fn run(&self) -> Result<VmExit, &'static str> {
-        let vm = self.vm.upgrade().ok_or("VM no longer exists")?;
+        let vm = &self.vm;
         let mut vcpu = self.state.lock();
         let arch = crate::arch::get_cpu();
         let task = mytask().ok_or("No current task")?;
@@ -821,7 +813,7 @@ impl VcpuObject for Aarch64VcpuObject {
 }
 
 struct VmInternalState {
-    vcpus: Vec<Arc<dyn VcpuObject>>,
+    vcpus: Vec<(VcpuId, Weak<dyn VcpuObject>)>,
     memory_slots: MemorySlotManager,
     vmid: u16,
     fast_path_flags: u32,
@@ -846,8 +838,13 @@ pub struct Aarch64VmObject {
     last_vcpu: [AtomicU32; MAX_NUM_CPUS],
 }
 
+// No CPU runs this VM: a vCPU holds it, and run() retires VTTBR_EL2 before it
+// returns. Translations may remain in TLBs under the VM's hardware VMID, which
+// is not used again before a rollover flushes every CPU.
 impl Drop for Aarch64VmObject {
     fn drop(&mut self) {
+        #[cfg(feature = "abi-linux")]
+        crate::abi::linux::device::kvm::free_vm_state(self);
         let vmid = self.state.lock().vmid;
         free_stage2(vmid);
     }
@@ -1017,16 +1014,15 @@ impl Aarch64VmObject {
     }
 
     pub fn vcpu_count(&self) -> usize {
-        self.state.lock().vcpus.len()
+        let state = self.state.lock();
+        let alive = |vcpu: &&(VcpuId, Weak<dyn VcpuObject>)| vcpu.1.strong_count() != 0;
+        state.vcpus.iter().filter(alive).count()
     }
 
     pub fn get_vcpu(&self, vcpu_id: VcpuId) -> Option<Arc<dyn VcpuObject>> {
-        self.state
-            .lock()
-            .vcpus
-            .iter()
-            .find(|v| v.id() == vcpu_id)
-            .cloned()
+        let state = self.state.lock();
+        let (_, vcpu) = state.vcpus.iter().find(|(id, _)| *id == vcpu_id)?;
+        vcpu.upgrade()
     }
 
     pub fn send_sgi1r(&self, source: VcpuId, value: u64) {
@@ -1036,8 +1032,8 @@ impl Aarch64VmObject {
             .lock()
             .vcpus
             .iter()
-            .filter(|vcpu| sgi1r_targets_vcpu(value, source, vcpu.id()))
-            .cloned()
+            .filter(|(id, _)| sgi1r_targets_vcpu(value, source, *id))
+            .filter_map(|(_, vcpu)| vcpu.upgrade())
             .collect();
         // Queue through the existing edge IRQ path, retaining pending SGIs if
         // all list registers are occupied. Never execute the host SGI register.
@@ -1077,16 +1073,15 @@ impl VmObject for Aarch64VmObject {
     }
 
     fn create_vcpu(self: &Arc<Self>, vcpu_id: VcpuId) -> Result<Arc<dyn VcpuObject>, &'static str> {
+        let vcpu: Arc<dyn VcpuObject> = Aarch64VcpuObject::new(vcpu_id, self);
         {
-            let state = self.state.lock();
-            for existing in &state.vcpus {
-                if existing.id() == vcpu_id {
-                    return Err("vCPU ID already exists");
-                }
+            let mut state = self.state.lock();
+            state.vcpus.retain(|(_, vcpu)| vcpu.strong_count() != 0);
+            if state.vcpus.iter().any(|(id, _)| *id == vcpu_id) {
+                return Err("vCPU ID already exists");
             }
+            state.vcpus.push((vcpu_id, Arc::downgrade(&vcpu)));
         }
-        let vcpu = Aarch64VcpuObject::new(vcpu_id, self);
-        self.state.lock().vcpus.push(vcpu.clone());
         self.irq_events.replay_levels(vcpu_id);
         Ok(vcpu)
     }

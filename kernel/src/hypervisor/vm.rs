@@ -10,7 +10,7 @@
 extern crate alloc;
 
 use crate::sync::IrqSpinLock;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -85,9 +85,12 @@ pub trait VmObject: ControlOps + Send + Sync {
     fn owner_mm(&self) -> &VirtualMemoryManager;
 }
 
-/// Global VM manager that tracks all active VMs in the system.
+/// Global VM manager that finds the VMs in the system by ID.
+///
+/// It does not keep them: a VM lives as long as a handle to it or to one of
+/// its vCPUs.
 pub struct VirtualMachineManager {
-    vms: IrqSpinLock<Vec<Arc<crate::arch::hv::Vm>>>,
+    vms: IrqSpinLock<Vec<(VmId, Weak<crate::arch::hv::Vm>)>>,
     next_id: AtomicU32,
 }
 
@@ -111,13 +114,18 @@ impl VirtualMachineManager {
     ) -> Result<Arc<crate::arch::hv::Vm>, &'static str> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let vm = crate::arch::hv::create_vm(id, owner_mm)?;
-        self.vms.lock().push(Arc::clone(&vm));
+        let mut vms = self.vms.lock();
+        vms.retain(|(_, vm)| vm.strong_count() != 0);
+        vms.push((id, Arc::downgrade(&vm)));
+        drop(vms);
         Ok(vm)
     }
 
     /// Looks up a VM by its ID.
     pub fn get_vm_by_id(&self, id: VmId) -> Option<Arc<crate::arch::hv::Vm>> {
-        self.vms.lock().iter().find(|vm| vm.id() == id).cloned()
+        let vms = self.vms.lock();
+        let (_, vm) = vms.iter().find(|(vm_id, _)| *vm_id == id)?;
+        vm.upgrade()
     }
 }
 

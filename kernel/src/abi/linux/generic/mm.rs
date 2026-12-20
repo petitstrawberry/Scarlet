@@ -1015,10 +1015,10 @@ fn handle_kvm_vcpu_mmap(
     const MAP_SHARED: usize = 0x01;
     const MAP_FIXED: usize = 0x10;
 
-    let paddr = match crate::abi::linux::device::kvm::get_vcpu_run_paddr(vcpu) {
-        Some(p) => p,
-        None => return to_result(errno::ENODEV),
+    let Some(run_page) = crate::abi::linux::device::kvm::get_vcpu_run_page(vcpu) else {
+        return to_result(errno::ENODEV);
     };
+    let paddr = run_page.paddr();
 
     // The kvm_run backing is exactly one page. Clamp the mapping length to
     // PAGE_SIZE regardless of what the caller requested to avoid mapping
@@ -1052,7 +1052,7 @@ fn handle_kvm_vcpu_mmap(
 
     let pmarea = crate::vm::vmem::PhysicalMemoryArea::new(paddr, paddr + map_length as u64 - 1);
     let vmarea = MemoryArea::new(final_vaddr, final_vaddr + map_length - 1);
-    let vm_map = VirtualMemoryMap::new(pmarea, vmarea, prot_mask, is_shared, None);
+    let vm_map = VirtualMemoryMap::new(pmarea, vmarea, prot_mask, is_shared, Some(run_page));
 
     let map_result = if is_fixed {
         task.vm_manager
