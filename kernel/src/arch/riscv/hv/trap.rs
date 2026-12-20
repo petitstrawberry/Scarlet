@@ -8,14 +8,7 @@ use crate::arch::hv::guest_vcpu::GuestVcpu;
 use crate::arch::hv::vm::Riscv64VmObject;
 use crate::hypervisor::types::VmExit;
 
-const VSTIP_BIT: u64 = 1 << 6;
-const VS_INTERRUPT_BITS: u64 = (1 << 2) | (1 << 6) | (1 << 10);
 const INST_WFI: u32 = 0x1050_0073;
-
-pub fn clear_sbi_timer_pending() {
-    let hvip = csr::read_hvip();
-    csr::write_hvip(hvip & !VSTIP_BIT);
-}
 
 fn read_rdtime() -> u64 {
     let t: u64;
@@ -23,24 +16,21 @@ fn read_rdtime() -> u64 {
     t
 }
 
+/// The guest's time, which is the host's: `htimedelta` is always 0.
 fn guest_time_now() -> u64 {
-    read_rdtime().wrapping_add(csr::read_htimedelta())
+    read_rdtime()
 }
 
-pub fn set_sbi_timer_next_event(vcpu: &mut GuestVcpu, next_event: u64) {
-    vcpu.set_sbi_timer_next_event(next_event);
-    clear_sbi_timer_pending();
-}
-
-pub fn check_sbi_timer_expired(vcpu: &mut GuestVcpu) -> bool {
+/// Whether the guest's timer has expired since the last call. This disarms it,
+/// so the caller has to raise the timer interrupt.
+#[must_use]
+pub fn take_expired_sbi_timer(vcpu: &mut GuestVcpu) -> bool {
     let next = vcpu.sbi_timer_next_event();
     if next == u64::MAX {
         return false;
     }
     if guest_time_now() >= next {
         vcpu.clear_sbi_timer_next_event();
-        let hvip = csr::read_hvip();
-        csr::write_hvip(hvip | VSTIP_BIT);
         return true;
     }
 
@@ -251,13 +241,10 @@ fn decode_load_store_inst(inst: u32) -> Option<(u8, usize, bool, usize, u32)> {
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static PF_COUNT: AtomicU64 = AtomicU64::new(0);
-static WFI_NONE_COUNT: AtomicU64 = AtomicU64::new(0);
-static TIMER_NONE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn arch_guest_trap_handler_inner(
     trapframe: &mut Trapframe,
     vm: &Riscv64VmObject,
-    vcpu: &mut GuestVcpu,
 ) -> Option<VmExit> {
     let scause = csr::read_scause();
     let is_interrupt = (scause & 0x8000_0000_0000_0000) != 0;
@@ -282,13 +269,6 @@ fn arch_guest_trap_handler_inner(
             let host_reschedule = crate::sched::scheduler::consume_guest_timer_reschedule(
                 crate::arch::get_cpu().get_cpuid(),
             );
-            check_sbi_timer_expired(vcpu);
-            let c = TIMER_NONE_COUNT.fetch_add(1, Ordering::Relaxed);
-            if c < 5 {
-                let sepc = csr::read_sepc();
-                let vsatp = csr::read_vsatp();
-                crate::println!("[TIMER] #{} sepc={:#x} vsatp={:#x}", c, sepc, vsatp);
-            }
             return host_reschedule.then_some(VmExit::HostInterrupt);
         }
         return Some(VmExit::Unknown(scause));
@@ -397,28 +377,12 @@ fn arch_guest_trap_handler_inner(
                 fetch_guest_inst(epc, vm)
             };
 
-            let hvip = csr::read_hvip();
-            let vsie = csr::read_vsie();
-            let vsstatus = csr::read_vsstatus();
-
-            let pending = hvip & VS_INTERRUPT_BITS;
-            let enabled = vsie & VS_INTERRUPT_BITS;
-            let active = pending & enabled;
-            let sie_enabled = (vsstatus & 0x02) != 0;
-
             if inst == INST_WFI {
                 trapframe.set_pc(epc.wrapping_add(4));
-                if active != 0 && sie_enabled {
-                    let c = WFI_NONE_COUNT.fetch_add(1, Ordering::Relaxed);
-                    if c % 10000 == 0 {
-                        crate::println!(
-                            "[WFI-NONE] #{} active={:#x} hvip={:#x} vsie={:#x}",
-                            c,
-                            active,
-                            hvip,
-                            vsie
-                        );
-                    }
+                // An enabled pending interrupt completes WFI, even while the
+                // guest masks interrupts in sstatus.SIE. vsip and vsie use the
+                // same bit positions, unlike hvip.
+                if csr::read_vsip() & csr::read_vsie() != 0 {
                     return None;
                 }
                 return Some(VmExit::Wfi);
@@ -434,12 +398,8 @@ fn arch_guest_trap_handler_inner(
     }
 }
 
-pub fn arch_guest_trap_handler(
-    trapframe: &mut Trapframe,
-    vm: &Riscv64VmObject,
-    vcpu: &mut GuestVcpu,
-) -> Option<VmExit> {
-    arch_guest_trap_handler_inner(trapframe, vm, vcpu)
+pub fn arch_guest_trap_handler(trapframe: &mut Trapframe, vm: &Riscv64VmObject) -> Option<VmExit> {
+    arch_guest_trap_handler_inner(trapframe, vm)
 }
 
 pub const HSTATUS_SPV: u64 = 1 << 7;

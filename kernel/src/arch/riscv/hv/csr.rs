@@ -121,7 +121,6 @@ pub struct GuestCsrState {
     pub satp: u64,
     pub sstatus: u64,
     pub sie: u64,
-    pub sip: u64,
 }
 
 impl GuestCsrState {
@@ -135,69 +134,6 @@ impl GuestCsrState {
             satp: read_vsatp(),
             sstatus: read_vsstatus(),
             sie: read_vsie(),
-            sip: read_vsip(),
         }
-    }
-
-    pub fn restore(&self) {
-        write_vsscratch(self.sscratch);
-        write_vsepc(self.sepc);
-        write_vscause(self.scause);
-        write_vstval(self.stval);
-        write_vstvec(self.stvec);
-        write_vsatp(self.satp);
-        write_vsstatus(self.sstatus);
-        write_vsie(self.sie);
-        write_vsip(self.sip);
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HypervisorCsrState {
-    pub hgatp: u64,
-    pub htimedelta: u64,
-    pub hvip: u64,
-    // Fiexed values for these CSRs to ensure correct hypervisor behavior
-    // pub hideleg: u64,
-    // pub hedeleg: u64,
-    // pub hgeie: u64,
-    // pub hcounteren: u64,
-}
-
-impl HypervisorCsrState {
-    pub fn new() -> Self {
-        Self {
-            hgatp: 0,
-            htimedelta: 0,
-            hvip: 0,
-            // hideleg: !0, // Delegate all interrupts to guest mode by default
-            // hedeleg: !0, // Delegate all exceptions to guest mode by default
-            // hgeie: 0, // Disable all guest external interrupts by default (When Scarlet supports AIA, we can enable specific interrupts here)
-            // hcounteren: 0x2, // Enable guest access to the time register (rdtime)
-        }
-    }
-
-    pub fn save() -> Self {
-        let state = Self {
-            hgatp: read_hgatp(),
-            // hideleg: read_hideleg(),
-            // hedeleg: read_hedeleg(),
-            // hcounteren: read_hcounteren(),
-            // hgeie: read_hgeie(),
-            htimedelta: read_htimedelta(),
-            hvip: read_hvip(),
-        };
-        state
-    }
-
-    pub fn restore(&self) {
-        write_hgatp(self.hgatp);
-        // write_hideleg(self.hideleg);
-        // write_hedeleg(self.hedeleg);
-        // write_hgeie(self.hgeie);
-        // write_hcounteren(self.hcounteren);
-        write_htimedelta(self.htimedelta);
-        write_hvip(self.hvip);
     }
 }

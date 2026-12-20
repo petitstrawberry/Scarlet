@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use super::guest_vcpu::GuestVcpu;
 use super::mmu::{
-    STAGE2_MAX_PAGE_LEVEL, alloc_vmid, flush_local_stage2_tlb, free_stage2, get_stage2_root,
-    init_stage2, map_stage2_page_at_level, set_guest_root_stage2,
+    alloc_vmid, flush_local_stage2_tlb, free_stage2, get_stage2_root, init_stage2,
+    map_stage2_page_at_level, set_guest_root_stage2,
 };
 use super::switch::{
     HostHvContext, arch_run_guest_loop, current_host_hv_context, save_current_host_hv_context,
@@ -22,7 +22,7 @@ use crate::environment::MAX_NUM_CPUS;
 use crate::hypervisor::memory::{MemorySlot, MemorySlotFlags, MemorySlotManager};
 use crate::hypervisor::mmio::VirtualMmioDeviceRef;
 use crate::hypervisor::types::{InterruptType, VmExit};
-use crate::hypervisor::vcpu::{VcpuId, VcpuObject};
+use crate::hypervisor::vcpu::{RunningCpu, VcpuId, VcpuObject};
 use crate::hypervisor::vm::{ScarletVmMemoryRegion, VmId, VmObject, vm_ctl};
 use crate::object::capability::ControlOps;
 use crate::sync::Waker;
@@ -57,10 +57,6 @@ fn cycles_to_timeout_ns(delta_cycles: u64, frequency_hz: u64) -> u64 {
         .saturating_div(frequency_hz as u128))
     .max(1)
     .min(u64::MAX as u128) as u64
-}
-
-fn stage2_page_size(level: usize) -> u64 {
-    1u64 << (12 + 9 * level)
 }
 
 fn sgi1r_targets_vcpu(value: u64, source: VcpuId, target: VcpuId) -> bool {
@@ -98,39 +94,6 @@ mod tests {
         assert!(!sgi1r_targets_vcpu(1 << 40, 0, 0));
         assert!(sgi1r_targets_vcpu(1 << 40, 0, 1));
     }
-}
-
-fn best_stage2_page_level(slot: &MemorySlot, gpa: u64, hpa: u64) -> usize {
-    for level in (1..=STAGE2_MAX_PAGE_LEVEL).rev() {
-        let page_size = stage2_page_size(level);
-        let page_mask = page_size - 1;
-        let gpa_base = gpa & !page_mask;
-        let hpa_base = hpa & !page_mask;
-        if (gpa & page_mask) != (hpa & page_mask) {
-            continue;
-        }
-        if gpa_base < slot.guest_phys_addr || hpa_base < slot.userspace_addr {
-            continue;
-        }
-
-        let Some(page_end) = gpa_base.checked_add(page_size) else {
-            continue;
-        };
-        let Some(slot_end) = slot.guest_phys_addr.checked_add(slot.memory_size) else {
-            continue;
-        };
-        let Some(host_page_end) = hpa_base.checked_add(page_size) else {
-            continue;
-        };
-        let Some(host_slot_end) = slot.userspace_addr.checked_add(slot.memory_size) else {
-            continue;
-        };
-
-        if page_end <= slot_end && host_page_end <= host_slot_end {
-            return level;
-        }
-    }
-    0
 }
 
 fn read_cntpct_el0() -> u64 {
@@ -219,7 +182,8 @@ struct VcpuInternalState {
 
 pub struct Aarch64VcpuObject {
     id: VcpuId,
-    vm: Weak<Aarch64VmObject>,
+    /// Keeps the VM alive as long as the vCPU; the VM refers back weakly.
+    vm: Arc<Aarch64VmObject>,
     state: IrqSpinLock<VcpuInternalState>,
     irqs_pending: AtomicU64,
     irqs_pending_mask: AtomicU64,
@@ -228,6 +192,7 @@ pub struct Aarch64VcpuObject {
     external_irqs_edge: IrqSpinLock<[u64; EXTERNAL_IRQ_BITMAP_WORDS]>,
     external_irqs_injected: IrqSpinLock<[u64; EXTERNAL_IRQ_BITMAP_WORDS]>,
     wfi_waker: Waker,
+    running_cpu: RunningCpu,
     last_irq_state: AtomicU64,
     vgic_num_lrs: usize,
 }
@@ -237,7 +202,7 @@ impl Aarch64VcpuObject {
         let num_lrs = super::vgic::probe_vgic();
         Arc::new(Self {
             id,
-            vm: Arc::downgrade(vm),
+            vm: Arc::clone(vm),
             state: IrqSpinLock::new(VcpuInternalState {
                 guest: GuestVcpu::new(vm.id(), id),
                 vgic: VgicState::new(num_lrs),
@@ -251,13 +216,14 @@ impl Aarch64VcpuObject {
             external_irqs_edge: IrqSpinLock::new([0; EXTERNAL_IRQ_BITMAP_WORDS]),
             external_irqs_injected: IrqSpinLock::new([0; EXTERNAL_IRQ_BITMAP_WORDS]),
             wfi_waker: Waker::new_interruptible("aarch64-vcpu-wfi"),
+            running_cpu: RunningCpu::new(),
             last_irq_state: AtomicU64::new(0),
             vgic_num_lrs: num_lrs,
         })
     }
 
     pub fn vm_id(&self) -> VmId {
-        self.vm.upgrade().map(|v| v.id()).unwrap_or(0)
+        self.vm.id()
     }
 
     fn setup_for_guest(
@@ -403,9 +369,7 @@ impl Aarch64VcpuObject {
 
     fn sync_interrupts(&self, state: &mut VcpuInternalState) {
         let vgic = &mut state.vgic;
-        if vgic.resample_generation.iter().any(|token| *token != 0)
-            && let Some(vm) = self.vm.upgrade()
-        {
+        if vgic.resample_generation.iter().any(|token| *token != 0) {
             for (interrupt, generation) in super::vgic::take_resample_completions(vgic) {
                 if generation != 0 {
                     let index = interrupt as usize / 64;
@@ -414,7 +378,7 @@ impl Aarch64VcpuObject {
                     }
                     // A line that is still high is delivered again.
                     state.external_waiting = true;
-                    vm.irq_events.complete(
+                    self.vm.irq_events.complete(
                         crate::hypervisor::irq::IrqRoute {
                             vcpu: self.id,
                             interrupt,
@@ -566,30 +530,23 @@ impl Aarch64VcpuObject {
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 let virq = (word_index * 64 + bit) as u32;
-                if let Some(vm) = self.vm.upgrade() {
-                    vm.irq_events.with_delivery(
-                        crate::hypervisor::irq::IrqRoute {
-                            vcpu: self.id,
-                            interrupt: virq,
-                        },
-                        |generation| {
-                            // A disconnect may have invalidated our earlier
-                            // snapshot. Publish LR, token and injected bit
-                            // together before another registry update runs.
-                            if self.external_irqs_pending.lock()[word_index] & (1u64 << bit) != 0
-                                && super::vgic::inject_shadow_virq(
-                                    vgic,
-                                    virq,
-                                    GUEST_IRQ_PRIORITY,
-                                    true,
-                                )
-                            {
-                                self.external_irqs_injected.lock()[word_index] |= 1u64 << bit;
-                                super::vgic::arm_resample(vgic, virq, generation);
-                            }
-                        },
-                    );
-                }
+                self.vm.irq_events.with_delivery(
+                    crate::hypervisor::irq::IrqRoute {
+                        vcpu: self.id,
+                        interrupt: virq,
+                    },
+                    |generation| {
+                        // A disconnect may have invalidated our earlier
+                        // snapshot. Publish LR, token and injected bit
+                        // together before another registry update runs.
+                        if self.external_irqs_pending.lock()[word_index] & (1u64 << bit) != 0
+                            && super::vgic::inject_shadow_virq(vgic, virq, GUEST_IRQ_PRIORITY, true)
+                        {
+                            self.external_irqs_injected.lock()[word_index] |= 1u64 << bit;
+                            super::vgic::arm_resample(vgic, virq, generation);
+                        }
+                    },
+                );
                 bits &= !(1u64 << bit);
             }
         }
@@ -640,7 +597,7 @@ impl Aarch64VcpuObject {
         self.irqs_pending_mask
             .fetch_or(IRQ_BIT_EXTERNAL_LINE, Ordering::Release);
         if level {
-            self.wake_wfi_waiters();
+            self.notify_interrupt();
         }
     }
 
@@ -683,8 +640,11 @@ impl Aarch64VcpuObject {
         Some(cycles_to_timeout_ns(sysregs.cntv_cval_el0 - count, freq))
     }
 
-    fn wake_wfi_waiters(&self) {
+    /// Have the vCPU notice an interrupt that was just recorded, whether it
+    /// sleeps in WFI or runs.
+    fn notify_interrupt(&self) {
         self.wfi_waker.wake_all();
+        self.running_cpu.kick();
     }
 
     fn prepare_normal_task_and_save_guest(
@@ -722,7 +682,7 @@ impl VcpuObject for Aarch64VcpuObject {
 
         self.irqs_pending.fetch_or(bit, Ordering::Release);
         self.irqs_pending_mask.fetch_or(bit, Ordering::Release);
-        self.wake_wfi_waiters();
+        self.notify_interrupt();
     }
 
     fn clear_interrupt(&self, irq_type: InterruptType) {
@@ -774,13 +734,14 @@ impl VcpuObject for Aarch64VcpuObject {
     }
 
     fn run(&self) -> Result<VmExit, &'static str> {
-        let vm = self.vm.upgrade().ok_or("VM no longer exists")?;
+        let vm = &self.vm;
         let mut vcpu = self.state.lock();
         let arch = crate::arch::get_cpu();
         let task = mytask().ok_or("No current task")?;
         let mut guest_tf = Trapframe::new();
 
         save_host_user_fpu(&task);
+        self.running_cpu.enter(arch.get_cpuid());
 
         {
             let vcpu_state = &mut *vcpu;
@@ -813,6 +774,7 @@ impl VcpuObject for Aarch64VcpuObject {
 
             match arch_guest_trap_handler(&mut guest_tf, &vm, &mut vcpu.guest) {
                 Some(exit) => {
+                    self.running_cpu.leave();
                     // Internal re-entry retains VTTBR while HCR disables stage-2
                     // for host Rust code. Retire it before releasing the IRQ lock
                     // and returning to a caller that can schedule or run another VM.
@@ -851,7 +813,7 @@ impl VcpuObject for Aarch64VcpuObject {
 }
 
 struct VmInternalState {
-    vcpus: Vec<Arc<dyn VcpuObject>>,
+    vcpus: Vec<(VcpuId, Weak<dyn VcpuObject>)>,
     memory_slots: MemorySlotManager,
     vmid: u16,
     fast_path_flags: u32,
@@ -876,8 +838,13 @@ pub struct Aarch64VmObject {
     last_vcpu: [AtomicU32; MAX_NUM_CPUS],
 }
 
+// No CPU runs this VM: a vCPU holds it, and run() retires VTTBR_EL2 before it
+// returns. Translations may remain in TLBs under the VM's hardware VMID, which
+// is not used again before a rollover flushes every CPU.
 impl Drop for Aarch64VmObject {
     fn drop(&mut self) {
+        #[cfg(feature = "abi-linux")]
+        crate::abi::linux::device::kvm::free_vm_state(self);
         let vmid = self.state.lock().vmid;
         free_stage2(vmid);
     }
@@ -1015,36 +982,17 @@ impl Aarch64VmObject {
         self.state.lock().memory_slots.find_slot(gpa).cloned()
     }
 
+    /// Map the guest page of `gpa` to the host page of `hpa`.
+    ///
+    /// Always one 4 KiB page: a larger block needs host memory known to be
+    /// physically contiguous, and a slot only describes its virtual range.
     pub fn map_stage2_page(&self, gpa: u64, hpa: u64, writable: bool) -> Result<(), &'static str> {
         let state = self.state.lock();
         let root = get_stage2_root(state.vmid).ok_or("No Stage2 root")?;
         // SAFETY: get_stage2_root returns a valid raw pointer to a stage-2 page
         // table root owned by the hypervisor MMU subsystem for this vmid.
         let root = unsafe { &mut *root };
-        let level = state
-            .memory_slots
-            .find_slot(gpa)
-            .map(|slot| best_stage2_page_level(slot, gpa, hpa))
-            .unwrap_or(0);
-
-        for level in (0..=level).rev() {
-            let page_size = stage2_page_size(level);
-            let page_mask = page_size - 1;
-            match map_stage2_page_at_level(
-                root,
-                gpa & !page_mask,
-                hpa & !page_mask,
-                writable,
-                state.vmid,
-                level,
-            ) {
-                Ok(()) => return Ok(()),
-                Err("Cannot replace existing stage2 page table with a leaf") if level > 0 => {}
-                Err(e) => return Err(e),
-            }
-        }
-
-        Err("Cannot replace existing stage2 page table with a leaf")
+        map_stage2_page_at_level(root, gpa, hpa, writable, state.vmid, 0)
     }
 
     /// Install this VM's stage-2 tables to run `vcpu` on this CPU, which the
@@ -1066,16 +1014,15 @@ impl Aarch64VmObject {
     }
 
     pub fn vcpu_count(&self) -> usize {
-        self.state.lock().vcpus.len()
+        let state = self.state.lock();
+        let alive = |vcpu: &&(VcpuId, Weak<dyn VcpuObject>)| vcpu.1.strong_count() != 0;
+        state.vcpus.iter().filter(alive).count()
     }
 
     pub fn get_vcpu(&self, vcpu_id: VcpuId) -> Option<Arc<dyn VcpuObject>> {
-        self.state
-            .lock()
-            .vcpus
-            .iter()
-            .find(|v| v.id() == vcpu_id)
-            .cloned()
+        let state = self.state.lock();
+        let (_, vcpu) = state.vcpus.iter().find(|(id, _)| *id == vcpu_id)?;
+        vcpu.upgrade()
     }
 
     pub fn send_sgi1r(&self, source: VcpuId, value: u64) {
@@ -1085,8 +1032,8 @@ impl Aarch64VmObject {
             .lock()
             .vcpus
             .iter()
-            .filter(|vcpu| sgi1r_targets_vcpu(value, source, vcpu.id()))
-            .cloned()
+            .filter(|(id, _)| sgi1r_targets_vcpu(value, source, *id))
+            .filter_map(|(_, vcpu)| vcpu.upgrade())
             .collect();
         // Queue through the existing edge IRQ path, retaining pending SGIs if
         // all list registers are occupied. Never execute the host SGI register.
@@ -1126,16 +1073,15 @@ impl VmObject for Aarch64VmObject {
     }
 
     fn create_vcpu(self: &Arc<Self>, vcpu_id: VcpuId) -> Result<Arc<dyn VcpuObject>, &'static str> {
+        let vcpu: Arc<dyn VcpuObject> = Aarch64VcpuObject::new(vcpu_id, self);
         {
-            let state = self.state.lock();
-            for existing in &state.vcpus {
-                if existing.id() == vcpu_id {
-                    return Err("vCPU ID already exists");
-                }
+            let mut state = self.state.lock();
+            state.vcpus.retain(|(_, vcpu)| vcpu.strong_count() != 0);
+            if state.vcpus.iter().any(|(id, _)| *id == vcpu_id) {
+                return Err("vCPU ID already exists");
             }
+            state.vcpus.push((vcpu_id, Arc::downgrade(&vcpu)));
         }
-        let vcpu = Aarch64VcpuObject::new(vcpu_id, self);
-        self.state.lock().vcpus.push(vcpu.clone());
         self.irq_events.replay_levels(vcpu_id);
         Ok(vcpu)
     }

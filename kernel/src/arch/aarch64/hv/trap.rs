@@ -11,6 +11,9 @@ use crate::hypervisor::types::VmExit;
 const ESR_EC_SHIFT: u64 = 26;
 const ESR_EC_MASK: u64 = 0x3f;
 const ESR_ISS_MASK: u64 = 0x1ff_ffff;
+/// Which instruction an `ESR_EC_WFX` trap is for: WFI, WFE, WFIT or WFET.
+const ESR_WFX_TI_MASK: u32 = 0b11;
+const ESR_WFX_TI_WFI: u32 = 0b00;
 
 const ESR_EC_WFX: u32 = 0x01;
 const ESR_EC_ILL: u32 = 0x0e;
@@ -385,7 +388,14 @@ pub fn arch_guest_trap_handler(
     match ec {
         ESR_EC_WFX => {
             trapframe.elr = trapframe.elr.wrapping_add(4);
-            Some(VmExit::Wfi)
+            if iss & ESR_WFX_TI_MASK == ESR_WFX_TI_WFI {
+                Some(VmExit::Wfi)
+            } else {
+                // WFE also wakes for events SHV does not see, such as another
+                // vCPU releasing a lock, and the timed forms for a timeout.
+                // All may return early, so only give way to the host.
+                Some(VmExit::HostInterrupt)
+            }
         }
         ESR_EC_HVC64 | ESR_EC_SMC64 => {
             // HVC's preferred return address is already the next instruction.
