@@ -97,29 +97,24 @@ const STORE_ADDRESS_MISALIGNED: usize = 6;
 const STORE_ACCESS_FAULT: usize = 7;
 const ECALL_FROM_U_MODE: usize = 8;
 const ECALL_FROM_HS_MODE: usize = 9;
-const ECALL_FROM_VS_MODE: usize = 10;
 const ECALL_FROM_M_MODE: usize = 11;
 const INSTRUCTION_PAGE_FAULT: usize = 12;
 const LOAD_PAGE_FAULT: usize = 13;
 const STORE_PAGE_FAULT: usize = 15;
-const INSTRUCTION_GUEST_PAGE_FAULT: usize = 20;
-const LOAD_GUEST_PAGE_FAULT: usize = 21;
-const VIRTUAL_INSTRUCTION: usize = 22;
-const STORE_GUEST_PAGE_FAULT: usize = 23;
 
 pub fn arch_exception_handler(trapframe: &mut Trapframe, cause: usize) {
+    // Whatever a guest does concerns its vCPU, not the host.
+    #[cfg(all(feature = "hypervisor", target_arch = "riscv64"))]
+    if crate::arch::hv::trap::is_from_guest() {
+        // SAFETY: the guest trapped out of arch_run_guest_loop, whose frame this
+        // returns to.
+        unsafe { crate::arch::hv::switch::arch_guest_trap_exit() };
+        unreachable!();
+    }
+
     match cause {
         /* Illegal instruction (used for lazy FP/Vector enable) */
         ILLEGAL_INSTRUCTION => {
-            #[cfg(all(feature = "hypervisor", target_arch = "riscv64"))]
-            if crate::arch::hv::trap::is_from_guest() {
-                use crate::arch::hv::switch::arch_guest_trap_exit;
-                unsafe {
-                    arch_guest_trap_exit();
-                }
-                unreachable!();
-            }
-
             let task = current_task(get_cpu().get_cpuid()).unwrap();
 
             let user_fpu_allowed = crate::arch::user_fpu_enabled();
@@ -268,15 +263,6 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, cause: usize) {
             );
         }
         BREAKPOINT => {
-            #[cfg(all(feature = "hypervisor", target_arch = "riscv64"))]
-            if crate::arch::hv::trap::is_from_guest() {
-                use crate::arch::hv::switch::arch_guest_trap_exit;
-                unsafe {
-                    arch_guest_trap_exit();
-                }
-                unreachable!();
-            }
-
             if trap_from_user() {
                 terminate_current_user_exception(
                     trapframe,
@@ -416,16 +402,6 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, cause: usize) {
                     break;
                 }
                 vaddr = (vaddr + 4) & !0b11;
-            }
-        }
-        #[cfg(all(feature = "hypervisor", target_arch = "riscv64"))]
-        INSTRUCTION_GUEST_PAGE_FAULT
-        | LOAD_GUEST_PAGE_FAULT
-        | STORE_GUEST_PAGE_FAULT
-        | ECALL_FROM_VS_MODE => {
-            use crate::arch::hv::switch::arch_guest_trap_exit;
-            unsafe {
-                arch_guest_trap_exit();
             }
         }
         _ => {
