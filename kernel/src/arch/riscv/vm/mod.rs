@@ -43,17 +43,7 @@ static KERNEL_SATP: AtomicUsize = AtomicUsize::new(0);
 ///
 /// * `asid` - Address-space identifier whose translations were changed.
 pub(in crate::arch::riscv::vm) fn synchronize_tlb(asid: u16) {
-    // SAFETY: the caller has completed page-table writes while holding the
-    // corresponding page-table lock. The fence publishes those writes before
-    // local translation-cache invalidation.
-    unsafe {
-        core::arch::asm!(
-            "fence rw, rw",
-            "sfence.vma zero, {asid}",
-            asid = in(reg) asid as usize,
-            options(nostack),
-        );
-    }
+    synchronize_local_tlb(asid);
 
     if crate::sched::scheduler::num_online_cpus() <= 1 {
         return;
@@ -65,6 +55,24 @@ pub(in crate::arch::riscv::vm) fn synchronize_tlb(asid: u16) {
             asid, error
         )
     });
+}
+
+/// Invalidates one address space's translations on this hart only.
+///
+/// Enough where a stale translation on another hart can only be an invalid one
+/// that user code recovers from by faulting; see [`synchronize_tlb`] otherwise.
+pub(in crate::arch::riscv::vm) fn synchronize_local_tlb(asid: u16) {
+    // SAFETY: the caller has completed page-table writes while holding the
+    // corresponding page-table lock. The fence publishes those writes before
+    // local translation-cache invalidation.
+    unsafe {
+        core::arch::asm!(
+            "fence rw, rw",
+            "sfence.vma zero, {asid}",
+            asid = in(reg) asid as usize,
+            options(nostack),
+        );
+    }
 }
 
 pub fn save_kernel_page_table() {

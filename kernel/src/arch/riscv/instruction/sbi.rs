@@ -316,7 +316,16 @@ pub fn sbi_system_reset(reset_type: u32, reset_reason: u32) -> ! {
 }
 
 fn require_rfence() -> Result<(), SbiError> {
-    if sbi_probe_extension(Extension::Rfence)? {
+    // Extensions do not change at run time, and a probe is a trap to firmware.
+    static AVAILABLE: crate::sync::Once<bool> = crate::sync::Once::new();
+    let available = match AVAILABLE.get() {
+        Some(&available) => available,
+        None => {
+            let available = sbi_probe_extension(Extension::Rfence)?;
+            *AVAILABLE.call_once(|| available)
+        }
+    };
+    if available {
         Ok(())
     } else {
         Err(SbiError::NotSupported)

@@ -1,7 +1,8 @@
 use core::arch::asm;
 use core::result::Result;
+use core::sync::atomic::{Ordering, fence};
 
-use crate::arch::riscv::vm::synchronize_tlb;
+use crate::arch::riscv::vm::{synchronize_local_tlb, synchronize_tlb};
 use crate::arch::vm::new_raw_pagetable;
 use crate::environment::PAGE_SIZE;
 use crate::vm::addr::{kernel_virt_to_phys, phys_to_virt};
@@ -20,6 +21,37 @@ struct MapAttrs {
     permissions: usize,
     accessed: bool,
     dirty: bool,
+}
+
+/// The TLB invalidation that a change to page-table leaves calls for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TlbSync {
+    /// No hart holds a translation that is wrong, only invalid ones at most.
+    /// User code on another hart that still holds one faults, and the fault
+    /// handler maps the page again, which invalidates it there. The kernel
+    /// itself reaches user memory through its own mappings.
+    Local,
+    /// Other harts may hold a replaced translation, or an invalid one that the
+    /// kernel cannot recover from by faulting.
+    AllHarts,
+}
+
+impl TlbSync {
+    fn for_leaf(old: PageTableEntry, new: PageTableEntry) -> Self {
+        let replaced = old.is_valid() && old.entry != new.entry;
+        if replaced || !new.is_user() {
+            Self::AllHarts
+        } else {
+            Self::Local
+        }
+    }
+
+    fn run(self, asid: u16) {
+        match self {
+            Self::Local => synchronize_local_tlb(asid),
+            Self::AllHarts => synchronize_tlb(asid),
+        }
+    }
 }
 
 fn assert_canonical(vaddr: usize) {
@@ -153,6 +185,10 @@ impl PageTableEntry {
         self
     }
 
+    fn is_user(&self) -> bool {
+        self.entry & 0x10 != 0
+    }
+
     pub fn accessed(&mut self) -> &mut Self {
         self.entry |= 0x40;
         self
@@ -240,7 +276,7 @@ impl PageTable {
         };
         let mut vaddr = mmap.vmarea.start;
         let mut paddr = mmap.pmarea.start;
-        let mut changed = false;
+        let mut sync: Option<TlbSync> = None;
         while vaddr <= mmap.vmarea.end {
             // MemoryArea uses an inclusive end. Overflow here means the range
             // would require more than usize::MAX bytes and cannot be mapped.
@@ -250,23 +286,20 @@ impl PageTable {
                 .checked_sub(vaddr)
                 .and_then(|remaining| remaining.checked_add(1))
             else {
-                if changed {
-                    synchronize_tlb(asid);
+                if let Some(sync) = sync {
+                    sync.run(asid);
                 }
                 return Err("Address range overflow");
             };
             let mut level = best_page_level(vaddr, paddr, remaining);
             loop {
-                if self
-                    .try_map_at_level(asid, vaddr, paddr, attrs, level)
-                    .is_ok()
-                {
-                    changed = true;
+                if let Ok(leaf_sync) = self.try_map_at_level(asid, vaddr, paddr, attrs, level) {
+                    sync = sync.max(Some(leaf_sync));
                     break;
                 }
                 if level == 0 {
-                    if changed {
-                        synchronize_tlb(asid);
+                    if let Some(sync) = sync {
+                        sync.run(asid);
                     }
                     return Err("Failed to map memory area");
                 }
@@ -284,8 +317,8 @@ impl PageTable {
             }
         }
 
-        if changed {
-            synchronize_tlb(asid);
+        if let Some(sync) = sync {
+            sync.run(asid);
         }
 
         Ok(())
@@ -377,14 +410,15 @@ impl PageTable {
             dirty,
         };
         self.try_map_at_level(asid, vaddr, paddr, attrs, 0)
-            .expect("map: couldn't install a 4 KiB leaf mapping");
-        synchronize_tlb(asid);
+            .expect("map: couldn't install a 4 KiB leaf mapping")
+            .run(asid);
     }
 
     /// Attempts to install a leaf mapping at the specified page-table level.
     ///
     /// The mapping must be aligned to the target level's page size and cannot
-    /// replace an existing non-leaf page-table entry.
+    /// replace an existing non-leaf page-table entry. Returns the invalidation
+    /// the caller has to run.
     fn try_map_at_level(
         &mut self,
         asid: u16,
@@ -392,7 +426,7 @@ impl PageTable {
         paddr: u64,
         attrs: MapAttrs,
         level: usize,
-    ) -> Result<(), &'static str> {
+    ) -> Result<TlbSync, &'static str> {
         let page_size = page_size_for_level(level);
         // This also protects direct callers such as map(), not only the
         // map_memory_area() path that preselects a compatible level.
@@ -409,9 +443,9 @@ impl PageTable {
         // Allow remapping - just update the existing entry
         let ppn = paddr >> 12;
 
-        // Clear existing flags before setting new ones
-        pte.clear_all();
-
+        let slot = pte;
+        let old = *slot;
+        let mut pte = PageTableEntry::new();
         if VirtualMemoryPermission::Read.contained_in(attrs.permissions) {
             pte.readable();
         }
@@ -436,8 +470,14 @@ impl PageTable {
 
         pte.set_ppn(ppn);
         pte.validate();
+
+        // Other harts may walk the table at once, so they must see the page's
+        // contents before the entry, and the entry change in a single store.
+        fence(Ordering::Release);
+        // SAFETY: `slot` is a valid, aligned entry borrowed exclusively.
+        unsafe { core::ptr::write_volatile(slot, pte) };
         // sfence.vma deferred to caller for batching.
-        Ok(())
+        Ok(TlbSync::for_leaf(old, pte))
     }
 
     // Find the address of the PTE in page table that corresponds to virtual address vaddr.
@@ -495,6 +535,8 @@ impl PageTable {
                     }
                     pte.clear_all(); // Clear the entry
                     pte.set_ppn(kernel_virt_to_phys(new_table as usize) >> 12);
+                    // Other harts may walk the table as soon as it is linked.
+                    fence(Ordering::Release);
                     pte.validate();
                     pagetable = new_table;
                 }
@@ -706,6 +748,27 @@ mod tests {
             (entry.get_ppn() as u64) << 12,
             ((1u64 << PPN_BITS) - 1) << 12
         );
+    }
+
+    #[test_case]
+    fn test_only_new_user_leaves_are_synchronized_locally() {
+        let leaf = |ppn, user| {
+            let mut pte = PageTableEntry::new();
+            pte.set_ppn(ppn).readable().accessed();
+            if user {
+                pte.accesible_from_user();
+            }
+            pte.validate();
+            pte
+        };
+        let invalid = PageTableEntry::new();
+        let sync = TlbSync::for_leaf;
+
+        assert_eq!(sync(invalid, leaf(1, true)), TlbSync::Local);
+        assert_eq!(sync(leaf(1, true), leaf(1, true)), TlbSync::Local);
+        assert_eq!(sync(leaf(2, true), leaf(1, true)), TlbSync::AllHarts);
+        assert_eq!(sync(invalid, leaf(1, false)), TlbSync::AllHarts);
+        assert!(Some(TlbSync::Local) < Some(TlbSync::AllHarts));
     }
 
     #[test_case]
