@@ -52,6 +52,7 @@ use crate::{
 };
 
 use super::addr::{phys_to_virt, validate_direct_map_alias};
+use super::observer::{HostMappingObserver, HostMappingObservers};
 use super::vmem::{
     MemoryArea, MemoryAttribute, PhysicalMemoryArea, VirtualMemoryMap, VirtualMemoryPermission,
 };
@@ -133,7 +134,12 @@ pub struct VirtualMemoryManager {
     // publication across CLONE_VM siblings. Kernel mappings also change in
     // allocator and fault paths that cannot take a sleepable lock.
     mapping_transaction: Option<Arc<RwMutex<()>>>,
+    observers: Arc<HostMappingObservers>,
 }
+
+/// Another thread is changing the address space. The caller may try again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappingBusy;
 
 /// The address space's mapping transaction, held shared or alone.
 enum TransactionGuard<'a> {
@@ -419,7 +425,13 @@ impl VirtualMemoryManager {
             data_size: Arc::new(AtomicUsize::new(0)),
             brk_transaction: Arc::new(Mutex::new(())),
             mapping_transaction,
+            observers: Arc::default(),
         }
+    }
+
+    /// Report changes of this address space to `observer` while it lives.
+    pub fn observe(&self, observer: &Arc<dyn HostMappingObserver>) {
+        self.observers.add(Arc::downgrade(observer));
     }
 
     pub(crate) fn page_allocations_handle(&self) -> Arc<IrqRwSpinLock<Vec<ContiguousPages>>> {
@@ -711,11 +723,15 @@ impl VirtualMemoryManager {
             .collect();
         inner.last_search_cache = None;
         if let Some(root) = page_table.as_mut() {
-            for area in revoke {
+            for area in &revoke {
                 root.unmap_range(area.start, area.end);
             }
         }
         drop(inner);
+        drop(page_table);
+        for area in revoke {
+            self.observers.report(area.start, area.end);
+        }
         // The guests of this address space are stopped, and publish before
         // they run again.
         drop(freed);
@@ -1542,6 +1558,10 @@ impl VirtualMemoryManager {
             }
         }
         drop(g);
+        drop(page_table);
+        if destination != source {
+            self.observers.report(source, source_end);
+        }
         #[cfg(all(feature = "hosted", target_os = "ios"))]
         if destination != source {
             self.hosted_image().retire_data_aliases(source, source_end);
@@ -1644,6 +1664,9 @@ impl VirtualMemoryManager {
             table.unmap_range(destination, destination_end);
         }
         drop(g);
+        drop(page_table);
+        self.observers.report(source, source_end);
+        self.observers.report(destination, destination_end);
         #[cfg(all(feature = "hosted", target_os = "ios"))]
         {
             self.hosted_image().retire_data_aliases(source, source_end);
@@ -2138,8 +2161,23 @@ impl VirtualMemoryManager {
         {
             self.hosted_image().quiesce();
         }
+        if Self::shows_page_before_copy(expected_owner, page_vaddr) {
+            self.observers.report(page_vaddr, page_end);
+        }
         drop(current);
         Ok(true)
+    }
+
+    /// Whether a raw translation may have returned the page of a private
+    /// mapping's owner, rather than a copy made for the translation. Only then
+    /// does replacing that page with a copy concern observers. Their own
+    /// translations would otherwise report a change each time they need a copy.
+    fn shows_page_before_copy(owner: &Arc<dyn MemoryMappingOps>, vaddr: usize) -> bool {
+        !owner.private_fault_requires_copy(&AccessKind {
+            op: AccessOp::Load,
+            vaddr,
+            size: Some(1),
+        })
     }
 
     fn fault_snapshot_matches(inner: &InnerVmm, expected: &VirtualMemoryMap, page: usize) -> bool {
@@ -2614,6 +2652,8 @@ impl VirtualMemoryManager {
                     if overlay.insert(index, copy).is_err() {
                         continue;
                     }
+                    self.observers
+                        .report(page_vaddr, page_vaddr + PAGE_SIZE - 1);
                     break (new_paddr, writable);
                 }
                 Backing::Base(bottom) => {
@@ -2699,6 +2739,9 @@ impl VirtualMemoryManager {
                     let run = (base, pages.as_paddr(), size);
                     if overlay.insert(first, pages).is_err() {
                         continue;
+                    }
+                    if Self::shows_page_before_copy(&bottom, page_vaddr) {
+                        self.observers.report(base, base + size - 1);
                     }
                     if zero && size > PAGE_SIZE {
                         zero_run = Some(run);
@@ -3003,6 +3046,7 @@ impl VirtualMemoryManager {
     /// * `vaddr_start` - Start of virtual address range
     /// * `vaddr_end` - End of virtual address range (inclusive)
     fn unmap_range_from_mmu(&self, vaddr_start: usize, vaddr_end: usize) {
+        self.observers.report(vaddr_start, vaddr_end);
         #[cfg(all(feature = "hosted", target_os = "ios"))]
         self.hosted_image()
             .retire_data_aliases(vaddr_start, vaddr_end);
@@ -3021,6 +3065,7 @@ impl VirtualMemoryManager {
     }
 
     fn unmap_all_from_mmu(&self) {
+        self.observers.report(0, usize::MAX);
         #[cfg(all(feature = "hosted", target_os = "ios"))]
         self.hosted_image().retire_data_aliases(0, usize::MAX);
         let asid = self.get_asid();
@@ -3184,7 +3229,16 @@ impl VirtualMemoryManager {
     }
 
     pub fn translate_to_phys(&self, vaddr: usize) -> Option<u64> {
-        let map = self.search_memory_map(vaddr)?;
+        self.try_translate_to_phys(vaddr).ok().flatten()
+    }
+
+    /// Like `translate_to_phys`, but tells an address without a page from one
+    /// that needs a page while another thread changes the address space. Only
+    /// a caller that cannot sleep gets `MappingBusy`.
+    pub fn try_translate_to_phys(&self, vaddr: usize) -> Result<Option<u64>, MappingBusy> {
+        let Some(map) = self.search_memory_map(vaddr) else {
+            return Ok(None);
+        };
 
         let access = AccessKind {
             op: AccessOp::Load,
@@ -3193,9 +3247,10 @@ impl VirtualMemoryManager {
         };
         // Legacy raw-alias output writers must materialize private zero pages.
         if Self::raw_alias_requires_page(&map, &access) {
-            return self.legacy_mapping_transaction()?.raw_physical(vaddr);
+            let transaction = self.legacy_mapping_transaction().ok_or(MappingBusy)?;
+            return Ok(transaction.raw_physical(vaddr));
         }
-        Self::resolve_alias(&map, &access)
+        Ok(Self::resolve_alias(&map, &access))
     }
 
     fn raw_alias_requires_page(map: &VirtualMemoryMap, access: &AccessKind) -> bool {

@@ -18,6 +18,7 @@ use super::memory::MemorySlotFlags;
 use super::vcpu::VcpuObject;
 use crate::object::capability::ControlOps;
 use crate::vm::manager::VirtualMemoryManager;
+use crate::vm::observer::HostMappingObserver;
 
 pub type VmId = u32;
 
@@ -114,6 +115,9 @@ impl VirtualMachineManager {
     ) -> Result<Arc<crate::arch::hv::Vm>, &'static str> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let vm = crate::arch::hv::create_vm(id, owner_mm)?;
+        // Before the VM can map any page of its owner.
+        let observer: Arc<dyn HostMappingObserver> = vm.clone();
+        vm.owner_mm().observe(&observer);
         let mut vms = self.vms.lock();
         vms.retain(|(_, vm)| vm.strong_count() != 0);
         vms.push((id, Arc::downgrade(&vm)));
