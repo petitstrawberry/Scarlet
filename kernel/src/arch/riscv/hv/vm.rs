@@ -10,8 +10,8 @@ use super::csr::{
 };
 use super::guest_vcpu::GuestVcpu;
 use super::mmu::{
-    STAGE2_MAX_PAGE_LEVEL, alloc_vmid, free_stage2, get_stage2_root, init_stage2,
-    map_stage2_page_at_level, set_guest_root_stage2, verify_hgatp_stage2,
+    alloc_vmid, free_stage2, get_stage2_root, init_stage2, map_stage2_page_at_level,
+    set_guest_root_stage2, verify_hgatp_stage2,
 };
 use super::switch::arch_run_guest_loop;
 use super::trap::arch_guest_trap_handler;
@@ -32,55 +32,6 @@ use crate::{hypervisor, print};
 pub type RiscvVmState = HypervisorCsrState;
 
 const VS_INTERRUPT_BITS: u64 = (1 << 2) | (1 << 6) | (1 << 10);
-
-/// Returns the RISC-V Stage-2 page size represented by a page-table level.
-///
-/// Level 0 is 4 KiB, level 1 is 2 MiB, level 2 is 1 GiB, and level 3 is
-/// 512 GiB.
-fn stage2_page_size(level: usize) -> u64 {
-    1u64 << (12 + 9 * level)
-}
-
-/// Chooses the largest Stage-2 page level usable for a GPA-to-HPA mapping.
-///
-/// GPA and HPA must have matching offsets within the selected page size, and
-/// the resulting page must be fully contained in the memory slot.
-fn best_stage2_page_level(slot: &MemorySlot, gpa: u64, hpa: u64) -> usize {
-    for level in (1..=STAGE2_MAX_PAGE_LEVEL).rev() {
-        let page_size = stage2_page_size(level);
-        debug_assert!(page_size.is_power_of_two());
-        let page_mask = page_size - 1;
-        let gpa_base = gpa & !(page_size - 1);
-        let hpa_base = hpa & !(page_size - 1);
-        // The faulting address may be inside a huge page. The aligned mapping
-        // bases are valid only when GPA and HPA have the same in-page offset.
-        if (gpa & page_mask) != (hpa & page_mask) {
-            continue;
-        }
-        if gpa_base < slot.guest_phys_addr {
-            continue;
-        }
-        if hpa_base < slot.userspace_addr {
-            continue;
-        }
-        let Some(page_end) = gpa_base.checked_add(page_size) else {
-            continue;
-        };
-        let Some(slot_end) = slot.guest_phys_addr.checked_add(slot.memory_size) else {
-            continue;
-        };
-        let Some(host_page_end) = hpa_base.checked_add(page_size) else {
-            continue;
-        };
-        let Some(host_slot_end) = slot.userspace_addr.checked_add(slot.memory_size) else {
-            continue;
-        };
-        if page_end <= slot_end && host_page_end <= host_slot_end {
-            return level;
-        }
-    }
-    0
-}
 
 pub struct Riscv64VcpuObject {
     id: VcpuId,
@@ -408,27 +359,17 @@ impl Riscv64VmObject {
         self.state.lock().memory_slots.find_slot(gpa).cloned()
     }
 
+    /// Map the guest page of `gpa` to the host page of `hpa`.
+    ///
+    /// Always one 4 KiB page: a larger block needs host memory known to be
+    /// physically contiguous, and a slot only describes its virtual range.
     pub fn map_stage2_page(&self, gpa: u64, hpa: u64, writable: bool) -> Result<(), &'static str> {
         let state = self.state.lock();
         let root = get_stage2_root(state.vmid).ok_or("No Stage2 root")?;
-        // SAFETY: get_stage2_root returns a valid raw pointer to a page table
-        // root owned by the hypervisor MMU subsystem for this vmid.
+        // SAFETY: get_stage2_root returns a valid raw pointer to a stage-2 page
+        // table root owned by the hypervisor MMU subsystem for this vmid.
         let root = unsafe { &mut *root };
-        let level = state
-            .memory_slots
-            .find_slot(gpa)
-            .map(|slot| best_stage2_page_level(slot, gpa, hpa))
-            .unwrap_or(0);
-        let page_size = stage2_page_size(level);
-        let page_mask = page_size - 1;
-        map_stage2_page_at_level(
-            root,
-            gpa & !page_mask,
-            hpa & !page_mask,
-            writable,
-            state.vmid,
-            level,
-        )
+        map_stage2_page_at_level(root, gpa, hpa, writable, state.vmid, 0)
     }
 
     pub fn set_guest_root_pagetable(&self) {
@@ -575,47 +516,6 @@ impl ControlOps for Riscv64VmObject {
             (vm_ctl::GET_VCPU_COUNT, "Get vCPU count"),
             (vm_ctl::SET_FAST_PATH, "Set fast path flags"),
         ]
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test_case]
-    fn test_best_stage2_page_level_uses_largest_aligned_slot_range() {
-        let slot = MemorySlot {
-            slot_id: 0,
-            guest_phys_addr: 0,
-            memory_size: stage2_page_size(2),
-            userspace_addr: stage2_page_size(2),
-            flags: MemorySlotFlags::default(),
-        };
-
-        assert_eq!(best_stage2_page_level(&slot, 0, stage2_page_size(2)), 2);
-        assert_eq!(
-            best_stage2_page_level(&slot, 0x1000, stage2_page_size(2) + 0x1000),
-            2
-        );
-        let partial_slot = MemorySlot {
-            slot_id: 1,
-            guest_phys_addr: stage2_page_size(1),
-            memory_size: stage2_page_size(1),
-            userspace_addr: stage2_page_size(2) + stage2_page_size(1),
-            flags: MemorySlotFlags::default(),
-        };
-        assert_eq!(
-            best_stage2_page_level(
-                &partial_slot,
-                stage2_page_size(1),
-                stage2_page_size(2) + stage2_page_size(1)
-            ),
-            1
-        );
-        assert_eq!(
-            best_stage2_page_level(&slot, 0x1000, stage2_page_size(2) + 0x2000),
-            0
-        );
     }
 }
 

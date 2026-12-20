@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use super::guest_vcpu::GuestVcpu;
 use super::mmu::{
-    STAGE2_MAX_PAGE_LEVEL, alloc_vmid, flush_local_stage2_tlb, free_stage2, get_stage2_root,
-    init_stage2, map_stage2_page_at_level, set_guest_root_stage2,
+    alloc_vmid, flush_local_stage2_tlb, free_stage2, get_stage2_root, init_stage2,
+    map_stage2_page_at_level, set_guest_root_stage2,
 };
 use super::switch::{
     HostHvContext, arch_run_guest_loop, current_host_hv_context, save_current_host_hv_context,
@@ -59,10 +59,6 @@ fn cycles_to_timeout_ns(delta_cycles: u64, frequency_hz: u64) -> u64 {
     .min(u64::MAX as u128) as u64
 }
 
-fn stage2_page_size(level: usize) -> u64 {
-    1u64 << (12 + 9 * level)
-}
-
 fn sgi1r_targets_vcpu(value: u64, source: VcpuId, target: VcpuId) -> bool {
     if value & (1 << 40) != 0 {
         return source != target;
@@ -98,39 +94,6 @@ mod tests {
         assert!(!sgi1r_targets_vcpu(1 << 40, 0, 0));
         assert!(sgi1r_targets_vcpu(1 << 40, 0, 1));
     }
-}
-
-fn best_stage2_page_level(slot: &MemorySlot, gpa: u64, hpa: u64) -> usize {
-    for level in (1..=STAGE2_MAX_PAGE_LEVEL).rev() {
-        let page_size = stage2_page_size(level);
-        let page_mask = page_size - 1;
-        let gpa_base = gpa & !page_mask;
-        let hpa_base = hpa & !page_mask;
-        if (gpa & page_mask) != (hpa & page_mask) {
-            continue;
-        }
-        if gpa_base < slot.guest_phys_addr || hpa_base < slot.userspace_addr {
-            continue;
-        }
-
-        let Some(page_end) = gpa_base.checked_add(page_size) else {
-            continue;
-        };
-        let Some(slot_end) = slot.guest_phys_addr.checked_add(slot.memory_size) else {
-            continue;
-        };
-        let Some(host_page_end) = hpa_base.checked_add(page_size) else {
-            continue;
-        };
-        let Some(host_slot_end) = slot.userspace_addr.checked_add(slot.memory_size) else {
-            continue;
-        };
-
-        if page_end <= slot_end && host_page_end <= host_slot_end {
-            return level;
-        }
-    }
-    0
 }
 
 fn read_cntpct_el0() -> u64 {
@@ -1015,36 +978,17 @@ impl Aarch64VmObject {
         self.state.lock().memory_slots.find_slot(gpa).cloned()
     }
 
+    /// Map the guest page of `gpa` to the host page of `hpa`.
+    ///
+    /// Always one 4 KiB page: a larger block needs host memory known to be
+    /// physically contiguous, and a slot only describes its virtual range.
     pub fn map_stage2_page(&self, gpa: u64, hpa: u64, writable: bool) -> Result<(), &'static str> {
         let state = self.state.lock();
         let root = get_stage2_root(state.vmid).ok_or("No Stage2 root")?;
         // SAFETY: get_stage2_root returns a valid raw pointer to a stage-2 page
         // table root owned by the hypervisor MMU subsystem for this vmid.
         let root = unsafe { &mut *root };
-        let level = state
-            .memory_slots
-            .find_slot(gpa)
-            .map(|slot| best_stage2_page_level(slot, gpa, hpa))
-            .unwrap_or(0);
-
-        for level in (0..=level).rev() {
-            let page_size = stage2_page_size(level);
-            let page_mask = page_size - 1;
-            match map_stage2_page_at_level(
-                root,
-                gpa & !page_mask,
-                hpa & !page_mask,
-                writable,
-                state.vmid,
-                level,
-            ) {
-                Ok(()) => return Ok(()),
-                Err("Cannot replace existing stage2 page table with a leaf") if level > 0 => {}
-                Err(e) => return Err(e),
-            }
-        }
-
-        Err("Cannot replace existing stage2 page table with a leaf")
+        map_stage2_page_at_level(root, gpa, hpa, writable, state.vmid, 0)
     }
 
     /// Install this VM's stage-2 tables to run `vcpu` on this CPU, which the
