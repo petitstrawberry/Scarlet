@@ -137,47 +137,83 @@ pub fn sync_icache_for_execution(start_vaddr: usize, len: usize) {
 
 /// Clean D-cache to Point of Coherency (PoC) for the given virtual address range.
 ///
-/// RISC-V targets supported by Scarlet currently do not require explicit data
-/// cache maintenance for coherent DMA, so this is a no-op API counterpart to
-/// AArch64.
-///
-/// # Arguments
+/// RISC-V has no standard cache operation. On a board with a composable
+/// cache controller, registered with [`register_ccache_flush`], the range is
+/// flushed through it; without one this does nothing.
 ///
 /// * `start_vaddr` - Kernel virtual address at the start of the range.
 /// * `len` - Number of bytes to clean.
 pub fn clean_dcache_to_poc_range(start_vaddr: usize, len: usize) {
-    let _ = start_vaddr;
-    let _ = len;
+    flush_range(start_vaddr, len);
 }
 
 /// Clean and invalidate D-cache to Point of Coherency (PoC) for the given virtual address range.
 ///
-/// RISC-V targets supported by Scarlet currently do not require explicit data
-/// cache maintenance for coherent DMA, so this is a no-op API counterpart to
-/// AArch64.
-///
-/// # Arguments
-///
 /// * `start_vaddr` - Kernel virtual address at the start of the range.
 /// * `len` - Number of bytes to clean and invalidate.
 pub fn clean_invalidate_dcache_to_poc_range(start_vaddr: usize, len: usize) {
-    let _ = start_vaddr;
-    let _ = len;
+    flush_range(start_vaddr, len);
 }
 
 /// Invalidate D-cache to Point of Coherency (PoC) for the given virtual address range.
 ///
-/// RISC-V targets supported by Scarlet currently do not require explicit data
-/// cache maintenance for coherent DMA, so this is a no-op API counterpart to
-/// AArch64.
-///
-/// # Arguments
-///
 /// * `start_vaddr` - Kernel virtual address at the start of the range.
 /// * `len` - Number of bytes to invalidate.
 pub fn invalidate_dcache_to_poc_range(start_vaddr: usize, len: usize) {
-    let _ = start_vaddr;
-    let _ = len;
+    flush_range(start_vaddr, len);
+}
+
+/// A composable cache controller found in the device tree, SiFive CCache
+/// compatible. On a SoC whose DMA is not coherent it is the only way to make
+/// memory and the caches agree, since the architecture offers no cache
+/// operation. Its Flush64 register writes a line back and invalidates it:
+/// more than a clean or an invalidate alone needs, and correct for both.
+struct CCache {
+    /// Virtual address of the Flush64 register, once registered.
+    flush64: AtomicUsize,
+    /// Cache line size in bytes.
+    line_size: AtomicUsize,
+}
+
+static CCACHE: CCache = CCache {
+    flush64: AtomicUsize::new(0),
+    line_size: AtomicUsize::new(64),
+};
+
+/// Register the controller. `base` is its physical address, `register` the
+/// offset of Flush64 within it, and `line_size` its cache line size.
+pub fn register_ccache_flush(base: u64, register: usize, line_size: usize) {
+    if !line_size.is_power_of_two() {
+        return;
+    }
+    let Ok(mapping) = crate::vm::ioremap(base, register + 8) else {
+        return;
+    };
+    CCACHE.line_size.store(line_size, Ordering::Release);
+    CCACHE.flush64.store(mapping + register, Ordering::Release);
+}
+
+fn flush_range(start_vaddr: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let flush64 = CCACHE.flush64.load(Ordering::Acquire);
+    if flush64 == 0 {
+        return;
+    }
+    let line_size = CCACHE.line_size.load(Ordering::Acquire) as u64;
+    let start = crate::vm::addr::virt_to_phys(start_vaddr) & !(line_size - 1);
+    let end = start.saturating_add(len as u64 + line_size - 1);
+    // Earlier accesses land before the flush, later ones after it.
+    unsafe { asm!("fence rw, rw", options(nostack)) };
+    let mut address = start;
+    while address < end {
+        // SAFETY: `register_ccache_flush` mapped the register and never
+        // removes the mapping.
+        unsafe { core::ptr::write_volatile(flush64 as *mut u64, address) };
+        address += line_size;
+    }
+    unsafe { asm!("fence rw, rw", options(nostack)) };
 }
 
 /// Per-CPU initialization for secondary CPUs.
