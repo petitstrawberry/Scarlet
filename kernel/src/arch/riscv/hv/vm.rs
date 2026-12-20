@@ -118,6 +118,27 @@ pub struct Riscv64VcpuObject {
     running_cpu: RunningCpu,
 }
 
+/// Saves the FP and vector registers of the VMM thread before a guest's are
+/// loaded.
+fn save_host_user_fp(_task: &crate::task::Task, _cpu_id: usize) {
+    #[cfg(feature = "user-fpu")]
+    crate::arch::fpu::kernel_switch_out_user_fpu(&mut _task.vcpu.lock());
+    #[cfg(feature = "user-vector")]
+    crate::arch::fpu::kernel_switch_out_user_vector(
+        _cpu_id,
+        _task.get_id(),
+        &mut _task.vcpu.lock(),
+    );
+}
+
+/// Restores the FP registers of the VMM thread. Its vector registers, and the
+/// FP registers of a thread that never used them, are loaded when it returns to
+/// user mode or first uses them; both units are off until then.
+fn restore_host_user_fp(_task: &crate::task::Task) {
+    #[cfg(feature = "user-fpu")]
+    crate::arch::fpu::kernel_switch_in_user_fpu(&mut _task.vcpu.lock());
+}
+
 struct VcpuInternalState {
     guest: GuestVcpu,
 }
@@ -300,6 +321,8 @@ impl VcpuObject for Riscv64VcpuObject {
 
         let mut guest_tf = Trapframe::new();
 
+        save_host_user_fp(&task, arch.get_cpuid());
+        vcpu.guest.load_fp();
         self.running_cpu.enter(arch.get_cpuid());
         loop {
             self.enter_guest(&task, &mut vcpu.guest, &mut guest_tf, arch);
@@ -307,6 +330,8 @@ impl VcpuObject for Riscv64VcpuObject {
             vcpu.guest.save_trapframe(&guest_tf);
             if let Some(exit) = exit {
                 self.running_cpu.leave();
+                vcpu.guest.save_fp();
+                restore_host_user_fp(&task);
                 self.prepare_normal_task(&task);
                 return Ok(exit);
             }

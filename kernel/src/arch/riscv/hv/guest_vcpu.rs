@@ -1,7 +1,7 @@
 //! Guest VCPU state for Type-2 hypervisor
 
 use crate::arch::hv::csr::{GuestCsrState, write_hstatus, write_vsatp};
-use crate::arch::riscv::fpu::{FpuContext, VectorContext};
+use crate::arch::riscv::fpu::{self, FpuContext, VectorContext};
 use crate::arch::riscv::{IntRegisters, Mode, Trapframe};
 use crate::arch::vcpu::Vcpu;
 use alloc::boxed::Box;
@@ -85,6 +85,52 @@ impl GuestVcpu {
             crate::arch::riscv::trap::PRIV_S_MODE => Mode::GuestKernel,
             _ => Mode::GuestKernel,
         };
+    }
+
+    /// Loads the guest's FP and vector registers into the hart. They stay there
+    /// across exits that are handled in the kernel, until `save_fp`.
+    ///
+    /// The host's sstatus.FS and VS apply to a guest too, so this enables what
+    /// the guest may use, from its first entry on.
+    pub fn load_fp(&mut self) {
+        if crate::arch::user_fpu_enabled() {
+            fpu::enable_fpu();
+            // SAFETY: the FPU has just been enabled.
+            unsafe { self.fpu.restore() };
+            fpu::mark_fpu_clean();
+        } else {
+            fpu::disable_fpu();
+        }
+        if crate::arch::user_vector_enabled() {
+            let vector = self
+                .vector
+                .get_or_insert_with(|| Box::new(VectorContext::new()));
+            fpu::enable_vector();
+            // SAFETY: the vector unit has just been enabled.
+            unsafe { vector.restore() };
+            fpu::mark_vector_clean();
+        } else {
+            fpu::disable_vector();
+        }
+    }
+
+    /// Saves the guest's FP and vector registers if it changed them, and
+    /// disables both units.
+    pub fn save_fp(&mut self) {
+        if fpu::is_fpu_dirty() {
+            // SAFETY: a dirty FPU is enabled.
+            unsafe { self.fpu.save() };
+            self.fpu_used = true;
+        }
+        if fpu::is_vector_dirty()
+            && let Some(vector) = &mut self.vector
+        {
+            // SAFETY: a dirty vector unit is enabled.
+            unsafe { vector.save() };
+            self.vector_used = true;
+        }
+        fpu::disable_fpu();
+        fpu::disable_vector();
     }
 
     pub fn get_mmio_data(&self, reg: usize, size: u8) -> u64 {
@@ -251,6 +297,7 @@ impl GuestVcpu {
             }
             reg::FCSR => {
                 self.fpu.fcsr = value as u32;
+                self.fpu_used = true;
                 Ok(())
             }
             _ => Err("Invalid register index"),
