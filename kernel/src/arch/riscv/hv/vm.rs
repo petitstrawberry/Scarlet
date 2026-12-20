@@ -14,7 +14,7 @@ use super::mmu::{
 use super::reg_index::reg;
 use super::switch::arch_run_guest_loop;
 use super::trap::arch_guest_trap_handler;
-use crate::arch::{Arch, Trapframe, set_next_mode, set_trapvector};
+use crate::arch::{Arch, Trapframe, get_kernel_trapvector_paddr, set_next_mode, set_trapvector};
 use crate::hypervisor::memory::{MemorySlot, MemorySlotFlags, MemorySlotManager};
 use crate::hypervisor::types::{InterruptType, VmExit};
 use crate::hypervisor::vcpu::{RunningCpu, VcpuId, VcpuObject};
@@ -22,9 +22,9 @@ use crate::hypervisor::vm::{ScarletVmMemoryRegion, VmId, VmObject, vm_ctl};
 use crate::object::capability::ControlOps;
 use crate::sync::Waker;
 use crate::task::mytask;
+use crate::vm::get_guest_trapvector_trampoline;
 use crate::vm::manager::{MappingBusy, UserPage, VirtualMemoryManager};
 use crate::vm::observer::HostMappingObserver;
-use crate::vm::{get_guest_trapvector_trampoline, get_trampoline_trap_vector};
 
 const VSSIP: u64 = 1 << 2;
 const VSTIP: u64 = 1 << 6;
@@ -217,8 +217,8 @@ impl Riscv64VcpuObject {
         self.running_cpu.kick();
     }
 
-    /// Puts the hart back into the state in which the current task returns to
-    /// user mode.
+    /// Puts the hart back into the state in which the current task is inside a
+    /// system call that returns to user mode.
     fn prepare_normal_task(&self, task: &crate::task::Task) {
         csr::write_hgatp(0);
         // A pending interrupt that the guest enabled would end every WFI of the
@@ -227,7 +227,9 @@ impl Riscv64VcpuObject {
         let mut task_vcpu = task.vcpu.lock();
         task_vcpu.set_mode(crate::arch::Mode::User);
         set_next_mode(task_vcpu.get_mode());
-        set_trapvector(get_trampoline_trap_vector());
+        // The task may sleep before it returns, and the hart then takes
+        // interrupts in the kernel. Returning installs the vector for user mode.
+        set_trapvector(get_kernel_trapvector_paddr());
     }
 }
 
@@ -400,10 +402,6 @@ impl Riscv64VmObject {
 
     pub fn vmid(&self) -> u16 {
         self.state.lock().vmid
-    }
-
-    pub fn find_memory_slot(&self, gpa: u64) -> Option<MemorySlot> {
-        self.state.lock().memory_slots.find_slot(gpa).cloned()
     }
 
     /// The slot of `gpa`, and the generation that `map_stage2_page` needs for a

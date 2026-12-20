@@ -99,150 +99,105 @@ const FAILED_ACCESS: VmExit = VmExit::FailEntry {
     hardware_entry_failure_reason: 0,
 };
 
-struct MmioDecode {
-    inst_len: u32,
+/// A load or store that the VMM completes.
+#[derive(Debug, PartialEq, Eq)]
+struct MemoryAccess {
+    inst_len: u8,
     size: u8,
-    rd: usize,
-    rs2: usize,
+    store: bool,
+    /// The register loaded or stored.
+    reg: usize,
 }
 
-fn decode_mmio() -> Option<MmioDecode> {
-    let htinst = csr::read_htinst();
-    if htinst == 0 {
-        return None;
+/// Decodes a load or store: an instruction from memory, or the transformed one
+/// of `htinst`, which is a 32-bit one whose bit 1 is clear if the original was
+/// compressed.
+fn decode_access(inst: u32, transformed: bool) -> Option<MemoryAccess> {
+    let field = |low: u32, bits: u32| ((inst >> low) & ((1 << bits) - 1)) as usize;
+    let funct3 = field(12, 3);
+    if !transformed && inst & 0x3 != 0x3 {
+        let inst = field(13, 3) << 2 | field(0, 2);
+        let (size, store, reg) = match inst {
+            0b010_00 => (4, false, field(2, 3) + 8), // C.LW
+            0b011_00 => (8, false, field(2, 3) + 8), // C.LD
+            0b110_00 => (4, true, field(2, 3) + 8),  // C.SW
+            0b111_00 => (8, true, field(2, 3) + 8),  // C.SD
+            0b010_10 => (4, false, field(7, 5)),     // C.LWSP
+            0b011_10 => (8, false, field(7, 5)),     // C.LDSP
+            0b110_10 => (4, true, field(2, 5)),      // C.SWSP
+            0b111_10 => (8, true, field(2, 5)),      // C.SDSP
+            _ => return None,
+        };
+        return Some(MemoryAccess {
+            inst_len: 2,
+            size,
+            store,
+            reg,
+        });
     }
-    let size = match (htinst >> 12) & 0x7 {
-        0 => 1,
-        1 => 2,
-        2 => 4,
-        3 => 8,
+    let (store, reg) = match (inst | 0x2) & 0x7f {
+        0x03 if funct3 < 7 => (false, field(7, 5)),
+        0x23 if funct3 < 4 => (true, field(20, 5)),
         _ => return None,
     };
-    let rd = ((htinst >> 7) & 0x1f) as usize;
-    let rs2 = ((htinst >> 20) & 0x1f) as usize;
-
-    // Instruction length is determined by lowest 2 bits of htinst
-    // bits[1:0] = 0b11 -> 32-bit instruction
-    // bits[1:0] = 0b01 -> 16-bit compressed instruction
-    // bits[1:0] = 0b00 -> pseudo-instruction
-    let inst_len = if (htinst & 0x3) == 0x3 { 4 } else { 2 };
-
-    Some(MmioDecode {
-        inst_len,
-        size,
-        rd,
-        rs2,
+    Some(MemoryAccess {
+        inst_len: if inst & 0x2 != 0 { 4 } else { 2 },
+        size: 1 << (funct3 & 0x3),
+        store,
+        reg,
     })
 }
 
-fn resolve_guest_kva(gpa: u64, vm: &Riscv64VmObject) -> Option<usize> {
-    let slot = vm.find_memory_slot(gpa)?;
-    let userspace_addr = slot.gpa_to_userspace_addr(gpa) as usize;
-    vm.owner_mm().translate_to_kva(userspace_addr)
-}
-
-fn read_guest_halfword(kva: usize) -> Option<u16> {
-    if kva & 1 != 0 {
-        return None;
-    }
-
-    // SAFETY: the caller obtained kva from translate_to_kva. The explicit
-    // alignment check satisfies read_volatile's u16 alignment requirement.
-    Some(unsafe { core::ptr::read_volatile(kva as *const u16) })
-}
-
-fn fetch_guest_inst(sepc: u64, vm: &Riscv64VmObject) -> u32 {
-    let Some(low_kva) = resolve_guest_kva(sepc, vm) else {
-        return 0;
-    };
-    let Some(low) = read_guest_halfword(low_kva) else {
-        return 0;
-    };
-
+/// Reads the instruction at the guest's virtual address `pc`, as the guest
+/// would fetch it. Must run before anything else uses the hart's guest state.
+///
+/// `None` if the guest cannot fetch it. It just did, so its mapping has changed
+/// since. The guest then has to try again, to get the fault itself.
+fn read_guest_instruction(pc: u64) -> Option<u32> {
+    let low = read_guest_halfword(pc)?;
     if low & 0x3 != 0x3 {
-        return u32::from(low);
+        return Some(u32::from(low));
     }
-
-    let Some(high_kva) = resolve_guest_kva(sepc.wrapping_add(2), vm) else {
-        return 0;
-    };
-    let Some(high) = read_guest_halfword(high_kva) else {
-        return 0;
-    };
-
-    u32::from(low) | (u32::from(high) << 16)
+    let high = read_guest_halfword(pc.wrapping_add(2))?;
+    Some(u32::from(low) | u32::from(high) << 16)
 }
 
-fn decode_load_store_inst(inst: u32) -> Option<(u8, usize, bool, usize, u32)> {
-    // Check for compressed instruction (16-bit)
-    if (inst & 0x3) != 0x3 {
-        // Compressed instruction
-        let c_inst = inst as u16;
-        let opcode = c_inst & 0x3;
-        let funct3 = (c_inst >> 13) & 0x7;
-        let rd = ((c_inst >> 7) & 0x7) as usize; // rd/rs2 for compressed
-
-        match (opcode, funct3) {
-            // C.LW (load word, 32-bit)
-            (0b00, 0b010) => Some((4, rd + 8, false, rd + 8, 2)), // rd is s0-s7 (x8-x15)
-            // C.LD (load doubleword, 64-bit)
-            (0b00, 0b011) => Some((8, rd + 8, false, rd + 8, 2)),
-            // C.SW (store word)
-            (0b10, 0b110) => Some((4, 0, true, rd + 8, 2)),
-            // C.SD (store doubleword)
-            (0b10, 0b111) => Some((8, 0, true, rd + 8, 2)),
-            // C.LWSP (load word from stack pointer)
-            (0b10, 0b010) => {
-                let rd = ((c_inst >> 7) & 0x1f) as usize;
-                if rd == 0 {
-                    return None;
-                } // Reserved
-                Some((4, rd, false, rd, 2))
-            }
-            // C.LDSP (load doubleword from stack pointer)
-            (0b10, 0b011) => {
-                let rd = ((c_inst >> 7) & 0x1f) as usize;
-                if rd == 0 {
-                    return None;
-                }
-                Some((8, rd, false, rd, 2))
-            }
-            _ => None,
-        }
-    } else {
-        // 32-bit instruction
-        let opcode = inst & 0x7f;
-
-        match opcode {
-            0b0100011 => {
-                let funct3 = (inst >> 12) & 0x7;
-                let rs2 = ((inst >> 20) & 0x1f) as usize;
-                let size = match funct3 {
-                    0b000 => 1,
-                    0b001 => 2,
-                    0b010 => 4,
-                    0b011 => 8,
-                    _ => return None,
-                };
-                Some((size, 0, true, rs2, 4))
-            }
-            0b0000011 => {
-                let funct3 = (inst >> 12) & 0x7;
-                let rd = ((inst >> 7) & 0x1f) as usize;
-                let size = match funct3 {
-                    0b000 => 1,
-                    0b001 => 2,
-                    0b010 => 4,
-                    0b011 => 8,
-                    0b100 => 1,
-                    0b101 => 2,
-                    _ => return None,
-                };
-                Some((size, rd, false, rd, 4))
-            }
-            _ => None,
-        }
+fn read_guest_halfword(address: u64) -> Option<u16> {
+    let value: u64;
+    let done: u64;
+    // SAFETY: HLVX.HU translates `address` with the guest's tables and its
+    // privilege, which hstatus.SPVP has since the guest's trap, and reads only
+    // memory that the guest may execute. Interrupts are masked, so only a fault
+    // of that read reaches the temporary trap vector. It changes just the CSRs
+    // restored here and those about the trap, which the caller has read.
+    unsafe {
+        asm!(
+            "csrr {sstatus}, sstatus",
+            "csrr {hstatus}, hstatus",
+            "csrr {sepc}, sepc",
+            "li {done}, 0",
+            "lla {tmp}, 2f",
+            "csrrw {stvec}, stvec, {tmp}",
+            ".insn r 0x73, 0x4, 0x32, {value}, {address}, x3", // hlvx.hu
+            "li {done}, 1",
+            ".balign 4",
+            "2:",
+            "csrw stvec, {stvec}",
+            "csrw sepc, {sepc}",
+            "csrw hstatus, {hstatus}",
+            "csrw sstatus, {sstatus}",
+            sstatus = out(reg) _,
+            hstatus = out(reg) _,
+            sepc = out(reg) _,
+            stvec = out(reg) _,
+            tmp = out(reg) _,
+            done = out(reg) done,
+            value = out(reg) value,
+            address = in(reg) address,
+            options(nostack),
+        );
     }
+    (done != 0).then_some(value as u16)
 }
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -284,7 +239,7 @@ fn arch_guest_trap_handler_inner(
     match cause {
         CAUSE_ILLEGAL_INSTRUCTION => {
             let epc = csr::read_sepc();
-            let inst = fetch_guest_inst(epc, vm);
+            let inst = read_guest_instruction(epc)?;
             let inst_len = if (inst & 0x3) == 0x3 { 4 } else { 2 };
             Some(VmExit::IllegalInstruction {
                 epc,
@@ -329,45 +284,36 @@ fn arch_guest_trap_handler_inner(
                 return Some(FAILED_ACCESS);
             }
 
-            let (inst_len, size, reg, data) = if let Some(m) = decode_mmio() {
-                let data = if is_write && m.rs2 != 0 {
-                    trapframe.regs.reg[m.rs2 as usize] as u64
-                } else {
-                    0
-                };
-                (m.inst_len, m.size, m.rd, data)
-            } else {
-                let sepc = csr::read_sepc();
-                let inst = fetch_guest_inst(sepc, vm);
-                if let Some((sz, rd, is_st, data_reg, inst_len)) = decode_load_store_inst(inst) {
-                    let data = if is_st && data_reg != 0 {
-                        trapframe.regs.reg[data_reg as usize] as u64
-                    } else {
-                        0
-                    };
-                    (inst_len, sz, rd, data)
-                } else {
-                    (4, 1, 10, 0)
-                }
-            };
-
             let epc = csr::read_sepc();
-            trapframe.set_pc(epc.wrapping_add(inst_len as u64));
+            let htinst = csr::read_htinst() as u32;
+            let access = if htinst != 0 {
+                decode_access(htinst, true)
+            } else {
+                decode_access(read_guest_instruction(epc)?, false)
+            };
+            // Atomic and floating-point accesses are not supported.
+            let Some(access) = access.filter(|access| access.store == is_write) else {
+                return Some(FAILED_ACCESS);
+            };
+            trapframe.set_pc(epc.wrapping_add(u64::from(access.inst_len)));
 
             Some(if is_write {
                 VmExit::MmioWrite {
                     epc,
                     addr: gpa,
-                    size,
+                    size: access.size,
                     reg: 0,
-                    data,
+                    data: match access.reg {
+                        0 => 0,
+                        reg => trapframe.regs.reg[reg] as u64,
+                    },
                 }
             } else {
                 VmExit::MmioRead {
                     epc,
                     addr: gpa,
-                    size,
-                    reg,
+                    size: access.size,
+                    reg: access.reg,
                 }
             })
         }
@@ -382,7 +328,7 @@ fn arch_guest_trap_handler_inner(
             let inst = if htinst != 0 {
                 htinst as u32
             } else {
-                fetch_guest_inst(epc, vm)
+                read_guest_instruction(epc)?
             };
 
             if inst == INST_WFI {
@@ -436,33 +382,40 @@ pub fn clear_guest_mode() {
 
 #[cfg(test)]
 mod tests {
-    use super::{cycles_to_timeout_ns, read_guest_halfword};
-
-    #[repr(C, align(4))]
-    struct TwoByteAlignedInstruction {
-        padding: u16,
-        instruction: [u16; 2],
-    }
+    use super::{MemoryAccess, cycles_to_timeout_ns, decode_access};
 
     #[test_case]
-    fn test_read_guest_halfword_accepts_two_byte_alignment() {
-        let data = TwoByteAlignedInstruction {
-            padding: 0,
-            instruction: [0x1234, 0x5678],
+    fn test_decode_access() {
+        let access = |inst_len, size, store, reg| {
+            Some(MemoryAccess {
+                inst_len,
+                size,
+                store,
+                reg,
+            })
         };
-        let instruction_ptr = core::ptr::addr_of!(data.instruction) as *const u16 as usize;
-
-        assert_eq!(instruction_ptr & 0x3, 2);
-        assert_eq!(read_guest_halfword(instruction_ptr), Some(0x1234));
-        assert_eq!(read_guest_halfword(instruction_ptr + 2), Some(0x5678));
-    }
-
-    #[test_case]
-    fn test_read_guest_halfword_rejects_odd_address() {
-        let data = [0u16; 2];
-        let odd_ptr = data.as_ptr() as usize + 1;
-
-        assert_eq!(read_guest_halfword(odd_ptr), None);
+        for (inst, expected) in [
+            (0x0005_4703, access(4, 1, false, 14)), // lbu a4, 0(a0)
+            (0x0005_a603, access(4, 4, false, 12)), // lw a2, 0(a1)
+            (0x00c5_b023, access(4, 8, true, 12)),  // sd a2, 0(a1)
+            (0x4190, access(2, 4, false, 12)),      // c.lw a2, 0(a1)
+            (0x6190, access(2, 8, false, 12)),      // c.ld a2, 0(a1)
+            (0xc190, access(2, 4, true, 12)),       // c.sw a2, 0(a1)
+            (0xe190, access(2, 8, true, 12)),       // c.sd a2, 0(a1)
+            (0x4082, access(2, 4, false, 1)),       // c.lwsp ra, 0(sp)
+            (0x6082, access(2, 8, false, 1)),       // c.ldsp ra, 0(sp)
+            (0xc006, access(2, 4, true, 1)),        // c.swsp ra, 0(sp)
+            (0xe006, access(2, 8, true, 1)),        // c.sdsp ra, 0(sp)
+            (0x00c5_a52f, None),                    // amoadd.w a0, a2, (a1)
+            (0x0005_b507 | 0x0000_0000, None),      // fld fa0, 0(a1)
+            (0x1050_0073, None),                    // wfi
+            (0x0001, None),                         // c.nop
+        ] {
+            assert_eq!(decode_access(inst, false), expected, "{inst:#x}");
+        }
+        // The transformed c.lw a2, 0(a1) and sd a2, 0(a1).
+        assert_eq!(decode_access(0x0000_2601, true), access(2, 4, false, 12));
+        assert_eq!(decode_access(0x00c0_3023, true), access(4, 8, true, 12));
     }
 
     #[test_case]

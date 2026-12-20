@@ -979,10 +979,6 @@ impl Aarch64VmObject {
         Ok(())
     }
 
-    pub fn find_memory_slot(&self, gpa: u64) -> Option<MemorySlot> {
-        self.state.lock().memory_slots.find_slot(gpa).cloned()
-    }
-
     /// The slot of `gpa`, and the generation that `map_stage2_page` needs for a
     /// host address found through it.
     pub fn memory_slot_for_mapping(&self, gpa: u64) -> Option<(MemorySlot, u64)> {

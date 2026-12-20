@@ -143,10 +143,15 @@ pub fn sys_shv_vcpu_run(trapframe: &mut Trapframe) -> usize {
     // Run the vCPU
     let vm_exit = loop {
         match vcpu.run() {
-            // The guest only gave way to the host; that is no exit for the VMM,
-            // unless an event such as a kill waits for the return to it.
-            Ok(VmExit::HostInterrupt) => {
-                crate::sched::scheduler::schedule(trapframe);
+            // The guest only waits for an interrupt or gave way to the host. That
+            // is no exit for the VMM, unless an event such as a kill waits for
+            // the return to it.
+            Ok(exit @ (VmExit::Wfi | VmExit::HostInterrupt)) => {
+                if matches!(exit, VmExit::Wfi) {
+                    vcpu.wait_for_interrupt(trapframe);
+                } else {
+                    crate::sched::scheduler::schedule(trapframe);
+                }
                 if !task.event_queue.lock().is_empty() {
                     break VmExit::HostInterrupt;
                 }
