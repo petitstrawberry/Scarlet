@@ -479,6 +479,14 @@ rec {
     kernel = scarlet-kernel-aarch64-limine-full;
   };
 
+  # The initramfs and root filesystem of the full project booted as a Linux
+  # Image. QEMU loads its kernel, so no image holds one.
+  scarlet-image-aarch64-linuxboot-full = image {
+    project = "aarch64-linuxboot-full";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+  };
+
   # What `nix run .#run-aarch64-limine-full` boots: the kernel and initramfs
   # on a boot partition whose kernel command line takes the root filesystem
   # from a second disk. Only the packages the initramfs installs from are

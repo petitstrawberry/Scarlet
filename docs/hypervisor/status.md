@@ -110,7 +110,7 @@ VGIC/device-model coverage, but it is no longer stub-only.
 | Guest memory slots | ✅ | |
 | VTTBR_EL2 / VTCR_EL2 setup | ✅ | Per-CPU VTCR setup and per-VM VTTBR root |
 | Guest EL1 sysreg state | ✅ | `GuestSystemRegs` and KVM one-reg conversion |
-| Guest entry/exit | ✅ | EL2/VHE world switch path |
+| Guest entry/exit | ✅ | EL2/VHE world switch path, or an EL2 monitor without VHE |
 | Host EL2 context save/restore | ✅ | |
 | Linux KVM API compatibility | ✅ | `/dev/kvm` ioctl path, AArch64 one-reg/core/sysreg handling |
 

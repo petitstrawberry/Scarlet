@@ -1,0 +1,18 @@
+schema_version = 2
+
+[project]
+name = "scarlet-aarch64-linuxboot-full"
+
+[bsp]
+path = "bsp"
+package = "scarlet"
+
+[bsp.kernel]
+source = { path = "../../kernel" }
+features = { network = true, bluetooth = true, wireless = true, gpu = true, usb = true, graphics = true, user-fpu = true, user-vector = true, hypervisor = true, linux-boot = true, sync-debug = false, abi-linux = true, abi-android = true, abi-xv6 = true }
+
+[modules]
+"scarlet-module-prototype" = { path = "../../modules/scarlet-module-prototype", enabled = true }
+
+[runner]
+command = "tools/run_aarch64.sh"

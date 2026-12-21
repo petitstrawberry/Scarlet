@@ -43,7 +43,7 @@ operating systems. It provides Scarlet-native hypervisor objects and a Linux
 | Architecture | Status | Notes |
 |--------------|--------|-------|
 | RISC-V 64-bit (H-extension) | Implemented | SHV and Linux `/dev/kvm` paths, primary development target |
-| AArch64 | Implemented | EL2/VHE path with Stage-2 translation, guest entry/exit, trap handling, timer support, VGIC/PSCI work, and Linux `/dev/kvm` compatibility |
+| AArch64 | Implemented | EL2 with VHE, or EL1 with an EL2 monitor on CPUs without it; Stage-2 translation, guest entry/exit, trap handling, timer support, VGIC/PSCI work, and Linux `/dev/kvm` compatibility |
 
 ## Quick Start
 

@@ -19,6 +19,7 @@ target. The tracked reference projects are:
 | [riscv64-limine-full](../../projects/riscv64-limine-full/scarlet.toml) | `riscv64gc-unknown-none-elf.json` | RISC-V QEMU full system |
 | [aarch64-limine-full](../../projects/aarch64-limine-full/scarlet.toml) | `aarch64-unknown-none-elf.json` | AArch64 QEMU full system; hypervisor explicitly disabled |
 | [aarch64-limine-microvm](../../projects/aarch64-limine-microvm/scarlet.toml) | `aarch64-unknown-none-elf.json` | AArch64 microvm configuration with hypervisor and `microvm-init` |
+| [aarch64-linuxboot-full](../../projects/aarch64-linuxboot-full/scarlet.toml) | its own, without LSE | AArch64 QEMU full system booted as a Linux Image, with the hypervisor, also on CPUs without VHE |
 
 Unikernel projects, which link one application with the kernel, are in
 [uni-scarlet](https://github.com/petitstrawberry/uni-scarlet).
@@ -76,7 +77,7 @@ The current RISC-V MMU implementation uses
 [armv8_4k](../../kernel/src/arch/aarch64/vm/mmu/armv8_4k.rs).
 Both use the kernel's 4 KiB page size. CPU architecture capabilities are not
 automatically implemented kernel features. In particular, AArch64 hypervisor
-operation requires the project's EL2/VHE path; do not infer it from AArch64
+operation requires an entry at EL2, with VHE under Limine; do not infer it from AArch64
 userspace support alone.
 
 ## Boot entries, linker scripts, and device trees
