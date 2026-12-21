@@ -159,8 +159,15 @@ pub unsafe extern "C" fn secondary_image_entry() -> ! {
     );
 }
 
-extern "C" fn secondary_cpu_entry(cpu_id: usize) -> ! {
+extern "C" fn secondary_cpu_entry(cpu_id: usize, el2_mode: u64) -> ! {
     super::page_table::install_secondary();
+    #[cfg(all(feature = "hypervisor", not(feature = "limine")))]
+    {
+        super::el2::check_mode(el2_mode);
+        super::el2::init_secondary_gic();
+    }
+    #[cfg(not(all(feature = "hypervisor", not(feature = "limine"))))]
+    let _ = el2_mode;
     crate::arch::aarch64::cpu_features::register_secondary_cpu(cpu_id);
     crate::wait_for_ap_release();
     crate::start_ap(cpu_id)

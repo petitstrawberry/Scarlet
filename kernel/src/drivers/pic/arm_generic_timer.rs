@@ -3,7 +3,8 @@
 //! This implements the CPU-local timer and (optionally) software interrupt control
 //! using the architected system registers.
 //!
-//! We use the Virtual Timer (CNTV).
+//! We use the Virtual Timer (CNTV), unless the kernel can run guests. It leaves
+//! that one to them then and uses the physical timer (CNTP).
 //!
 //! When running under an EL2 hypervisor, guests typically use the virtual timer.
 //! - Counter: CNTVCT_EL0
@@ -51,9 +52,12 @@ pub fn timer_ppi_irq() -> u32 {
         return configured;
     }
 
-    // Standard GIC wiring: virtual timer PPI 27, EL2 physical timer PPI 26.
+    // Standard GIC wiring: virtual timer PPI 27, EL2 physical timer PPI 26,
+    // EL1 physical timer PPI 30.
     if crate::arch::aarch64::is_vhe_enabled() {
         26
+    } else if crate::arch::aarch64::has_el2_monitor() {
+        30
     } else {
         27
     }
@@ -72,7 +76,7 @@ fn read_cntfrq_el0() -> u64 {
 fn read_counter() -> u64 {
     let v: u64;
     unsafe {
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!("mrs {0}, cntpct_el0", out(reg) v, options(nostack));
         } else {
             asm!("mrs {0}, cntvct_el0", out(reg) v, options(nostack));
@@ -85,7 +89,7 @@ fn read_counter() -> u64 {
 fn read_timer_ctl() -> u64 {
     let v: u64;
     unsafe {
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!("mrs {0}, cntp_ctl_el0", out(reg) v, options(nostack));
         } else {
             asm!("mrs {0}, cntv_ctl_el0", out(reg) v, options(nostack));
@@ -97,7 +101,7 @@ fn read_timer_ctl() -> u64 {
 #[inline]
 fn write_timer_ctl(v: u64) {
     unsafe {
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!("msr cntp_ctl_el0, {0}", in(reg) v, options(nostack));
         } else {
             asm!("msr cntv_ctl_el0, {0}", in(reg) v, options(nostack));
@@ -109,7 +113,7 @@ fn write_timer_ctl(v: u64) {
 #[inline]
 fn write_timer_cval(v: u64) {
     unsafe {
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!("msr cntp_cval_el0, {0}", in(reg) v, options(nostack));
         } else {
             asm!("msr cntv_cval_el0, {0}", in(reg) v, options(nostack));
@@ -263,15 +267,13 @@ fn platform_timer_probe(device: &PlatformDeviceInfo) -> Result<(), &'static str>
         .filter(|resource| resource.res_type == PlatformDeviceResourceType::IRQ)
         .collect();
 
-    let irq_name = if crate::arch::aarch64::is_vhe_enabled() {
-        "hyp-phys"
+    // The binding's order: sec-phys, phys, virt, hyp-phys, hyp-virt.
+    let (irq_name, fallback_index) = if crate::arch::aarch64::is_vhe_enabled() {
+        ("hyp-phys", 3)
+    } else if crate::arch::aarch64::has_el2_monitor() {
+        ("phys", 1)
     } else {
-        "virt"
-    };
-    let fallback_index = if crate::arch::aarch64::is_vhe_enabled() {
-        3
-    } else {
-        2
+        ("virt", 2)
     };
     let irq_index = device
         .property("interrupt-names")

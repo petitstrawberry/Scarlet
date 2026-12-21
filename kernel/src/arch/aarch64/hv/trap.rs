@@ -263,6 +263,9 @@ fn emulate_el1_sysreg(
 }
 
 fn read_hpfar_el2() -> u64 {
+    if super::super::has_el2_monitor() {
+        return super::nvhe::fault_addresses().0;
+    }
     let hpfar: u64;
     // SAFETY: reading HPFAR_EL2 is valid while handling a guest trap at EL2.
     unsafe {
@@ -272,6 +275,9 @@ fn read_hpfar_el2() -> u64 {
 }
 
 fn read_far_el2() -> u64 {
+    if super::super::has_el2_monitor() {
+        return super::nvhe::fault_addresses().1;
+    }
     let far: u64;
     // SAFETY: reading FAR_EL2 is valid while handling a guest trap at EL2.
     unsafe {
@@ -364,7 +370,7 @@ fn handle_host_irq_from_guest(
 }
 
 pub fn is_from_guest() -> bool {
-    if !super::super::is_hv_available() {
+    if !super::super::is_vhe_enabled() {
         return false;
     }
 
@@ -623,6 +629,11 @@ pub fn arch_guest_trap_handler(
 }
 
 pub fn clear_guest_mode() {
+    if super::super::has_el2_monitor() {
+        super::nvhe::retire_guest();
+        return;
+    }
+
     let host_hcr = current_host_hv_context().hcr_el2;
     let restore_hcr = if host_hcr == 0 {
         HCR_EL2_HOST

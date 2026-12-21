@@ -129,13 +129,12 @@ fn enable_guest_timer_ppi_for_current_cpu() {
         return;
     }
 
-    match crate::arch::interrupt::enable_external_interrupt_line(GUEST_TIMER_PPI) {
+    match crate::arch::interrupt::set_ppi_enabled(GUEST_TIMER_PPI, true) {
         Ok(()) => {
             // Software LRs with EOI set raise this PPI when deactivated. The
             // world-switch exit saves their state and clears the live LRs
             // before the normal host interrupt dispatcher acknowledges it.
-            if let Err(error) =
-                crate::arch::interrupt::enable_external_interrupt_line(VGIC_MAINTENANCE_PPI)
+            if let Err(error) = crate::arch::interrupt::set_ppi_enabled(VGIC_MAINTENANCE_PPI, true)
             {
                 crate::println!(
                     "[AARCH64-HV] failed to enable VGIC maintenance PPI: {}",
@@ -153,6 +152,108 @@ fn enable_guest_timer_ppi_for_current_cpu() {
                 );
             }
         }
+    }
+}
+
+/// Save the EL2 state of a VHE host, which the guest exit path restores.
+/// Without VHE, the EL2 monitor saves the host's state itself.
+fn save_vhe_host_context() {
+    let hcr: u64;
+    let vbar_el2: u64;
+    let vbar_el1: u64;
+    let ich_hcr: u64;
+    let ich_vmcr: u64;
+    let tpidr_el1: u64;
+    let daif: u64;
+    let cnthctl_el2: u64;
+    let cntv_ctl_el0: u64;
+    let cntv_cval_el0: u64;
+    let cntvoff_el2: u64;
+    let sp_el0: u64;
+    let tpidr_el0: u64;
+    let tpidrro_el0: u64;
+    let cntkctl_el1: u64;
+    // SAFETY: the host kernel runs at EL2 in VHE mode, so EL2 register accesses are valid here.
+    unsafe {
+        asm!(
+            "mrs {daif}, daif",
+            "mrs {sp_el0}, sp_el0",
+            "mrs {tpidr_el0}, tpidr_el0",
+            "mrs {tpidrro_el0}, tpidrro_el0",
+            "mrs {cntkctl_el1}, cntkctl_el1",
+            "mrs {hcr}, hcr_el2",
+            "mrs {vbar_el2}, vbar_el2",
+            "mrs {vbar_el1}, vbar_el1",
+            "mrs {ich_hcr}, ich_hcr_el2",
+            "mrs {ich_vmcr}, ich_vmcr_el2",
+            "mrs {tpidr_el1}, tpidr_el1",
+            "mrs {cnthctl_el2}, cnthctl_el2",
+            "mrs {cntv_ctl_el0}, cntv_ctl_el0",
+            "mrs {cntv_cval_el0}, cntv_cval_el0",
+            "mrs {cntvoff_el2}, cntvoff_el2",
+            hcr = out(reg) hcr,
+            vbar_el2 = out(reg) vbar_el2,
+            vbar_el1 = out(reg) vbar_el1,
+            ich_hcr = out(reg) ich_hcr,
+            ich_vmcr = out(reg) ich_vmcr,
+            tpidr_el1 = out(reg) tpidr_el1,
+            daif = out(reg) daif,
+            cnthctl_el2 = out(reg) cnthctl_el2,
+            cntv_ctl_el0 = out(reg) cntv_ctl_el0,
+            cntv_cval_el0 = out(reg) cntv_cval_el0,
+            cntvoff_el2 = out(reg) cntvoff_el2,
+            sp_el0 = out(reg) sp_el0,
+            tpidr_el0 = out(reg) tpidr_el0,
+            tpidrro_el0 = out(reg) tpidrro_el0,
+            cntkctl_el1 = out(reg) cntkctl_el1,
+            options(nostack),
+        );
+    }
+    save_current_host_hv_context(HostHvContext {
+        hcr_el2: hcr,
+        vbar_el2,
+        vbar_el1,
+        ich_hcr_el2: ich_hcr,
+        ich_vmcr_el2: ich_vmcr,
+        tpidr_el1,
+        daif,
+        cnthctl_el2,
+        cntv_ctl_el0,
+        cntv_cval_el0,
+        cntvoff_el2,
+        sp_el0,
+        tpidr_el0,
+        tpidrro_el0,
+        cntkctl_el1,
+    });
+}
+
+/// Keep the guest timer's interrupt line off at this CPU's GIC while `masked`.
+///
+/// Without VHE the guest programs the timer itself, and the line stays high
+/// until it handles the interrupt. An enabled line would end every entry at
+/// once. The guest cannot see this mask, unlike one in `CNTV_CTL_EL0`.
+fn mask_guest_timer_line(masked: bool) {
+    static MASKED_CPUS: AtomicU64 = AtomicU64::new(0);
+    let cpu_mask = 1u64 << crate::arch::get_cpu().get_cpuid();
+    if (MASKED_CPUS.load(Ordering::Relaxed) & cpu_mask != 0) == masked {
+        return;
+    }
+    MASKED_CPUS.fetch_xor(cpu_mask, Ordering::Relaxed);
+    let result = crate::arch::interrupt::set_ppi_enabled(GUEST_TIMER_PPI, !masked);
+    if let Err(error) = result {
+        crate::println!("[AARCH64-HV] guest timer PPI: {}", error);
+    }
+}
+
+/// Run the guest until its next exit.
+fn enter_guest(trapframe: &mut Trapframe, guest: &GuestVcpu, arch: &crate::arch::Arch) {
+    if super::super::has_el2_monitor() {
+        super::nvhe::run(trapframe, guest);
+    } else {
+        // SAFETY: the guest world switch restores host EL2 state before
+        // returning.
+        unsafe { arch_run_guest_loop(trapframe, guest, arch) };
     }
 }
 
@@ -238,74 +339,9 @@ impl Aarch64VcpuObject {
         // Step 1: Save host EL2 state
         enable_guest_timer_ppi_for_current_cpu();
 
-        let hcr: u64;
-        let vbar_el2: u64;
-        let vbar_el1: u64;
-        let ich_hcr: u64;
-        let ich_vmcr: u64;
-        let tpidr_el1: u64;
-        let daif: u64;
-        let cnthctl_el2: u64;
-        let cntv_ctl_el0: u64;
-        let cntv_cval_el0: u64;
-        let cntvoff_el2: u64;
-        let sp_el0: u64;
-        let tpidr_el0: u64;
-        let tpidrro_el0: u64;
-        let cntkctl_el1: u64;
-        // SAFETY: the host kernel runs at EL2 in VHE mode, so EL2 register accesses are valid here.
-        unsafe {
-            asm!(
-                "mrs {daif}, daif",
-                "mrs {sp_el0}, sp_el0",
-                "mrs {tpidr_el0}, tpidr_el0",
-                "mrs {tpidrro_el0}, tpidrro_el0",
-                "mrs {cntkctl_el1}, cntkctl_el1",
-                "mrs {hcr}, hcr_el2",
-                "mrs {vbar_el2}, vbar_el2",
-                "mrs {vbar_el1}, vbar_el1",
-                "mrs {ich_hcr}, ich_hcr_el2",
-                "mrs {ich_vmcr}, ich_vmcr_el2",
-                "mrs {tpidr_el1}, tpidr_el1",
-                "mrs {cnthctl_el2}, cnthctl_el2",
-                "mrs {cntv_ctl_el0}, cntv_ctl_el0",
-                "mrs {cntv_cval_el0}, cntv_cval_el0",
-                "mrs {cntvoff_el2}, cntvoff_el2",
-                hcr = out(reg) hcr,
-                vbar_el2 = out(reg) vbar_el2,
-                vbar_el1 = out(reg) vbar_el1,
-                ich_hcr = out(reg) ich_hcr,
-                ich_vmcr = out(reg) ich_vmcr,
-                tpidr_el1 = out(reg) tpidr_el1,
-                daif = out(reg) daif,
-                cnthctl_el2 = out(reg) cnthctl_el2,
-                cntv_ctl_el0 = out(reg) cntv_ctl_el0,
-                cntv_cval_el0 = out(reg) cntv_cval_el0,
-                cntvoff_el2 = out(reg) cntvoff_el2,
-                sp_el0 = out(reg) sp_el0,
-                tpidr_el0 = out(reg) tpidr_el0,
-                tpidrro_el0 = out(reg) tpidrro_el0,
-                cntkctl_el1 = out(reg) cntkctl_el1,
-                options(nostack),
-            );
+        if !super::super::has_el2_monitor() {
+            save_vhe_host_context();
         }
-        save_current_host_hv_context(HostHvContext {
-            hcr_el2: hcr,
-            vbar_el2,
-            vbar_el1,
-            ich_hcr_el2: ich_hcr,
-            ich_vmcr_el2: ich_vmcr,
-            tpidr_el1,
-            daif,
-            cnthctl_el2,
-            cntv_ctl_el0,
-            cntv_cval_el0,
-            cntvoff_el2,
-            sp_el0,
-            tpidr_el0,
-            tpidrro_el0,
-            cntkctl_el1,
-        });
 
         // Step 2: Set VTTBR_EL2 to guest stage-2 page table
         if install_stage2 {
@@ -315,7 +351,13 @@ impl Aarch64VcpuObject {
         // Step 3: Restore guest VGIC state while still using the host VHE
         // translation regime. HCR_EL2 is switched only after this point so the
         // host does not execute general Rust code with guest trapping enabled.
-        if vgic.hcr == 0 && vgic.vmcr == 0 {
+        if super::super::has_el2_monitor() {
+            // The line also stays off if no list register was free.
+            let pending = self.irqs_pending.load(Ordering::Acquire) & IRQ_BIT_TIMER != 0;
+            let in_flight = super::vgic::arm_shadow_eoi(vgic, GUEST_TIMER_PPI);
+            mask_guest_timer_line(in_flight || pending);
+            super::vgic::restore_guest_state(vgic);
+        } else if vgic.hcr == 0 && vgic.vmcr == 0 {
             super::vgic::vgic_guest_entry_init(self.vgic_num_lrs);
             vgic.hcr = super::vgic::read_hcr();
             vgic.vmcr = super::vgic::read_vmcr();
@@ -339,6 +381,9 @@ impl Aarch64VcpuObject {
     }
 
     fn restore_host_vgic_state(&self) {
+        if super::super::has_el2_monitor() {
+            return;
+        }
         let host_context = current_host_hv_context();
         let (ich_hcr, ich_vmcr) = (host_context.ich_hcr_el2, host_context.ich_vmcr_el2);
         super::vgic::restore_host_vgic(self.vgic_num_lrs, ich_hcr, ich_vmcr);
@@ -762,8 +807,7 @@ impl VcpuObject for Aarch64VcpuObject {
             );
         }
         vcpu.guest.restore_fpu();
-        // SAFETY: the guest world switch restores host EL2 state before returning.
-        unsafe { arch_run_guest_loop(&mut guest_tf, &vcpu.guest, arch) };
+        enter_guest(&mut guest_tf, &vcpu.guest, arch);
 
         loop {
             self.save_guest_vgic_state(&mut vcpu.vgic);
@@ -805,8 +849,7 @@ impl VcpuObject for Aarch64VcpuObject {
                             false,
                         );
                     }
-                    // SAFETY: same contract as the initial guest entry above.
-                    unsafe { arch_run_guest_loop(&mut guest_tf, &vcpu.guest, arch) };
+                    enter_guest(&mut guest_tf, &vcpu.guest, arch);
                 }
             }
         }
@@ -1151,6 +1194,9 @@ impl VmObject for Aarch64VmObject {
     }
 
     fn create_vcpu(self: &Arc<Self>, vcpu_id: VcpuId) -> Result<Arc<dyn VcpuObject>, &'static str> {
+        if !super::super::is_hv_available() {
+            return Err("EL2 is not available");
+        }
         let vcpu: Arc<dyn VcpuObject> = Aarch64VcpuObject::new(vcpu_id, self);
         {
             let mut state = self.state.lock();

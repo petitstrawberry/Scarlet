@@ -11,13 +11,39 @@ use crate::task::Task;
 pub mod boot;
 #[cfg(feature = "limine")]
 pub use boot::limine::{is_hv_available, is_vhe_enabled};
-#[cfg(not(feature = "limine"))]
+#[cfg(all(
+    feature = "linux-boot",
+    feature = "hypervisor",
+    not(feature = "limine")
+))]
+pub use boot::linux::{has_el2_monitor, is_hv_available, is_vhe_enabled};
+#[cfg(not(any(
+    feature = "limine",
+    all(feature = "linux-boot", feature = "hypervisor")
+)))]
 pub const fn is_hv_available() -> bool {
     false
 }
-#[cfg(not(feature = "limine"))]
+#[cfg(not(any(
+    feature = "limine",
+    all(feature = "linux-boot", feature = "hypervisor")
+)))]
 pub const fn is_vhe_enabled() -> bool {
     false
+}
+#[cfg(not(all(
+    feature = "linux-boot",
+    feature = "hypervisor",
+    not(feature = "limine")
+)))]
+pub const fn has_el2_monitor() -> bool {
+    false
+}
+
+/// Whether the kernel's own timer is the physical one. It leaves the virtual
+/// timer to guests whenever it can run them.
+pub fn uses_physical_timer() -> bool {
+    is_vhe_enabled() || has_el2_monitor()
 }
 #[cfg(feature = "unikernel")]
 pub(crate) mod app_thread;

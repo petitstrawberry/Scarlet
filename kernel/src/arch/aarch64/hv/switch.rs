@@ -29,8 +29,10 @@ const SYS_CNTKCTL_EL12: u32 = sys_reg(3, 5, 14, 1, 0);
 /// When TGE=1 (host VHE mode), _EL12 registers like ESR_EL12 and FAR_EL12
 /// are UNDEF. Only save/restore guest state when actually in guest context
 /// (VM bit set in HCR_EL2, meaning a guest was entered).
+///
+/// Without VHE, the EL2 monitor leaves guest context before the host runs.
 fn is_guest_context() -> bool {
-    if !super::super::is_hv_available() {
+    if !super::super::is_vhe_enabled() {
         return false;
     }
 

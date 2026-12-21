@@ -10,7 +10,7 @@ use crate::arch::interrupt;
 fn read_counter() -> u64 {
     let value: u64;
     unsafe {
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!(
                 "mrs {value}, cntpct_el0",
                 value = out(reg) value,
@@ -46,7 +46,7 @@ fn read_timer_control() -> u64 {
     // SAFETY: Scarlet reads the CPU-local control register for the same timer
     // bank selected by `set_timer`; this operation has no side effects.
     unsafe {
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!(
                 "mrs {value}, cntp_ctl_el0",
                 value = out(reg) value,
@@ -69,7 +69,7 @@ fn read_timer_compare() -> u64 {
     // SAFETY: Scarlet reads the CPU-local compare register for the same timer
     // bank selected by `set_timer`; this operation has no side effects.
     unsafe {
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!(
                 "mrs {value}, cntp_cval_el0",
                 value = out(reg) value,
@@ -178,9 +178,9 @@ pub fn user_counter() -> Option<crate::time::user_clock::UserCounter> {
 
 pub fn set_timer(time: u64) {
     // SAFETY: The selected comparator is CPU-local. Scarlet uses the physical
-    // host timer while running as a VHE host and the virtual timer at EL1.
+    // timer where it can run guests and the virtual timer otherwise.
     unsafe {
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!(
                 "msr cntp_cval_el0, {time}",
                 time = in(reg) time,
