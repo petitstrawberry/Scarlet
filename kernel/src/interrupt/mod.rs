@@ -1498,6 +1498,28 @@ impl InterruptManager {
         }
     }
 
+    /// Turn a line that every CPU has for itself, such as a GIC PPI, on or off
+    /// for one CPU.
+    ///
+    /// `enable_external_interrupt` and `disable_external_interrupt` remember a
+    /// single CPU for each interrupt, so they cannot tell these lines apart.
+    pub fn set_per_cpu_interrupt_enabled(
+        &self,
+        interrupt_id: InterruptId,
+        cpu_id: CpuId,
+        enabled: bool,
+    ) -> InterruptResult<()> {
+        let controllers = self.controllers().read();
+        let controller = controllers
+            .external_controller()
+            .ok_or(InterruptError::ControllerNotFound)?;
+        if enabled {
+            controller.enable_interrupt(interrupt_id, cpu_id)
+        } else {
+            controller.disable_interrupt(interrupt_id, cpu_id)
+        }
+    }
+
     pub fn has_local_controller(&self) -> bool {
         self.controllers().read().has_local_controller()
     }

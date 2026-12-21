@@ -186,6 +186,14 @@ pub fn disable_external_interrupt_line(interrupt_id: u32) -> Result<(), &'static
         .map_err(|_| "failed to disable external interrupt line")
 }
 
+/// Turn a PPI of the current CPU on or off at the GIC.
+pub fn set_ppi_enabled(interrupt_id: u32, enabled: bool) -> Result<(), &'static str> {
+    let cpu_id = get_cpu().get_cpuid() as u32;
+    crate::interrupt::InterruptManager::global()
+        .set_per_cpu_interrupt_enabled(interrupt_id, cpu_id, enabled)
+        .map_err(|_| "failed to switch a PPI")
+}
+
 /// Unmask the architectural timer interrupt at the timer source.
 ///
 /// This is the closest equivalent to RISC-V's per-source enable bit like STIE.
