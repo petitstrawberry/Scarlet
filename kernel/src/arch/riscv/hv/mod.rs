@@ -43,7 +43,8 @@ pub fn init_hv_per_cpu(cpu_id: usize) {
     );
 
     // HS-mode CSRs
-    write_hstatus(0x0);
+    const HSTATUS_VTW: u64 = 1 << 21;
+    write_hstatus(HSTATUS_VTW); // An idle guest gives the hart back
     write_hcounteren(0x2); // Enable guest access to the time register (rdtime)
     write_hgatp(0); // Start with no guest page tables mapped
     write_htimedelta(0); // Guests see the host's time
