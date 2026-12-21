@@ -246,6 +246,9 @@ fn guest_vmcr() -> u64 {
 }
 
 pub fn probe_vgic() -> usize {
+    if super::super::has_el2_monitor() {
+        return super::nvhe::list_registers();
+    }
     // SAFETY: probing ICH_VTR_EL2 is valid while running the hypervisor at EL2.
     unsafe { ((read_ich_vtr_el2() & 0x1f) as usize) + 1 }
 }
@@ -494,6 +497,10 @@ pub fn restore_host_vgic(num_lrs: usize, hcr: u64, vmcr: u64) {
 }
 
 pub fn restore_guest_state(state: &VgicState) {
+    if super::super::has_el2_monitor() {
+        super::nvhe::load_vgic(state);
+        return;
+    }
     write_vmcr(state.vmcr);
     restore_lrs(state.num_lrs, &state.lr_shadow);
     write_hcr(state.hcr);
@@ -504,9 +511,33 @@ pub fn restore_guest_state(state: &VgicState) {
 }
 
 pub fn save_guest_state(state: &mut VgicState) {
+    if super::super::has_el2_monitor() {
+        super::nvhe::store_vgic(state);
+        return;
+    }
     state.hcr = read_hcr();
     state.vmcr = read_vmcr();
     save_lrs(state.num_lrs, &mut state.lr_shadow);
+}
+
+/// Whether a shadow list register holds `vintid`, pending or active. If so,
+/// the guest's EOI raises the maintenance interrupt, and the next call returns
+/// false.
+pub(super) fn arm_shadow_eoi(state: &mut VgicState, vintid: u32) -> bool {
+    let mut in_flight = false;
+    for lr in state.lr_shadow.iter_mut().take(state.num_lrs.min(16)) {
+        if *lr & ICH_LR_VINTID_MASK != u64::from(vintid) {
+            continue;
+        }
+        if *lr & (3u64 << 62) == ICH_LR_STATE_INVALID {
+            // Left in place, it would keep raising the interrupt.
+            *lr = 0;
+        } else {
+            *lr |= ICH_LR_EOI;
+            in_flight = true;
+        }
+    }
+    in_flight
 }
 
 #[cfg(test)]
@@ -564,5 +595,20 @@ mod resample_tests {
         arm_resample(&mut state, 40, 4);
         state.lr_shadow[0] &= !(3 << 62);
         assert_eq!(take_resample_completions(&mut state)[0], (40, 4));
+    }
+
+    #[test_case]
+    fn shadow_eoi_is_armed_while_in_flight_and_cleared_after() {
+        let mut state = VgicState::new(4);
+        assert!(!arm_shadow_eoi(&mut state, 27));
+        assert!(inject_shadow_virq(&mut state, 27, 0x80, true));
+        assert!(arm_shadow_eoi(&mut state, 27));
+        assert_ne!(state.lr_shadow[0] & ICH_LR_EOI, 0);
+        // The guest acknowledged it, then completed it.
+        state.lr_shadow[0] = (state.lr_shadow[0] & !(3 << 62)) | ICH_LR_STATE_ACTIVE;
+        assert!(arm_shadow_eoi(&mut state, 27));
+        state.lr_shadow[0] &= !(3 << 62);
+        assert!(!arm_shadow_eoi(&mut state, 27));
+        assert_eq!(state.lr_shadow[0], 0);
     }
 }

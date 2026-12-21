@@ -197,18 +197,19 @@ pub fn set_ppi_enabled(interrupt_id: u32, enabled: bool) -> Result<(), &'static 
 /// Unmask the architectural timer interrupt at the timer source.
 ///
 /// This is the closest equivalent to RISC-V's per-source enable bit like STIE.
-/// Uses CNTP_CTL_EL0 (physical) in VHE mode, CNTV_CTL_EL0 (virtual) otherwise.
+/// Uses CNTP_CTL_EL0 (physical) if the kernel can run guests, CNTV_CTL_EL0
+/// (virtual) otherwise.
 pub fn enable_timer_source_interrupt() {
     let mut ctl: u64;
     unsafe {
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!("mrs {0}, cntp_ctl_el0", out(reg) ctl, options(nostack));
         } else {
             asm!("mrs {0}, cntv_ctl_el0", out(reg) ctl, options(nostack));
         }
         ctl &= !(1 << 1); // IMASK=0: unmask
         ctl |= 1; // ENABLE=1
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!("msr cntp_ctl_el0, {0}", in(reg) ctl, options(nostack));
         } else {
             asm!("msr cntv_ctl_el0, {0}", in(reg) ctl, options(nostack));
@@ -221,13 +222,13 @@ pub fn enable_timer_source_interrupt() {
 pub fn disable_timer_source_interrupt() {
     let mut ctl: u64;
     unsafe {
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!("mrs {0}, cntp_ctl_el0", out(reg) ctl, options(nostack));
         } else {
             asm!("mrs {0}, cntv_ctl_el0", out(reg) ctl, options(nostack));
         }
         ctl |= 1 << 1; // IMASK=1: mask
-        if crate::arch::aarch64::is_vhe_enabled() {
+        if crate::arch::aarch64::uses_physical_timer() {
             asm!("msr cntp_ctl_el0, {0}", in(reg) ctl, options(nostack));
         } else {
             asm!("msr cntv_ctl_el0, {0}", in(reg) ctl, options(nostack));
@@ -242,7 +243,8 @@ pub fn disable_timer_source_interrupt() {
 /// 1. Enables the timer at the local controller level (CNTV_CTL_EL0)
 /// 2. Attempts to enable the timer PPI at the external controller level
 ///
-/// On GIC-based systems, the timer uses PPI 27 (EL1 virtual) or PPI 26 (EL2 physical/VHE).
+/// On GIC-based systems, the timer uses PPI 27 (EL1 virtual), PPI 30 (EL1
+/// physical, with the EL2 monitor) or PPI 26 (EL2 physical/VHE).
 /// On Apple Silicon (AIC), the timer bypasses the AIC entirely
 /// (it's wired to FIQ), so the external enable gracefully fails and is ignored.
 pub fn enable_arch_timer_interrupt() -> Result<(), &'static str> {

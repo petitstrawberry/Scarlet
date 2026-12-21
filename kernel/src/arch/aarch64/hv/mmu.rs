@@ -186,6 +186,11 @@ pub fn set_guest_root_stage2(pagetable: &Stage2PageTable, cpu: usize, context: &
     let root_pa = (virt_to_phys(pagetable as *const _ as usize) as u64) & S2_ADDR_MASK;
     let vttbr_el2 = (((vmid as u64) & S2_VTTBR_VMID_MASK) << S2_VTTBR_VMID_SHIFT) | root_pa;
 
+    if super::super::has_el2_monitor() {
+        super::nvhe::set_vttbr(vttbr_el2);
+        return;
+    }
+
     // SAFETY: writing VTTBR_EL2 is valid while the host kernel executes at EL2
     // in VHE mode, where HCR_EL2.VM is clear.
     unsafe {
@@ -200,6 +205,10 @@ pub fn set_guest_root_stage2(pagetable: &Stage2PageTable, cpu: usize, context: &
 
 /// Invalidate every guest's translations on this CPU.
 fn flush_local_all_guests() {
+    if super::super::has_el2_monitor() {
+        super::nvhe::flush_all_local();
+        return;
+    }
     // SAFETY: EL1&0 translations belong to guests only; the host runs in the
     // EL2&0 regime.
     unsafe {
@@ -215,6 +224,10 @@ fn flush_local_all_guests() {
 
 /// Invalidate the installed VM's translations on this CPU.
 pub fn flush_local_stage2_tlb() {
+    if super::super::has_el2_monitor() {
+        super::nvhe::flush_vm_local();
+        return;
+    }
     // SAFETY: only drops cached translations of the VMID in VTTBR_EL2.
     unsafe {
         asm!(
@@ -365,6 +378,10 @@ fn write_stage2_entry(pte: &mut PageTableEntry, entry: u64) {
 }
 
 pub fn flush_stage2_tlb() {
+    if super::super::has_el2_monitor() {
+        super::nvhe::flush_vm();
+        return;
+    }
     // SAFETY: the updated stage-2 mappings must be made visible before reuse.
     unsafe {
         asm!(
@@ -441,6 +458,10 @@ fn clear_stage2_leaves(
 /// Invalidate every guest's translations on every CPU. Unlike
 /// `flush_stage2_tlb`, this does not need the VM's tables to be installed.
 fn flush_all_guests() {
+    if super::super::has_el2_monitor() {
+        super::nvhe::flush_all();
+        return;
+    }
     // SAFETY: EL1&0 translations belong to guests only; the host runs in the
     // EL2&0 regime.
     unsafe {

@@ -102,7 +102,7 @@ fn pending_guest_sysregs_slot() -> Option<&'static PendingSnapshot> {
 
 #[inline(always)]
 fn guest_context_active() -> bool {
-    if !super::super::is_hv_available() {
+    if !super::super::is_vhe_enabled() {
         return false;
     }
 
@@ -185,8 +185,12 @@ fn read_guest_sysregs() -> GuestSystemRegs {
 /// # Safety
 /// Must be called only while guest context is still active.
 pub unsafe extern "C" fn capture_guest_sysregs() {
-    let snapshot = read_guest_sysregs();
+    publish_guest_sysregs(read_guest_sysregs());
+}
 
+/// Leave the registers of a guest that just exited for the next
+/// [`GuestSystemRegs::take_pending`] or [`GuestSystemRegs::save`].
+pub(super) fn publish_guest_sysregs(snapshot: GuestSystemRegs) {
     // SAFETY: we are the sole writer; the slot is consumed before the next
     // guest entry so there is no aliasing with a concurrent reader.
     unsafe {

@@ -1,5 +1,7 @@
 pub mod guest_vcpu;
 pub mod mmu;
+mod monitor;
+pub(crate) mod nvhe;
 pub mod pl011_mmio;
 pub mod reg_index;
 pub mod switch;
@@ -57,6 +59,15 @@ pub fn arch_init_hv() {
 
     let vtcr_el2 = vtcr_el2_value();
 
+    if super::super::has_el2_monitor() {
+        // Each CPU's monitor installs VTCR_EL2 in init_hv_per_cpu.
+        crate::println!(
+            "[shv] AArch64 hypervisor init: VHE=off, EL2 monitor, VTCR_EL2={:#x} IPA=40b TG0=4K SL0=L1",
+            vtcr_el2
+        );
+        return;
+    }
+
     // SAFETY: the kernel is running at EL2 in VHE mode when hypervisor support
     // is available, so programming EL2 control registers is valid here.
     unsafe {
@@ -82,6 +93,16 @@ pub fn init_hv_per_cpu(cpu_id: usize) {
     }
 
     let vtcr_el2 = vtcr_el2_value();
+    if super::super::has_el2_monitor() {
+        nvhe::init_cpu(vtcr_el2);
+        crate::println!(
+            "[shv] AArch64 EL2 monitor ready: cpu={} VTCR_EL2={:#x}, {} List Registers",
+            cpu_id,
+            vtcr_el2,
+            vgic::probe_vgic()
+        );
+        return;
+    }
     let cnthctl_el2 = CNTHCTL_EL2_EL1PCEN | CNTHCTL_EL2_EL1PCTEN;
     let host_vbar = get_kernel_trapvector_paddr();
 

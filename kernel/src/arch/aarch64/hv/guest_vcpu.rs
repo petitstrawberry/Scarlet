@@ -65,6 +65,11 @@ impl GuestVcpu {
         trapframe.elr = self.pc;
     }
 
+    /// x0 to x30, the PC and PSTATE to enter the guest with.
+    pub(super) fn entry_state(&self) -> (&[u64; 31], u64, u64) {
+        (&self.iregs, self.pc, self.spsr)
+    }
+
     pub fn save(&mut self, trapframe: &Trapframe) {
         for (i, reg) in trapframe.regs.reg.iter().enumerate() {
             if i < 31 {
