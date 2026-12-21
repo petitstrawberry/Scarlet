@@ -611,6 +611,11 @@ description = "Write a new AArch64 full root filesystem disk (default ./rootfs-a
 command = "nix"
 args = ["run", ".#new-rootfs-aarch64-full", "--", "${@}"]
 
+[tasks.run-aarch64-linuxboot]
+description = "Run the Nix-built AArch64 full kernel as a Linux Image with a root filesystem disk (default ./rootfs-aarch64-full.qcow2)"
+command = "nix"
+args = ["run", ".#run-aarch64-linuxboot-full", "--", "${@}"]
+
 [tasks.run-aarch64-microvm]
 description = "Run the Nix-built AArch64 microvm kernel with a root filesystem disk (default ./rootfs-aarch64-microvm.qcow2)"
 command = "nix"

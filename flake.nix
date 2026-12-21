@@ -885,6 +885,64 @@
               boot = packages.scarlet-boot-aarch64-limine-microvm;
               bootImage = ".scarlet/images/limine-aarch64-microvm.img";
               rootfs = "${packages.scarlet-rootfs-aarch64-microvm}/.scarlet/images/rootfs-aarch64-microvm.ext2";
+            }
+            // {
+              # The full project booted as a Linux Image: QEMU loads the
+              # Nix-built kernel Image and initramfs, with a disk of
+              # new-rootfs-aarch64-full as the root filesystem.
+              run-aarch64-linuxboot-full =
+                let
+                  project = "aarch64-linuxboot-full";
+                  disk = "rootfs-aarch64-full.qcow2";
+                  runner = pkgs.lib.fileset.toSource {
+                    root = ./.;
+                    fileset = pkgs.lib.fileset.unions [
+                      ./tools/qemu-display.sh
+                      (./projects + "/${project}/tools/run_aarch64.sh")
+                    ];
+                  };
+                in
+                pkgs.writeShellApplication {
+                  name = "run-${project}";
+                  runtimeInputs = [
+                    qemu
+                    pkgs.coreutils
+                    pkgs.jq
+                  ];
+                  text = ''
+                    disk=${disk}
+                    case "''${1:-}" in
+                      -h | --help)
+                        echo "Usage: run-${project} [DISK] [runner args...]"
+                        echo
+                        echo "Boots the Nix-built kernel Image and initramfs with DISK"
+                        echo "(default: ./${disk}) as the root filesystem. Make a disk with"
+                        echo "  nix run .#new-rootfs-aarch64-full [DISK]"
+                        exit 0
+                        ;;
+                      "" | -*) ;;
+                      *)
+                        disk="$1"
+                        shift
+                        ;;
+                    esac
+                    if [ ! -e "$disk" ]; then
+                      echo "error: no disk at $disk" >&2
+                      echo "Make one with: nix run .#new-rootfs-aarch64-full -- $disk" >&2
+                      exit 1
+                    fi
+                    disk_dir="$(cd "$(dirname "$disk")" && pwd)"
+                    disk="$disk_dir/$(basename "$disk")"
+                    format="$(qemu-img info --output=json "$disk" | jq -r .format)"
+
+                    export SCARLET_QEMU_PROJECT_DIR="$disk_dir"
+                    export SCARLET_QEMU_KERNEL_IMAGE=${packages.scarlet-kernel-aarch64-linuxboot-full}/Image
+                    export SCARLET_QEMU_INITRAMFS=${packages.scarlet-initramfs-aarch64-full}/.scarlet/images/initramfs-aarch64-full.cpio
+                    export SCARLET_QEMU_ROOTFS_IMAGE="$disk"
+                    export SCARLET_QEMU_ROOTFS_IMAGE_FORMAT="$format"
+                    exec bash ${runner}/projects/${project}/tools/run_aarch64.sh "$@"
+                  '';
+                };
             };
 
           apps =

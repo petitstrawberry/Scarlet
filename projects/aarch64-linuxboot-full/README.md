@@ -18,7 +18,23 @@ runs on ARMv8.0 CPUs such as Cortex-A72.
 
 ## Build and run
 
-In `nix develop`:
+From the repository root, with a root filesystem disk shared with
+aarch64-limine-full:
+
+```sh
+nix run .#new-rootfs-aarch64-full          # once: ./rootfs-aarch64-full.qcow2
+nix run .#run-aarch64-linuxboot-full       # boot with that disk
+nix run .#run-aarch64-linuxboot-full -- work.qcow2
+```
+
+`run-aarch64-linuxboot-full [DISK] [runner args...]` builds the kernel Image
+(`.#scarlet-kernel-aarch64-linuxboot-full`) and the initramfs
+(`.#scarlet-initramfs-aarch64-full`) and boots them with DISK as the root
+filesystem. It builds nothing that goes on the disk, so the disk keeps the
+guest's writes. Further arguments go to [tools/run_aarch64.sh](tools/run_aarch64.sh),
+and the variables below apply.
+
+To build the kernel yourself, in `nix develop`:
 
 ```sh
 cargo scarlet build --release --project projects/aarch64-linuxboot-full
@@ -50,6 +66,7 @@ SCARLET_QEMU_ROOTFS_IMAGE_FORMAT=qcow2 \
 | `SCARLET_QEMU_CPU_AARCH64` | `host` with `hvf`, else `max` (VHE); `cortex-a72` has no VHE |
 | `SCARLET_QEMU_VIRTUALIZATION` | `1`; under `hvf` this needs an Apple M3 or later and macOS 15 |
 | `SCARLET_QEMU_SMP` / `SCARLET_QEMU_MEMORY` | `4` / `8G` |
+| `SCARLET_QEMU_KERNEL_IMAGE` | none: the kernel ELF given, or the BSP's build, converted beside it |
 | `SCARLET_QEMU_INITRAMFS` | `.scarlet/images/initramfs-aarch64-full.cpio` |
 | `SCARLET_QEMU_ROOTFS_IMAGE` | `.scarlet/images/rootfs-aarch64-full.ext2` |
 | `SCARLET_QEMU_DISPLAY` / `SCARLET_QEMU_GPU` | as for aarch64-limine-full |

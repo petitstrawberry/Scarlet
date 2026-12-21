@@ -25,18 +25,29 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
-if [[ -z $KERNEL_PATH ]]; then
-    KERNEL_PATH="$TARGET_DIR/release/scarlet"
-    [[ -f $KERNEL_PATH ]] || KERNEL_PATH="$TARGET_DIR/debug/scarlet"
+# SCARLET_QEMU_KERNEL_IMAGE is an Image made already, as
+# `nix run .#run-aarch64-linuxboot-full` passes; otherwise the kernel ELF is
+# converted beside itself.
+IMAGE="${SCARLET_QEMU_KERNEL_IMAGE:-}"
+if [[ -n $IMAGE ]]; then
+    if [[ ! -f $IMAGE ]]; then
+        echo "Error: no kernel Image at $IMAGE" >&2
+        exit 1
+    fi
+    [[ -z $KERNEL_PATH ]] || QEMU_EXTRA_ARGS=("$KERNEL_PATH" "${QEMU_EXTRA_ARGS[@]+"${QEMU_EXTRA_ARGS[@]}"}")
+else
+    if [[ -z $KERNEL_PATH ]]; then
+        KERNEL_PATH="$TARGET_DIR/release/scarlet"
+        [[ -f $KERNEL_PATH ]] || KERNEL_PATH="$TARGET_DIR/debug/scarlet"
+    fi
+    if [[ ! -f $KERNEL_PATH ]]; then
+        echo "Error: kernel not found at $KERNEL_PATH" >&2
+        exit 1
+    fi
+    # .ksym is allocatable but has no address, so it must not reach the Image.
+    IMAGE="$KERNEL_PATH.Image"
+    llvm-objcopy --remove-section=.ksym -O binary "$KERNEL_PATH" "$IMAGE"
 fi
-if [[ ! -f $KERNEL_PATH ]]; then
-    echo "Error: kernel not found at $KERNEL_PATH" >&2
-    exit 1
-fi
-
-# .ksym is allocatable but has no address, so it must not reach the Image.
-IMAGE="$KERNEL_PATH.Image"
-llvm-objcopy --remove-section=.ksym -O binary "$KERNEL_PATH" "$IMAGE"
 
 # HVF where the Mac has it, else TCG. Without VHE (HVF, cortex-a72) the
 # kernel runs at EL1 and keeps a monitor at EL2.

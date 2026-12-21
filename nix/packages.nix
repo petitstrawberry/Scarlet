@@ -74,6 +74,9 @@ let
       hosted ? false,
       # Further sources the BSP depends on by path.
       paths ? [ ],
+      # The target specification, as a path in the source tree: the kernel's
+      # target of that name, unless the BSP has its own.
+      targetFile ? "/kernel/targets/${target}.json",
       # For a macOS host program: entitlements to sign kernel.elf with
       # (ad-hoc), such as the hypervisor's.
       entitlements ? null,
@@ -100,7 +103,7 @@ let
         inherit pkgs sdk toolchain;
         name = "scarlet-kernel-${project}";
         project = "${src}/projects/${project}";
-        target = if hosted then target else "${src}/kernel/targets/${target}.json";
+        target = if hosted then target else "${src}${targetFile}";
         cargoConfig = "${vendor}/.cargo/config.toml";
         cargoLock = "${src}/projects/${project}/bsp/Cargo.lock";
       };
@@ -477,6 +480,36 @@ rec {
     arch = "aarch64";
     target = "aarch64-unknown-none-elf";
     kernel = scarlet-kernel-aarch64-limine-full;
+  };
+
+  # The kernel of the full project booted as a Linux Image, for ARMv8.0 CPUs
+  # as well: its BSP has a target without LSE atomics. Beside kernel.elf is
+  # Image, the arm64 Image QEMU loads; .ksym is allocatable but has no
+  # address, so it is left out of it.
+  scarlet-kernel-aarch64-linuxboot-full =
+    let
+      built = kernel {
+        project = "aarch64-linuxboot-full";
+        target = "aarch64-linuxboot-full-none-elf";
+        targetFile = "/projects/aarch64-linuxboot-full/bsp/targets/aarch64-linuxboot-full-none-elf.json";
+        vendorHash = "sha256-JumKWrp8vWtEpRKKCe95fXSDzmFSsF1I4rS7Q6swdQ8=";
+      };
+    in
+    pkgs.runCommand "scarlet-kernel-aarch64-linuxboot-full" { nativeBuildInputs = [ pkgs.llvmPackages.llvm ]; } ''
+      mkdir -p $out
+      cp ${built}/kernel.elf ${built}/kernel.json $out/
+      llvm-objcopy --remove-section=.ksym -O binary $out/kernel.elf $out/Image
+    '';
+
+  # The initramfs of aarch64-limine-full and aarch64-linuxboot-full, which
+  # `nix run .#run-aarch64-linuxboot-full` gives QEMU.
+  scarlet-initramfs-aarch64-full = image {
+    project = "aarch64-limine-full";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+    kernel = null;
+    images = [ "initramfs" ];
+    name = "scarlet-initramfs-aarch64-full";
   };
 
   # The initramfs and root filesystem of the full project booted as a Linux

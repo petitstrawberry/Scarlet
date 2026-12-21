@@ -49,11 +49,12 @@ attached through the virtio rootfs transport and may be qcow2 or raw.
 
 `new-rootfs-aarch64-full [--overlay DIR]... [DISK]` builds the root
 filesystem and writes a qcow2 copy of it to DISK. The disk is named after the
-root filesystem, not a project: aarch64-linuxboot-full boots the same one
-(see its README). The disk is the guest's writable state and does not refer
-back to the Nix store. An existing disk is
-never replaced; to start over, move or delete it and make a new one. Disks at
-the repository root are ignored by git.
+root filesystem, not a project: `nix run .#run-aarch64-linuxboot-full` boots
+the same one (see
+[its README](../../projects/aarch64-linuxboot-full/README.md)). The disk is
+the guest's writable state and does not refer back to the Nix store. An
+existing disk is never replaced; to start over, move or delete it and make a
+new one. Disks at the repository root are ignored by git.
 
 `--overlay DIR` also writes the files under DIR onto the disk at the same
 paths, owned by root with their permission bits; a later DIR writes over an

@@ -45,6 +45,7 @@ cargo make build-riscv64
 # then run with it.
 cargo make new-rootfs-aarch64
 cargo make run-aarch64
+cargo make run-aarch64-linuxboot   # the same disk, booted as a Linux Image
 cargo make new-rootfs-aarch64-microvm
 cargo make run-aarch64-microvm
 
