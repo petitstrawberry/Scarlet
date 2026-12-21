@@ -76,7 +76,7 @@ if [[ $QEMU_GPU != none ]]; then
     QEMU_ARGS+=(-device "$QEMU_GPU")
 fi
 
-INITRAMFS="${SCARLET_QEMU_INITRAMFS:-$PROJECT_DIR/.scarlet/images/initramfs-aarch64-linuxboot-full.cpio}"
+INITRAMFS="${SCARLET_QEMU_INITRAMFS:-$PROJECT_DIR/.scarlet/images/initramfs-aarch64-full.cpio}"
 if [[ -f $INITRAMFS ]]; then
     QEMU_ARGS+=(-initrd "$INITRAMFS")
 else
@@ -84,10 +84,10 @@ else
 fi
 
 # The root filesystem on the first virtio-mmio disk, vblk0: the project's
-# image, or a disk such as one from `nix run .#new-disk-aarch64-limine-full`
+# image, or a disk such as one from `nix run .#new-rootfs-aarch64-full`
 # (SCARLET_QEMU_ROOTFS_IMAGE_FORMAT=qcow2).
 CMDLINE="console=ttyAMA0"
-ROOTFS_IMAGE="${SCARLET_QEMU_ROOTFS_IMAGE:-$PROJECT_DIR/.scarlet/images/rootfs-aarch64-linuxboot-full.ext2}"
+ROOTFS_IMAGE="${SCARLET_QEMU_ROOTFS_IMAGE:-$PROJECT_DIR/.scarlet/images/rootfs-aarch64-full.ext2}"
 if [[ -f $ROOTFS_IMAGE ]]; then
     QEMU_ARGS+=(
         -drive "id=rootfs,file=$ROOTFS_IMAGE,format=${SCARLET_QEMU_ROOTFS_IMAGE_FORMAT:-raw},if=none"

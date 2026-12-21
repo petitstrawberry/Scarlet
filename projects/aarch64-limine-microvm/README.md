@@ -19,11 +19,11 @@ images:
 From the repository root:
 
 ```sh
-nix run .#new-disk-aarch64-limine-microvm   # once: ./aarch64-limine-microvm.qcow2
+nix run .#new-rootfs-aarch64-microvm   # once: ./rootfs-aarch64-microvm.qcow2
 nix run .#run-aarch64-limine-microvm
 ```
 
-`new-disk` writes a qcow2 copy of the Nix-built root filesystem; the disk
+`new-rootfs` writes a qcow2 copy of the Nix-built root filesystem; the disk
 does not refer back to the store and keeps its changes. `run` boots the
 Nix-built kernel and initramfs from a read-only boot image with that disk as
 the root filesystem. Both accept another disk path as their first argument,
@@ -34,7 +34,7 @@ The outputs can also be built on their own:
 ```sh
 nix build .#scarlet-kernel-aarch64-limine-microvm
 nix build .#scarlet-boot-aarch64-limine-microvm     # Limine boot image
-nix build .#scarlet-rootfs-aarch64-limine-microvm   # root filesystem
+nix build .#scarlet-rootfs-aarch64-microvm          # root filesystem
 ```
 
 `microvm-init` mounts the root filesystem, reports each step on the console

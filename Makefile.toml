@@ -602,24 +602,24 @@ command = "cargo"
 args = ["scarlet", "run", "--project", "projects/riscv64-limine-full", "--release"]
 
 [tasks.run-aarch64]
-description = "Run the Nix-built AArch64 full kernel with a disk (default ./aarch64-limine-full.qcow2)"
+description = "Run the Nix-built AArch64 full kernel with a root filesystem disk (default ./rootfs-aarch64-full.qcow2)"
 command = "nix"
 args = ["run", ".#run-aarch64-limine-full", "--", "${@}"]
 
-[tasks.new-disk-aarch64]
-description = "Write a new AArch64 full disk (default ./aarch64-limine-full.qcow2)"
+[tasks.new-rootfs-aarch64]
+description = "Write a new AArch64 full root filesystem disk (default ./rootfs-aarch64-full.qcow2)"
 command = "nix"
-args = ["run", ".#new-disk-aarch64-limine-full", "--", "${@}"]
+args = ["run", ".#new-rootfs-aarch64-full", "--", "${@}"]
 
 [tasks.run-aarch64-microvm]
-description = "Run the Nix-built AArch64 microvm kernel with a disk (default ./aarch64-limine-microvm.qcow2)"
+description = "Run the Nix-built AArch64 microvm kernel with a root filesystem disk (default ./rootfs-aarch64-microvm.qcow2)"
 command = "nix"
 args = ["run", ".#run-aarch64-limine-microvm", "--", "${@}"]
 
-[tasks.new-disk-aarch64-microvm]
-description = "Write a new AArch64 microvm disk (default ./aarch64-limine-microvm.qcow2)"
+[tasks.new-rootfs-aarch64-microvm]
+description = "Write a new AArch64 microvm root filesystem disk (default ./rootfs-aarch64-microvm.qcow2)"
 command = "nix"
-args = ["run", ".#new-disk-aarch64-limine-microvm", "--", "${@}"]
+args = ["run", ".#new-rootfs-aarch64-microvm", "--", "${@}"]
 
 [tasks.run-debug-riscv64]
 description = "Run the kernel in debug mode (RISC-V)"

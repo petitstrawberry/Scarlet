@@ -660,11 +660,16 @@
                 ];
                 text = builtins.readFile ./tools/ext2-overlay.sh;
               };
-              # run-<project> and new-disk-<project> for a project whose
-              # runner boots a read-only boot partition with a root disk.
+              # run-<project>, for a project whose runner boots a read-only
+              # boot partition with a root filesystem disk, and
+              # new-rootfs-<rootfs>, which writes such a disk. The disk is
+              # named after its root filesystem, which several projects may
+              # boot: rootfs-<rootfs>.qcow2.
               diskRunners =
                 {
                   project,
+                  # The root filesystem's name, as in rootfs-<name>.ext2.
+                  rootfsName,
                   # The boot partition: the package and its image file in it.
                   boot,
                   bootImage,
@@ -674,7 +679,8 @@
                   env ? { },
                 }:
                 let
-                  disk = "${project}.qcow2";
+                  disk = "rootfs-${rootfsName}.qcow2";
+                  newRootfs = "new-rootfs-${rootfsName}";
                   runner = pkgs.lib.fileset.toSource {
                     root = ./.;
                     fileset = pkgs.lib.fileset.unions [
@@ -724,7 +730,7 @@
                             echo
                             echo "Boots the Nix-built kernel with DISK (default: ./${disk})"
                             echo "as the root filesystem. Make a disk with"
-                            echo "  nix run .#new-disk-${project} [DISK]"
+                            echo "  nix run .#${newRootfs} [DISK]"
                             echo
                             echo "--boot PATH boots another boot partition: an image file, or"
                             echo "a build of .#scarlet-boot-${project} (such as ./result)."
@@ -762,7 +768,7 @@
                       boot="$(cd "$(dirname "$boot")" && pwd)/$(basename "$boot")"
                       if [ ! -e "$disk" ]; then
                         echo "error: no disk at $disk" >&2
-                        echo "Make one with: nix run .#new-disk-${project} -- $disk" >&2
+                        echo "Make one with: nix run .#${newRootfs} -- $disk" >&2
                         exit 1
                       fi
                       disk_dir="$(cd "$(dirname "$disk")" && pwd)"
@@ -788,8 +794,8 @@
                   # filesystem and, over it, the files of the directories
                   # given. The disk does not refer back to the store, and the
                   # files never enter it.
-                  "new-disk-${project}" = pkgs.writeShellApplication {
-                    name = "new-disk-${project}";
+                  ${newRootfs} = pkgs.writeShellApplication {
+                    name = newRootfs;
                     runtimeInputs = [
                       qemu
                       pkgs.coreutils
@@ -800,7 +806,7 @@
                       while [ $# -gt 0 ]; do
                         case "$1" in
                           -h | --help)
-                            echo "Usage: new-disk-${project} [--overlay DIR]... [DISK]"
+                            echo "Usage: ${newRootfs} [--overlay DIR]... [DISK]"
                             echo
                             echo "Writes a qcow2 disk (default: ./${disk}) holding the"
                             echo "Nix-built root filesystem. An existing disk is not replaced."
@@ -866,17 +872,19 @@
             in
             diskRunners {
               project = "aarch64-limine-full";
+              rootfsName = "aarch64-full";
               boot = packages.scarlet-boot-aarch64-limine-full;
               bootImage = ".scarlet/images/esp-split-aarch64-full.img";
-              rootfs = "${packages.scarlet-rootfs-aarch64-limine-full}/.scarlet/images/rootfs-aarch64-full.ext2";
+              rootfs = "${packages.scarlet-rootfs-aarch64-full}/.scarlet/images/rootfs-aarch64-full.ext2";
               # The disk is the virtio rootfs drive, /dev/vblk0.
               env.SCARLET_QEMU_ROOTFS_TRANSPORT = "virtio";
             }
             // diskRunners {
               project = "aarch64-limine-microvm";
+              rootfsName = "aarch64-microvm";
               boot = packages.scarlet-boot-aarch64-limine-microvm;
               bootImage = ".scarlet/images/limine-aarch64-microvm.img";
-              rootfs = "${packages.scarlet-rootfs-aarch64-limine-microvm}/.scarlet/images/rootfs-aarch64-microvm.ext2";
+              rootfs = "${packages.scarlet-rootfs-aarch64-microvm}/.scarlet/images/rootfs-aarch64-microvm.ext2";
             };
 
           apps =

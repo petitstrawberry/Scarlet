@@ -20,7 +20,7 @@ __pycache__/
 /*.qcow2
 /*.qcow2.partial
 /*.qcow2.partial.raw
-# Local files for `new-disk --overlay` (docs/development/qemu.md).
+# Local files for `new-rootfs --overlay` (docs/development/qemu.md).
 /local/
 /drivers/*/target
 /drivers/*/*/target

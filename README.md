@@ -115,7 +115,7 @@ cd Scarlet
 
 # Make a disk once, then boot with it. The disk keeps the guest's writes
 # across runs.
-nix run .#new-disk-aarch64-limine-full
+nix run .#new-rootfs-aarch64-full
 nix run .#run-aarch64-limine-full
 ```
 

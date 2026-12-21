@@ -480,7 +480,8 @@ rec {
   };
 
   # The initramfs and root filesystem of the full project booted as a Linux
-  # Image. QEMU loads its kernel, so no image holds one.
+  # Image: those of aarch64-limine-full. QEMU loads its kernel, so no image
+  # holds one.
   scarlet-image-aarch64-linuxboot-full = image {
     project = "aarch64-linuxboot-full";
     arch = "aarch64";
@@ -501,14 +502,15 @@ rec {
   };
 
   # The root filesystem a new disk starts from
-  # (`nix run .#new-disk-aarch64-limine-full`). It holds no kernel.
-  scarlet-rootfs-aarch64-limine-full = image {
+  # (`nix run .#new-rootfs-aarch64-full`). It holds no kernel. It is named
+  # after the image, not the project: aarch64-linuxboot-full boots it too.
+  scarlet-rootfs-aarch64-full = image {
     project = "aarch64-limine-full";
     arch = "aarch64";
     target = "aarch64-unknown-none-elf";
     kernel = null;
     images = [ "rootfs" ];
-    name = "scarlet-rootfs-aarch64-limine-full";
+    name = "scarlet-rootfs-aarch64-full";
   };
 
   scarlet-kernel-riscv64-limine-full = kernel {
@@ -606,13 +608,13 @@ rec {
 
   # The root filesystem a new microvm disk starts from: Scarlet userspace,
   # Buildroot Linux, Firecracker and its guest.
-  scarlet-rootfs-aarch64-limine-microvm = image {
+  scarlet-rootfs-aarch64-microvm = image {
     project = "aarch64-limine-microvm";
     arch = "aarch64";
     target = "aarch64-unknown-none-elf";
     kernel = null;
     images = [ "rootfs" ];
-    name = "scarlet-rootfs-aarch64-limine-microvm";
+    name = "scarlet-rootfs-aarch64-microvm";
   };
 }
 # Hosted kernels are host programs, built only on the host they run on.

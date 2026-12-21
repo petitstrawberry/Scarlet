@@ -257,7 +257,7 @@ Images and kernels are flake outputs:
 ```sh
 nix build .#scarlet-kernel-aarch64-limine-full
 nix build .#scarlet-image-aarch64-limine-minimal
-nix run .#new-disk-aarch64-limine-full
+nix run .#new-rootfs-aarch64-full
 nix run .#run-aarch64-limine-full
 ```
 

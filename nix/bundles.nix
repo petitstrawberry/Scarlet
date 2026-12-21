@@ -89,6 +89,9 @@ let
             layer.sha256;
       };
     bundles = lib.mapAttrs (_: directory: load "${directory}/bundle.nix" directory) directories;
+    # Another project's image sections, for a project that boots the same
+    # images another way. Its files stay that project's.
+    inherit imagesOf;
   };
   load = file: directory: import (root + "/${file}") (scope // { here = "${src}/${directory}"; });
 
