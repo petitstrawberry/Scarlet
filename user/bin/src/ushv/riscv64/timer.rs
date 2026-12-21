@@ -1,10 +1,11 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use core::time::Duration;
+use core::sync::atomic::{AtomicU32, Ordering};
 use scarlet_std::handle::Handle;
 use scarlet_std::hypervisor::Vcpu;
 use scarlet_std::sync::Mutex;
+use scarlet_std::syscall::{Syscall, syscall2, syscall3};
 use scarlet_std::thread;
 use scarlet_std::tty::{KeyboardMode, ReadPolicy, Terminal};
 
@@ -16,35 +17,53 @@ const TIMEBASE_FREQ: u64 = 10_000_000;
 
 pub struct TimerState {
     next_timer: Option<u64>,
+    /// When the timer thread wakes up by itself. `None` while it is awake, as
+    /// it then looks at `next_timer` again before it sleeps.
+    sleeping_until: Option<u64>,
     vcpu_handle: Option<u32>,
 }
+
+/// Changes when the timer thread has to wake up early.
+static WAKE: AtomicU32 = AtomicU32::new(0);
 
 impl TimerState {
     pub fn new() -> Self {
         Self {
             next_timer: None,
+            sleeping_until: None,
             vcpu_handle: None,
         }
     }
 
+    /// Sets the time of the next timer interrupt. `u64::MAX` means none.
     pub fn set_timer(&mut self, stime_value: u64) {
-        self.next_timer = Some(stime_value);
+        self.next_timer = (stime_value != u64::MAX).then_some(stime_value);
+        if self.sleeping_until.is_some_and(|until| stime_value < until) {
+            self.sleeping_until = None;
+            WAKE.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: WAKE is an aligned word that lives forever.
+            let _ = unsafe { syscall2(Syscall::FutexWake, WAKE.as_ptr() as usize, 1) };
+        }
     }
 
     pub fn set_vcpu_handle(&mut self, handle: u32) {
         self.vcpu_handle = Some(handle);
     }
 
-    pub fn next_timer(&self) -> Option<u64> {
-        self.next_timer
-    }
-
-    pub fn clear_timer(&mut self) {
-        self.next_timer = None;
-    }
-
-    pub fn vcpu_handle(&self) -> Option<u32> {
-        self.vcpu_handle
+    /// Takes the vCPU to interrupt if its timer has expired. Otherwise the
+    /// caller has to sleep for the returned number of nanoseconds, if any.
+    fn poll(&mut self, now: u64) -> Result<Option<u32>, Option<u64>> {
+        match self.next_timer {
+            Some(next) if next <= now => {
+                self.next_timer = None;
+                self.sleeping_until = None;
+                Ok(self.vcpu_handle)
+            }
+            next => {
+                self.sleeping_until = Some(next.unwrap_or(u64::MAX));
+                Err(next.map(|next| cycles_to_ns(next - now)))
+            }
+        }
     }
 }
 
@@ -86,7 +105,6 @@ fn uart_loop(uart: Arc<Ns16550a>, vcpu: Arc<Vcpu>) {
 }
 
 fn inject_timer_interrupt(vcpu_handle: u32) {
-    use scarlet_std::syscall::{Syscall, syscall3};
     const VCPU_CTL_INJECT_INTERRUPT: u32 = 0x04;
     // SAFETY: This fixed vCPU timer-interrupt control takes only scalar
     // handle and interrupt values, with no userspace pointer.
@@ -102,28 +120,29 @@ fn inject_timer_interrupt(vcpu_handle: u32) {
 
 fn timer_loop(state: Arc<Mutex<TimerState>>) {
     loop {
-        let sleep_duration = {
-            let s = state.lock();
-            if let Some(next) = s.next_timer {
-                let now = read_time();
-                if now >= next {
-                    Duration::ZERO
-                } else {
-                    cycles_to_duration(next - now)
+        let mut state = state.lock();
+        match state.poll(read_time()) {
+            // Still under the lock, so that a guest that sets its timer now
+            // clears this interrupt and not the next one.
+            Ok(vcpu) => {
+                if let Some(handle) = vcpu {
+                    inject_timer_interrupt(handle);
                 }
-            } else {
-                Duration::from_millis(100)
             }
-        };
-
-        if sleep_duration.is_zero() {
-            let mut s = state.lock();
-            s.clear_timer();
-            if let Some(handle) = s.vcpu_handle() {
-                inject_timer_interrupt(handle);
+            Err(timeout_ns) => {
+                let wake = WAKE.load(Ordering::Relaxed);
+                drop(state);
+                // SAFETY: WAKE is an aligned word that lives forever. The call
+                // returns at once if it has changed since.
+                let _ = unsafe {
+                    syscall3(
+                        Syscall::FutexWait,
+                        WAKE.as_ptr() as usize,
+                        wake as usize,
+                        timeout_ns.map_or(usize::MAX, |ns| ns as usize),
+                    )
+                };
             }
-        } else {
-            thread::sleep(sleep_duration);
         }
     }
 }
@@ -140,7 +159,9 @@ fn read_time() -> u64 {
     time
 }
 
-fn cycles_to_duration(cycles: u64) -> Duration {
-    let ns = cycles * 1_000_000_000 / TIMEBASE_FREQ;
-    Duration::from_nanos(ns)
+/// Rounds up, so that a sleep does not end just before the deadline. The
+/// largest value means no timeout to the kernel.
+fn cycles_to_ns(cycles: u64) -> u64 {
+    let ns = (u128::from(cycles) * 1_000_000_000).div_ceil(u128::from(TIMEBASE_FREQ));
+    ns.min(u128::from(u64::MAX - 1)) as u64
 }

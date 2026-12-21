@@ -200,9 +200,12 @@ impl SbiFirmware {
     ) -> ((i64, u64), FirmwareAction) {
         match function {
             fid::timer::SET_TIMER => {
-                vcpu.clear_interrupt(crate::riscv64::timer::TIMER_IRQ_TYPE);
-                if let Some(ref timer_state) = self.timer_state {
-                    timer_state.lock().set_timer(a0);
+                // The timer thread interrupts under this lock: not between the
+                // two for the old time, which would look like the new one.
+                let mut timer = self.timer_state.as_ref().map(|state| state.lock());
+                let _ = vcpu.clear_interrupt(crate::riscv64::timer::TIMER_IRQ_TYPE);
+                if let Some(timer) = timer.as_mut() {
+                    timer.set_timer(a0);
                 }
                 ((error::SUCCESS, 0), FirmwareAction::Continue)
             }
