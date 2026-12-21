@@ -26,6 +26,9 @@ const ESR_EC_BREAKPT_LOW: u32 = 0x30;
 const ESR_EC_BRK64: u32 = 0x3c;
 
 const ESR_WNR: u32 = 1 << 6;
+const ESR_S1PTW: u32 = 1 << 7;
+const ESR_FSC_TYPE_MASK: u32 = 0x3c;
+const ESR_FSC_PERMISSION: u32 = 0x0c;
 const ESR_ISV: u32 = 1 << 24;
 const ESR_SAS_SHIFT: u32 = 22;
 const ESR_SRT_SHIFT: u32 = 16;
@@ -283,22 +286,38 @@ fn guest_fault_ipa() -> u64 {
     ((hpfar & !0xf) << 8) | (far & 0xfff)
 }
 
-fn handle_guest_stage2_fault(vm: &Vm, ipa: u64, writable: bool) -> Option<VmExit> {
-    let Some((slot, generation)) = vm.memory_slot_for_mapping(ipa) else {
-        return Some(VmExit::Unknown(ipa));
-    };
-    let hpa = match vm.resolve_slot_page(&slot, ipa, generation) {
-        Ok(hpa) => hpa,
-        Err(exit) => return Some(exit),
-    };
-
-    match vm.map_stage2_page(ipa, hpa, writable && !slot.flags.readonly, generation) {
-        Ok(()) => None,
-        Err(_) => Some(VmExit::FailEntry {
-            hardware_entry_failure_reason: 0,
-        }),
+/// Whether a stage-2 abort is for a write. One on a stage-1 table walk is taken
+/// for a read first, so that tables may be in read-only memory. If the walk
+/// also updates an entry, it faults again on the permission.
+fn is_write_abort(ec: u32, iss: u32) -> bool {
+    if iss & ESR_S1PTW != 0 {
+        iss & ESR_FSC_TYPE_MASK == ESR_FSC_PERMISSION
+    } else {
+        ec == ESR_EC_DABT_LOW && iss & ESR_WNR != 0
     }
 }
+
+/// Map the page of a stage-2 abort. `None` if the VMM has to handle the access:
+/// the address is in no slot, or it is a write to a read-only one.
+fn handle_guest_stage2_fault(vm: &Vm, ipa: u64, write: bool) -> Option<Result<(), VmExit>> {
+    let (slot, generation) = vm.memory_slot_for_mapping(ipa)?;
+    if write && slot.flags.readonly {
+        return None;
+    }
+    let page = match vm.resolve_slot_page(&slot, ipa, write, generation) {
+        Ok(page) => page,
+        Err(exit) => return Some(Err(exit)),
+    };
+    Some(
+        vm.map_stage2_page(ipa, page, generation)
+            .map_err(|_| FAILED_ACCESS),
+    )
+}
+
+/// The exit for an access that neither memory nor the VMM can complete.
+const FAILED_ACCESS: VmExit = VmExit::FailEntry {
+    hardware_entry_failure_reason: 0,
+};
 
 fn handle_host_irq_from_guest(
     trap_kind: usize,
@@ -466,7 +485,14 @@ pub fn arch_guest_trap_handler(
                 }
             })
         }
-        ESR_EC_IABT_LOW => handle_guest_stage2_fault(vm, guest_fault_ipa(), false),
+        ESR_EC_IABT_LOW => {
+            let write = is_write_abort(ec, iss);
+            match handle_guest_stage2_fault(vm, guest_fault_ipa(), write) {
+                Some(result) => result.err(),
+                // There is no instruction that the VMM could provide.
+                None => Some(FAILED_ACCESS),
+            }
+        }
         ESR_EC_DABT_LOW => {
             let ipa = guest_fault_ipa();
 
@@ -534,8 +560,12 @@ pub fn arch_guest_trap_handler(
                 });
             }
 
-            if vm.find_memory_slot(ipa).is_some() {
-                return handle_guest_stage2_fault(vm, ipa, (iss & ESR_WNR) != 0);
+            if let Some(result) = handle_guest_stage2_fault(vm, ipa, is_write_abort(ec, iss)) {
+                return result.err();
+            }
+            if iss & ESR_S1PTW != 0 {
+                // The table walk's access is not the instruction's.
+                return Some(FAILED_ACCESS);
             }
 
             let epc = trapframe.elr;

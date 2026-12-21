@@ -22,7 +22,7 @@ use crate::hypervisor::vm::{ScarletVmMemoryRegion, VmId, VmObject, vm_ctl};
 use crate::object::capability::ControlOps;
 use crate::sync::Waker;
 use crate::task::mytask;
-use crate::vm::manager::{MappingBusy, VirtualMemoryManager};
+use crate::vm::manager::{MappingBusy, UserPage, VirtualMemoryManager};
 use crate::vm::observer::HostMappingObserver;
 use crate::vm::{get_guest_trapvector_trampoline, get_trampoline_trap_vector};
 
@@ -414,18 +414,23 @@ impl Riscv64VmObject {
         Some((slot, state.memory_slots.generation()))
     }
 
-    /// The host page behind `gpa` in a slot from `memory_slot_for_mapping`.
+    /// The host page to map for a guest access to `gpa`, in a slot from
+    /// `memory_slot_for_mapping`. The guest may do only what the VMM may do.
     ///
     /// `Err` is the exit to make without one.
     pub fn resolve_slot_page(
         &self,
         slot: &MemorySlot,
         gpa: u64,
+        write: bool,
         generation: u64,
-    ) -> Result<u64, VmExit> {
+    ) -> Result<UserPage, VmExit> {
         let address = slot.gpa_to_userspace_addr(gpa) as usize;
-        match self.owner_mm.try_translate_to_phys(address) {
-            Ok(Some(hpa)) => Ok(hpa),
+        match self.owner_mm.try_user_page(address, write) {
+            Ok(Some(page)) => Ok(UserPage {
+                writable: page.writable && !slot.flags.readonly,
+                ..page
+            }),
             // The memory may be gone because its slot went away first.
             Ok(None)
                 if self
@@ -442,10 +447,10 @@ impl Riscv64VmObject {
         }
     }
 
-    /// Map the guest page of `gpa` to the host page of `hpa`.
+    /// Map the guest page of `gpa` to `page`.
     ///
     /// Does nothing if slots or the owner's pages have changed since
-    /// `generation`, as `hpa` may no longer back the guest page. The guest
+    /// `generation`, as `page` may no longer back the guest page. The guest
     /// faults again then.
     ///
     /// Always one 4 KiB page: a larger block needs host memory known to be
@@ -453,8 +458,7 @@ impl Riscv64VmObject {
     pub fn map_stage2_page(
         &self,
         gpa: u64,
-        hpa: u64,
-        writable: bool,
+        page: UserPage,
         generation: u64,
     ) -> Result<(), &'static str> {
         let state = self.state.lock();
@@ -465,7 +469,7 @@ impl Riscv64VmObject {
         // SAFETY: get_stage2_root returns a valid raw pointer to a stage-2 page
         // table root owned by the hypervisor MMU subsystem for this vmid.
         let root = unsafe { &mut *root };
-        map_stage2_page_at_level(root, gpa, hpa, writable, state.vmid, 0)
+        map_stage2_page_at_level(root, gpa, page.paddr, page.writable, state.vmid, 0)
     }
 
     fn load_stage2(&self, owner: &mut TranslationOwner, hart: usize) {
