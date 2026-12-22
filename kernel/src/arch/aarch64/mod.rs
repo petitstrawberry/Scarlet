@@ -167,6 +167,18 @@ pub fn user_counter() -> Option<crate::time::user_clock::UserCounter> {
     timer::user_counter()
 }
 
+/// The virtual counter, for timing-jitter entropy
+/// ([`crate::random::JitterEntropy`]). It ticks far slower than the CPU, so
+/// the source's start-up test may reject it.
+pub fn jitter_counter() -> u64 {
+    let value: u64;
+    // SAFETY: Reads the virtual counter. The ISB keeps the read from being
+    // performed before earlier instructions, and leaving out `nomem` keeps
+    // the compiler from moving it across the memory accesses being timed.
+    unsafe { asm!("isb", "mrs {value}, cntvct_el0", value = out(reg) value, options(nostack)) };
+    value
+}
+
 pub fn get_device_memory_areas() -> alloc::vec::Vec<MemoryArea> {
     alloc::vec![
         // QEMU virt: MMIO devices are below RAM base (0x4000_0000)
