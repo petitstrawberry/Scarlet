@@ -51,9 +51,10 @@ static mut BOOT_STACK: BootStack = BootStack([0xa5; 64 * 1024]);
 /// Linux arm64 Image header and entry branch.
 ///
 /// The linker resolves the effective image size. The flags declare a 4 KiB
-/// kernel that may be placed at any 2 MiB-aligned base in RAM: the image is
-/// linked at its kernel virtual address and maps itself there, wherever it
-/// was loaded.
+/// kernel that may be placed anywhere in RAM. [`image_entry`] moves the image
+/// to a 2 MiB boundary if it is not at one, and then maps it at its kernel
+/// virtual address. The size includes the room for that move, so the loader
+/// keeps the DTB and the initramfs out of it.
 #[unsafe(link_section = ".head.text.header")]
 #[unsafe(export_name = "_head")]
 #[unsafe(naked)]
@@ -62,7 +63,7 @@ pub extern "C" fn image_head() -> ! {
         "b _linux_image_entry",
         ".word 0",
         ".quad 0x200000",
-        ".quad __KERNEL_IMAGE_SIZE",
+        ".quad __KERNEL_IMAGE_SIZE + 0x200000",
         ".quad 0xa",
         ".quad 0",
         ".quad 0",
@@ -76,11 +77,100 @@ pub extern "C" fn image_head() -> ! {
 ///
 /// x0 carries the physical DTB address. x1-x3 are reserved by the protocol.
 /// The bootloader has already disabled the MMU and masked all exceptions.
+///
+/// It runs at the physical load address, which only has to be page aligned.
+/// The image is mapped with 2 MiB blocks, so it first moves itself up to the
+/// next 2 MiB boundary, by less than the room [`image_head`] asks for.
+/// Everything after that, secondary CPUs included, sees only the new place.
+///
+/// The move copies from the end down. This code stays intact meanwhile, as it
+/// is in the first page and the image moves by one page at least; the linker
+/// script checks the former.
 #[unsafe(link_section = ".head.text.entry")]
 #[unsafe(export_name = "_linux_image_entry")]
 #[unsafe(naked)]
 pub extern "C" fn image_entry() -> ! {
     naked_asm!(
+        "movz x1, #:abs_g3:{entry}",
+        "movk x1, #:abs_g2_nc:{entry}",
+        "movk x1, #:abs_g1_nc:{entry}",
+        "movk x1, #:abs_g0_nc:{entry}",
+        "b {board_entry}",
+        entry = sym linux_image_entry,
+        board_entry = sym board_image_entry,
+    );
+}
+
+/// [`image_entry`] for a BSP that has work of its own before the kernel's.
+///
+/// Branch here from the BSP's Image header with x0 as the loader set it and
+/// x1 the link address of `entry`, still with the MMU off. `entry` runs in
+/// place of [`linux_image_entry`], with the same arguments and at the same
+/// stage: at its link address, on the boot stack, with only the image and the
+/// DTB mapped. [`map_early`] adds devices. It ends by calling
+/// [`linux_image_entry`] with its arguments.
+///
+/// x1 is kept in x28 up to [`map_image_and_enter`].
+#[unsafe(link_section = ".head.text.entry")]
+#[unsafe(naked)]
+pub extern "C" fn board_image_entry(
+    _dtb_paddr: usize,
+    _entry: extern "C" fn(usize, u64, usize) -> !,
+) -> ! {
+    naked_asm!(
+        "msr daifset, #0xf",
+        "mov x28, x1",
+        // x9: where the image is, x10: where it goes, x11: the distance.
+        "adrp x9, __KERNEL_SPACE_START",
+        "add x10, x9, #0x1ff, lsl #12",
+        "add x10, x10, #0xfff",
+        "and x10, x10, #~0x1fffff",
+        "subs x11, x10, x9",
+        "b.eq 3f",
+        // x12 and x13: the ends of the loaded bytes and of their copy. .bss is
+        // cleared later.
+        "adrp x12, __BSS_START",
+        "add x12, x12, :lo12:__BSS_START",
+        "add x12, x12, #15",
+        "and x12, x12, #~0xf",
+        "add x13, x12, x11",
+        "mov x14, x9",
+        "mov x15, x13",
+        "bl 4f",
+        "mov x16, x13",
+        "1:",
+        "ldp x14, x15, [x12, #-16]!",
+        "stp x14, x15, [x13, #-16]!",
+        "cmp x12, x9",
+        "b.hi 1b",
+        "mov x14, x10",
+        "mov x15, x16",
+        "bl 4f",
+        "ic iallu",
+        "dsb sy",
+        "isb",
+        "adr x12, 3f",
+        "add x12, x12, x11",
+        "br x12",
+        // Drops cache lines of [x14, x15). The copy is made with the caches
+        // off: a line left there would hide it, or be written back over it.
+        // The loader has cleaned the image. Clobbers x14, x17 and x18.
+        "4:",
+        "mrs x17, ctr_el0",
+        "ubfx x17, x17, #16, #4",
+        "mov x18, #4",
+        "lsl x18, x18, x17",
+        "dsb sy",
+        "5:",
+        "dc ivac, x14",
+        "add x14, x14, x18",
+        "cmp x14, x15",
+        "b.lo 5b",
+        "dsb sy",
+        "ret",
+        ".globl __IMAGE_MOVE_END",
+        "__IMAGE_MOVE_END:",
+        "3:",
         "adrp x1, BOOT_STACK",
         "add x1, x1, :lo12:BOOT_STACK",
         "add x1, x1, {boot_stack_size}",
@@ -101,8 +191,9 @@ pub extern "C" fn image_entry() -> ! {
 struct StubTables([[u64; 512]; STUB_TABLE_COUNT]);
 
 /// A root, and for each of the image, its identity alias and the DTB an L1
-/// and up to two L2 tables, as when a range crosses a 1 GiB boundary.
-const STUB_TABLE_COUNT: usize = 8;
+/// and up to two L2 tables, as when a range crosses a 1 GiB boundary. The rest
+/// is for [`map_early`].
+const STUB_TABLE_COUNT: usize = 16;
 /// Normal write-back, inner shareable, accessed 2 MiB block. EL0 cannot run it.
 const STUB_BLOCK: u64 = (1 << 54) | (1 << 10) | (0b11 << 8) | 0b01;
 /// As [`STUB_BLOCK`], and EL1 cannot run it either.
@@ -112,7 +203,7 @@ const STUB_DATA_BLOCK: u64 = STUB_BLOCK | (1 << 53);
 static mut STUB_TABLES: StubTables = StubTables([[0; 512]; STUB_TABLE_COUNT]);
 
 /// Maps the image at its link address, turns on the MMU and enters
-/// [`linux_image_entry`] there.
+/// [`linux_image_entry`], or what a BSP named instead, there.
 ///
 /// Runs at the physical load address with the MMU off, so it uses only
 /// PC-relative addresses and no stack. Besides the image at its link address
@@ -129,15 +220,13 @@ extern "C" fn map_image_and_enter(_dtb_paddr: usize, _el2_mode: u64) -> ! {
         "mov x19, x0",
         "mov x20, x1",
         // x24: physical start of the image, x25: its link address and x21 the
-        // distance between them. Blocks need a 2 MiB-aligned load address.
+        // distance between them. image_entry put it on a 2 MiB boundary.
         "adrp x24, __KERNEL_SPACE_START",
         "movz x25, #:abs_g3:__KERNEL_SPACE_START",
         "movk x25, #:abs_g2_nc:__KERNEL_SPACE_START",
         "movk x25, #:abs_g1_nc:__KERNEL_SPACE_START",
         "movk x25, #:abs_g0_nc:__KERNEL_SPACE_START",
         "sub x21, x25, x24",
-        "tst x24, #0x1fffff",
-        "b.ne 9f",
         "movz x26, #:abs_g3:__KERNEL_SPACE_END",
         "movk x26, #:abs_g2_nc:__KERNEL_SPACE_END",
         "movk x26, #:abs_g1_nc:__KERNEL_SPACE_END",
@@ -191,11 +280,7 @@ extern "C" fn map_image_and_enter(_dtb_paddr: usize, _el2_mode: u64) -> ! {
         "mov x0, x19",
         "mov x1, x20",
         "mov x2, x21",
-        "movz x9, #:abs_g3:{entry}",
-        "movk x9, #:abs_g2_nc:{entry}",
-        "movk x9, #:abs_g1_nc:{entry}",
-        "movk x9, #:abs_g0_nc:{entry}",
-        "br x9",
+        "br x28",
         // Maps [x0, x2) to x1 onwards with 2 MiB blocks of descriptor bits x3,
         // keeping a block that is already there. Takes tables from x23.
         // Clobbers x0, x1, x4 to x6 and x9.
@@ -238,7 +323,7 @@ extern "C" fn map_image_and_enter(_dtb_paddr: usize, _el2_mode: u64) -> ! {
         "b 6b",
         "8:",
         "ret",
-        // A misaligned image or too few tables: nothing can report it yet.
+        // Too few tables, which STUB_TABLE_COUNT rules out.
         "9:",
         "wfe",
         "b 9b",
@@ -247,8 +332,70 @@ extern "C" fn map_image_and_enter(_dtb_paddr: usize, _el2_mode: u64) -> ! {
         block = const STUB_BLOCK,
         data_block = const STUB_DATA_BLOCK,
         enable = sym crate::arch::aarch64::vm::mmu::enable_translation_from_physical,
-        entry = sym linux_image_entry,
     );
+}
+
+/// Maps a device or framebuffer at its physical address, for a BSP's entry
+/// (see [`board_image_entry`]).
+///
+/// The mapping is made of 2 MiB blocks and ends when [`linux_image_entry`]
+/// installs the boot tables. Blocks that are mapped already stay as they are.
+///
+/// # Safety
+///
+/// Call only from that entry, with its `load_offset`. The whole of every
+/// 2 MiB block touched must be safe to map with `attribute`.
+pub unsafe fn map_early(
+    paddr: usize,
+    size: usize,
+    attribute: MemoryAttribute,
+    load_offset: usize,
+) -> Result<(), &'static str> {
+    const BLOCK: usize = 1 << 21;
+    const TABLE_ADDRESS: u64 = 0x0000_ffff_ffff_f000;
+    let attribute_index = match attribute {
+        MemoryAttribute::Normal => 0,
+        MemoryAttribute::NonCacheable => 2,
+        MemoryAttribute::DeviceBurstable => 3,
+        MemoryAttribute::Device => 4,
+    };
+    let last = size
+        .checked_sub(1)
+        .and_then(|size| paddr.checked_add(size))
+        .filter(|last| last >> 48 == 0)
+        .ok_or("early mapping is empty or out of range")?;
+    let tables = (&raw mut STUB_TABLES).cast::<[u64; 512]>();
+    let first = paddr & !(BLOCK - 1);
+    for block in (first..=last).step_by(BLOCK) {
+        let mut table = tables;
+        for shift in [39, 30] {
+            // SAFETY: `table` is one of the stub tables, which only this CPU
+            // uses, and the index is below 512.
+            let entry = unsafe { (*table).as_mut_ptr().add((block >> shift) & 0x1ff) };
+            let mut value = unsafe { entry.read_volatile() };
+            if value & 1 == 0 {
+                // A table in use has an entry, so an empty one is free.
+                let free = (1..STUB_TABLE_COUNT)
+                    .map(|index| unsafe { tables.add(index) })
+                    .find(|table| unsafe { (**table).iter().all(|entry| *entry == 0) })
+                    .ok_or("no table left for an early mapping")?;
+                value = (free as usize - load_offset) as u64 | 0b11;
+                // SAFETY: as above. The table is empty until the next step.
+                unsafe { entry.write_volatile(value) };
+            }
+            table = ((value & TABLE_ADDRESS) as usize + load_offset) as *mut [u64; 512];
+        }
+        // SAFETY: as above, for the last level.
+        unsafe {
+            let entry = (*table).as_mut_ptr().add((block >> 21) & 0x1ff);
+            if entry.read_volatile() == 0 {
+                entry.write_volatile(block as u64 | STUB_DATA_BLOCK | attribute_index << 2);
+            }
+        }
+    }
+    // SAFETY: makes the new entries visible to this CPU's table walks.
+    unsafe { core::arch::asm!("dsb ishst", "isb", options(nostack)) };
+    Ok(())
 }
 
 /// Turns on the MMU with the boot tables [`page_table::install`] published and
@@ -438,7 +585,7 @@ extern "C" fn prepare_el1_entry(_argument: usize, _stack: usize, _continuation: 
 /// # Returns
 ///
 /// This function never returns.
-extern "C" fn linux_image_entry(dtb_paddr: usize, el2_mode: u64, load_offset: usize) -> ! {
+pub extern "C" fn linux_image_entry(dtb_paddr: usize, el2_mode: u64, load_offset: usize) -> ! {
     init_bss();
     #[cfg(all(feature = "hypervisor", not(feature = "limine")))]
     el2::set_mode(el2_mode);

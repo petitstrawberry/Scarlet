@@ -11,8 +11,8 @@ PHDRS {
 SECTIONS {
     /*
      * The kernel's virtual address, as with Limine. The loader may put the
-     * Image at any 2 MiB-aligned base; the entry maps it here. The header must
-     * come first.
+     * Image at any page in RAM; the entry moves it to a 2 MiB boundary and maps
+     * it here. The header must come first.
      */
     . = 0xffffffff80000000;
     __KERNEL_SPACE_START = .;
@@ -70,9 +70,10 @@ SECTIONS {
     __KERNEL_SPACE_END = .;
     __KERNEL_IMAGE_SIZE = __KERNEL_SPACE_END - __KERNEL_SPACE_START;
     ASSERT(_head == __KERNEL_SPACE_START, "Image header must be first")
+    ASSERT(__IMAGE_MOVE_END <= __KERNEL_SPACE_START + 0x1000, "The code that moves the image must be in its first page")
     /* With 256 MiB of RAM or more, QEMU loads the initramfs and the FDT from
      * 128 MiB into it, and the Image at 2 MiB. */
-    ASSERT(__KERNEL_IMAGE_SIZE <= 0x7e00000, "Kernel overlaps QEMU's FDT")
+    ASSERT(__KERNEL_IMAGE_SIZE + 0x200000 <= 0x7e00000, "Kernel overlaps QEMU's FDT")
     /DISCARD/ : {
         *(.eh_frame*)
         *(.note .note.*)
