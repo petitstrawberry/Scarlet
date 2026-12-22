@@ -101,8 +101,8 @@ mod surface;
 
 pub use builder::SurfaceBuilder;
 pub use connection::{
-    Capabilities, Connection, CreatedSurface, EventReceiver, InputMethodInfo, RequestToken,
-    Response, SgfxBufferIdentity, WindowListEntry,
+    Capabilities, Connection, CreatedSurface, EventReceiver, EventWaker, InputMethodInfo,
+    RequestToken, Response, SgfxBufferIdentity, WindowListEntry,
 };
 pub use error::Error;
 pub use event::abs_code;
