@@ -12,7 +12,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/4fc8f51c28700bcdf99d3e6a9df8efe7345ccef7";
     scarlet-sdk = {
-      url = "github:petitstrawberry/scarlet-sdk/7bd2ceee3e54dead1d35cded1af7172f83c102b5";
+      url = "github:petitstrawberry/scarlet-sdk/ee880da911c53bf572dadeadbe2becd1bc1700d7";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
