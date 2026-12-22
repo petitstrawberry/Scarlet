@@ -46,6 +46,7 @@
 //! - 0x100-0xFFF: PCIe extended configuration (PCIe only)
 //!
 
+mod assign;
 pub mod config;
 pub mod device;
 pub mod driver;

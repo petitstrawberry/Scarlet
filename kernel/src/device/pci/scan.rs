@@ -397,10 +397,131 @@ impl<'a> PciScanner<'a> {
 
         // Start by checking bus 0
         self.scan_bus(0, &mut devices, &mut device_id_counter, &mut visited_buses);
+        self.assign_unassigned_bars(&mut devices);
 
         println!("PCI scan complete: found {} devices", devices.len());
 
         devices
+    }
+
+    /// The host bridge's memory windows, unless it or `/chosen` asks for the
+    /// firmware's assignment to be kept (`linux,pci-probe-only`).
+    fn host_windows(&self) -> Option<super::assign::Windows> {
+        let fdt = crate::device::fdt::FdtManager::get_manager().get_fdt()?;
+        if fdt
+            .find_node("/chosen")
+            .is_some_and(|chosen| chosen.property("linux,pci-probe-only").is_some())
+        {
+            return None;
+        }
+        let host = Self::find_pci_host_node(self.bus, fdt)?;
+        if host.property("linux,pci-probe-only").is_some() {
+            return None;
+        }
+        let ranges = host.property("ranges")?.value;
+        // The parent's address cells: the host sits under / or /soc.
+        let parent_address_cells = ["/soc", "/"]
+            .into_iter()
+            .filter_map(|path| fdt.find_node(path))
+            .find(|parent| parent.children().any(|child| child.name == host.name))
+            .map(|parent| parent.cell_sizes().address_cells)
+            .unwrap_or(2);
+        let size_cells = host.cell_sizes().size_cells;
+        let windows = super::assign::Windows::from_ranges(ranges, parent_address_cells, size_cells);
+        (!windows.is_empty()).then_some(windows)
+    }
+
+    /// Places the memory BARs that firmware left unassigned, for functions on
+    /// the root bus. Devices behind bridges would need the bridge windows
+    /// programmed as well, which is not done.
+    fn assign_unassigned_bars(&self, devices: &mut [PciDeviceInfo]) {
+        let wanted = |device: &PciDeviceInfo| {
+            device
+                .bars()
+                .iter()
+                .any(|bar| bar.is_memory() && !bar.is_assigned())
+        };
+        if !devices.iter().any(wanted) {
+            return;
+        }
+        let Some(mut windows) = self.host_windows() else {
+            println!("PCI: unassigned BARs left as they are: no usable host bridge windows");
+            return;
+        };
+
+        let assigned: Vec<(u64, u64)> = devices
+            .iter()
+            .flat_map(|device| device.bars().iter())
+            .filter(|bar| bar.is_memory() && bar.is_assigned())
+            .map(|bar| (bar.base, bar.size))
+            .collect();
+
+        // Largest first, so that alignment wastes the least space.
+        let mut requests: Vec<(usize, PciBar)> = devices
+            .iter()
+            .enumerate()
+            .flat_map(|(index, device)| device.bars().iter().map(move |bar| (index, *bar)))
+            .filter(|(_, bar)| bar.is_memory() && !bar.is_assigned())
+            .collect();
+        requests.sort_by(|a, b| b.1.size.cmp(&a.1.size));
+
+        let mut changed = alloc::vec![false; devices.len()];
+        for (index, bar) in requests {
+            let addr = devices[index].address();
+            if addr.bus != 0 {
+                println!(
+                    "pci 0000:{:02x}:{:02x}.{}: BAR {} behind a bridge left unassigned",
+                    addr.bus, addr.device, addr.function, bar.index
+                );
+                continue;
+            }
+            let Some(base) = windows.allocate(bar.size, bar.is_64bit(), &assigned) else {
+                println!(
+                    "pci 0000:{:02x}:{:02x}.{}: no space for BAR {} size={:#x}",
+                    addr.bus, addr.device, addr.function, bar.index, bar.size
+                );
+                continue;
+            };
+            self.write_bar(&addr, &bar, base);
+            changed[index] = true;
+        }
+
+        for (device, changed) in devices.iter_mut().zip(changed) {
+            if !changed {
+                continue;
+            }
+            let addr = device.address();
+            let bars = self.config.read_bars(&addr);
+            if !PciConfig::validate_bars(&bars).is_empty() {
+                println!(
+                    "PCI: assigned BARs of {:02x}:{:02x}.{} do not validate",
+                    addr.bus, addr.device, addr.function
+                );
+                continue;
+            }
+            for bar in &bars {
+                if bar.is_memory() && bar.is_assigned() {
+                    Self::log_bar(&addr, bar);
+                }
+            }
+            *device = device.clone().with_bars(bars);
+        }
+    }
+
+    /// Writes `base` to a memory BAR with memory decoding off.
+    fn write_bar(&self, addr: &PciAddress, bar: &PciBar, base: u64) {
+        let command = self.config.read_u16(addr, offset::COMMAND);
+        self.config.write_u16(
+            addr,
+            offset::COMMAND,
+            command & !super::config::command::MEMORY_SPACE,
+        );
+        let reg = offset::BAR0 + bar.index as usize * 4;
+        self.config.write_u32(addr, reg, base as u32);
+        if bar.is_64bit() {
+            self.config.write_u32(addr, reg + 4, (base >> 32) as u32);
+        }
+        self.config.write_u16(addr, offset::COMMAND, command);
     }
 
     /// Scan a single PCI bus
