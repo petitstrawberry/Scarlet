@@ -147,20 +147,26 @@ pub unsafe extern "C" fn secondary_image_entry() -> ! {
         "mov x3, {stack_size}",
         "add x4, x0, #1",
         "madd x1, x4, x3, x1",
-        "adrp x2, {rust_entry}",
-        "add x2, x2, :lo12:{rust_entry}",
+        "adrp x2, {enter}",
+        "add x2, x2, :lo12:{enter}",
         "b {prepare}",
         "2:", "wfe", "b 2b",
         max_cpus = const MAX_NUM_CPUS,
         stack = sym KERNEL_STACK,
         stack_size = const STACK_SIZE,
-        rust_entry = sym secondary_cpu_entry,
+        enter = sym enter_secondary_cpu,
         prepare = sym super::prepare_el1_entry,
     );
 }
 
+/// Turns on the MMU with the BSP's boot tables and enters
+/// [`secondary_cpu_entry`] at its link address.
+#[unsafe(naked)]
+extern "C" fn enter_secondary_cpu(_cpu_id: usize, _el2_mode: u64) -> ! {
+    super::enter_with_boot_tables!(secondary_cpu_entry)
+}
+
 extern "C" fn secondary_cpu_entry(cpu_id: usize, el2_mode: u64) -> ! {
-    super::page_table::install_secondary();
     #[cfg(all(feature = "hypervisor", not(feature = "limine")))]
     {
         super::el2::check_mode(el2_mode);

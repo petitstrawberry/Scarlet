@@ -10,11 +10,11 @@ PHDRS {
 
 SECTIONS {
     /*
-     * Physical identity layout of a Linux arm64 Image on QEMU virt: RAM starts
-     * at 0x40000000 and the Image header asks for text_offset 0x200000. The
-     * kernel runs at its link address, and the header must come first.
+     * The kernel's virtual address, as with Limine. The loader may put the
+     * Image at any 2 MiB-aligned base; the entry maps it here. The header must
+     * come first.
      */
-    . = 0x40200000;
+    . = 0xffffffff80000000;
     __KERNEL_SPACE_START = .;
     .head : {
         KEEP(*(.head.text.header))
@@ -63,12 +63,16 @@ SECTIONS {
         . += 2M;
         __FDT_RESERVED_END = .;
     } :data
+    /* The tables that map the image before .bss is cleared. */
+    .boot_stub_tables (NOLOAD) : ALIGN(0x1000) {
+        KEEP(*(.boot_stub_tables))
+    } :data
     __KERNEL_SPACE_END = .;
     __KERNEL_IMAGE_SIZE = __KERNEL_SPACE_END - __KERNEL_SPACE_START;
-    ASSERT(_head == 0x40200000, "Image header must be first")
+    ASSERT(_head == __KERNEL_SPACE_START, "Image header must be first")
     /* With 256 MiB of RAM or more, QEMU loads the initramfs and the FDT from
-     * 128 MiB into it. */
-    ASSERT(__KERNEL_SPACE_END < 0x48000000, "Kernel overlaps QEMU's FDT")
+     * 128 MiB into it, and the Image at 2 MiB. */
+    ASSERT(__KERNEL_IMAGE_SIZE <= 0x7e00000, "Kernel overlaps QEMU's FDT")
     /DISCARD/ : {
         *(.eh_frame*)
         *(.note .note.*)

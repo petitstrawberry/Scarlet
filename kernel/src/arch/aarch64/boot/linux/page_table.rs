@@ -35,21 +35,29 @@ static mut EARLY_PAGE_TABLES: EarlyPageTablePool = EarlyPageTablePool {
 // CPU_ON enters with the MMU/data cache off. Keep the handoff value on its
 // own cache line, and clean it before any secondary CPU can read it.
 #[repr(C, align(64))]
-struct EarlyRoot(AtomicU64);
+pub(in crate::arch::aarch64::boot) struct EarlyRoot(AtomicU64);
 
-static EARLY_ROOT: EarlyRoot = EarlyRoot(AtomicU64::new(0));
+/// The physical address of the root, read by CPU_ON entry with the MMU off.
+pub(in crate::arch::aarch64::boot) static EARLY_ROOT: EarlyRoot = EarlyRoot(AtomicU64::new(0));
+
+/// The image's link address less its physical address, to reach the table
+/// pool, which descriptors name by physical address.
+static LOAD_OFFSET: AtomicU64 = AtomicU64::new(0);
 
 /// Installs the temporary identity and higher-half mappings.
 ///
-/// The linked kernel receives an executable identity alias so the bootstrap can
-/// continue at its physical link address. The DTB and optional initramfs receive
-/// NX identity aliases until they are relocated. Every direct-map region also
-/// receives an NX HHDM alias.
+/// The kernel image is mapped at its link address. It also receives an
+/// executable identity alias, as a secondary CPU turns its MMU on while it runs
+/// at the physical address. The DTB and optional initramfs receive NX identity
+/// aliases until they are relocated. Every direct-map region also receives an
+/// NX HHDM alias.
 ///
 /// # Arguments
 ///
 /// * `regions` - Sparse, attribute-aware physical regions needed in the HHDM.
-/// * `kernel_area` - Linked kernel image, including boot stack and early tables.
+/// * `kernel_area` - Physical range of the kernel image, including boot stack
+///   and early tables.
+/// * `kernel_link_start` - Virtual address the image is linked at.
 /// * `dtb_area` - Original firmware DTB read until relocation.
 /// * `initramfs_area` - Optional original initramfs read until relocation.
 ///
@@ -61,15 +69,28 @@ pub fn install(
     direct_map: DirectMapWindow,
     regions: &DirectMapRegions,
     kernel_area: PhysicalMemoryArea,
+    kernel_link_start: usize,
     dtb_area: PhysicalMemoryArea,
     initramfs_area: Option<PhysicalMemoryArea>,
 ) -> Result<(), &'static str> {
+    let load_offset = (kernel_link_start as u64).wrapping_sub(kernel_area.start);
+    LOAD_OFFSET.store(load_offset, Ordering::Relaxed);
     // SAFETY: Linux Image entry is single-threaded, .bss has been cleared, and
     // no CPU can observe these tables until activate_early_boot_page_table().
     unsafe {
         reset_pool();
         let root = allocate_table()?;
 
+        map_range(
+            root,
+            kernel_link_start,
+            kernel_area.start,
+            usize::try_from(kernel_area.size())
+                .map_err(|_| "kernel image exceeds pointer width")?
+                .next_multiple_of(PAGE_SIZE),
+            MemoryAttribute::Normal,
+            true,
+        )?;
         map_identity_area(root, kernel_area, true)?;
         map_identity_area(root, dtb_area, false)?;
         if let Some(area) = initramfs_area {
@@ -98,32 +119,26 @@ pub fn install(
         }
 
         clean_allocated_tables();
-        EARLY_ROOT.0.store(root as u64, Ordering::Release);
+        let root_paddr = table_paddr(root);
+        EARLY_ROOT.0.store(root_paddr, Ordering::Release);
         clean_dcache_to_poc_range(
             (&raw const EARLY_ROOT) as usize,
             core::mem::size_of::<EarlyRoot>(),
         );
-        crate::arch::aarch64::vm::mmu::activate_early_boot_page_table(root as u64);
+        crate::arch::aarch64::vm::mmu::activate_early_boot_page_table(root_paddr);
     }
 
     Ok(())
 }
 
-/// Enable the immutable bootstrap mappings on a PSCI-started CPU.
-///
-/// Its private stack and entry code are inside the identity-mapped kernel.
-/// The common AP entry immediately replaces this root with the saved runtime
-/// kernel tables, making the allocator and relocated direct map accessible.
-#[cfg(scheduler)]
-pub(super) fn install_secondary() {
-    let root = EARLY_ROOT.0.load(Ordering::Acquire);
-    assert_ne!(
-        root, 0,
-        "secondary CPU started before early tables were ready"
-    );
-    // SAFETY: The BSP built and cleaned these tables before CPU_ON. They are
-    // never mutated or freed, and map this CPU's current code and stack.
-    unsafe { crate::arch::aarch64::vm::mmu::activate_early_boot_page_table(root) };
+/// The physical address of a table of the pool.
+fn table_paddr(table: usize) -> u64 {
+    (table as u64).wrapping_sub(LOAD_OFFSET.load(Ordering::Relaxed))
+}
+
+/// The pool table at physical address `paddr`.
+fn table_at(paddr: u64) -> usize {
+    paddr.wrapping_add(LOAD_OFFSET.load(Ordering::Relaxed)) as usize
 }
 
 unsafe fn map_identity_area(
@@ -270,7 +285,7 @@ unsafe fn map_leaf(
             if entry & 0b11 != TABLE_DESCRIPTOR {
                 return Err("early mapping collides with a block descriptor");
             }
-            table = (entry & PHYSICAL_ADDRESS_MASK) as usize;
+            table = table_at(entry & PHYSICAL_ADDRESS_MASK);
             continue;
         }
 
@@ -279,7 +294,7 @@ unsafe fn map_leaf(
         unsafe {
             write_volatile(
                 entry_ptr,
-                (child as u64 & PHYSICAL_ADDRESS_MASK) | TABLE_DESCRIPTOR,
+                (table_paddr(child) & PHYSICAL_ADDRESS_MASK) | TABLE_DESCRIPTOR,
             );
         }
         table = child;

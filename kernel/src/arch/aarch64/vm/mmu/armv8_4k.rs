@@ -103,6 +103,53 @@ pub(crate) unsafe fn activate_early_boot_page_table(root_paddr: u64) {
     }
 }
 
+/// Turns on stage-1 translation with the root table at physical `x0`, for
+/// code that runs before it can use a Rust function: from assembly, at the
+/// physical address the image was loaded at, with the MMU off.
+///
+/// The root must map the caller's code at its current address. The function
+/// uses no stack and clobbers only x9 to x11; it returns to the caller through
+/// that mapping.
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn enable_translation_from_physical(_root_paddr: u64) {
+    core::arch::naked_asm!(
+        "movz x9, #(({mair}) & 0xffff)",
+        "movk x9, #((({mair}) >> 16) & 0xffff), lsl #16",
+        "movk x9, #((({mair}) >> 32) & 0xffff), lsl #32",
+        "movk x9, #((({mair}) >> 48) & 0xffff), lsl #48",
+        "msr mair_el1, x9",
+        "movz x9, #(({tcr}) & 0xffff)",
+        "movk x9, #((({tcr}) >> 16) & 0xffff), lsl #16",
+        "movk x9, #((({tcr}) >> 32) & 0xffff), lsl #32",
+        "movk x9, #((({tcr}) >> 48) & 0xffff), lsl #48",
+        "msr tcr_el1, x9",
+        "isb",
+        "dsb sy",
+        "msr ttbr1_el1, x0",
+        "msr ttbr0_el1, x0",
+        "isb",
+        "tlbi vmalle1",
+        "dsb sy",
+        "ic iallu",
+        "dsb sy",
+        "isb",
+        "mrs x9, sctlr_el1",
+        "movz x10, #(({sctlr_clear}) & 0xffff)",
+        "movk x10, #((({sctlr_clear}) >> 16) & 0xffff), lsl #16",
+        "bic x9, x9, x10",
+        "movz x11, #(({sctlr_enable}) & 0xffff)",
+        "movk x11, #((({sctlr_enable}) >> 16) & 0xffff), lsl #16",
+        "orr x9, x9, x11",
+        "msr sctlr_el1, x9",
+        "isb",
+        "ret",
+        mair = const SCARLET_MAIR_EL1,
+        tcr = const SCARLET_TCR_EL1,
+        sctlr_clear = const SCTLR_EL1_DISABLE_MASK,
+        sctlr_enable = const SCTLR_EL1_ENABLE_MASK,
+    );
+}
+
 /// Attributes carried while installing a mapping.
 ///
 /// Keeping the attributes bundled makes the level-specific mapping path explicit.

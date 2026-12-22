@@ -50,9 +50,10 @@ static mut BOOT_STACK: BootStack = BootStack([0xa5; 64 * 1024]);
 
 /// Linux arm64 Image header and entry branch.
 ///
-/// The linker resolves the effective image size. The page-size flag declares
-/// a 4 KiB kernel. The current physical-link BSP keeps the placement flag clear
-/// and must be loaded at the address selected by its linker script.
+/// The linker resolves the effective image size. The flags declare a 4 KiB
+/// kernel that may be placed at any 2 MiB-aligned base in RAM: the image is
+/// linked at its kernel virtual address and maps itself there, wherever it
+/// was loaded.
 #[unsafe(link_section = ".head.text.header")]
 #[unsafe(export_name = "_head")]
 #[unsafe(naked)]
@@ -62,7 +63,7 @@ pub extern "C" fn image_head() -> ! {
         ".word 0",
         ".quad 0x200000",
         ".quad __KERNEL_IMAGE_SIZE",
-        ".quad 0x2",
+        ".quad 0xa",
         ".quad 0",
         ".quad 0",
         ".quad 0",
@@ -83,14 +84,210 @@ pub extern "C" fn image_entry() -> ! {
         "adrp x1, BOOT_STACK",
         "add x1, x1, :lo12:BOOT_STACK",
         "add x1, x1, {boot_stack_size}",
-        "adrp x2, {rust_entry}",
-        "add x2, x2, :lo12:{rust_entry}",
+        "adrp x2, {map_image}",
+        "add x2, x2, :lo12:{map_image}",
         "b {prepare}",
         boot_stack_size = const 64 * 1024,
-        rust_entry = sym linux_image_entry,
+        map_image = sym map_image_and_enter,
         prepare = sym prepare_el1_entry,
     );
 }
+
+/// Page tables that map the image before anything in Rust runs.
+///
+/// They are outside .bss, which is cleared while they are in use, and are
+/// left once [`page_table::install`] has built the boot tables.
+#[repr(C, align(4096))]
+struct StubTables([[u64; 512]; STUB_TABLE_COUNT]);
+
+/// A root, and for each of the image, its identity alias and the DTB an L1
+/// and up to two L2 tables, as when a range crosses a 1 GiB boundary.
+const STUB_TABLE_COUNT: usize = 8;
+/// Normal write-back, inner shareable, accessed 2 MiB block. EL0 cannot run it.
+const STUB_BLOCK: u64 = (1 << 54) | (1 << 10) | (0b11 << 8) | 0b01;
+/// As [`STUB_BLOCK`], and EL1 cannot run it either.
+const STUB_DATA_BLOCK: u64 = STUB_BLOCK | (1 << 53);
+
+#[unsafe(link_section = ".boot_stub_tables")]
+static mut STUB_TABLES: StubTables = StubTables([[0; 512]; STUB_TABLE_COUNT]);
+
+/// Maps the image at its link address, turns on the MMU and enters
+/// [`linux_image_entry`] there.
+///
+/// Runs at the physical load address with the MMU off, so it uses only
+/// PC-relative addresses and no stack. Besides the image at its link address
+/// it maps the image and the DTB at their physical addresses, the image so
+/// that this code goes on after the MMU is on, the DTB for the Rust entry to
+/// read it before it builds its own tables.
+///
+/// x0 carries the DTB's physical address and x1 the mode of EL2 from
+/// [`prepare_el1_entry`]. The entry gets both, and the distance from the
+/// image's physical address to its link address.
+#[unsafe(naked)]
+extern "C" fn map_image_and_enter(_dtb_paddr: usize, _el2_mode: u64) -> ! {
+    naked_asm!(
+        "mov x19, x0",
+        "mov x20, x1",
+        // x24: physical start of the image, x25: its link address and x21 the
+        // distance between them. Blocks need a 2 MiB-aligned load address.
+        "adrp x24, __KERNEL_SPACE_START",
+        "movz x25, #:abs_g3:__KERNEL_SPACE_START",
+        "movk x25, #:abs_g2_nc:__KERNEL_SPACE_START",
+        "movk x25, #:abs_g1_nc:__KERNEL_SPACE_START",
+        "movk x25, #:abs_g0_nc:__KERNEL_SPACE_START",
+        "sub x21, x25, x24",
+        "tst x24, #0x1fffff",
+        "b.ne 9f",
+        "movz x26, #:abs_g3:__KERNEL_SPACE_END",
+        "movk x26, #:abs_g2_nc:__KERNEL_SPACE_END",
+        "movk x26, #:abs_g1_nc:__KERNEL_SPACE_END",
+        "movk x26, #:abs_g0_nc:__KERNEL_SPACE_END",
+        // x22: the root, x23: the next free table, x27: the end of the pool.
+        "adrp x22, {tables}",
+        "add x22, x22, :lo12:{tables}",
+        "add x27, x22, #({count} * 4096)",
+        "mov x9, x22",
+        "1:",
+        "stp xzr, xzr, [x9], #16",
+        "cmp x9, x27",
+        "b.lo 1b",
+        "add x23, x22, #4096",
+        // The image at its link address.
+        "mov x0, x25",
+        "mov x1, x24",
+        "mov x2, x26",
+        "movz x3, #(({block}) & 0xffff)",
+        "movk x3, #((({block}) >> 48) & 0xffff), lsl #48",
+        "bl 5f",
+        // The image at its physical address.
+        "mov x0, x24",
+        "mov x1, x24",
+        "sub x2, x26, x21",
+        "bl 5f",
+        // The DTB, at most 2 MiB, at its physical address.
+        "and x0, x19, #~0x1fffff",
+        "mov x1, x0",
+        "add x2, x0, #0x400000",
+        "movz x3, #(({data_block}) & 0xffff)",
+        "movk x3, #((({data_block}) >> 48) & 0xffff), lsl #48",
+        "bl 5f",
+        // The tables were written with the data cache off. Drop any line the
+        // loader left for them before the walker reads them through the cache.
+        "dsb sy",
+        "mrs x9, ctr_el0",
+        "ubfx x9, x9, #16, #4",
+        "mov x10, #4",
+        "lsl x10, x10, x9",
+        "mov x9, x22",
+        "2:",
+        "dc ivac, x9",
+        "add x9, x9, x10",
+        "cmp x9, x27",
+        "b.lo 2b",
+        "dsb sy",
+        "mov x0, x22",
+        "bl {enable}",
+        "add sp, sp, x21",
+        "mov x0, x19",
+        "mov x1, x20",
+        "mov x2, x21",
+        "movz x9, #:abs_g3:{entry}",
+        "movk x9, #:abs_g2_nc:{entry}",
+        "movk x9, #:abs_g1_nc:{entry}",
+        "movk x9, #:abs_g0_nc:{entry}",
+        "br x9",
+        // Maps [x0, x2) to x1 onwards with 2 MiB blocks of descriptor bits x3,
+        // keeping a block that is already there. Takes tables from x23.
+        // Clobbers x0, x1, x4 to x6 and x9.
+        "5:",
+        "mov x9, #0x1fffff",
+        "add x2, x2, x9",
+        "bic x2, x2, x9",
+        "6:",
+        "cmp x0, x2",
+        "b.hs 8f",
+        "mov x5, x22",
+        "ubfx x4, x0, #39, #9",
+        "ldr x6, [x5, x4, lsl #3]",
+        "tbnz x6, #0, 7f",
+        "cmp x23, x27",
+        "b.hs 9f",
+        "orr x6, x23, #3",
+        "add x23, x23, #4096",
+        "str x6, [x5, x4, lsl #3]",
+        "7:",
+        "and x5, x6, #0x0000fffffffff000",
+        "ubfx x4, x0, #30, #9",
+        "ldr x6, [x5, x4, lsl #3]",
+        "tbnz x6, #0, 10f",
+        "cmp x23, x27",
+        "b.hs 9f",
+        "orr x6, x23, #3",
+        "add x23, x23, #4096",
+        "str x6, [x5, x4, lsl #3]",
+        "10:",
+        "and x5, x6, #0x0000fffffffff000",
+        "ubfx x4, x0, #21, #9",
+        "ldr x6, [x5, x4, lsl #3]",
+        "cbnz x6, 11f",
+        "orr x6, x1, x3",
+        "str x6, [x5, x4, lsl #3]",
+        "11:",
+        "add x0, x0, #0x200000",
+        "add x1, x1, #0x200000",
+        "b 6b",
+        "8:",
+        "ret",
+        // A misaligned image or too few tables: nothing can report it yet.
+        "9:",
+        "wfe",
+        "b 9b",
+        tables = sym STUB_TABLES,
+        count = const STUB_TABLE_COUNT,
+        block = const STUB_BLOCK,
+        data_block = const STUB_DATA_BLOCK,
+        enable = sym crate::arch::aarch64::vm::mmu::enable_translation_from_physical,
+        entry = sym linux_image_entry,
+    );
+}
+
+/// Turns on the MMU with the boot tables [`page_table::install`] published and
+/// enters `entry` at its link address, on the stack in sp moved there too.
+///
+/// Secondary CPUs come here from CPU_ON, at the physical load address with the
+/// MMU off. x0 and x1 pass through to the entry.
+#[cfg(scheduler)]
+macro_rules! enter_with_boot_tables {
+    ($entry:path) => {
+        core::arch::naked_asm!(
+            "adrp x24, __KERNEL_SPACE_START",
+            "movz x25, #:abs_g3:__KERNEL_SPACE_START",
+            "movk x25, #:abs_g2_nc:__KERNEL_SPACE_START",
+            "movk x25, #:abs_g1_nc:__KERNEL_SPACE_START",
+            "movk x25, #:abs_g0_nc:__KERNEL_SPACE_START",
+            "sub x21, x25, x24",
+            "mov x19, x0",
+            "mov x20, x1",
+            "adrp x9, {root}",
+            "add x9, x9, :lo12:{root}",
+            "ldr x0, [x9]",
+            "bl {enable}",
+            "add sp, sp, x21",
+            "mov x0, x19",
+            "mov x1, x20",
+            "movz x9, #:abs_g3:{entry}",
+            "movk x9, #:abs_g2_nc:{entry}",
+            "movk x9, #:abs_g1_nc:{entry}",
+            "movk x9, #:abs_g0_nc:{entry}",
+            "br x9",
+            root = sym crate::arch::aarch64::boot::linux::page_table::EARLY_ROOT,
+            enable = sym crate::arch::aarch64::vm::mmu::enable_translation_from_physical,
+            entry = sym $entry,
+        )
+    };
+}
+#[cfg(scheduler)]
+use enter_with_boot_tables;
 
 /// What an entry at EL2 does before it drops to EL1 for good.
 #[cfg(not(all(feature = "hypervisor", not(feature = "limine"))))]
@@ -236,11 +433,12 @@ extern "C" fn prepare_el1_entry(_argument: usize, _stack: usize, _continuation: 
 ///
 /// * `dtb_paddr` - Physical address passed in x0 by the bootloader.
 /// * `el2_mode` - What became of EL2, from `prepare_el1_entry`.
+/// * `load_offset` - The image's link address less its physical address.
 ///
 /// # Returns
 ///
 /// This function never returns.
-pub extern "C" fn linux_image_entry(dtb_paddr: usize, el2_mode: u64) -> ! {
+extern "C" fn linux_image_entry(dtb_paddr: usize, el2_mode: u64, load_offset: usize) -> ! {
     init_bss();
     #[cfg(all(feature = "hypervisor", not(feature = "limine")))]
     el2::set_mode(el2_mode);
@@ -252,7 +450,8 @@ pub extern "C" fn linux_image_entry(dtb_paddr: usize, el2_mode: u64) -> ! {
     // boot contract keeps the DTB in accessible system RAM.
     let early_fdt = unsafe { fdt::Fdt::from_ptr(dtb_paddr as *const u8) }
         .unwrap_or_else(|error| panic!("Linux boot FDT parse failed: {:?}", error));
-    let kernel_area = linked_kernel_area();
+    let kernel_link_start = unsafe { &__KERNEL_SPACE_START as *const usize as usize };
+    let kernel_area = kernel_physical_area(load_offset);
     let dtb_area = PhysicalMemoryArea::new(
         dtb_paddr as u64,
         (dtb_paddr as u64)
@@ -280,6 +479,7 @@ pub extern "C" fn linux_image_entry(dtb_paddr: usize, el2_mode: u64) -> ! {
         boot_direct_map,
         &direct_map_regions,
         kernel_area,
+        kernel_link_start,
         dtb_area,
         original_initramfs,
     )
@@ -291,10 +491,7 @@ pub extern "C" fn linux_image_entry(dtb_paddr: usize, el2_mode: u64) -> ! {
     init_boot_addressing(
         boot_direct_map,
         PhysAddr::new(kernel_area.start),
-        VirtAddr::new(
-            usize::try_from(kernel_area.start)
-                .expect("identity kernel address exceeds pointer width"),
-        ),
+        VirtAddr::new(kernel_link_start),
         kernel_area.size(),
     );
 
@@ -318,14 +515,18 @@ pub extern "C" fn linux_image_entry(dtb_paddr: usize, el2_mode: u64) -> ! {
         );
     }
     crate::println!(
-        "[linux-boot] temporary identity/HHDM page table active; DTB at {:#x}",
+        "[linux-boot] kernel at {:#x} (physical {:#x}); DTB at {:#x}",
+        kernel_link_start,
+        kernel_area.start,
         dtb_paddr
     );
     init_fdt(dtb_paddr);
     #[cfg(all(feature = "hypervisor", not(feature = "limine")))]
     el2::init_gic(&early_fdt);
 
-    let fdt_destination_paddr = unsafe { &__FDT_RESERVED_START as *const usize as usize as u64 };
+    let fdt_destination_paddr = crate::vm::addr::kernel_virt_to_phys(unsafe {
+        &__FDT_RESERVED_START as *const usize as usize
+    });
     let relocated_fdt = relocate_fdt(phys_to_virt(fdt_destination_paddr) as *mut u8);
     let relocated_fdt_end = align_up(
         fdt_destination_paddr
@@ -458,12 +659,13 @@ fn prepare_boot_mappings(
     Ok(early_uart)
 }
 
-fn linked_kernel_area() -> PhysicalMemoryArea {
-    let start = unsafe { &__KERNEL_SPACE_START as *const usize as usize as u64 };
-    let end_exclusive = unsafe { &__KERNEL_SPACE_END as *const usize as usize as u64 };
+/// Where the loader put the image: its link range less `load_offset`.
+fn kernel_physical_area(load_offset: usize) -> PhysicalMemoryArea {
+    let start = unsafe { &__KERNEL_SPACE_START as *const usize as usize } - load_offset;
+    let end_exclusive = unsafe { &__KERNEL_SPACE_END as *const usize as usize } - load_offset;
     PhysicalMemoryArea::new(
-        start,
-        end_exclusive
+        start as u64,
+        (end_exclusive as u64)
             .checked_sub(1)
             .expect("linked kernel range is empty"),
     )
