@@ -513,12 +513,18 @@ impl SdhciHost {
         if capabilities == u32::MAX
             || capabilities & (1 << 19) == 0
             || self.specification_version < 1
-            || self.specification_version > 3
+            || self.specification_version > 5
         {
-            return Err("SDHCI: ADMA2 requires a supported SDHCI 2.00/3.00/4.00 controller");
+            return Err("SDHCI: ADMA2 requires a supported SDHCI 2.00 to 4.20 controller");
         }
-        let address_64 = capabilities & (1 << 28) != 0;
-        let padded_64 = self.config.adma2_64bit_descriptor_16 || self.specification_version == 3;
+        // Version 4 mode, which SDHCI 4.00 and later use here, has its own
+        // capability bit for 64-bit system addresses.
+        let address_64 = if self.uses_version_4_mode() {
+            capabilities & (1 << 27) != 0
+        } else {
+            capabilities & (1 << 28) != 0
+        };
+        let padded_64 = self.config.adma2_64bit_descriptor_16 || self.uses_version_4_mode();
         let adma =
             adma::Adma2::new(context, address_64, padded_64, adma::MAX_TRANSFER).or_else(|_| {
                 adma::Adma2::new(context, address_64, padded_64, adma::FALLBACK_TRANSFER)
@@ -543,6 +549,12 @@ impl SdhciHost {
     /// The configured source clock frequency in hertz. This is never zero.
     pub const fn base_clock_hz(&self) -> u32 {
         self.base_clock_hz
+    }
+
+    /// Whether ADMA2 runs in version 4 mode: SDHCI 4.00 (version field 3),
+    /// 4.10 (4) and 4.20 (5).
+    const fn uses_version_4_mode(&self) -> bool {
+        self.specification_version >= 3
     }
 
     /// Return the SDHCI specification version reported by the controller.
@@ -1216,8 +1228,8 @@ impl SdhciHost {
             let address = adma.table_address();
             let control = adma.host_control();
             let address_64 = control == 3 << 3;
-            if self.specification_version == 3 {
-                // SDHCI 4.00 selects address width in HOST_CONTROL2. The
+            if self.uses_version_4_mode() {
+                // SDHCI 4.00 and later select address width in HOST_CONTROL2. The
                 // HOST_CONTROL DMA selector remains ADMA2 (not legacy ADMA64).
                 self.write16(
                     register::HOST_CONTROL2,
@@ -1231,7 +1243,7 @@ impl SdhciHost {
                 self.write32(register::ADMA_ADDRESS_HIGH, (address >> 32) as u32);
             }
             mode |= transfer_mode::DMA_ENABLE;
-            if self.specification_version == 3 {
+            if self.uses_version_4_mode() {
                 2 << 3
             } else {
                 control

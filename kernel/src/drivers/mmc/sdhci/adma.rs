@@ -40,8 +40,13 @@ impl Adma2 {
         let table = ContiguousPages::new_aligned(granule / PAGE_SIZE, granule)
             .ok_or("SDHCI: ADMA table allocation failed")?;
         let buffer_len = max_transfer.div_ceil(granule) * granule;
-        let buffer = ContiguousPages::new_aligned(buffer_len / PAGE_SIZE, granule)
-            .ok_or("SDHCI: ADMA buffer allocation failed")?;
+        // Each descriptor covers at most one segment. Aligning the buffer to
+        // the segment size keeps every segment inside any larger power-of-two
+        // block, such as the 128 MiB a DesignWare MSHC descriptor must not
+        // cross.
+        let buffer =
+            ContiguousPages::new_aligned(buffer_len / PAGE_SIZE, granule.max(SEGMENT_SIZE))
+                .ok_or("SDHCI: ADMA buffer allocation failed")?;
         let table_mapping = context
             .map_phys_owned(
                 PhysAddr::new(table.as_paddr()),
