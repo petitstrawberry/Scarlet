@@ -124,6 +124,17 @@ pub fn user_counter() -> Option<crate::time::user_clock::UserCounter> {
     None
 }
 
+/// The cycle counter, for timing-jitter entropy
+/// ([`crate::random::JitterEntropy`]). Supervisor mode must be allowed to
+/// read it: the firmware sets that in mcounteren, a hypervisor in hcounteren.
+pub fn jitter_counter() -> u64 {
+    let value: usize;
+    // SAFETY: Reads a counter CSR. Leaving out `nomem` keeps the compiler
+    // from moving the read across the memory accesses being timed.
+    unsafe { asm!("rdcycle {value}", value = out(reg) value, options(nostack)) };
+    value as u64
+}
+
 pub fn sync_icache_for_execution(start_vaddr: usize, len: usize) {
     let _ = start_vaddr;
     if len == 0 {

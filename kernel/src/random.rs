@@ -38,6 +38,9 @@ use crate::library::std::usercopy::copy_to_user;
 use crate::object::capability::{ControlOps, MemoryMappingOps, Selectable};
 use crate::task::mytask;
 
+mod jitter;
+pub use jitter::JitterEntropy;
+
 /// Size of the internal random pool buffer
 const RANDOM_POOL_SIZE: usize = 4096;
 const RANDOM_SYSCALL_CHUNK_SIZE: usize = 256;

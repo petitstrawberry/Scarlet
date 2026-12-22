@@ -198,6 +198,12 @@ fn main() -> i32 {
     if env::args_vec().get(1).map(String::as_str) == Some("--sftp-worker") {
         return if run_sftp_worker().is_ok() { 0 } else { 1 };
     }
+    // Host key generation and every key exchange draw from the kernel's
+    // entropy sources through rand_core's OsRng, which panics if they fail.
+    if getrandom::getrandom(&mut [0u8; 32]).is_err() {
+        println!("[sshd] no entropy source: the kernel cannot provide random bytes for keys");
+        return 1;
+    }
     let config = match load_host_keys() {
         Ok(host_keys) => Arc::new(ServerConfig { host_keys }),
         Err(error) => {
