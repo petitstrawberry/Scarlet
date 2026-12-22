@@ -10,6 +10,11 @@ const PSR_MODE_EL0T: u64 = 0x0;
 const PSR_MODE_EL1T: u64 = 0x4;
 const PSR_MODE_EL1H: u64 = 0x5;
 const PSR_MODE_MASK: u64 = 0xf;
+/// PSTATE.{D, A, I, F}: debug exceptions, SErrors, IRQs and FIQs are masked.
+const PSR_DAIF: u64 = 0xf << 6;
+/// PSTATE of a vCPU out of reset: EL1 on its own stack, with every exception
+/// masked until the guest has installed its vectors.
+const PSR_RESET: u64 = PSR_MODE_EL1H | PSR_DAIF;
 
 fn mode_from_pstate(spsr: u64) -> Mode {
     match spsr & PSR_MODE_MASK {
@@ -40,7 +45,7 @@ impl GuestVcpu {
         Self {
             iregs: [0; 31],
             pc: 0,
-            spsr: PSR_MODE_EL1H,
+            spsr: PSR_RESET,
             sysregs: GuestSystemRegs::default(),
             fpu: FpuContext::new(),
             fpu_used: false,
@@ -269,5 +274,16 @@ impl GuestVcpu {
 
     pub fn vcpu_id(&self) -> u32 {
         self.vcpu_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test_case]
+    fn test_new_vcpu_masks_exceptions() {
+        let vcpu = GuestVcpu::new(0, 0);
+        assert_eq!(vcpu.get_reg(reg::PSTATE), Ok(0x3c5));
     }
 }
