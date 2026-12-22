@@ -20,6 +20,7 @@ use crate::println;
 use crate::sched::scheduler::current_task_id;
 
 const MAX_SOCKET_TIMEOUT_MS: usize = i32::MAX as usize;
+const LOG_UDP_PACKET_TRACE: bool = false;
 
 /// Select a source address and interface for a UDP destination.
 fn select_local_endpoint(
@@ -1020,15 +1021,17 @@ impl UdpLayer {
             ip_context.set("interface", interface.as_bytes());
         }
 
-        println!(
-            "[UDP] Send: {} bytes (src port: {}, dst: {}.{}.{}.{})",
-            udp_packet.len(),
-            src_port,
-            dest_ip[0],
-            dest_ip[1],
-            dest_ip[2],
-            dest_ip[3]
-        );
+        if LOG_UDP_PACKET_TRACE {
+            println!(
+                "[UDP] Send: {} bytes (src port: {}, dst: {}.{}.{}.{})",
+                udp_packet.len(),
+                src_port,
+                dest_ip[0],
+                dest_ip[1],
+                dest_ip[2],
+                dest_ip[3]
+            );
+        }
 
         if let Some(ip_layer) = network.as_ref().and_then(|network| network.get_layer("ip")) {
             match ip_layer.send(&udp_packet, &ip_context, &[]) {
