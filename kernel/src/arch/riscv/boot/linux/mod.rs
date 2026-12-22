@@ -8,8 +8,8 @@
 //!
 //! - RV32 ([`rv32`]) runs at a fixed virtual base under Sv32 and starts the
 //!   secondary harts through SBI HSM.
-//! - RV64 ([`rv64`]) is linked at its physical load address, so the boot direct
-//!   map is the identity. Only the boot hart runs.
+//! - RV64 ([`rv64`]) moves to a 2 MiB boundary and runs at its linked virtual
+//!   base under Sv48. Only the boot hart runs.
 //!
 //! The BSP's linker script names `_sbi_start` as the image entry and places the
 //! image. Everything about the board (its devices and controllers) is the BSP's.
