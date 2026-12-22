@@ -327,6 +327,15 @@ pub trait MmcHost: Send {
         Err(MmcError::Unsupported)
     }
 
+    /// Move the host to 1.8 V signalling for a card that is already there
+    /// and so must not get CMD11: firmware switched it, and a reset that
+    /// cannot cut its power left it at 1.8 V, so it answered ACMD41 without
+    /// S18A. Called only when the card's CMD6 status reports UHS-I modes,
+    /// which a card does only at 1.8 V.
+    fn set_signal_voltage_1v8(&mut self) -> MmcResult<()> {
+        Err(MmcError::Unsupported)
+    }
+
     /// Tune and validate the SD CMD19 reference pattern at the current clock.
     fn execute_sd_tuning(&mut self) -> MmcResult<()> {
         Err(MmcError::Unsupported)
