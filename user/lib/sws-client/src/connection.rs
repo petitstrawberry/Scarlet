@@ -3,6 +3,7 @@
 extern crate alloc;
 
 use self::alloc::collections::VecDeque;
+use self::alloc::sync::Weak;
 use crate::error::Error;
 use crate::event::{Event, ImeContextState, InputEnvironment, InputEvent};
 use crate::os::{Arc, BTreeMap, Handle, Mutex, SharedMemory, Socket, String, Vec, mutex_lock};
@@ -596,6 +597,28 @@ struct TransportState {
     output_scale: Option<u32>,
     terminal_error: Option<Error>,
     window_event_wake: Option<WindowEventWake>,
+    /// An [`EventWaker`] asked for the current or next window-event wait to end.
+    wake_requested: bool,
+}
+
+/// Ends a connection's window-event wait from any thread.
+///
+/// Use it to hand work finished elsewhere to the thread that owns the windows.
+/// It does not keep the connection open, and waking a closed one does nothing.
+#[derive(Clone)]
+pub struct EventWaker {
+    transport: Weak<Mutex<TransportState>>,
+}
+
+impl EventWaker {
+    /// End the current [`Connection::wait_for_window_events`] or
+    /// [`Connection::wait_for_subscribed_window_events`], or make the next one
+    /// return at once. Requests made before a wait returns are coalesced.
+    pub fn wake(&self) {
+        if let Some(transport) = self.transport.upgrade() {
+            mutex_lock(&transport).request_wake();
+        }
+    }
 }
 
 impl TransportState {
@@ -615,6 +638,14 @@ impl TransportState {
             output_scale: None,
             terminal_error: None,
             window_event_wake: None,
+            wake_requested: false,
+        }
+    }
+
+    fn request_wake(&mut self) {
+        self.wake_requested = true;
+        if let Some(wake) = &mut self.window_event_wake {
+            wake.signal();
         }
     }
 
@@ -2869,6 +2900,13 @@ impl Connection {
         self.wait_for_window_events_inner(timeout, false)
     }
 
+    /// Handle that ends this connection's window-event waits from any thread.
+    pub fn event_waker(&self) -> EventWaker {
+        EventWaker {
+            transport: Arc::downgrade(&self.transport),
+        }
+    }
+
     fn wait_for_window_events_inner(
         &self,
         timeout: core::time::Duration,
@@ -2879,7 +2917,8 @@ impl Connection {
             if let Some(error) = transport.terminal_error {
                 return Err(error);
             }
-            if (include_unclaimed && transport.pending_head < transport.pending_events.len())
+            if core::mem::take(&mut transport.wake_requested)
+                || (include_unclaimed && transport.pending_head < transport.pending_events.len())
                 || subscribed_window_events_pending(&transport.subscribers)
             {
                 return Ok(true);
@@ -2898,11 +2937,14 @@ impl Connection {
         // Both raw handles remain owned by the transport Arc borrowed through
         // `self`; no connection operation removes or replaces either handle.
         let ready = crate::os::wait_for_input(socket, wake, timeout)?;
-        let transport = mutex_lock(&self.transport);
+        let mut transport = mutex_lock(&self.transport);
         if let Some(error) = transport.terminal_error {
             return Err(error);
         }
-        Ok(ready)
+        // The caller rechecks its work after this return, so it has observed
+        // every request made until now.
+        let requested = core::mem::take(&mut transport.wake_requested);
+        Ok(ready || requested)
     }
 
     /// Pop the next pending event.
@@ -4110,6 +4152,69 @@ impl Connection {
     pub fn has_events(&self) -> bool {
         let transport = mutex_lock(&self.transport);
         transport.pending_head < transport.pending_events.len()
+    }
+}
+
+// Real sockets and waits exist only on Scarlet.
+#[cfg(all(test, feature = "std", target_os = "scarlet"))]
+mod event_waker_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn connection() -> (Connection, Socket) {
+        let (client, server) = Socket::pair().unwrap();
+        let connection = Connection {
+            transport: Arc::new(Mutex::new(TransportState::new(client))),
+            surfaces: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        (connection, server)
+    }
+
+    #[test]
+    fn a_wake_ends_the_current_wait_and_is_consumed_by_it() {
+        let (connection, _server) = connection();
+        let waker = connection.event_waker();
+        let waiting = std::thread::spawn(move || {
+            let started = Instant::now();
+            let ready = connection
+                .wait_for_subscribed_window_events(Duration::from_secs(5))
+                .unwrap();
+            (connection, ready, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        waker.wake();
+        waker.wake();
+        let (connection, ready, elapsed) = waiting.join().unwrap();
+        assert!(ready && elapsed < Duration::from_secs(2), "{elapsed:?}");
+        // The second request can arrive just after that wait returned.
+        let _ = connection.wait_for_subscribed_window_events(Duration::ZERO);
+        assert_eq!(
+            connection.wait_for_subscribed_window_events(Duration::from_millis(1)),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn a_wake_before_the_wait_is_not_lost() {
+        let (connection, _server) = connection();
+        connection.event_waker().wake();
+        assert_eq!(
+            connection.wait_for_window_events(Duration::from_secs(5)),
+            Ok(true)
+        );
+        assert_eq!(
+            connection.wait_for_window_events(Duration::from_millis(1)),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn a_waker_does_not_keep_the_connection_open() {
+        let (connection, _server) = connection();
+        let waker = connection.event_waker();
+        drop(connection);
+        assert!(waker.transport.upgrade().is_none());
+        waker.wake();
     }
 }
 
