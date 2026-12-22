@@ -30,28 +30,31 @@ kernel test runners.
 ## Running the Nix-built image
 
 The flake runs the AArch64 full project without `cargo scarlet`. Running and
-making a disk are separate:
+making a root filesystem disk are separate:
 
 ```sh
-nix run .#new-disk-aarch64-limine-full              # once: ./aarch64-limine-full.qcow2
+nix run .#new-rootfs-aarch64-full                   # once: ./rootfs-aarch64-full.qcow2
 nix run .#run-aarch64-limine-full                   # boot with that disk
-nix run .#new-disk-aarch64-limine-full -- work.qcow2
+nix run .#new-rootfs-aarch64-full -- work.qcow2
 nix run .#run-aarch64-limine-full -- work.qcow2
 SCARLET_QEMU_ACCEL=hvf nix run .#run-aarch64-limine-full
 ```
 
 `run-aarch64-limine-full [--boot PATH] [DISK] [runner args...]` builds the
 kernel and the initramfs into a read-only boot partition (the `split-boot`
-image) and boots it with DISK, default `./aarch64-limine-full.qcow2`, as the root filesystem on
-`/dev/vblk0`. It builds nothing that goes on the disk, so a kernel change
+image) and boots it with DISK, default `./rootfs-aarch64-full.qcow2`, as the
+root filesystem on `/dev/vblk0`. It builds nothing that goes on the disk, so a kernel change
 takes effect on the next run and the disk keeps its contents. The disk is
 attached through the virtio rootfs transport and may be qcow2 or raw.
 
-`new-disk-aarch64-limine-full [--overlay DIR]... [DISK]` builds the root
-filesystem and writes a qcow2 copy of it to DISK. The disk is the guest's
-writable state and does not refer back to the Nix store. An existing disk is
-never replaced; to start over, move or delete it and make a new one. Disks at
-the repository root are ignored by git.
+`new-rootfs-aarch64-full [--overlay DIR]... [DISK]` builds the root
+filesystem and writes a qcow2 copy of it to DISK. The disk is named after the
+root filesystem, not a project: `nix run .#run-aarch64-linuxboot-full` boots
+the same one (see
+[its README](../../projects/aarch64-linuxboot-full/README.md)). The disk is
+the guest's writable state and does not refer back to the Nix store. An
+existing disk is never replaced; to start over, move or delete it and make a
+new one. Disks at the repository root are ignored by git.
 
 `--overlay DIR` also writes the files under DIR onto the disk at the same
 paths, owned by root with their permission bits; a later DIR writes over an
@@ -60,7 +63,7 @@ the Nix store, which holds only what git tracks and may be pushed to a binary
 cache. `local/` at the repository root is ignored by git for them:
 
 ```sh
-nix run .#new-disk-aarch64-limine-full -- --overlay local/rootfs
+nix run .#new-rootfs-aarch64-full -- --overlay local/rootfs
 ```
 
 `--boot PATH`, before DISK, boots another boot partition instead of the one

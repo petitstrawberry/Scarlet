@@ -27,19 +27,23 @@ From the repository root:
 nix build .#scarlet-kernel-aarch64-limine-full
 nix build .#scarlet-image-aarch64-limine-minimal
 
-# The AArch64 full and microvm projects: make a disk once, then boot with it.
-nix run .#new-disk-aarch64-limine-full
+# The AArch64 full and microvm projects: make a root filesystem disk once,
+# then boot with it.
+nix run .#new-rootfs-aarch64-full
 nix run .#run-aarch64-limine-full
 ```
 
 See [running the Nix-built image](../development/qemu.md#running-the-nix-built-image).
-Each project's README lists its outputs. They are named after the project:
+Each project's README lists its outputs. They are named after the project,
+except a root filesystem that several projects boot, which is named after the
+image:
 
 | Output | Contents |
 | --- | --- |
 | `scarlet-kernel-<project>` | `kernel.elf` |
 | `scarlet-image-<project>` | Every image of the project's `images.nix`, or the ones it lists |
-| `scarlet-boot-<project>`, `scarlet-rootfs-<project>`, ... | One image of the project, for its runner or a new disk |
+| `scarlet-boot-<project>`, `scarlet-esp-<project>`, ... | One image of the project, for its runner |
+| `scarlet-rootfs-<image>` | A root filesystem a new disk starts from, such as `scarlet-rootfs-aarch64-full` |
 | `scarlet-userspace-<arch>` | Every userspace package some bundle or image of that architecture installs from |
 | `bundles.<system>.<arch>.<name>` | The bundles as layer lists, for other projects' `lib.mkImages` images |
 

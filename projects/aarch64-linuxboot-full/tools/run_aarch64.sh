@@ -25,18 +25,29 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
-if [[ -z $KERNEL_PATH ]]; then
-    KERNEL_PATH="$TARGET_DIR/release/scarlet"
-    [[ -f $KERNEL_PATH ]] || KERNEL_PATH="$TARGET_DIR/debug/scarlet"
+# SCARLET_QEMU_KERNEL_IMAGE is an Image made already, as
+# `nix run .#run-aarch64-linuxboot-full` passes; otherwise the kernel ELF is
+# converted beside itself.
+IMAGE="${SCARLET_QEMU_KERNEL_IMAGE:-}"
+if [[ -n $IMAGE ]]; then
+    if [[ ! -f $IMAGE ]]; then
+        echo "Error: no kernel Image at $IMAGE" >&2
+        exit 1
+    fi
+    [[ -z $KERNEL_PATH ]] || QEMU_EXTRA_ARGS=("$KERNEL_PATH" "${QEMU_EXTRA_ARGS[@]+"${QEMU_EXTRA_ARGS[@]}"}")
+else
+    if [[ -z $KERNEL_PATH ]]; then
+        KERNEL_PATH="$TARGET_DIR/release/scarlet"
+        [[ -f $KERNEL_PATH ]] || KERNEL_PATH="$TARGET_DIR/debug/scarlet"
+    fi
+    if [[ ! -f $KERNEL_PATH ]]; then
+        echo "Error: kernel not found at $KERNEL_PATH" >&2
+        exit 1
+    fi
+    # .ksym is allocatable but has no address, so it must not reach the Image.
+    IMAGE="$KERNEL_PATH.Image"
+    llvm-objcopy --remove-section=.ksym -O binary "$KERNEL_PATH" "$IMAGE"
 fi
-if [[ ! -f $KERNEL_PATH ]]; then
-    echo "Error: kernel not found at $KERNEL_PATH" >&2
-    exit 1
-fi
-
-# .ksym is allocatable but has no address, so it must not reach the Image.
-IMAGE="$KERNEL_PATH.Image"
-llvm-objcopy --remove-section=.ksym -O binary "$KERNEL_PATH" "$IMAGE"
 
 # HVF where the Mac has it, else TCG. Without VHE (HVF, cortex-a72) the
 # kernel runs at EL1 and keeps a monitor at EL2.
@@ -76,7 +87,7 @@ if [[ $QEMU_GPU != none ]]; then
     QEMU_ARGS+=(-device "$QEMU_GPU")
 fi
 
-INITRAMFS="${SCARLET_QEMU_INITRAMFS:-$PROJECT_DIR/.scarlet/images/initramfs-aarch64-linuxboot-full.cpio}"
+INITRAMFS="${SCARLET_QEMU_INITRAMFS:-$PROJECT_DIR/.scarlet/images/initramfs-aarch64-full.cpio}"
 if [[ -f $INITRAMFS ]]; then
     QEMU_ARGS+=(-initrd "$INITRAMFS")
 else
@@ -84,10 +95,10 @@ else
 fi
 
 # The root filesystem on the first virtio-mmio disk, vblk0: the project's
-# image, or a disk such as one from `nix run .#new-disk-aarch64-limine-full`
+# image, or a disk such as one from `nix run .#new-rootfs-aarch64-full`
 # (SCARLET_QEMU_ROOTFS_IMAGE_FORMAT=qcow2).
 CMDLINE="console=ttyAMA0"
-ROOTFS_IMAGE="${SCARLET_QEMU_ROOTFS_IMAGE:-$PROJECT_DIR/.scarlet/images/rootfs-aarch64-linuxboot-full.ext2}"
+ROOTFS_IMAGE="${SCARLET_QEMU_ROOTFS_IMAGE:-$PROJECT_DIR/.scarlet/images/rootfs-aarch64-full.ext2}"
 if [[ -f $ROOTFS_IMAGE ]]; then
     QEMU_ARGS+=(
         -drive "id=rootfs,file=$ROOTFS_IMAGE,format=${SCARLET_QEMU_ROOTFS_IMAGE_FORMAT:-raw},if=none"
