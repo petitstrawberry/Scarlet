@@ -2024,16 +2024,16 @@ pub fn sys_dup3(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                                 abi.set_fd_flags(newfd, if flags != 0 { FD_CLOEXEC } else { 0 });
                             newfd
                         }
-                        Err(_) => usize::MAX, // Cannot allocate specific fd
+                        Err(_) => errno::to_result(errno::EBUSY),
                     }
                 }
-                Err(_) => usize::MAX, // Handle table full
+                Err(_) => errno::to_result(errno::ENFILE), // Handle table full
             }
         } else {
-            usize::MAX // Handle not found in handle table
+            errno::to_result(errno::EBADF)
         }
     } else {
-        usize::MAX // Invalid old file descriptor
+        errno::to_result(errno::EBADF)
     }
 }
 
@@ -2263,7 +2263,7 @@ pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     let kernel_obj = match task.handle_table.get(handle) {
         Some(obj) => obj,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::EBADF),
     };
     if let Some(result) = super::log::write_from_user(&kernel_obj, &task, user_buf, count) {
         return result;
@@ -2306,7 +2306,7 @@ pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     }
     let stream = match kernel_obj.as_stream() {
         Some(stream) => stream,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::EINVAL),
     };
 
     if count == 0 {
@@ -2945,6 +2945,11 @@ pub fn sys_lseek(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 //     0
 // }
 
+const AT_STATX_SYNC_TYPE: u32 = 0x6000;
+/// Flags of `newfstatat` and `statx`: `AT_SYMLINK_NOFOLLOW`,
+/// `AT_NO_AUTOMOUNT`, `AT_EMPTY_PATH` and the synchronization type.
+const STAT_AT_FLAGS: u32 = 0x100 | 0x800 | 0x1000 | AT_STATX_SYNC_TYPE;
+
 /// Linux sys_newfstatat implementation for Scarlet VFS v2
 ///
 /// Gets file status relative to a directory file descriptor (dirfd) and path.
@@ -2971,6 +2976,9 @@ pub fn sys_newfstatat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     // Increment PC to avoid infinite loop if fstatat fails
     trapframe.increment_pc_next(&task);
+    if flags as u32 & !STAT_AT_FLAGS != 0 {
+        return errno::to_result(errno::EINVAL);
+    }
 
     // Parse path from user space
     let path_str = match parse_c_string_from_userspace(&task, pathname_ptr, MAX_PATH_LENGTH) {
@@ -3159,8 +3167,13 @@ pub fn sys_statx(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    if statx_ptr == 0 {
-        return errno::to_result(errno::EFAULT);
+    // The top mask bit is reserved, and both synchronization types at once
+    // contradict each other.
+    if mask & 0x8000_0000 != 0
+        || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
+        || flags & !STAT_AT_FLAGS != 0
+    {
+        return errno::to_result(errno::EINVAL);
     }
 
     const AT_FDCWD: i32 = -100;
@@ -4084,11 +4097,11 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             // Set file descriptor flags (IMPLEMENTED)
             if let Some(_handle) = abi.get_handle(fd) {
                 match abi.set_fd_flags(fd, arg as u32) {
-                    Ok(()) => return 0,          // Success
-                    Err(_) => return usize::MAX, // Error
+                    Ok(()) => return 0,
+                    Err(_) => return errno::to_result(errno::EBADF),
                 }
             } else {
-                return usize::MAX; // Invalid file descriptor
+                return errno::to_result(errno::EBADF);
             }
         }
         F_GETFL => {
@@ -4109,7 +4122,7 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                     new_flags &= !O_NONBLOCK_U32;
                 }
                 if abi.set_file_status_flags(fd, new_flags).is_err() {
-                    return usize::MAX;
+                    return errno::to_result(errno::EBADF);
                 }
                 // Also propagate O_NONBLOCK to the object-level Selectable if available
                 if let Some(handle) = abi.get_handle(fd) {
@@ -4122,7 +4135,7 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
                 return 0;
             } else {
-                return usize::MAX;
+                return errno::to_result(errno::EBADF);
             }
         }
         F_GETLK | F_SETLK | F_SETLKW => return super::record_lock::fcntl(abi, &task, fd, cmd, arg),
@@ -5441,6 +5454,9 @@ pub fn sys_unlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
+    if flags & !0x200 != 0 {
+        return errno::to_result(errno::EINVAL);
+    }
 
     // Copy the path page by page: it can cross into a page the task has
     // not touched yet, or one not contiguous with the first.
@@ -5465,7 +5481,7 @@ pub fn sys_unlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     let vfs = match task.vfs.read().clone() {
         Some(v) => v,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::EIO),
     };
 
     // Determine base directory for path resolution
@@ -5481,19 +5497,19 @@ pub fn sys_unlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         // Use directory file descriptor as base
         let handle = match abi.get_handle(dirfd as usize) {
             Some(h) => h,
-            None => return usize::MAX,
+            None => return errno::to_result(errno::EBADF),
         };
         let kernel_obj = match task.handle_table.get(handle) {
             Some(obj) => obj,
-            None => return usize::MAX,
+            None => return errno::to_result(errno::EBADF),
         };
         let file_obj = match kernel_obj.as_file() {
             Some(f) => f,
-            None => return usize::MAX,
+            None => return errno::to_result(errno::ENOTDIR),
         };
         let vfs_file_obj = match file_obj.as_any().downcast_ref::<VfsFileObject>() {
             Some(vfs_obj) => vfs_obj,
-            None => return usize::MAX,
+            None => return errno::to_result(errno::ENOTDIR),
         };
         (
             vfs_file_obj.get_vfs_entry().clone(),
@@ -5517,7 +5533,7 @@ pub fn sys_unlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             // Get mutable reference to VFS for removal operations
             let vfs_mut = match task.vfs.write().clone() {
                 Some(v) => v,
-                None => return usize::MAX,
+                None => return errno::to_result(errno::EIO),
             };
 
             // Check if AT_REMOVEDIR flag is set
@@ -6751,7 +6767,7 @@ pub fn sys_fchmod(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Validate the file descriptor
     let handle = match abi.get_handle(fd as usize) {
         Some(h) => h,
-        None => return usize::MAX, // Invalid file descriptor
+        None => return errno::to_result(errno::EBADF),
     };
 
     let Some(object) = task.handle_table.get(handle) else {
@@ -6871,9 +6887,9 @@ pub fn sys_readlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    // Fast path: zero-sized buffer
-    if bufsiz == 0 {
-        return 0;
+    // Linux takes the size as an `int` and rejects an empty buffer.
+    if bufsiz as i32 <= 0 {
+        return errno::to_result(errno::EINVAL);
     }
 
     // Parse the pathname
@@ -7129,6 +7145,11 @@ pub fn sys_getrandom(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     trapframe.increment_pc_next(&task);
 
+    // GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE; the last two exclude
+    // each other.
+    if flags & !7 != 0 || flags & 6 == 6 {
+        return errno::to_result(errno::EINVAL);
+    }
     if buflen == 0 {
         return 0;
     }
@@ -7188,11 +7209,6 @@ pub fn sys_getcwd(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let size = trapframe.get_arg(1);
     trapframe.increment_pc_next(&task);
 
-    // Check for invalid arguments
-    if buf_ptr == 0 || size == 0 {
-        return usize::MAX; // EFAULT or EINVAL
-    }
-
     // Get current working directory from task context
     let cwd = if let Some(vfs) = task.vfs.read().clone() {
         vfs.get_cwd_path()
@@ -7203,7 +7219,10 @@ pub fn sys_getcwd(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     // Check if buffer is large enough (including null terminator)
     if cwd_bytes.len() + 1 > size {
-        return usize::MAX; // ERANGE - buffer too small
+        return errno::to_result(errno::ERANGE);
+    }
+    if buf_ptr == 0 {
+        return errno::to_result(errno::EFAULT);
     }
 
     let Some(terminator) = buf_ptr.checked_add(cwd_bytes.len()) else {

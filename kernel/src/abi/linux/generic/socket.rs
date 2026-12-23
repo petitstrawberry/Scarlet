@@ -182,11 +182,34 @@ fn socket_error_to_errno(error: SocketError) -> usize {
     }
 }
 
+/// The socket behind a descriptor: EBADF without one, ENOTSOCK for other files.
+fn socket_for_fd(
+    abi: &LinuxAbi,
+    task: &crate::task::Task,
+    fd: i32,
+) -> Result<Arc<dyn crate::network::socket::SocketObject>, usize> {
+    let handle = abi.get_handle(fd as usize).ok_or(errno::EBADF)?;
+    task.handle_table
+        .get(handle)
+        .ok_or(errno::EBADF)?
+        .into_socket_arc()
+        .ok_or(errno::ENOTSOCK)
+}
+
 fn socket_io_error_to_errno(error: SocketError) -> usize {
     match error {
         SocketError::TimedOut | SocketError::WouldBlock => errno::EAGAIN,
         SocketError::Interrupted => errno::EINTR,
         error => socket_error_to_errno(error),
+    }
+}
+
+/// An address of a family other than the socket's.
+fn family_mismatch_errno(socket: &dyn crate::network::socket::SocketObject) -> usize {
+    if LocalSocket::from_socket_object(socket).is_some() {
+        errno::EINVAL
+    } else {
+        errno::EAFNOSUPPORT
     }
 }
 
@@ -435,7 +458,7 @@ fn read_linux_iovecs(
 pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let domain = trapframe.get_arg(0) as i32;
@@ -448,6 +471,9 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
+    if socket_flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+        return errno::to_result(errno::EINVAL);
+    }
 
     // Android uses a close-only PF_KEY socket as an RCU quiescence barrier
     // after swapping BPF maps. Scarlet's map state is synchronously visible,
@@ -512,10 +538,7 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         AF_UNIX => SocketDomain::Local,
         AF_INET => SocketDomain::Inet4,
         AF_INET6 => SocketDomain::Inet6,
-        _ => {
-            crate::println!("[linux socket] unsupported domain {}", domain);
-            return usize::MAX;
-        }
+        _ => return errno::to_result(errno::EAFNOSUPPORT),
     };
 
     // Map Linux socket type to Scarlet type
@@ -524,11 +547,21 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         SOCK_DGRAM => SocketType::Datagram,
         SOCK_RAW => SocketType::Raw,
         SOCK_SEQPACKET => SocketType::SeqPacket,
-        _ => {
-            crate::println!("[linux socket] unsupported type {}", socket_type);
-            return usize::MAX;
-        }
+        // SOCK_MAX is 11: a larger type is not a type at all.
+        11.. => return errno::to_result(errno::EINVAL),
+        _ => return errno::to_result(errno::ESOCKTNOSUPPORT),
     };
+
+    let known_protocol = match (domain, socket_base_type) {
+        // PF_UNIX itself is accepted as the protocol.
+        (AF_UNIX, _) => matches!(_protocol, 0 | AF_UNIX),
+        (_, SOCK_STREAM) => matches!(_protocol, 0 | 6),
+        (_, SOCK_DGRAM) => matches!(_protocol, 0 | 17 | 1),
+        _ => true,
+    };
+    if !known_protocol {
+        return errno::to_result(errno::EPROTONOSUPPORT);
+    }
 
     // Map protocol
     let scarlet_protocol = match scarlet_domain {
@@ -599,13 +632,13 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                         "[linux socket] failed to create INET socket protocol={:?}",
                         scarlet_protocol
                     );
-                    return usize::MAX;
+                    return errno::to_result(errno::EPROTONOSUPPORT);
                 }
             }
         }
         _ => {
             crate::println!("[linux socket] unsupported domain {:?}", scarlet_domain);
-            return usize::MAX;
+            return errno::to_result(errno::EAFNOSUPPORT);
         }
     };
     if NetworkManager::get_manager()
@@ -641,13 +674,13 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 Err(_) => {
                     // Clean up on error
                     let _ = task.handle_table.remove(handle);
-                    usize::MAX
+                    errno::to_result(errno::EMFILE)
                 }
             }
         }
         Err(_) => {
             crate::println!("[linux socket] handle table insert failed");
-            usize::MAX
+            errno::to_result(errno::EMFILE)
         }
     }
 }
@@ -670,7 +703,7 @@ pub fn sys_socket(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 pub fn sys_bind(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let sockfd = trapframe.get_arg(0) as i32;
@@ -694,19 +727,13 @@ pub fn sys_bind(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Get the file descriptor handle
     let handle_id = match abi.get_handle(sockfd as usize) {
         Some(h) => h,
-        None => {
-            crate::println!("[linux socket] bind invalid fd {}", sockfd);
-            return usize::MAX;
-        }
+        None => return errno::to_result(errno::EBADF),
     };
 
     // Get the socket object from handle table
     let socket_arc = match task.handle_table.get_arc_clone(handle_id) {
         Some(KernelObject::Socket(socket)) => socket,
-        _ => {
-            crate::println!("[linux socket] bind fd {} not socket", sockfd);
-            return usize::MAX;
-        }
+        _ => return errno::to_result(errno::ENOTSOCK),
     };
 
     // A sockaddr may straddle user pages, which need not be physically
@@ -768,17 +795,13 @@ pub fn sys_bind(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 let addr_struct = core::ptr::read_unaligned(addr_paddr as *const SockaddrIn);
                 let socket_addr = crate::network::SocketAddress::Inet(addr_struct.to_inet());
 
-                if socket_arc.bind(&socket_addr).is_err() {
-                    crate::println!("[linux socket] bind failed for INET address");
-                    return usize::MAX;
+                if let Err(error) = socket_arc.bind(&socket_addr) {
+                    return errno::to_result(socket_error_to_errno(error));
                 }
 
                 0
             }
-            _ => {
-                crate::println!("[linux socket] bind unsupported family {}", sa_family);
-                usize::MAX
-            }
+            _ => errno::to_result(family_mismatch_errno(socket_arc.as_ref())),
         }
     }
 }
@@ -800,7 +823,7 @@ pub fn sys_bind(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 pub fn sys_listen(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let sockfd = trapframe.get_arg(0) as i32;
@@ -809,31 +832,15 @@ pub fn sys_listen(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    let handle_id = match abi.get_handle(sockfd as usize) {
-        Some(h) => h,
-        None => {
-            crate::println!("[linux socket] listen invalid fd {}", sockfd);
-            return usize::MAX;
-        }
+    let socket = match socket_for_fd(abi, &task, sockfd) {
+        Ok(socket) => socket,
+        Err(error) => return errno::to_result(error),
     };
 
-    let socket = match task
-        .handle_table
-        .get(handle_id)
-        .and_then(KernelObject::into_socket_arc)
-    {
-        Some(socket) => socket,
-        None => {
-            crate::println!("[linux socket] listen fd {} not socket", sockfd);
-            return usize::MAX;
-        }
-    };
-
-    if socket.listen(backlog.max(0) as usize).is_err() {
-        return usize::MAX;
+    match socket.listen(backlog.max(0) as usize) {
+        Ok(()) => 0,
+        Err(error) => errno::to_result(socket_error_to_errno(error)),
     }
-
-    0
 }
 
 /// Linux sys_accept implementation (mock)
@@ -854,7 +861,7 @@ pub fn sys_listen(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 fn accept_with_flags(abi: &mut LinuxAbi, trapframe: &mut Trapframe, flags: i32) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let sockfd = trapframe.get_arg(0) as i32;
@@ -864,24 +871,9 @@ fn accept_with_flags(abi: &mut LinuxAbi, trapframe: &mut Trapframe, flags: i32) 
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    let handle_id = match abi.get_handle(sockfd as usize) {
-        Some(h) => h,
-        None => {
-            crate::println!("[linux socket] accept invalid fd {}", sockfd);
-            return usize::MAX;
-        }
-    };
-
-    let socket_obj = match task
-        .handle_table
-        .get(handle_id)
-        .and_then(KernelObject::into_socket_arc)
-    {
-        Some(socket) => socket,
-        None => {
-            crate::println!("[linux socket] accept fd {} not socket", sockfd);
-            return usize::MAX;
-        }
+    let socket_obj = match socket_for_fd(abi, &task, sockfd) {
+        Ok(socket) => socket,
+        Err(error) => return errno::to_result(error),
     };
 
     // Try LocalSocket first, then TcpSocket
@@ -893,8 +885,7 @@ fn accept_with_flags(abi: &mut LinuxAbi, trapframe: &mut Trapframe, flags: i32) 
         {
             tcp_socket.accept_blocking(task.get_id(), trapframe)
         } else {
-            crate::println!("[linux socket] accept not supported socket type");
-            return usize::MAX;
+            return errno::to_result(errno::EOPNOTSUPP);
         };
 
     let accepted_socket = match accepted_socket {
@@ -934,10 +925,10 @@ fn accept_with_flags(abi: &mut LinuxAbi, trapframe: &mut Trapframe, flags: i32) 
             }
             Err(_) => {
                 let _ = task.handle_table.remove(handle);
-                usize::MAX
+                errno::to_result(errno::EMFILE)
             }
         },
-        Err(_) => usize::MAX,
+        Err(_) => errno::to_result(errno::EMFILE),
     }
 }
 
@@ -975,7 +966,7 @@ pub fn sys_accept4(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 pub fn sys_connect(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let sockfd = trapframe.get_arg(0) as i32;
@@ -985,24 +976,9 @@ pub fn sys_connect(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    let handle_id = match abi.get_handle(sockfd as usize) {
-        Some(h) => h,
-        None => {
-            crate::println!("[linux socket] connect invalid fd {}", sockfd);
-            return usize::MAX;
-        }
-    };
-
-    let socket_arc = match task
-        .handle_table
-        .get(handle_id)
-        .and_then(KernelObject::into_socket_arc)
-    {
-        Some(socket) => socket,
-        None => {
-            crate::println!("[linux socket] connect fd {} not socket", sockfd);
-            return usize::MAX;
-        }
+    let socket_arc = match socket_for_fd(abi, &task, sockfd) {
+        Ok(socket) => socket,
+        Err(error) => return errno::to_result(error),
     };
 
     let mut addr_bytes = [0u8; 128];
@@ -1086,8 +1062,7 @@ pub fn sys_connect(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 }
             }
             _ => {
-                crate::println!("[linux socket] connect unsupported family {}", sa_family);
-                return usize::MAX;
+                return errno::to_result(family_mismatch_errno(socket_arc.as_ref()));
             }
         }
     }
@@ -1112,7 +1087,7 @@ pub fn sys_connect(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 pub fn sys_getsockname(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let sockfd = trapframe.get_arg(0) as i32;
@@ -1124,10 +1099,7 @@ pub fn sys_getsockname(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     let handle_id = match abi.get_handle(sockfd as usize) {
         Some(h) => h,
-        None => {
-            crate::println!("[linux socket] getsockname invalid fd {}", sockfd);
-            return usize::MAX;
-        }
+        None => return errno::to_result(errno::EBADF),
     };
     if let Some(object) = task.handle_table.get(handle_id)
         && let Some(socket) = netlink::from_object(&object)
@@ -1141,23 +1113,16 @@ pub fn sys_getsockname(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         .and_then(KernelObject::into_socket_arc)
     {
         Some(socket) => socket,
-        None => {
-            crate::println!("[linux socket] getsockname fd {} not socket", sockfd);
-            return usize::MAX;
-        }
+        None => return errno::to_result(errno::ENOTSOCK),
     };
 
     if addr_ptr == 0 || addrlen_ptr == 0 {
-        crate::println!("[linux socket] getsockname invalid pointers");
-        return usize::MAX;
+        return errno::to_result(errno::EFAULT);
     }
 
     let socket_addr = match socket_arc.getsockname() {
         Ok(addr) => addr,
-        Err(_) => {
-            crate::println!("[linux socket] getsockname failed");
-            return usize::MAX;
-        }
+        Err(error) => return errno::to_result(socket_error_to_errno(error)),
     };
 
     match write_socket_address_to_user(&task, addr_ptr, addrlen_ptr, socket_addr) {
@@ -1200,7 +1165,7 @@ fn write_netlink_address(
 pub fn sys_getpeername(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let sockfd = trapframe.get_arg(0) as i32;
@@ -1210,37 +1175,18 @@ pub fn sys_getpeername(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    let handle_id = match abi.get_handle(sockfd as usize) {
-        Some(h) => h,
-        None => {
-            crate::println!("[linux socket] getpeername invalid fd {}", sockfd);
-            return usize::MAX;
-        }
-    };
-
-    let socket_arc = match task
-        .handle_table
-        .get(handle_id)
-        .and_then(KernelObject::into_socket_arc)
-    {
-        Some(socket) => socket,
-        None => {
-            crate::println!("[linux socket] getpeername fd {} not socket", sockfd);
-            return usize::MAX;
-        }
+    let socket_arc = match socket_for_fd(abi, &task, sockfd) {
+        Ok(socket) => socket,
+        Err(error) => return errno::to_result(error),
     };
 
     if addr_ptr == 0 || addrlen_ptr == 0 {
-        crate::println!("[linux socket] getpeername invalid pointers");
-        return usize::MAX;
+        return errno::to_result(errno::EFAULT);
     }
 
     let socket_addr = match socket_arc.getpeername() {
         Ok(addr) => addr,
-        Err(_) => {
-            crate::println!("[linux socket] getpeername failed");
-            return usize::MAX;
-        }
+        Err(error) => return errno::to_result(socket_error_to_errno(error)),
     };
 
     match write_socket_address_to_user(&task, addr_ptr, addrlen_ptr, socket_addr) {
@@ -1269,7 +1215,7 @@ pub fn sys_getpeername(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 pub fn sys_getsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let sockfd = trapframe.get_arg(0) as i32;
@@ -1302,17 +1248,9 @@ pub fn sys_getsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         if optlen < size_of::<i32>() as u32 {
             return errno::to_result(errno::EINVAL);
         }
-        let handle = match abi.get_handle(sockfd as usize) {
-            Some(handle) => handle,
-            None => return errno::to_result(errno::EBADF),
-        };
-        let socket = match task
-            .handle_table
-            .get(handle)
-            .and_then(KernelObject::into_socket_arc)
-        {
-            Some(socket) => socket,
-            None => return errno::to_result(errno::ENOTSOCK),
+        let socket = match socket_for_fd(abi, &task, sockfd) {
+            Ok(socket) => socket,
+            Err(error) => return errno::to_result(error),
         };
         let value = match socket_status_option(socket.as_ref(), optname) {
             Ok(value) => value,
@@ -1330,17 +1268,9 @@ pub fn sys_getsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         if optlen < size_of::<i32>() as u32 {
             return errno::to_result(errno::EINVAL);
         }
-        let handle = match abi.get_handle(sockfd as usize) {
-            Some(handle) => handle,
-            None => return errno::to_result(errno::EBADF),
-        };
-        let socket = match task
-            .handle_table
-            .get(handle)
-            .and_then(KernelObject::into_socket_arc)
-        {
-            Some(socket) => socket,
-            None => return errno::to_result(errno::ENOTSOCK),
+        let socket = match socket_for_fd(abi, &task, sockfd) {
+            Ok(socket) => socket,
+            Err(error) => return errno::to_result(error),
         };
         let local_socket = match LocalSocket::from_socket_object(socket.as_ref()) {
             Some(socket) => socket,
@@ -1389,17 +1319,9 @@ pub fn sys_getsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         if optlen < size_of::<LinuxUcred>() as u32 {
             return errno::to_result(errno::EINVAL);
         }
-        let handle = match abi.get_handle(sockfd as usize) {
-            Some(handle) => handle,
-            None => return errno::to_result(errno::EBADF),
-        };
-        let socket = match task
-            .handle_table
-            .get(handle)
-            .and_then(KernelObject::into_socket_arc)
-        {
-            Some(socket) => socket,
-            None => return errno::to_result(errno::ENOTSOCK),
+        let socket = match socket_for_fd(abi, &task, sockfd) {
+            Ok(socket) => socket,
+            Err(error) => return errno::to_result(error),
         };
         let local_socket = match LocalSocket::from_socket_object(socket.as_ref()) {
             Some(socket) => socket,
@@ -1451,17 +1373,9 @@ pub fn sys_getsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         if optlen < timeval_size as u32 {
             return errno::to_result(errno::EINVAL);
         }
-        let handle = match abi.get_handle(sockfd as usize) {
-            Some(handle) => handle,
-            None => return errno::to_result(errno::EBADF),
-        };
-        let socket = match task
-            .handle_table
-            .get(handle)
-            .and_then(KernelObject::into_socket_arc)
-        {
-            Some(socket) => socket,
-            None => return errno::to_result(errno::ENOTSOCK),
+        let socket = match socket_for_fd(abi, &task, sockfd) {
+            Ok(socket) => socket,
+            Err(error) => return errno::to_result(error),
         };
         let control = match socket.as_control_ops() {
             Some(control) => control,
@@ -1492,6 +1406,9 @@ pub fn sys_getsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         return 0;
     }
 
+    if let Err(error) = socket_for_fd(abi, &task, sockfd) {
+        return errno::to_result(error);
+    }
     // Fallback for options that are not semantically important yet.
     if optlen >= 4 && optval_ptr != 0 {
         if copy_to_user(&task, optval_ptr, &1u32.to_ne_bytes()).is_err()
@@ -1523,7 +1440,7 @@ pub fn sys_getsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 pub fn sys_setsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let sockfd = trapframe.get_arg(0) as i32;
@@ -1554,17 +1471,9 @@ pub fn sys_setsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         if copy_from_user(&task, optval_ptr, &mut value).is_err() {
             return errno::to_result(errno::EFAULT);
         }
-        let handle = match abi.get_handle(sockfd as usize) {
-            Some(handle) => handle,
-            None => return errno::to_result(errno::EBADF),
-        };
-        let socket = match task
-            .handle_table
-            .get(handle)
-            .and_then(KernelObject::into_socket_arc)
-        {
-            Some(socket) => socket,
-            None => return errno::to_result(errno::ENOTSOCK),
+        let socket = match socket_for_fd(abi, &task, sockfd) {
+            Ok(socket) => socket,
+            Err(error) => return errno::to_result(error),
         };
         let local_socket = match LocalSocket::from_socket_object(socket.as_ref()) {
             Some(socket) => socket,
@@ -1591,17 +1500,9 @@ pub fn sys_setsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             Ok(timeout_ms) => timeout_ms,
             Err(error) => return errno::to_result(error),
         };
-        let handle = match abi.get_handle(sockfd as usize) {
-            Some(handle) => handle,
-            None => return errno::to_result(errno::EBADF),
-        };
-        let socket = match task
-            .handle_table
-            .get(handle)
-            .and_then(KernelObject::into_socket_arc)
-        {
-            Some(socket) => socket,
-            None => return errno::to_result(errno::ENOTSOCK),
+        let socket = match socket_for_fd(abi, &task, sockfd) {
+            Ok(socket) => socket,
+            Err(error) => return errno::to_result(error),
         };
         let control = match socket.as_control_ops() {
             Some(control) => control,
@@ -1619,15 +1520,18 @@ pub fn sys_setsockopt(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         };
     }
 
-    // Mock implementation - always succeed
-    0
+    // Options without an implementation are accepted and ignored.
+    match socket_for_fd(abi, &task, sockfd) {
+        Ok(_) => 0,
+        Err(error) => errno::to_result(error),
+    }
 }
 
 /// Linux sys_sendmsg implementation (minimal)
 pub fn sys_sendmsg(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let sockfd = trapframe.get_arg(0);
@@ -1974,7 +1878,7 @@ pub fn sys_sendmmsg(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 pub fn sys_recvmsg(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let task = match mytask() {
         Some(t) => t,
-        None => return usize::MAX,
+        None => return errno::to_result(errno::ESRCH),
     };
 
     let sockfd = trapframe.get_arg(0);
@@ -2882,7 +2786,11 @@ pub fn sys_socketpair(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     // Validate domain - socketpair only supports AF_UNIX
     if domain != AF_UNIX {
-        return errno::to_result(errno::EAFNOSUPPORT);
+        return errno::to_result(if domain == AF_INET {
+            errno::EOPNOTSUPP
+        } else {
+            errno::EAFNOSUPPORT
+        });
     }
 
     // Extract socket type flags
@@ -2895,6 +2803,7 @@ pub fn sys_socketpair(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         SOCK_STREAM => SocketType::Stream,
         SOCK_DGRAM => SocketType::Datagram,
         SOCK_SEQPACKET => SocketType::SeqPacket,
+        11.. => return errno::to_result(errno::EINVAL),
         _ => return errno::to_result(errno::ESOCKTNOSUPPORT),
     };
 

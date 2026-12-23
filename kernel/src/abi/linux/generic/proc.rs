@@ -2194,7 +2194,7 @@ pub fn sys_memfd_create(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize 
         Ok(file) => file,
         Err(e) => {
             crate::println!("[sys_memfd_create] Failed to create memfd: {:?}", e);
-            return usize::MAX;
+            return errno::to_result(errno::ENOMEM);
         }
     };
 
@@ -2206,7 +2206,7 @@ pub fn sys_memfd_create(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize 
         Ok(h) => h,
         Err(_) => {
             crate::println!("[sys_memfd_create] Failed to insert handle into table");
-            return usize::MAX;
+            return errno::to_result(errno::ENFILE);
         }
     };
 
@@ -2217,7 +2217,7 @@ pub fn sys_memfd_create(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize 
             // Clean up on error
             let _ = task.handle_table.remove(handle);
             crate::println!("[sys_memfd_create] Failed to allocate fd");
-            return usize::MAX;
+            return errno::to_result(errno::EMFILE);
         }
     };
 

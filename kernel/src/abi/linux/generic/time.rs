@@ -1265,19 +1265,30 @@ pub fn sys_clock_getres(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize
         None => return usize::MAX,
     };
 
-    let _clk_id = trapframe.get_arg(0) as i32;
+    let clock_id = trapframe.get_arg(0) as i32;
     let res_ptr = trapframe.get_arg(1);
 
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
+    let tv_nsec = match clock_id {
+        // Clocks are read from the hardware counter and timers are
+        // programmed in nanoseconds. Only the coarse clocks promise less.
+        CLOCK_REALTIME
+        | CLOCK_MONOTONIC
+        | CLOCK_PROCESS_CPUTIME_ID
+        | CLOCK_THREAD_CPUTIME_ID
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_BOOTTIME
+        | CLOCK_REALTIME_ALARM
+        | CLOCK_BOOTTIME_ALARM => 1,
+        CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => 4_000_000,
+        _ => return errno::to_result(errno::EINVAL),
+    };
     if res_ptr == 0 {
         return 0;
     }
-    let resolution = TimeSpec {
-        tv_sec: 0,
-        tv_nsec: 1_000_000,
-    };
+    let resolution = TimeSpec { tv_sec: 0, tv_nsec };
     write_clock_timespec(&task, res_ptr, &resolution).map_or_else(errno::to_result, |_| 0)
 }
 

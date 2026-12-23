@@ -165,6 +165,12 @@ fn mmap_for_task(abi: &mut LinuxAbi, trapframe: &Trapframe, task: &crate::task::
         return to_result(errno::EINVAL);
     }
 
+    // MAP_SHARED, MAP_PRIVATE and MAP_SHARED_VALIDATE. A mapping without a
+    // type is an error for anonymous memory too.
+    if !matches!(flags & 0xf, 1..=3) {
+        return to_result(errno::EINVAL);
+    }
+
     if !crate::vm::vmem::VirtualMemoryPermission::supports_user_protection(prot) {
         return to_result(errno::EACCES);
     }
@@ -199,7 +205,7 @@ fn mmap_for_task(abi: &mut LinuxAbi, trapframe: &Trapframe, task: &crate::task::
 
     // Handle file-backed mappings
     if fd == -1 {
-        return to_result(errno::EINVAL);
+        return to_result(errno::EBADF);
     }
 
     // Get handle from Linux fd
@@ -559,8 +565,11 @@ pub fn sys_mprotect(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     trapframe.increment_pc_next(&task);
 
-    if length == 0 || !addr.is_multiple_of(PAGE_SIZE) || prot & !0x7 != 0 {
+    if !addr.is_multiple_of(PAGE_SIZE) || prot & !0x7 != 0 {
         return to_result(errno::EINVAL);
+    }
+    if length == 0 {
+        return 0;
     }
     let Some(aligned_length) = length
         .checked_add(PAGE_SIZE - 1)
@@ -601,11 +610,13 @@ pub fn sys_madvise(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 }
 
 fn madvise_for_task(task: &crate::task::Task, addr: usize, length: usize, advice: usize) -> usize {
+    // Linux 6.1's advice values; arguments are checked before an empty range
+    // succeeds, because callers probe support with a length of zero.
+    if !matches!(advice, 0..=4 | 8..=25 | 100 | 101) || !addr.is_multiple_of(PAGE_SIZE) {
+        return to_result(errno::EINVAL);
+    }
     if length == 0 {
         return 0;
-    }
-    if !addr.is_multiple_of(PAGE_SIZE) {
-        return to_result(errno::EINVAL);
     }
     let Some(end) = length
         .checked_add(PAGE_SIZE - 1)
@@ -705,9 +716,19 @@ pub fn sys_msync(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     let addr = trapframe.get_arg(0);
     let length = trapframe.get_arg(1);
-    let _flags = trapframe.get_arg(2);
+    let flags = trapframe.get_arg(2);
 
     trapframe.increment_pc_next(&task);
+
+    const MS_ASYNC: usize = 1;
+    const MS_INVALIDATE: usize = 2;
+    const MS_SYNC: usize = 4;
+    if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+        || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC
+        || !addr.is_multiple_of(PAGE_SIZE)
+    {
+        return to_result(errno::EINVAL);
+    }
 
     if length != 0 && !user_range_is_mapped(&task, addr, length) {
         return to_result(errno::ENOMEM);
@@ -772,9 +793,19 @@ pub fn sys_mlockall(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         None => return usize::MAX,
     };
 
-    let _flags = trapframe.get_arg(0);
+    let flags = trapframe.get_arg(0);
 
     trapframe.increment_pc_next(&task);
+
+    const MCL_CURRENT: usize = 1;
+    const MCL_FUTURE: usize = 2;
+    const MCL_ONFAULT: usize = 4;
+    // MCL_ONFAULT only modifies the other two.
+    if flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0
+        || flags & (MCL_CURRENT | MCL_FUTURE) == 0
+    {
+        return to_result(errno::EINVAL);
+    }
 
     0
 }
@@ -830,7 +861,13 @@ pub fn sys_mincore(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 /// `MLOCK_ONFAULT` has no observable difference without page eviction support,
 /// so this shares the same compatibility behavior as `mlock`.
 pub fn sys_mlock2(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
-    let _flags = trapframe.get_arg(2);
+    const MLOCK_ONFAULT: usize = 1;
+    if trapframe.get_arg(2) & !MLOCK_ONFAULT != 0 {
+        if let Some(task) = mytask() {
+            trapframe.increment_pc_next(&task);
+        }
+        return to_result(errno::EINVAL);
+    }
     sys_mlock(abi, trapframe)
 }
 
@@ -847,11 +884,7 @@ pub fn sys_munmap(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     // Input validation
     if length == 0 || !vaddr.is_multiple_of(PAGE_SIZE) {
-        return usize::MAX; // -EINVAL
-    }
-
-    if vaddr == 0 {
-        return usize::MAX; // -EINVAL
+        return to_result(errno::EINVAL);
     }
 
     // Remove the mapping range, splitting existing mappings if necessary
