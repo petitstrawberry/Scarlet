@@ -138,7 +138,8 @@ const KVM_RISCV_SBI_EXT_HSM: usize = 5;
 const KVM_RISCV_SBI_EXT_DBCN: usize = 9;
 const KVM_RISCV_SBI_EXT_SUSP: usize = 11;
 
-const DEFAULT_ISA: u64 = 0x14110d;
+/// RV64 with A, C, D, F, I and M, supervisor and user mode, as in `misa`.
+const DEFAULT_ISA: u64 = 0x14112d;
 const DEFAULT_SATP_MODE: u64 = 8;
 
 #[derive(Clone, Copy)]

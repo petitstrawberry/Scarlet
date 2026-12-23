@@ -1,176 +1,199 @@
-extern crate alloc;
+//! A 16550A UART, whose registers are bytes next to each other.
+//!
+//! Its line is infinitely fast: what the guest transmits is gone at once, and the
+//! next byte that it receives is there as soon as it has read the last one.
 
-use alloc::string::String;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use alloc::vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use scarlet_std::sync::RwLock;
+use scarlet_std::sync::Mutex;
 
-use crate::device::{DeviceFdt, FdtNodeInfo, FdtValue, IrqLine, MmioDevice};
-use scarlet_std::print;
+use crate::console::Console;
+use crate::device::{IrqLine, MmioDevice};
 
-const THR: u64 = 0x00;
-const RBR: u64 = 0x00;
-const IER: u64 = 0x01;
-const FCR: u64 = 0x02;
-const IIR: u64 = 0x02;
-const LCR: u64 = 0x03;
-const MCR: u64 = 0x04;
-const LSR: u64 = 0x05;
-const MSR: u64 = 0x06;
-const SCR: u64 = 0x07;
+pub const SIZE: u64 = 0x100;
+/// The input clock in Hz, which the guest divides for the baud rate.
+pub const CLOCK: u32 = 3_686_400;
 
-const LSR_TX_EMPTY: u8 = 0x20;
-const LSR_RX_READY: u8 = 0x01;
-
-/// NS16550A UART with lock-free register access.
-///
-/// Concurrency:
-/// - MMIO thread: read/write all registers
-/// - UART input thread: write rx_byte, set lsr RX_READY, trigger irq
-///
-/// Atomic fields handle the race between these threads without locks.
-pub struct Ns16550a {
-    base: u64,
-    irq: u32,
-    lsr: AtomicU8,
-    rx_byte: AtomicU8,
-    rx_valid: AtomicBool,
-    lcr: AtomicU8,
-    scr: AtomicU8,
-    /// Set once during init, read thereafter. RwLock for the one-time write.
-    irq_out: RwLock<Option<IrqLine>>,
+mod register {
+    /// Receive and transmit, or the low byte of the divisor.
+    pub const DATA: u64 = 0;
+    /// Interrupt enable, or the high byte of the divisor.
+    pub const INTERRUPT_ENABLE: u64 = 1;
+    /// Interrupt identification when read, FIFO control when written.
+    pub const INTERRUPT_ID: u64 = 2;
+    pub const LINE_CONTROL: u64 = 3;
+    pub const MODEM_CONTROL: u64 = 4;
+    pub const LINE_STATUS: u64 = 5;
+    pub const MODEM_STATUS: u64 = 6;
+    pub const SCRATCH: u64 = 7;
 }
 
-impl Ns16550a {
-    pub fn new(base: u64) -> Self {
-        Self {
-            base,
-            irq: 10,
-            lsr: AtomicU8::new(LSR_TX_EMPTY),
-            rx_byte: AtomicU8::new(0),
-            rx_valid: AtomicBool::new(false),
-            lcr: AtomicU8::new(0),
-            scr: AtomicU8::new(0),
-            irq_out: RwLock::new(None),
-        }
-    }
+const ENABLE_RECEIVE: u8 = 1 << 0;
+const ENABLE_TRANSMIT: u8 = 1 << 1;
 
-    pub fn with_irq(base: u64, irq: u32) -> Self {
+const ID_NONE: u8 = 0x1;
+const ID_TRANSMIT: u8 = 0x2;
+const ID_RECEIVE: u8 = 0x4;
+const ID_FIFO: u8 = 0xc0;
+
+const FIFO_ENABLE: u8 = 1 << 0;
+const FIFO_CLEAR_RECEIVE: u8 = 1 << 1;
+
+const LINE_DIVISOR_ACCESS: u8 = 1 << 7;
+const LINE_DATA_READY: u8 = 1 << 0;
+const LINE_TRANSMIT_EMPTY: u8 = 1 << 5 | 1 << 6;
+
+const MODEM_LOOPBACK: u8 = 1 << 4;
+/// Carrier detected, data set ready, clear to send.
+const MODEM_CONNECTED: u8 = 0xb0;
+
+#[derive(Default)]
+struct State {
+    interrupt_enable: u8,
+    fifo: bool,
+    line_control: u8,
+    modem_control: u8,
+    scratch: u8,
+    divisor: [u8; 2],
+    /// Whether the guest has not been told yet that the transmitter is empty.
+    transmit_interrupt: bool,
+    /// What the guest sent to itself.
+    loopback: VecDeque<u8>,
+}
+
+pub struct Uart {
+    /// The input is that of another device if this is not the console.
+    receives: bool,
+    console: Arc<Console>,
+    irq: IrqLine,
+    state: Mutex<State>,
+}
+
+impl Uart {
+    pub fn new(console: Arc<Console>, receives: bool, irq: IrqLine) -> Self {
         Self {
-            base,
+            receives,
+            console,
             irq,
-            lsr: AtomicU8::new(LSR_TX_EMPTY),
-            rx_byte: AtomicU8::new(0),
-            rx_valid: AtomicBool::new(false),
-            lcr: AtomicU8::new(0),
-            scr: AtomicU8::new(0),
-            irq_out: RwLock::new(None),
+            state: Mutex::new(State::default()),
         }
     }
 
-    pub fn clone_inner(&self) -> Arc<Self> {
-        Arc::new(Self {
-            base: self.base,
-            irq: self.irq,
-            lsr: AtomicU8::new(self.lsr.load(Ordering::Relaxed)),
-            rx_byte: AtomicU8::new(self.rx_byte.load(Ordering::Relaxed)),
-            rx_valid: AtomicBool::new(self.rx_valid.load(Ordering::Relaxed)),
-            lcr: AtomicU8::new(self.lcr.load(Ordering::Relaxed)),
-            scr: AtomicU8::new(self.scr.load(Ordering::Relaxed)),
-            irq_out: RwLock::new(self.irq_out.read().clone()),
-        })
+    /// Tell the guest about new input.
+    pub fn receive(&self) {
+        self.update_interrupt(&self.state.lock());
     }
 
-    pub fn set_irq_out(&self, irq_line: IrqLine) {
-        *self.irq_out.write() = Some(irq_line);
+    fn has_data(&self, state: &State) -> bool {
+        if state.modem_control & MODEM_LOOPBACK != 0 {
+            return !state.loopback.is_empty();
+        }
+        self.receives && self.console.has_input()
     }
 
-    pub fn trigger_rx(&self) {
-        self.lsr.fetch_or(LSR_RX_READY, Ordering::Release);
-        if let Some(ref irq_out) = *self.irq_out.read() {
-            irq_out.set(true);
+    fn take_data(&self, state: &mut State) -> u8 {
+        if state.modem_control & MODEM_LOOPBACK != 0 {
+            return state.loopback.pop_front().unwrap_or(0);
+        }
+        let mut byte = [0];
+        if self.receives {
+            self.console.read(&mut byte);
+        }
+        byte[0]
+    }
+
+    /// The most urgent interrupt that the guest wants.
+    fn interrupt(&self, state: &State) -> u8 {
+        if state.interrupt_enable & ENABLE_RECEIVE != 0 && self.has_data(state) {
+            ID_RECEIVE
+        } else if state.interrupt_enable & ENABLE_TRANSMIT != 0 && state.transmit_interrupt {
+            ID_TRANSMIT
+        } else {
+            ID_NONE
         }
     }
 
-    pub fn trigger_rx_with_byte(&self, byte: u8) {
-        self.rx_byte.store(byte, Ordering::Relaxed);
-        self.rx_valid.store(true, Ordering::Relaxed);
-        self.lsr.fetch_or(LSR_RX_READY, Ordering::Release);
-        // print!("[UART] trigger_rx_with_byte(byte={:#x}) irq_out={}\n", byte, self.irq_out.read().is_some());
-        if let Some(ref irq_out) = *self.irq_out.read() {
-            irq_out.set(true);
-        }
-    }
-}
-
-impl MmioDevice for Ns16550a {
-    fn base(&self) -> u64 {
-        self.base
+    fn update_interrupt(&self, state: &State) {
+        self.irq.set(self.interrupt(state) != ID_NONE);
     }
 
-    fn size(&self) -> u64 {
-        0x1000
-    }
-
-    fn read(&self, offset: u64, _size: u8) -> u64 {
+    fn read_register(&self, state: &mut State, offset: u64) -> u8 {
+        let divisor = state.line_control & LINE_DIVISOR_ACCESS != 0;
         match offset {
-            RBR => {
-                self.lsr.fetch_and(!LSR_RX_READY, Ordering::Acquire);
-                if let Some(ref irq_out) = *self.irq_out.read() {
-                    irq_out.set(false);
+            register::DATA if divisor => state.divisor[0],
+            register::DATA => self.take_data(state),
+            register::INTERRUPT_ENABLE if divisor => state.divisor[1],
+            register::INTERRUPT_ENABLE => state.interrupt_enable,
+            register::INTERRUPT_ID => {
+                let id = self.interrupt(state);
+                if id == ID_TRANSMIT {
+                    state.transmit_interrupt = false;
                 }
-                let byte = if self.rx_valid.swap(false, Ordering::Acquire) {
-                    self.rx_byte.load(Ordering::Relaxed)
-                } else {
-                    0
-                };
-                byte as u64
+                id | if state.fifo { ID_FIFO } else { 0 }
             }
-            IER => 0,
-            IIR => 0x01,
-            LCR => self.lcr.load(Ordering::Relaxed) as u64,
-            MCR => 0,
-            LSR => self.lsr.load(Ordering::Acquire) as u64,
-            MSR => 0,
-            SCR => self.scr.load(Ordering::Relaxed) as u64,
+            register::LINE_CONTROL => state.line_control,
+            register::MODEM_CONTROL => state.modem_control,
+            register::LINE_STATUS => {
+                let ready = self.has_data(state);
+                LINE_TRANSMIT_EMPTY | if ready { LINE_DATA_READY } else { 0 }
+            }
+            register::MODEM_STATUS if state.modem_control & MODEM_LOOPBACK != 0 => {
+                // The outputs DTR, RTS, OUT1, OUT2 are the inputs DSR, CTS, RI, DCD.
+                let outputs = state.modem_control;
+                (outputs & 0x1) << 5 | (outputs & 0x2) << 3 | (outputs & 0xc) << 4
+            }
+            register::MODEM_STATUS => MODEM_CONNECTED,
+            register::SCRATCH => state.scratch,
             _ => 0,
         }
     }
 
-    fn write(&self, offset: u64, _size: u8, data: u64) {
-        let byte = data as u8;
+    fn write_register(&self, state: &mut State, offset: u64, value: u8) {
+        let divisor = state.line_control & LINE_DIVISOR_ACCESS != 0;
         match offset {
-            THR => {
-                print!("{}", byte as char);
+            register::DATA if divisor => state.divisor[0] = value,
+            register::DATA => {
+                if state.modem_control & MODEM_LOOPBACK != 0 {
+                    state.loopback.push_back(value);
+                    // Nothing longer is in a FIFO.
+                    state.loopback.truncate(16);
+                } else {
+                    self.console.write(&[value]);
+                }
+                state.transmit_interrupt = true;
             }
-            IER => {}
-            FCR => {}
-            LCR => {
-                self.lcr.store(byte, Ordering::Relaxed);
+            register::INTERRUPT_ENABLE if divisor => state.divisor[1] = value,
+            register::INTERRUPT_ENABLE => {
+                if value & !state.interrupt_enable & ENABLE_TRANSMIT != 0 {
+                    state.transmit_interrupt = true;
+                }
+                state.interrupt_enable = value & 0xf;
             }
-            MCR => {}
-            SCR => {
-                self.scr.store(byte, Ordering::Relaxed);
+            register::INTERRUPT_ID => {
+                state.fifo = value & FIFO_ENABLE != 0;
+                if value & FIFO_CLEAR_RECEIVE != 0 {
+                    state.loopback.clear();
+                }
             }
+            register::LINE_CONTROL => state.line_control = value,
+            register::MODEM_CONTROL => state.modem_control = value & 0x1f,
+            register::SCRATCH => state.scratch = value,
             _ => {}
         }
     }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
 }
 
-impl DeviceFdt for Ns16550a {
-    fn fdt_node(&self) -> Option<FdtNodeInfo> {
-        Some(FdtNodeInfo {
-            name: alloc::format!("serial@{:x}", self.base),
-            compatible: String::from("ns16550a"),
-            reg: vec![(self.base, 0x100)],
-            interrupts: vec![self.irq],
-            interrupt_parent: None,
-            extra: vec![(String::from("clock-frequency"), FdtValue::U32(3686400))],
-        })
+impl MmioDevice for Uart {
+    fn read(&self, offset: u64, _size: u8) -> u64 {
+        let mut state = self.state.lock();
+        let value = self.read_register(&mut state, offset);
+        self.update_interrupt(&state);
+        value.into()
+    }
+
+    fn write(&self, offset: u64, _size: u8, data: u64) {
+        let mut state = self.state.lock();
+        self.write_register(&mut state, offset, data as u8);
+        self.update_interrupt(&state);
     }
 }

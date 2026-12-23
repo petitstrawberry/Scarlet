@@ -58,6 +58,10 @@ pub struct VmIrqLine {
     pub reserved: u32,
 }
 
+/// Return the frequency of the guest's timer in Hz, which has to be described to
+/// a RISC-V guest. The argument is ignored.
+pub const VM_GET_TIMER_FREQUENCY: u32 = 0x08;
+
 const _: () = {
     assert!(core::mem::size_of::<VmInterruptController>() == 16);
     assert!(core::mem::size_of::<VmIrqLine>() == 16);

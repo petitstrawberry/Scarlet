@@ -28,7 +28,9 @@ pub struct MmioInfo {
     pub reg: u32,
     pub size: u8,
     pub is_write: bool,
-    pub _padding: [u8; 2],
+    /// How a read fills the rest of its register: see [`Self::loaded`].
+    pub extend: u8,
+    pub _padding: u8,
 }
 
 const _: () = {
@@ -39,11 +41,25 @@ const _: () = {
     assert!(core::mem::offset_of!(MmioInfo, reg) == 16);
     assert!(core::mem::offset_of!(MmioInfo, size) == 20);
     assert!(core::mem::offset_of!(MmioInfo, is_write) == 21);
+    assert!(core::mem::offset_of!(MmioInfo, extend) == 22);
 };
 
 impl MmioInfo {
     pub fn is_write(&self) -> bool {
         self.is_write
+    }
+
+    /// The value that the register `reg` gets from a read that found `data`.
+    pub fn loaded(&self, data: u64) -> u64 {
+        const SIGN_64: u8 = 1;
+        const SIGN_32: u8 = 2;
+        let unused = 64 - u32::from(self.size.clamp(1, 8)) * 8;
+        let sign_extended = ((data << unused) as i64 >> unused) as u64;
+        match self.extend {
+            SIGN_64 => sign_extended,
+            SIGN_32 => sign_extended & 0xffff_ffff,
+            _ => data << unused >> unused,
+        }
     }
 }
 

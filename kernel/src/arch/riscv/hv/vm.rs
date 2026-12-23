@@ -825,6 +825,8 @@ impl ControlOps for Riscv64VmObject {
                 self.fast_path_flags.store(arg as u32, Ordering::Relaxed);
                 Ok(0)
             }
+            VM_GET_TIMER_FREQUENCY => i32::try_from(super::trap::time_frequency_hz())
+                .map_err(|_| "Timer frequency out of range"),
             VM_SET_IRQ_LINE => {
                 // SAFETY: the record consists of integers.
                 let line: VmIrqLine = unsafe { read_record(arg) }?;
@@ -847,6 +849,7 @@ impl ControlOps for Riscv64VmObject {
             (vm_ctl::GET_VCPU_COUNT, "Get vCPU count"),
             (VM_SET_FAST_PATH, "Set fast path flags"),
             (VM_SET_IRQ_LINE, "Set an interrupt line"),
+            (VM_GET_TIMER_FREQUENCY, "Get the guest timer frequency"),
         ]
     }
 }
