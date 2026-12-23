@@ -172,7 +172,7 @@ the target address space; PID visibility alone does not authorize inspection.
 ### Signals & IPC
 | Syscall | Status | Notes |
 |---------|--------|-------|
-| `rt_sigaction` | ⚠️ Partial | Retains handlers and action flags; custom delivery requires an architecture signal-frame implementation. AArch64 has handler frames and `rt_sigreturn`. |
+| `rt_sigaction` | ⚠️ Partial | Retains handlers and action flags; custom delivery requires an architecture signal-frame implementation. AArch64 and RISC-V have handler frames and `rt_sigreturn`. |
 | `rt_sigprocmask` | ✅ Supported | Updates thread masks while preserving unmaskable signals. |
 | `sigaltstack`, `rt_sigtimedwait`, `rt_sigqueueinfo` | ⚠️ Partial | Alternate-stack state, pending-signal waits and queued process signals; architecture and target restrictions still apply. |
 | `futex` | ⚠️ Partial | WAIT/WAKE, bitset variants and REQUEUE/CMP_REQUEUE with cancellation cleanup. PI futexes remain unsupported. |
@@ -200,7 +200,7 @@ Socket syscalls have real implementations backed by the kernel network stack.
 | KVM VM/vCPU lifecycle | ✅ Supported | `KVM_CREATE_VM`, `KVM_CREATE_VCPU`, `KVM_RUN`. |
 | KVM memory slots | ✅ Supported | `KVM_SET_USER_MEMORY_REGION`. |
 | KVM register access | ✅ Supported | Architecture-specific RISC-V and AArch64 register paths. |
-| KVM IRQ/device ioctls | ⚠️ Partial | Enough for current kvmtool/Firecracker-class workloads; not full KVM parity. |
+| KVM IRQ/device ioctls | ⚠️ Partial | Enough for QEMU, kvmtool and Firecracker-class workloads; not full KVM parity. |
 
 ## File System Implementation Notes
 
@@ -244,7 +244,7 @@ Refer to [userspace-artifacts.md](userspace-artifacts.md) for the exact build st
   address/header/static-routing support does not supply full IPv6 sockets or
   neighbor discovery. Unsupported BPF operations are rejected.
 - **Signals**: Custom handlers require architecture-specific signal frames;
-  AArch64 support is not a promise of the same coverage on every ABI target.
+  AArch64 and RISC-V have them, other ABI targets may not.
 - **Credentials**: UID/GID and supported capability changes use native Shield
   identities and delegated authority, not a complete Linux privilege model.
 - **Filesystem**: Unix mode metadata is not full DAC/ACL enforcement. Anonymous

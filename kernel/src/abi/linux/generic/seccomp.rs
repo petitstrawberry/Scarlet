@@ -242,7 +242,7 @@ pub fn set_mode(task: &Task, mode: usize, ptr: usize) -> usize {
     result.map_or_else(errno::to_result, |_| 0)
 }
 fn install(task: &Task, ptr: usize) -> Result<(), usize> {
-    // RISC-V's legacy signal frames lack synchronous SIGSYS siginfo. Do not
+    // RISC-V does not deliver the synchronous SIGSYS siginfo yet. Do not
     // advertise filtering until the adapter can implement every supported action.
     if !cfg!(target_arch = "aarch64") {
         return Err(errno::EOPNOTSUPP);
@@ -317,7 +317,9 @@ pub fn handle_denial(abi: &mut LinuxAbi, denial: Denial, frame: &mut Trapframe) 
             super::signal::deliver_pending_signals(abi);
             #[cfg(target_arch = "aarch64")]
             return crate::abi::linux::aarch64::signal::deliver_pending_handler(abi, frame, value);
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(target_arch = "riscv64")]
+            return crate::abi::linux::riscv64::signal::deliver_pending_handler(abi, frame, value);
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
             return value;
         }
         Denial::Exception { kind: 1, detail } =>

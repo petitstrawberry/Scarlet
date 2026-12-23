@@ -58,7 +58,7 @@ use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 
 use self::time::PosixTimer;
 use crate::arch::Trapframe;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::sync::Mutex;
 use crate::sync::{IrqRwSpinLock, IrqSpinLock};
 
@@ -183,7 +183,7 @@ pub struct LinuxAbi {
     pub(crate) umask: u32,
     pub(crate) keep_caps: bool,
     pub(crate) keep_caps_locked: bool,
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     pub(crate) signal_restorer: Arc<Mutex<Option<usize>>>,
 }
 
@@ -203,7 +203,7 @@ impl Default for LinuxAbi {
             umask: 0o022,
             keep_caps: false,
             keep_caps_locked: false,
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             signal_restorer: Arc::new(Mutex::new(None)),
         }
     }
@@ -264,7 +264,7 @@ impl LinuxAbi {
             .lock()
             .clone_for_child(share_handlers, share_pending);
         self.signal_state = Arc::new(IrqSpinLock::new(state));
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         {
             let restorer = *self.signal_restorer.lock();
             self.signal_restorer = Arc::new(Mutex::new(restorer));
