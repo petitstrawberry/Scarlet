@@ -8,6 +8,9 @@ description = "Userland authentication for local Scarlet sessions"
 bcrypt = { version = "0.15.1", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
+[dev-dependencies]
+scarlet-abi = { path = "../scarlet-abi" }
+
 [target.'cfg(target_os = "scarlet")'.dependencies]
 scarlet-os = { path = "../scarlet-os", default-features = false }
 scarlet-abi = { path = "../scarlet-abi" }

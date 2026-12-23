@@ -116,8 +116,26 @@ impl Credentials {
         Ok(())
     }
 
+    /// Enter a session that keeps `authority`, all of which the caller holds.
+    pub(crate) fn enter_granted_session(
+        &mut self,
+        principal: Principal,
+        group: Group,
+        supplementary: Vec<Group>,
+        authority: u32,
+    ) -> Result<(), ()> {
+        if !self.permits(authority) {
+            return Err(());
+        }
+        self.enter_user_session(principal, group, supplementary)?;
+        if authority != 0 {
+            self.grant_session_authority(authority);
+        }
+        Ok(())
+    }
+
     /// Give a session just entered `authority` to keep, through exec as well.
-    /// Only an Environment's identity, whose granter held it, grants this.
+    /// Whoever grants it, an Environment's granter or a login, has held it.
     pub(crate) fn grant_session_authority(&mut self, authority: u32) {
         self.permitted = authority;
         self.active = authority;
@@ -288,6 +306,28 @@ mod tests {
                 .set_authority(granted | MANAGE_MOUNTS, granted)
                 .is_err()
         );
+    }
+    #[test_case]
+    fn a_session_is_granted_only_authority_its_caller_holds() {
+        let granted = MANAGE_OWNERS | CHANGE_PRINCIPAL | CHANGE_GROUPS | OVERRIDE_DAC;
+        let enter = |credentials: &mut Credentials, authority| {
+            credentials.enter_granted_session(Principal(0), Group(0), Vec::new(), authority)
+        };
+        let mut credentials = Credentials::bootstrap();
+        enter(&mut credentials, granted).unwrap();
+        credentials.apply_exec_reservation();
+        assert_eq!(credentials.active_authority(), granted);
+        assert_eq!(credentials.permitted_authority(), granted);
+        assert_eq!(credentials.delegable_authority(), 0);
+        // A session starts others with no more than its own authority, and a
+        // refused request changes nothing.
+        let saved = credentials.clone();
+        assert!(enter(&mut credentials, granted | MANAGE_MOUNTS).is_err());
+        assert!(enter(&mut credentials, u32::MAX).is_err());
+        assert_eq!(credentials, saved);
+        enter(&mut credentials, 0).unwrap();
+        assert!(credentials.is_user_session(Principal(0), Group(0), &[]));
+        assert!(enter(&mut credentials, 0).is_err());
     }
     #[test_case]
     fn user_session_replaces_saved_ids_and_drops_every_authority_ceiling() {

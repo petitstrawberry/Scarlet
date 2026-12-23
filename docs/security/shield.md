@@ -274,9 +274,20 @@ Publish database edits by atomic rename in `/etc`. Login checks the owner,
 mode and named grants on opened handles for the root, parent directory and
 database. Missing or invalid credentials cannot start a shell.
 
-On success, login forks an exclusive child. `ShieldEnterUserSession` requires
+On success, login forks an exclusive child. `ShieldEnterGrantedSession` requires
 both identity-change authorities, replaces base, active and saved identities,
-sets supplementary groups, and clears all authority ceilings. The child keeps
+sets supplementary groups, and lowers every authority ceiling to what the
+session is granted, which the caller must hold itself. An ordinary account is
+granted nothing. Root is granted the authority to change owners, to change
+principal and groups, and to pass file permission checks, as the root of a
+[container](../container/runtime.md) is. That lets it administer files and
+accounts: package managers in an ABI view change owners and write to
+directories that belong to service accounts. A root session can therefore read
+and write every account's files and become any user. It holds no authority over
+mounts, devices, the network, resources or modules. Exec keeps the grant,
+`abi-run` included, and a process that leaves UID 0 through the Linux ABI drops
+it by the rules Linux has for capabilities. `ShieldEnterUserSession` grants
+nothing. The child keeps
 its three terminal descriptors and execs `/bin/sh` in the user's home with a
 fresh environment. The supervisor terminates session descendants on logout
 before accepting the next login. SSH uses the same account database and credential transition for shell,

@@ -36,6 +36,20 @@ impl Account {
         }
     }
 
+    /// The authority this login's session keeps. Root administers the files
+    /// and accounts of the system, as package managers do: it changes owners,
+    /// becomes other users and passes file permission checks. Mounts, devices
+    /// and the network stay with system services. Other accounts keep nothing.
+    #[cfg(any(test, target_os = "scarlet"))]
+    fn session_authority(&self) -> u32 {
+        use scarlet_abi::shield::authority::*;
+        if self.uid == 0 {
+            CHANGE_PRINCIPAL | CHANGE_GROUPS | MANAGE_OWNERS | OVERRIDE_DAC
+        } else {
+            0
+        }
+    }
+
     /// Join the supervised scope and permanently install this login's credentials.
     ///
     /// # Safety
@@ -49,8 +63,15 @@ impl Account {
         scope.enter().map_err(|_| "cannot join session scope")?;
         drop(scope);
         // SAFETY: the caller owns an exclusive child and the scope handle was closed.
-        unsafe { scarlet_os::shield::enter_user_session(self.uid, self.gid, &self.groups) }
-            .map_err(|_| "cannot install session credentials")
+        unsafe {
+            scarlet_os::shield::enter_granted_session(
+                self.uid,
+                self.gid,
+                &self.groups,
+                self.session_authority(),
+            )
+        }
+        .map_err(|_| "cannot install session credentials")
     }
 }
 
@@ -207,6 +228,24 @@ alice:1000:1000::$2b$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u
         );
         assert!(authenticate("", b"root", b"", true).unwrap().is_none());
         assert!(authenticate("alice:1:1::", b"alice", b"", true).is_err());
+    }
+
+    #[test]
+    fn only_root_sessions_keep_authority() {
+        use scarlet_abi::shield::authority::*;
+        let account = |uid| Account {
+            name: "name".into(),
+            uid,
+            gid: uid,
+            groups: Vec::new(),
+        };
+        let root = account(0).session_authority();
+        assert_eq!(root & OVERRIDE_DAC, OVERRIDE_DAC);
+        assert_eq!(
+            root & (MANAGE_MOUNTS | MANAGE_RESOURCES | MANAGE_DEVICES),
+            0
+        );
+        assert_eq!(account(1000).session_authority(), 0);
     }
 
     #[test]
