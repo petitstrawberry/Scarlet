@@ -391,6 +391,23 @@ pub fn sys_setpriority(_abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize 
         Ok(targets) => targets,
         Err(error) => return errno::to_result(error),
     };
+    let (principal, authorized) = {
+        let credentials = caller.credentials.read();
+        (
+            credentials.identity().principal,
+            credentials.permits(crate::shield::identity::MANAGE_SCHEDULING),
+        )
+    };
+    for target in targets.iter().filter(|_| !authorized) {
+        let owner = target.credentials.read().principals();
+        if principal != owner.base && principal != owner.active {
+            return errno::to_result(errno::EPERM);
+        }
+        // Only an authorized caller may raise a priority.
+        if nice < target.nice() {
+            return errno::to_result(errno::EACCES);
+        }
+    }
     let reschedule_caller = targets
         .iter()
         .any(|target| target.get_id() == caller.get_id());
@@ -706,7 +723,11 @@ pub fn sys_kill(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     } else if pid == -1 {
         all_linux_group_leaders(&task)
             .into_iter()
-            .filter(|leader| leader.get_thread_group_id() != task.get_thread_group_id())
+            .filter(|leader| {
+                let group = leader.get_thread_group_id();
+                group != task.get_thread_group_id()
+                    && task.get_namespace().resolve_local_id(group) != Some(1)
+            })
             .collect()
     } else {
         match linux_group_leader_by_pid(&task, -pid) {
@@ -719,16 +740,29 @@ pub fn sys_kill(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         return errno::to_result(errno::ESRCH);
     }
 
-    // Signal 0 only probes target existence.
+    let signal = LinuxSignal::from_u32(sig as u32);
+    // A group is signalled if any of its members may be.
+    let targets: Vec<Arc<Task>> = targets
+        .into_iter()
+        .filter(|target| super::signal::check_permission(&task, target, signal).is_ok())
+        .collect();
+    if targets.is_empty() {
+        return errno::to_result(errno::EPERM);
+    }
+
+    // Signal 0 only probes target existence and permission.
     if sig == 0 {
         return 0;
     }
 
-    let Some(signal) = LinuxSignal::from_u32(sig as u32) else {
+    let Some(signal) = signal else {
         return errno::to_result(errno::EINVAL);
     };
 
     for target in targets {
+        if super::signal::init_ignores(&task, &target, signal) {
+            continue;
+        }
         let result = super::signal::deliver_process_signal(abi, &task, &target, signal);
         if result != 0 {
             return result;

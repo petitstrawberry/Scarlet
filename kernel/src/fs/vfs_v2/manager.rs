@@ -946,6 +946,12 @@ impl VfsManager {
         let no_follow = PathResolutionOptions::no_follow();
         while let Some(component) = pending.pop_front() {
             let final_component = pending.is_empty();
+            if final_component && flags & O_CREAT != 0 && path.ends_with('/') {
+                return Err(vfs_error(
+                    FileSystemErrorKind::IsADirectory,
+                    "Open cannot create a directory",
+                ));
+            }
             let found = self.resolve_path_from_with_options(&entry, &mount, &component, &no_follow);
             let (next, next_mount) = match found {
                 Ok(found) => found,
@@ -1213,13 +1219,51 @@ impl VfsManager {
         mode: u32,
     ) -> Result<Arc<dyn super::core::VfsNode>, FileSystemError> {
         let _namespace_guard = lock_namespace_changes()?;
+        if path.starts_with('/') && path.trim_end_matches('/').is_empty() {
+            return Err(vfs_error(
+                FileSystemErrorKind::AlreadyExists,
+                "The root directory exists",
+            ));
+        }
         // Split path into parent and filename
         let (parent_path, filename) = self.split_parent_child(path)?;
 
         // Resolve parent directory using MountTreeV2
         let (parent_entry, parent_mount) = self.resolve_path(&parent_path)?;
-        parent_mount.check_writable()?;
         let parent_node = parent_entry.node();
+        if !parent_node.is_directory()? {
+            return Err(vfs_error(
+                FileSystemErrorKind::NotADirectory,
+                "Parent is not a directory",
+            ));
+        }
+        // These name directories that exist; an entry called "." would hide
+        // from every later lookup.
+        if filename == "." || filename == ".." {
+            return Err(vfs_error(
+                FileSystemErrorKind::AlreadyExists,
+                "Dot entries always exist",
+            ));
+        }
+        if path.ends_with('/') && file_type != FileType::Directory {
+            let exists = self
+                .resolve_path_from_with_options(
+                    &parent_entry,
+                    &parent_mount,
+                    &filename,
+                    &PathResolutionOptions::no_follow(),
+                )
+                .is_ok();
+            return Err(vfs_error(
+                if exists {
+                    FileSystemErrorKind::AlreadyExists
+                } else {
+                    FileSystemErrorKind::NotFound
+                },
+                "Only a directory can be created under a name with a trailing slash",
+            ));
+        }
+        parent_mount.check_writable()?;
         debug_assert!(
             parent_node.filesystem().is_some(),
             "VfsManager::create_file - parent_node.filesystem() is None for path '{}'",
@@ -2035,6 +2079,21 @@ impl VfsManager {
                 "Empty rename pathname",
             ));
         }
+        for path in [old_path, new_path] {
+            let name = path.trim_end_matches('/').rsplit('/').next();
+            if matches!(name, Some("" | "." | "..")) {
+                // Report a missing parent first.
+                let parent = path.trim_end_matches('/');
+                let parent = &parent[..parent.rfind('/').map_or(0, |slash| slash + 1)];
+                if !parent.is_empty() {
+                    self.resolve_path(parent)?;
+                }
+                return Err(vfs_error(
+                    FileSystemErrorKind::Busy,
+                    "Cannot rename the root or dot entries",
+                ));
+            }
+        }
         // The driver mutates the final directory entry itself. A trailing slash
         // must not make the retained VfsEntry refer to a symlink's target while
         // the driver renames the link. Require a real directory in this case.
@@ -2080,13 +2139,6 @@ impl VfsManager {
                 "Rename crosses mounts",
             ));
         }
-        if old_name == "." || old_name == ".." || new_name == "." || new_name == ".." {
-            return Err(vfs_error(
-                FileSystemErrorKind::InvalidPath,
-                "Cannot rename dot entries",
-            ));
-        }
-
         // Reject cycles before the driver mutates anything. Retained entry
         // parents are strong references, so moving a directory inside itself
         // would otherwise create a cycle and make getcwd loop indefinitely.
@@ -2168,6 +2220,26 @@ impl VfsManager {
                 FileSystemErrorKind::CrossDevice,
                 "Rename cannot cross filesystem boundaries",
             ));
+        }
+
+        // A file and a directory never replace each other. Drivers assume
+        // this has been checked; without it a directory swallowed a file.
+        if let Some(target) = replaced_node.as_ref().filter(|_| !no_replace) {
+            match (old_entry.node().is_directory()?, target.is_directory()?) {
+                (true, false) => {
+                    return Err(vfs_error(
+                        FileSystemErrorKind::NotADirectory,
+                        "Cannot replace a file with a directory",
+                    ));
+                }
+                (false, true) => {
+                    return Err(vfs_error(
+                        FileSystemErrorKind::IsADirectory,
+                        "Cannot replace a directory with a file",
+                    ));
+                }
+                _ => {}
+            }
         }
 
         if no_replace {

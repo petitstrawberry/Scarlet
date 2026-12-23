@@ -46,6 +46,8 @@ pub const MANAGE_TRAFFIC: u32 = 2048;
 pub const MANAGE_RECLAIM: u32 = 4096;
 pub const OVERRIDE_DAC: u32 = 8192;
 pub const MANAGE_MODULES: u32 = 16384;
+/// Signal processes of other principals.
+pub const SIGNAL_PROCESSES: u32 = 32768;
 pub const ALL_AUTHORITY: u32 = CHANGE_PRINCIPAL
     | CHANGE_GROUPS
     | MANAGE_MOUNTS
@@ -60,7 +62,8 @@ pub const ALL_AUTHORITY: u32 = CHANGE_PRINCIPAL
     | MANAGE_TRAFFIC
     | MANAGE_RECLAIM
     | OVERRIDE_DAC
-    | MANAGE_MODULES;
+    | MANAGE_MODULES
+    | SIGNAL_PROCESSES;
 pub const MAX_GROUPS: usize = 65536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

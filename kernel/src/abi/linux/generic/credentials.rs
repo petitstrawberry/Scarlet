@@ -269,7 +269,8 @@ pub fn sys_setgroups(_abi: &mut LinuxAbi, frame: &mut Trapframe) -> usize {
         .map_or_else(|_| errno::to_result(errno::EPERM), |_| 0)
 }
 
-const CAP_MAP: [(u32, u64); 15] = [
+const CAP_MAP: [(u32, u64); 16] = [
+    (SIGNAL_PROCESSES, 1 << 5),
     (CHANGE_PRINCIPAL, 1 << 7),
     (CHANGE_GROUPS, 1 << 6),
     (MANAGE_MOUNTS, 1 << 21),

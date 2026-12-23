@@ -9,6 +9,7 @@ use crate::{
     arch::Trapframe,
     ipc::UnidirectionalPipe,
     library::std::usercopy::copy_to_user,
+    object::handle::{AccessMode, HandleMetadata},
     task::mytask,
 };
 
@@ -31,12 +32,19 @@ pub fn sys_pipe2(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     }
 
     let (read_end, write_end) = UnidirectionalPipe::create_pair(4096);
+    let insert = |object, access_mode| {
+        let metadata = HandleMetadata {
+            access_mode,
+            ..HandleMetadata::default()
+        };
+        task.handle_table.insert_with_metadata(object, metadata)
+    };
 
-    let read_handle = match task.handle_table.insert(read_end) {
+    let read_handle = match insert(read_end, AccessMode::ReadOnly) {
         Ok(h) => h,
         Err(_) => return errno::to_result(errno::ENFILE),
     };
-    let write_handle = match task.handle_table.insert(write_end) {
+    let write_handle = match insert(write_end, AccessMode::WriteOnly) {
         Ok(h) => h,
         Err(_) => {
             let _ = task.handle_table.remove(read_handle);

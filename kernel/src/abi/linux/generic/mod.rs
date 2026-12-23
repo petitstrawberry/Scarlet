@@ -156,6 +156,13 @@ impl Default for LinuxFdTable {
 }
 
 impl LinuxFdTable {
+    /// Make a closed number available again. The free list descends, so its
+    /// last entry is the lowest number, which Linux always hands out first.
+    fn release_number(&mut self, fd: usize) {
+        let position = self.free_fds.partition_point(|&free| free > fd);
+        self.free_fds.insert(position, fd);
+    }
+
     fn retain_epoll(&mut self, handle: u32) {
         if fs::is_epoll_handle(handle) {
             self.epolls
@@ -449,7 +456,7 @@ impl LinuxAbi {
             if let Some(handle) = table.fd_to_handle[fd].take() {
                 table.fd_flags[fd] = 0;
                 table.file_status_flags[fd] = 0;
-                table.free_fds.push(fd);
+                table.release_number(fd);
                 table.prune_epolls();
                 Some(handle)
             } else {
@@ -527,6 +534,15 @@ impl LinuxAbi {
         }
 
         Ok(())
+    }
+
+    /// The handle of a descriptor that can access its file. An `O_PATH`
+    /// descriptor only names one: Linux answers `EBADF` for its contents.
+    pub fn get_data_handle(&self, fd: usize) -> Option<u32> {
+        self.get_handle(fd).filter(|_| {
+            self.get_file_status_flags(fd)
+                .is_none_or(|flags| flags & fs::O_PATH as u32 == 0)
+        })
     }
 
     pub fn get_file_status_flags(&self, fd: usize) -> Option<u32> {

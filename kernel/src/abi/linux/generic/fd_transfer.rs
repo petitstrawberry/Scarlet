@@ -42,7 +42,7 @@ impl Drop for DescriptorReceipt {
             };
             table.fd_flags[self.fd] = 0;
             table.file_status_flags[self.fd] = 0;
-            table.free_fds.push(self.fd);
+            table.release_number(self.fd);
             handle
         };
         if let Some(handles) = self.handles.upgrade() {

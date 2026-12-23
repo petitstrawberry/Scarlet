@@ -1277,6 +1277,69 @@ pub(super) fn deliver_process_signal(
     queue_process_signal(current, target, signal, info).map_or_else(errno::to_result, |_| 0)
 }
 
+/// Linux's rule for signalling another process: the authority to signal
+/// anyone, or a real or effective identity that is the target's real or saved
+/// one. A session may always continue its own members.
+pub(super) fn check_permission(
+    caller: &Task,
+    target: &Task,
+    signal: Option<LinuxSignal>,
+) -> Result<(), usize> {
+    if caller.get_thread_group_id() == target.get_thread_group_id() {
+        return Ok(());
+    }
+    let sender = {
+        let credentials = caller.credentials.read();
+        if credentials.permits(crate::shield::identity::SIGNAL_PROCESSES) {
+            return Ok(());
+        }
+        credentials.principals()
+    };
+    let receiver = target.credentials.read().principals();
+    if [sender.base, sender.active]
+        .iter()
+        .any(|id| *id == receiver.base || *id == receiver.retained)
+        || signal == Some(LinuxSignal::SIGCONT)
+            && caller.get_session_id() == target.get_session_id()
+    {
+        Ok(())
+    } else {
+        Err(errno::EPERM)
+    }
+}
+
+/// Whether Linux discards `signal` because `target` is the init process of its
+/// namespace: init receives only signals it handles. An ancestor namespace can
+/// still kill or stop it.
+pub(super) fn init_ignores(caller: &Task, target: &Task, signal: LinuxSignal) -> bool {
+    let namespace = target.get_namespace();
+    if namespace.resolve_local_id(target.get_thread_group_id()) != Some(1) {
+        return false;
+    }
+    if matches!(signal, LinuxSignal::SIGKILL | LinuxSignal::SIGSTOP) {
+        return Arc::ptr_eq(&namespace, &caller.get_namespace());
+    }
+    let state = target
+        .linux_signal_state
+        .lock()
+        .as_ref()
+        .and_then(|state| state.upgrade());
+    let action = match state {
+        Some(state) => {
+            let state = state.lock();
+            if state.blocked.is_blocked(signal) {
+                return false;
+            }
+            state.get_handler(signal)
+        }
+        None => signal.default_action(),
+    };
+    matches!(
+        action,
+        SignalAction::Terminate | SignalAction::ForceTerminate | SignalAction::Stop
+    )
+}
+
 /// Send a queued process signal using the existing native event transport.
 /// Process-directed records remain available to every thread in the group,
 /// including a blocked SignalCatcher using sigwait. PID/UID for SI_QUEUE are
@@ -1303,10 +1366,16 @@ pub fn sys_rt_sigqueueinfo(abi: &mut LinuxAbi, frame: &mut Trapframe) -> usize {
     if code >= 0 || code == -6 && target.get_thread_group_id() != caller.get_thread_group_id() {
         return errno::to_result(errno::EPERM);
     }
+    if let Err(error) = check_permission(&caller, &target, LinuxSignal::from_u32(number as u32)) {
+        return errno::to_result(error);
+    }
     if number == 0 {
         return 0;
     }
     let signal = LinuxSignal::from_u32(number as u32).unwrap();
+    if init_ignores(&caller, &target, signal) {
+        return 0;
+    }
     info.bytes[..4].copy_from_slice(&number.to_ne_bytes());
     if code == -1 {
         let sender = target
@@ -2675,6 +2744,9 @@ pub fn sys_tkill(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         return errno::to_result(errno::ESRCH);
     };
 
+    if let Err(error) = check_permission(&task, &target, LinuxSignal::from_u32(sig as u32)) {
+        return errno::to_result(error);
+    }
     // Signal 0 only probes whether the target exists.
     if sig == 0 {
         return 0;
@@ -2683,6 +2755,9 @@ pub fn sys_tkill(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let Some(signal) = LinuxSignal::from_u32(sig as u32) else {
         return errno::to_result(errno::EINVAL);
     };
+    if init_ignores(&task, &target, signal) {
+        return 0;
+    }
 
     if signal == LinuxSignal::SIGABRT && target.get_id() == task.get_id() {
         crate::println!(
@@ -2741,6 +2816,9 @@ pub fn sys_tgkill(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         return errno::to_result(errno::ESRCH);
     }
 
+    if let Err(error) = check_permission(&task, &target, LinuxSignal::from_u32(sig as u32)) {
+        return errno::to_result(error);
+    }
     // Signal 0 only probes whether the target exists.
     if sig == 0 {
         return 0;
@@ -2749,6 +2827,9 @@ pub fn sys_tgkill(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let Some(signal) = LinuxSignal::from_u32(sig as u32) else {
         return errno::to_result(errno::EINVAL);
     };
+    if init_ignores(&task, &target, signal) {
+        return 0;
+    }
 
     if signal == LinuxSignal::SIGABRT && target.get_id() == task.get_id() {
         crate::println!(

@@ -822,6 +822,20 @@ pub const O_TMPFILE: i32 = 0o20000000 | O_DIRECTORY; // Create unnamed temporary
 
 // VFS flags are architecture-independent. On AArch64 Linux the directory,
 // no-follow, direct and large-file bits differ from the native VFS values.
+/// The status flags `F_GETFL` reports for a file opened with `flags`: all but
+/// those that only act during the open. 64-bit kernels add `O_LARGEFILE`, and
+/// an `O_PATH` open keeps only the flags that select a name.
+fn open_status_flags(flags: i32) -> u32 {
+    if flags & O_PATH != 0 {
+        return (flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW)) as u32;
+    }
+    let transient = O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC;
+    let flags = flags & !transient;
+    #[cfg(target_pointer_width = "64")]
+    let flags = flags | O_LARGEFILE;
+    flags as u32
+}
+
 fn native_open_flags(flags: i32) -> u32 {
     let mut native = (flags & !(O_DIRECTORY | O_NOFOLLOW | O_DIRECT | O_LARGEFILE)) as u32;
     if flags & O_DIRECTORY != 0 {
@@ -925,7 +939,8 @@ impl LinuxStat {
             st_size: metadata.size as i64,
             st_blksize: 4096, // Standard block size
             __pad2: 0,
-            st_blocks: ((metadata.size + 511) / 512) as i64, // Number of 512-byte blocks
+            // 512-byte units of the 4096-byte blocks files are allocated in.
+            st_blocks: (metadata.size.div_ceil(4096) * 8) as i64,
             st_atime: metadata.accessed_time as i64,
             st_atime_nsec: 0,
             st_mtime: metadata.modified_time as i64,
@@ -963,10 +978,11 @@ pub(super) fn proc_exe_linux_stat(inode: u64, target_size: usize) -> LinuxStat {
     }
 }
 
-// Zero denotes an unknown device; 1 and 2 identify anonymous pipes and sockets.
+// Zero denotes an unknown device; 1, 2 and 3 identify anonymous pipes,
+// sockets and inodes.
 // Keep the complete native filesystem identity and fail rather than alias it.
 fn filesystem_device(identity: u64) -> Result<u64, usize> {
-    identity.checked_add(2).ok_or(errno::EOVERFLOW)
+    identity.checked_add(3).ok_or(errno::EOVERFLOW)
 }
 
 fn apply_node_attributes(
@@ -987,6 +1003,15 @@ fn apply_node_attributes(
         stat.st_gid = owner.group.0;
     }
     Ok(())
+}
+
+/// eventfd, epoll, timerfd and their like share one inode on Linux: it has
+/// no file type, and the mode `0600`.
+fn anonymous_inode_stat() -> LinuxStat {
+    let mut stat = proc_exe_linux_stat(1, 0);
+    stat.st_dev = 3;
+    stat.st_mode = 0o600;
+    stat
 }
 
 /// Descriptor metadata must also describe anonymous pipes, which expose
@@ -1016,7 +1041,9 @@ fn stat_from_object(
     let mode = if pipe.is_some() {
         S_IFIFO | 0o600
     } else {
-        let file = object.as_file().ok_or(errno::EBADF)?;
+        let Some(file) = object.as_file() else {
+            return Ok((anonymous_inode_stat(), 0));
+        };
         if let Some(vfs_file) = file.as_any().downcast_ref::<VfsFileObject>() {
             let node = vfs_file.get_vfs_entry().node();
             let metadata = node
@@ -1086,6 +1113,9 @@ fn stat_from_fd(
     fd: usize,
 ) -> Result<(LinuxStat, u64), usize> {
     let handle = abi.get_handle(fd).ok_or(errno::EBADF)?;
+    if is_epoll_handle(handle) {
+        return Ok((anonymous_inode_stat(), 0));
+    }
     let object = task.handle_table.get(handle).ok_or(errno::EBADF)?;
     stat_from_object(&object, handle)
 }
@@ -1822,7 +1852,7 @@ pub fn sys_openat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 Ok(fd) => {
                     // crate::println!("sys_openat: allocated fd {} for '{}'", fd, path_str);
                     // Initialize file status flags (e.g., O_NONBLOCK) from open flags
-                    let status_flags: u32 = (flags & (0x3 | O_NONBLOCK | O_APPEND)) as u32;
+                    let status_flags = open_status_flags(flags);
                     let _ = abi.set_file_status_flags(fd, status_flags);
                     if flags & O_CLOEXEC != 0 {
                         let _ = abi.set_fd_flags(fd, FD_CLOEXEC);
@@ -2134,7 +2164,11 @@ fn io_handle(
     writing: bool,
 ) -> Result<u32, usize> {
     use crate::object::handle::AccessMode;
-    let handle = abi.get_handle(fd).ok_or(errno::EBADF)?;
+    let handle = abi.get_data_handle(fd).ok_or(errno::EBADF)?;
+    if is_epoll_handle(handle) {
+        // The registry holds epoll instances; they have no contents.
+        return Err(errno::EINVAL);
+    }
     let metadata = task.handle_table.get_metadata(handle).ok_or(errno::EBADF)?;
     if matches!(
         (metadata.access_mode, writing),
@@ -2145,13 +2179,63 @@ fn io_handle(
     Ok(handle)
 }
 
+/// As [`io_handle`], for `pread` and `pwrite`: whether the object has offsets
+/// at all is checked before the descriptor's access mode.
+fn positional_handle(
+    abi: &LinuxAbi,
+    task: &crate::task::Task,
+    fd: usize,
+    writing: bool,
+) -> Result<u32, usize> {
+    let handle = abi.get_data_handle(fd).ok_or(errno::EBADF)?;
+    if is_epoll_handle(handle) {
+        return Err(errno::ESPIPE);
+    }
+    let object = task.handle_table.get(handle).ok_or(errno::EBADF)?;
+    let Some(file) = object.as_file() else {
+        return Err(errno::ESPIPE);
+    };
+    let handle = io_handle(abi, task, fd, writing)?;
+    if !writing
+        && file
+            .metadata()
+            .is_ok_and(|metadata| metadata.file_type == FileType::Directory)
+    {
+        return Err(errno::EISDIR);
+    }
+    Ok(handle)
+}
+
 // TTY status lives on the open file object, shared by dup/fork and native
 // handles. A descriptor's cached flags can become stale when an alias changes
 // O_NONBLOCK, including clearing it again.
+fn vfs_file(
+    object: &crate::object::KernelObject,
+) -> Option<&crate::fs::vfs_v2::core::VfsFileObject> {
+    object.as_file()?.as_any().downcast_ref()
+}
+
+fn appends(object: &crate::object::KernelObject) -> bool {
+    vfs_file(object).is_some_and(|file| file.status_flags() & scarlet_abi::fs::VFS_O_APPEND != 0)
+}
+
 fn current_file_status_flags(abi: &LinuxAbi, task: &crate::task::Task, fd: usize) -> Option<u32> {
     let mut flags = abi.get_file_status_flags(fd)?;
     let handle = abi.get_handle(fd)?;
+    if is_epoll_handle(handle) {
+        return Some(flags | O_RDWR as u32);
+    }
     if let Some(object) = task.handle_table.get(handle) {
+        if let Some(file) = vfs_file(&object) {
+            // Duplicates share the open file's append mode.
+            flags &= !(O_APPEND as u32);
+            if file.status_flags() & scarlet_abi::fs::VFS_O_APPEND != 0 {
+                flags |= O_APPEND as u32;
+            }
+        }
+        if object.as_socket().is_some() || object.as_counter().is_some() {
+            flags |= O_RDWR as u32;
+        }
         if crate::abi::linux::device::tty::is_tty_ioctl_target(
             crate::abi::linux::device::tty::TIOCGWINSZ,
             &object,
@@ -2212,6 +2296,10 @@ pub fn sys_read(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let Some(stream) = object.as_stream() else {
         return errno::to_result(errno::EINVAL);
     };
+    // An eventfd transfers its 8-byte value or nothing.
+    if object.as_counter().is_some() && count < 8 {
+        return errno::to_result(errno::EINVAL);
+    }
     if count == 0 {
         return 0;
     }
@@ -2308,6 +2396,9 @@ pub fn sys_write(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         Some(stream) => stream,
         None => return errno::to_result(errno::EINVAL),
     };
+    if kernel_obj.as_counter().is_some() && count < 8 {
+        return errno::to_result(errno::EINVAL);
+    }
 
     if count == 0 {
         return stream
@@ -2482,7 +2573,7 @@ fn positional_vector_io(abi: &mut LinuxAbi, trapframe: &mut Trapframe, write: bo
         if position < 0 || iov_count > 1024 {
             return errno::to_result(errno::EINVAL);
         }
-        let handle = match io_handle(abi, &task, fd, write) {
+        let handle = match positional_handle(abi, &task, fd, write) {
             Ok(handle) => handle,
             Err(error) => return errno::to_result(error),
         };
@@ -2543,7 +2634,12 @@ fn positional_vector_io(abi: &mut LinuxAbi, trapframe: &mut Trapframe, write: bo
                     break;
                 }
             }
-            match file.write_at(position as u64, &buffer) {
+            let written = if appends(&object) {
+                file.append(&buffer)
+            } else {
+                file.write_at(position as u64, &buffer)
+            };
+            match written {
                 Ok(n) => n,
                 Err(error) => errno::to_result(stream_error_to_errno(error)),
             }
@@ -2598,7 +2694,7 @@ pub fn sys_pread64(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         return errno::to_result(errno::EINVAL);
     }
 
-    let handle = match io_handle(abi, &task, fd, false) {
+    let handle = match positional_handle(abi, &task, fd, false) {
         Ok(handle) => handle,
         Err(error) => {
             trapframe.increment_pc_next(&task);
@@ -2707,7 +2803,7 @@ pub fn sys_pwrite64(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         return errno::to_result(errno::EINVAL);
     }
 
-    let handle = match io_handle(abi, &task, fd, true) {
+    let handle = match positional_handle(abi, &task, fd, true) {
         Ok(handle) => handle,
         Err(error) => {
             trapframe.increment_pc_next(&task);
@@ -2759,7 +2855,13 @@ pub fn sys_pwrite64(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         .map(|f| ((f as i32) & O_NONBLOCK) != 0)
         .unwrap_or(false);
 
-    match file.write_at(position as u64, &buffer) {
+    // Linux appends whatever the offset: `O_APPEND` wins over `pwrite`.
+    let written = if appends(&kernel_obj) {
+        file.append(&buffer)
+    } else {
+        file.write_at(position as u64, &buffer)
+    };
+    match written {
         Ok(n) => {
             trapframe.increment_pc_next(&task);
             n
@@ -2825,25 +2927,51 @@ pub fn sys_lseek(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop if lseek fails
     trapframe.increment_pc_next(&task);
 
-    // Get handle from Linux fd
-    let handle = match abi.get_handle(fd) {
-        Some(h) => h,
-        None => return errno::to_result(errno::EBADF),
+    let Some(handle) = abi.get_data_handle(fd) else {
+        return errno::to_result(errno::EBADF);
     };
-
-    let kernel_obj = match task.handle_table.get(handle) {
-        Some(obj) => obj,
-        None => return errno::to_result(errno::EBADF),
-    };
-
-    let file = match kernel_obj.as_file() {
-        Some(file) => file,
-        None => return errno::to_result(errno::ESPIPE),
-    };
-
-    if !(0..=2).contains(&whence) {
+    if !(0..=4).contains(&whence) {
         return errno::to_result(errno::EINVAL);
     }
+    // Linux accepts and ignores a seek on these.
+    if is_epoll_handle(handle) {
+        return 0;
+    }
+    let Some(kernel_obj) = task.handle_table.get(handle) else {
+        return errno::to_result(errno::EBADF);
+    };
+    if kernel_obj.as_counter().is_some() {
+        return 0;
+    }
+    let Some(file) = kernel_obj.as_file() else {
+        return errno::to_result(errno::ESPIPE);
+    };
+    let metadata = file.metadata().ok();
+    let size = metadata
+        .as_ref()
+        .filter(|metadata| metadata.file_type == FileType::RegularFile)
+        .map(|metadata| metadata.size as i64);
+    const SEEK_DATA: i32 = 3;
+    const SEEK_HOLE: i32 = 4;
+    let (offset, whence) = match (whence, size) {
+        // Without block maps a file is all data, with a hole at its end;
+        // Linux file systems that cannot tell answer the same.
+        (SEEK_DATA | SEEK_HOLE, Some(size)) => {
+            if offset < 0 || offset >= size {
+                return errno::to_result(errno::ENXIO);
+            }
+            (if whence == SEEK_DATA { offset } else { size }, 0)
+        }
+        (SEEK_DATA | SEEK_HOLE, None) => return errno::to_result(errno::EINVAL),
+        (2, Some(size)) if size.checked_add(offset).is_none_or(|end| end < 0) => {
+            return errno::to_result(errno::EINVAL);
+        }
+        // A directory has no end to seek from.
+        (2, None) if metadata.is_some_and(|metadata| metadata.file_type == FileType::Directory) => {
+            return errno::to_result(errno::EINVAL);
+        }
+        _ => (offset, whence),
+    };
     // POSIX seeking (past the end too) where the file implements it, as the
     // native ABI seeks; otherwise the file's own cursor movement.
     let result = match file.seek_signed(offset, whence as u32) {
@@ -3474,6 +3602,16 @@ pub fn sys_linkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     };
     match vfs.resolve_path_with_options(&source, &options) {
         Ok((entry, _)) if entry.node().is_directory().unwrap_or(false) => {
+            // Problems with the new name come first.
+            let no_follow = crate::fs::vfs_v2::PathResolutionOptions::no_follow();
+            if vfs.resolve_path_with_options(&target, &no_follow).is_ok() {
+                return errno::to_result(errno::EEXIST);
+            }
+            let parent = target.trim_end_matches('/');
+            let parent = &parent[..parent.rfind('/').map_or(0, |slash| slash + 1)];
+            if let Err(error) = vfs.resolve_path(if parent.is_empty() { "/" } else { parent }) {
+                return errno::to_result(errno::from_fs_error(&error));
+            }
             return errno::to_result(errno::EPERM);
         }
         Ok(_) => {}
@@ -3494,7 +3632,8 @@ pub fn sys_symlinkat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     };
     trapframe.increment_pc_next(&task);
     let target = match parse_c_string_from_userspace(&task, trapframe.get_arg(0), MAX_PATH_LENGTH) {
-        Ok(target) => target,
+        Ok(target) if !target.is_empty() => target,
+        Ok(_) => return errno::to_result(errno::ENOENT),
         Err(_) => return errno::to_result(errno::EFAULT),
     };
     let dirfd = trapframe.get_arg(1) as i32;
@@ -3633,7 +3772,7 @@ fn ioctl_for_task(
     const FIOASYNC: u32 = 0x5452;
 
     // Get handle from Linux fd
-    let handle = match abi.get_handle(fd) {
+    let handle = match abi.get_data_handle(fd) {
         Some(h) => h,
         None => return errno::to_result(errno::EBADF),
     };
@@ -3972,7 +4111,16 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    // Log the fcntl command to understand usage patterns
+    let path_only = matches!(cmd, F_DUPFD | F_DUPFD_CLOEXEC | F_GETFD | F_SETFD | F_GETFL);
+    let handle = if path_only {
+        abi.get_handle(fd)
+    } else {
+        abi.get_data_handle(fd)
+    };
+    if handle.is_none() {
+        return errno::to_result(errno::EBADF);
+    }
+
     match cmd {
         1031 | 1032 => {
             let Some(handle) = abi.get_handle(fd) else {
@@ -4052,7 +4200,7 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             }
             let min_fd = arg as usize;
             if min_fd >= super::MAX_FDS {
-                return errno::to_result(errno::EMFILE);
+                return errno::to_result(errno::EINVAL);
             }
             let old_handle = match abi.get_handle(fd) {
                 Some(h) => h,
@@ -4110,33 +4258,28 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 .unwrap_or_else(|| errno::to_result(errno::EBADF));
         }
         F_SETFL => {
-            // Only honor a subset (currently O_NONBLOCK). Preserve other bits as-is.
-            if let Some(_handle) = abi.get_handle(fd) {
-                // Get current status flags and update O_NONBLOCK bit only
-                let curr = current_file_status_flags(abi, &task, fd).unwrap_or(0);
-                let mut new_flags = curr;
-                const O_NONBLOCK_U32: u32 = O_NONBLOCK as u32;
-                if (arg as u32) & O_NONBLOCK_U32 != 0 {
-                    new_flags |= O_NONBLOCK_U32;
-                } else {
-                    new_flags &= !O_NONBLOCK_U32;
-                }
-                if abi.set_file_status_flags(fd, new_flags).is_err() {
-                    return errno::to_result(errno::EBADF);
-                }
-                // Also propagate O_NONBLOCK to the object-level Selectable if available
-                if let Some(handle) = abi.get_handle(fd) {
-                    if let Some(obj) = task.handle_table.get(handle) {
-                        if let Some(sel) = obj.as_selectable() {
-                            sel.set_nonblocking(((new_flags as i32) & O_NONBLOCK) != 0);
-                        }
-                    }
-                }
-
-                return 0;
-            } else {
+            let Some(handle) = abi.get_data_handle(fd) else {
                 return errno::to_result(errno::EBADF);
+            };
+            // Linux ignores the access mode and the creation flags here.
+            const SETTABLE: u32 = (O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT | O_NOATIME) as u32;
+            let current = current_file_status_flags(abi, &task, fd).unwrap_or(0);
+            let flags = current & !SETTABLE | arg as u32 & SETTABLE;
+            if let Some(object) = task.handle_table.get(handle) {
+                if let Some(file) = vfs_file(&object) {
+                    let append = flags & O_APPEND as u32 != 0;
+                    if append && !crate::object::capability::FileObject::supports_append(file) {
+                        return errno::to_result(errno::EINVAL);
+                    }
+                    file.set_append(append);
+                }
+                // Also propagate O_NONBLOCK to the object-level Selectable.
+                if let Some(selectable) = object.as_selectable() {
+                    selectable.set_nonblocking(flags & O_NONBLOCK as u32 != 0);
+                }
             }
+            let _ = abi.set_file_status_flags(fd, flags);
+            return 0;
         }
         F_GETLK | F_SETLK | F_SETLKW => return super::record_lock::fcntl(abi, &task, fd, cmd, arg),
         F_SETOWN => {
@@ -4171,7 +4314,8 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             if LOG_FCNTL {
                 crate::println!("[sys_fcntl] F_GETSIG: fd={} - NOT IMPLEMENTED", fd);
             }
-            // TODO: Implement F_GETSIG
+            // The default, SIGIO.
+            return 0;
         }
         F_SETLEASE => {
             if LOG_FCNTL {
@@ -4187,7 +4331,8 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             if LOG_FCNTL {
                 crate::println!("[sys_fcntl] F_GETLEASE: fd={} - NOT IMPLEMENTED", fd);
             }
-            // TODO: Implement F_GETLEASE
+            const F_UNLCK: usize = 2;
+            return F_UNLCK;
         }
         F_NOTIFY => {
             if LOG_FCNTL {
@@ -4215,7 +4360,7 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             }
             let min_fd = arg as usize;
             if min_fd >= super::MAX_FDS {
-                return errno::to_result(errno::EMFILE);
+                return errno::to_result(errno::EINVAL);
             }
             let old_handle = match abi.get_handle(fd) {
                 Some(h) => h,
@@ -4262,8 +4407,8 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         }
     }
 
-    // All unimplemented commands return ENOSYS (already logged above)
-    errno::to_result(errno::ENOSYS)
+    // Linux answers EINVAL for a command it does not know.
+    errno::to_result(errno::EINVAL)
 }
 
 /// Linux sys_flock - Apply or remove an advisory lock on an open file
@@ -4292,7 +4437,7 @@ pub fn sys_flock(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop
     trapframe.increment_pc_next(&task);
 
-    let Some(handle) = abi.get_handle(fd as usize) else {
+    let Some(handle) = abi.get_data_handle(fd as usize) else {
         return errno::to_result(errno::EBADF);
     };
     // An uncontended blocking request can complete immediately. Actual
@@ -4339,6 +4484,10 @@ pub fn sys_fallocate(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     trapframe.increment_pc_next(&task);
 
+    let handle = match abi.get_data_handle(fd) {
+        Some(h) => h,
+        None => return errno::to_result(errno::EBADF),
+    };
     if offset < 0 || len <= 0 {
         return errno::to_result(errno::EINVAL);
     }
@@ -4348,11 +4497,9 @@ pub fn sys_fallocate(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let Some(end) = (offset as u64).checked_add(len as u64) else {
         return errno::to_result(errno::EFBIG);
     };
-
-    let handle = match abi.get_handle(fd) {
-        Some(h) => h,
-        None => return errno::to_result(errno::EBADF),
-    };
+    if let Err(error) = io_handle(abi, &task, fd, true) {
+        return errno::to_result(error);
+    }
 
     let kernel_obj = match task.handle_table.get(handle) {
         Some(obj) => obj,
@@ -4379,18 +4526,23 @@ pub fn sys_fallocate(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     // Regular-file storage is sparse today. Extending EOF gives mmap users
     // the requested range; KEEP_SIZE needs real block reservation, which the
     // filesystem cannot provide yet.
+    if kernel_obj.as_pipe().is_some() {
+        return errno::to_result(errno::ESPIPE);
+    }
+    let Some(file) = kernel_obj.as_file() else {
+        return errno::to_result(errno::ENODEV);
+    };
     if mode == FALLOC_FL_KEEP_SIZE {
         return errno::to_result(errno::EOPNOTSUPP);
     }
-    let Some(file) = kernel_obj.as_file() else {
-        return errno::to_result(errno::EBADF);
-    };
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
         Err(err) => return errno::to_result(stream_error_to_errno(err)),
     };
-    if metadata.file_type != FileType::RegularFile {
-        return errno::to_result(errno::EOPNOTSUPP);
+    match metadata.file_type {
+        FileType::RegularFile => {}
+        FileType::Directory => return errno::to_result(errno::EISDIR),
+        _ => return errno::to_result(errno::ENODEV),
     }
     if end <= metadata.size as u64 {
         return 0;
@@ -4488,7 +4640,7 @@ pub fn sys_getdents64(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let buf_size = trapframe.get_arg(2);
     trapframe.increment_pc_next(&task);
 
-    let Some(handle) = abi.get_handle(fd) else {
+    let Some(handle) = abi.get_data_handle(fd) else {
         return errno::to_result(errno::EBADF);
     };
     let Some(object) = task.handle_table.get(handle) else {
@@ -4756,7 +4908,7 @@ pub fn sys_fsync(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     let fd = trapframe.get_arg(0) as usize;
     trapframe.increment_pc_next(&task);
 
-    let handle = match abi.get_handle(fd) {
+    let handle = match abi.get_data_handle(fd) {
         Some(handle) => handle,
         None => return errno::to_result(errno::EBADF),
     };
@@ -4880,7 +5032,11 @@ pub fn sys_fchown(abi: &mut LinuxAbi, tf: &mut Trapframe) -> usize {
     let group = tf.get_arg(2);
     tf.increment_pc_next(&task);
     (|| {
-        match owner_node_from_fd(&task, abi, fd)? {
+        match owner_node_from_fd(
+            &task,
+            abi,
+            abi.get_data_handle(fd).map(|_| fd).ok_or(errno::EBADF)?,
+        )? {
             Some((_, mount)) if !mount.restrictions.allows_writes() => Err(errno::EROFS),
             Some((node, _)) => set_node_owner(node.as_ref(), owner, group),
             None => fixed_root_ownership(owner, group),
@@ -4903,7 +5059,7 @@ pub fn sys_fadvise64(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     if offset < 0 || length < 0 || advice > 5 {
         return errno::to_result(errno::EINVAL);
     }
-    let Some(handle) = abi.get_handle(fd) else {
+    let Some(handle) = abi.get_data_handle(fd) else {
         return errno::to_result(errno::EBADF);
     };
     if !task
@@ -4947,7 +5103,7 @@ pub fn sys_ftruncate(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
         return errno::to_result(errno::EINVAL);
     }
 
-    let handle = match abi.get_handle(fd) {
+    let handle = match abi.get_data_handle(fd) {
         Some(h) => h,
         None => return errno::to_result(errno::EBADF),
     };
@@ -5189,17 +5345,14 @@ pub fn sys_mknodat(abi: &mut LinuxAbi, frame: &mut Trapframe) -> usize {
     let device = frame.get_arg(3);
     frame.increment_pc_next(&task);
     (|| -> Result<usize, usize> {
-        if !task
-            .credentials
-            .read()
-            .permits(crate::shield::identity::MANAGE_DEVICES)
-        {
-            return Err(errno::EPERM);
-        }
         let kind = match mode & 0o170000 {
-            0o020000 => crate::device::DeviceType::Char,
-            0o060000 => crate::device::DeviceType::Block,
-            _ => return Err(errno::EOPNOTSUPP),
+            0 | 0o100000 => None,
+            0o020000 => Some(crate::device::DeviceType::Char),
+            0o060000 => Some(crate::device::DeviceType::Block),
+            0o040000 => return Err(errno::EPERM),
+            // Named pipes and socket nodes are not implemented.
+            0o010000 | 0o140000 => return Err(errno::EOPNOTSUPP),
+            _ => return Err(errno::EINVAL),
         };
         let path = parse_c_string_from_userspace(&task, path, MAX_PATH_LENGTH)
             .map_err(|_| errno::EFAULT)?;
@@ -5213,6 +5366,19 @@ pub fn sys_mknodat(abi: &mut LinuxAbi, frame: &mut Trapframe) -> usize {
             .is_ok()
         {
             return Err(errno::EEXIST);
+        }
+        let Some(kind) = kind else {
+            return view
+                .create_file_with_mode(&path, FileType::RegularFile, mode & !abi.umask & 0o7777)
+                .map(|()| 0)
+                .map_err(|error| errno::from_fs_error(&error));
+        };
+        if !task
+            .credentials
+            .read()
+            .permits(crate::shield::identity::MANAGE_DEVICES)
+        {
+            return Err(errno::EPERM);
         }
         let endpoint = DeviceManager::get_manager()
             .endpoint_snapshot()
@@ -6765,7 +6931,7 @@ pub fn sys_fchmod(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
     trapframe.increment_pc_next(&task);
 
     // Validate the file descriptor
-    let handle = match abi.get_handle(fd as usize) {
+    let handle = match abi.get_data_handle(fd as usize) {
         Some(h) => h,
         None => return errno::to_result(errno::EBADF),
     };
