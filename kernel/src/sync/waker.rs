@@ -659,7 +659,7 @@ impl Waker {
             matches!(self.block_type, BlockedType::Interruptible).then(|| task.event_queue.lock());
         if pending_events
             .as_ref()
-            .is_some_and(|queue| queue.has_pending_process_control())
+            .is_some_and(|queue| task.must_leave_kernel(queue))
         {
             drop(pending_events);
             drop(task);

@@ -694,7 +694,7 @@ impl Vcpu {
 - Scarlet hypervisor implementation:
   - `kernel/src/hypervisor/` - Core hypervisor subsystem
   - `kernel/src/arch/riscv64/hv/` - RISC-V H-extension support
-  - `kernel/src/arch/aarch64/hv/` - AArch64 virtualization support (experimental)
+  - `kernel/src/arch/aarch64/hv/` - AArch64 virtualization support
   - `user/lib/std/src/hypervisor/` - Userspace hypervisor library
   - `user/bin/src/ushv/` - U-SHV userspace VMM implementation
 - Guest test programs: `guest_tests/`

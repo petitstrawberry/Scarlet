@@ -7,6 +7,9 @@ pub const LINK_KIND_ETHERNET: u8 = 1;
 pub const LINK_KIND_WIFI: u8 = 2;
 /// One end of a virtual pair; whoever created the pair configures it.
 pub const LINK_KIND_VETH: u8 = 3;
+/// A link whose far end is a program that opened `/dev/tap`; whoever created
+/// the link configures it. It is up while a program is attached.
+pub const LINK_KIND_TAP: u8 = 4;
 pub const IPV4_HAS_GATEWAY: u32 = 1;
 pub const IPV4_MAKE_DEFAULT: u32 = 2;
 pub const IPV4_CLEAR: u32 = 4;
@@ -191,7 +194,65 @@ impl NetworkForwardingConfigureV1 {
     }
 }
 
+/// Attach an open `/dev/tap` to a TAP link. The argument points to a
+/// [`NetworkTapAttachV1`], which receives the link's name.
+///
+/// Each read from the handle then takes one Ethernet frame that the network
+/// sends on the link, without its FCS, and each write is one frame that the
+/// link receives. A frame that does not fit a read is cut.
+pub const SCTL_TAP_ATTACH: u32 = 0x5450_0001;
+/// Whether the attached link stays when the handle is closed. The argument is
+/// 0 or 1.
+pub const SCTL_TAP_SET_PERSISTENT: u32 = 0x5450_0002;
+/// Length of the header in front of each frame that is read or written: 0 for
+/// none, the default, or at least [`TAP_HEADER_MIN`] and at most
+/// [`TAP_HEADER_MAX`].
+///
+/// It starts with the little-endian virtio-net header (`struct virtio_net_hdr`)
+/// and is zero beyond. A written frame may leave its checksum to the kernel
+/// (`VIRTIO_NET_HDR_F_NEEDS_CSUM`) or be a TCP segment to split
+/// (`VIRTIO_NET_HDR_GSO_TCPV4` and `_TCPV6`); a frame that is read is always
+/// complete, and its header all zero.
+pub const SCTL_TAP_SET_HEADER_SIZE: u32 = 0x5450_0003;
+pub const TAP_HEADER_MIN: usize = 10;
+pub const TAP_HEADER_MAX: usize = 64;
+
+pub const TAP_ATTACH_VERSION_V1: u32 = 1;
+
+/// Request of [`SCTL_TAP_ATTACH`]: the link to create, or a persistent one to
+/// attach to again. `name` is UTF-8 and NUL-padded; an empty one, or `%d` at
+/// its end, has the kernel pick a free number.
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkTapAttachV1 {
+    pub version: u32,
+    pub reserved: u32,
+    pub name: [u8; 32],
+}
+
+impl NetworkTapAttachV1 {
+    /// `None` if `name` is too long.
+    pub fn new(name: &str) -> Option<Self> {
+        let mut request = Self {
+            version: TAP_ATTACH_VERSION_V1,
+            ..Self::default()
+        };
+        // One byte stays zero to end the name.
+        let last = request.name.len() - 1;
+        request.name[..last]
+            .get_mut(..name.len())?
+            .copy_from_slice(name.as_bytes());
+        Some(request)
+    }
+
+    pub fn interface_name(&self) -> Option<&str> {
+        let end = self.name.iter().position(|byte| *byte == 0)?;
+        core::str::from_utf8(&self.name[..end]).ok()
+    }
+}
+
 const _: () = {
+    assert!(core::mem::size_of::<NetworkTapAttachV1>() == 40);
     assert!(core::mem::size_of::<NetworkForwardingConfigureV1>() == 48);
     assert!(core::mem::size_of::<NetworkLinkInfoV1>() == 64);
     assert!(core::mem::offset_of!(NetworkLinkInfoV1, mtu) == 56);

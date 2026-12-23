@@ -77,6 +77,7 @@ pub(crate) fn wake_rx_worker() {
 
 pub(crate) fn drain_queued_rx_packets(budget: usize) -> usize {
     crate::network::veth::retire_detached();
+    crate::network::tap::retire_closed();
     crate::network::tcp::begin_rx_batch();
     let mut processed = 0usize;
     while processed < budget {

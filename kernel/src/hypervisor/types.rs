@@ -10,6 +10,32 @@ pub enum InterruptType {
     External,
 }
 
+/// How a load narrower than its register fills the rest of it.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MmioExtend {
+    #[default]
+    Zero = 0,
+    /// Copy the sign to all 64 bits.
+    Sign64 = 1,
+    /// Copy the sign to the lower 32 bits and clear the upper ones.
+    Sign32 = 2,
+}
+
+impl MmioExtend {
+    /// The register after a load of `size` bytes that read `data`.
+    pub fn apply(self, data: u64, size: u8) -> u64 {
+        let unused = 64 - u32::from(size.clamp(1, 8)) * 8;
+        let zero_extended = data << unused >> unused;
+        let sign_extended = ((data << unused) as i64 >> unused) as u64;
+        match self {
+            Self::Zero => zero_extended,
+            Self::Sign64 => sign_extended,
+            Self::Sign32 => sign_extended & 0xffff_ffff,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum VmExit {
     MmioRead {
@@ -17,6 +43,7 @@ pub enum VmExit {
         addr: u64,
         size: u8,
         reg: usize,
+        extend: MmioExtend,
     },
     MmioWrite {
         epc: u64,
@@ -52,6 +79,20 @@ pub enum VmExit {
     Unknown(u64),
 }
 
+/// What a firmware call that the kernel looked at leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirmwareCall {
+    /// It is done, and the guest continues unless it has turned its vCPU off.
+    Done,
+    /// As above, but once an interrupt is pending.
+    Suspend,
+    /// Every vCPU is off now.
+    SystemOff,
+    SystemReset,
+    /// The VMM has to handle it.
+    Forward,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VcpuExitReason {
@@ -78,7 +119,9 @@ pub struct MmioInfo {
     pub reg: u32,
     pub size: u8,
     pub is_write: bool,
-    pub _padding: [u8; 2],
+    /// For a read, a [`MmioExtend`].
+    pub extend: u8,
+    pub _padding: u8,
 }
 
 const _: () = {
@@ -89,6 +132,7 @@ const _: () = {
     assert!(core::mem::offset_of!(MmioInfo, reg) == 16);
     assert!(core::mem::offset_of!(MmioInfo, size) == 20);
     assert!(core::mem::offset_of!(MmioInfo, is_write) == 21);
+    assert!(core::mem::offset_of!(MmioInfo, extend) == 22);
 };
 
 #[repr(C)]
@@ -118,7 +162,8 @@ impl VcpuExit {
                 addr,
                 size,
                 reg,
-            } => Self::mmio_read(*epc, *addr, *size, abi_register_index(*reg)),
+                extend,
+            } => Self::mmio_read(*epc, *addr, *size, abi_register_index(*reg), *extend),
             VmExit::MmioWrite {
                 epc,
                 addr,
@@ -192,7 +237,7 @@ impl VcpuExit {
         }
     }
 
-    pub fn mmio_read(epc: u64, address: u64, size: u8, reg: u32) -> Self {
+    pub fn mmio_read(epc: u64, address: u64, size: u8, reg: u32, extend: MmioExtend) -> Self {
         Self {
             reason: VcpuExitReason::MmioRead,
             epc,
@@ -201,6 +246,7 @@ impl VcpuExit {
                 size,
                 reg,
                 is_write: false,
+                extend: extend as u8,
                 ..Default::default()
             },
             ..Default::default()
@@ -226,4 +272,18 @@ impl VcpuExit {
 
 fn abi_register_index(index: usize) -> u32 {
     u32::try_from(index).expect("internal register index must fit the SHV ABI")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test_case]
+    fn narrow_loads_fill_the_register() {
+        assert_eq!(MmioExtend::Zero.apply(0x1234_ff80, 1), 0x80);
+        assert_eq!(MmioExtend::Sign64.apply(0x80, 1), 0xffff_ffff_ffff_ff80);
+        assert_eq!(MmioExtend::Sign32.apply(0x8000, 2), 0xffff_8000);
+        assert_eq!(MmioExtend::Sign64.apply(0x7f, 1), 0x7f);
+        assert_eq!(MmioExtend::Sign64.apply(u64::MAX, 8), u64::MAX);
+    }
 }

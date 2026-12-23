@@ -3,7 +3,10 @@
 pub mod arch;
 pub mod types;
 
-pub use scarlet_abi::hypervisor::{IRQ_EVENT_NONBLOCK, IRQ_EVENT_RESAMPLE, VmIrqEvent};
+pub use scarlet_abi::hypervisor::{
+    FAST_PATH_FIRMWARE, IRQ_EVENT_NONBLOCK, IRQ_EVENT_RESAMPLE, VmInterruptController, VmIrqEvent,
+    VmIrqLine,
+};
 pub use types::{MmioInfo, VcpuExit, VcpuExitReason};
 
 use scarlet_sys::{Syscall, syscall2, syscall3};
@@ -86,11 +89,11 @@ pub fn vcpu_run(vcpu_handle: u32, exit: &mut VcpuExit) -> Result<(), ()> {
 pub mod vm_ctl {
     pub const SET_MEMORY_REGION: u32 = 0x01;
     pub const GET_VCPU_COUNT: u32 = 0x02;
-    pub const SET_FAST_PATH: u32 = 0x03;
+    pub use scarlet_abi::hypervisor::VM_SET_FAST_PATH as SET_FAST_PATH;
 }
 
 pub mod fast_path {
-    pub const TIMER: u32 = 0x01;
+    pub use scarlet_abi::hypervisor::{FAST_PATH_FIRMWARE as FIRMWARE, FAST_PATH_TIMER as TIMER};
 }
 
 pub mod vcpu_ctl {
@@ -259,6 +262,54 @@ impl Vm {
         // SAFETY: This fixed VM control takes only a scalar feature mask validated by the kernel.
         unsafe { vm_control(self.handle, vm_ctl::SET_FAST_PATH, flags as usize) }?;
         Ok(())
+    }
+
+    /// Have the kernel emulate a GICv3 at these addresses. AArch64 only.
+    pub fn create_interrupt_controller(
+        &self,
+        controller: &VmInterruptController,
+    ) -> Result<(), ()> {
+        // SAFETY: the kernel only reads the record, which has the layout of its ABI.
+        unsafe {
+            vm_control(
+                self.handle,
+                scarlet_abi::hypervisor::VM_CREATE_INTERRUPT_CONTROLLER,
+                controller as *const _ as usize,
+            )
+        }?;
+        Ok(())
+    }
+
+    /// Set the level of an interrupt. See [`VmIrqLine`].
+    pub fn set_irq_line(&self, vcpu: u32, interrupt: u32, level: bool) -> Result<(), ()> {
+        let line = VmIrqLine {
+            vcpu,
+            interrupt,
+            level: level.into(),
+            reserved: 0,
+        };
+        // SAFETY: as above.
+        unsafe {
+            vm_control(
+                self.handle,
+                scarlet_abi::hypervisor::VM_SET_IRQ_LINE,
+                &line as *const _ as usize,
+            )
+        }?;
+        Ok(())
+    }
+
+    /// The frequency of the guest's timer in Hz.
+    pub fn timer_frequency(&self) -> Result<u32, ()> {
+        // SAFETY: this command takes no argument.
+        unsafe {
+            vm_control(
+                self.handle,
+                scarlet_abi::hypervisor::VM_GET_TIMER_FREQUENCY,
+                0,
+            )
+        }
+        .map(|frequency| frequency as u32)
     }
 }
 

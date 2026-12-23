@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicUsize, Ordering, fence};
 
 #[cfg(feature = "hypervisor")]
 use crate::arch::hv::guest_vcpu::GuestVcpu;
-use crate::hypervisor::types::InterruptType;
+use crate::hypervisor::types::{FirmwareCall, InterruptType};
 use crate::object::capability::ControlOps;
 
 pub type VcpuId = u32;
@@ -36,7 +36,12 @@ impl RunningCpu {
 
     /// The vCPU will not enter the guest again without another `enter`.
     pub fn leave(&self) {
-        self.0.store(Self::NONE, Ordering::Relaxed);
+        self.0.store(Self::NONE, Ordering::Release);
+    }
+
+    /// Whether the vCPU may be in the guest.
+    pub fn is_running(&self) -> bool {
+        self.0.load(Ordering::Acquire) != Self::NONE
     }
 
     /// Make the guest exit, after an interrupt has been recorded for it.
@@ -79,8 +84,28 @@ pub fn mark_current_task_running_hv_vcpu() {
     }
 }
 
+/// Whether a task that runs a vCPU has to act on a signal first. An entry must
+/// check this with host interrupts masked: the signal's sender interrupts the
+/// CPU, which has no effect before that.
+pub fn is_interrupted(task: &crate::task::Task) -> bool {
+    task.has_pending_process_control() || task.termination_signal().is_some()
+}
+
 pub trait VcpuObject: ControlOps + Send + Sync {
     fn id(&self) -> VcpuId;
+
+    /// Handle the firmware call that the guest has exited for, if a native VMM
+    /// leaves them to the kernel. See
+    /// [`scarlet_abi::hypervisor::FAST_PATH_FIRMWARE`].
+    fn handle_firmware_call(&self) -> FirmwareCall {
+        FirmwareCall::Forward
+    }
+
+    /// The vCPU itself, for what only this architecture has.
+    fn as_arch(&self) -> Option<&crate::arch::hv::Vcpu> {
+        None
+    }
+
     fn inject_interrupt(&self, irq_type: InterruptType);
     fn clear_interrupt(&self, irq_type: InterruptType);
     fn set_irq_line(&self, _irq: u32, level: bool) {

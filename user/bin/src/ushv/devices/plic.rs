@@ -1,387 +1,210 @@
-extern crate alloc;
+//! The platform-level interrupt controller of RISC-V, with the register layout
+//! of SiFive's.
+//!
+//! Each hart has a context for machine mode, which no guest runs in, and one for
+//! supervisor mode, whose output is the external interrupt of the vCPU.
 
-use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
-use core::sync::atomic::{AtomicU32, Ordering};
-use scarlet_std::sync::RwLock;
+use alloc::vec::Vec;
+use scarlet_std::sync::Mutex;
 
-use crate::device::{DeviceFdt, FdtNodeInfo, FdtValue, IrqLine, IrqSink, MmioDevice};
+use crate::device::{IrqLine, IrqSink, MmioDevice};
 
-pub struct PlicConfig {
-    pub base: u64,
-    pub num_sources: usize,
-    pub num_contexts: usize,
-    pub num_priorities: u32,
-}
+/// Sources 1 to 63: source 0 means that there is none.
+pub const SOURCES: usize = 64;
+pub const SIZE: u64 = 0x60_0000;
 
-impl Default for PlicConfig {
-    fn default() -> Self {
-        Self {
-            base: 0x0C000000,
-            num_sources: 128,
-            num_contexts: 2,
-            num_priorities: 7,
-        }
-    }
-}
+const PRIORITY_MASK: u32 = 0x7;
 
-impl PlicConfig {
-    pub fn qemu_virt() -> Self {
-        Self {
-            base: 0x0C000000,
-            num_sources: 128,
-            num_contexts: 2,
-            num_priorities: 7,
-        }
-    }
-
-    pub fn size(&self) -> u64 {
-        let enable_size = (self.num_sources.div_ceil(32) * 4) as u64;
-        let enable_total = enable_size * self.num_contexts as u64;
-        0x200000 + (self.num_contexts as u64 * 0x1000) + enable_total
-    }
-}
-
-const PRIORITY_BASE: u64 = 0x0000;
-const PENDING_BASE: u64 = 0x1000;
-const ENABLE_BASE: u64 = 0x2000;
-const CONTEXT_BASE: u64 = 0x200000;
+const PENDING: u64 = 0x1000;
+const ENABLE: u64 = 0x2000;
 const ENABLE_STRIDE: u64 = 0x80;
+const CONTEXTS: u64 = 0x20_0000;
 const CONTEXT_STRIDE: u64 = 0x1000;
+const CONTEXT_THRESHOLD: u64 = 0x0;
+const CONTEXT_CLAIM: u64 = 0x4;
 
-const THRESHOLD_OFFSET: u64 = 0x0000;
-const CLAIM_OFFSET: u64 = 0x0004;
-
-pub struct Plic {
-    config: PlicConfig,
-    priority: alloc::vec::Vec<AtomicU32>,
-    pending: alloc::vec::Vec<AtomicU32>,
-    enable: alloc::vec::Vec<alloc::vec::Vec<AtomicU32>>,
-    threshold: alloc::vec::Vec<AtomicU32>,
-    claimed: alloc::vec::Vec<AtomicU32>,
-    irq_out: RwLock<alloc::vec::Vec<Option<IrqLine>>>,
+struct Context {
+    enabled: u64,
+    threshold: u32,
+    output: Option<IrqLine>,
+    /// What the output was last set to.
+    level: bool,
 }
 
-impl Plic {
-    pub fn new(config: PlicConfig) -> Self {
-        let num_sources = config.num_sources;
-        let num_contexts = config.num_contexts;
-        let num_words = num_sources.div_ceil(32);
+struct State {
+    priority: [u32; SOURCES],
+    /// The inputs that are high.
+    levels: u64,
+    /// The sources between claim and completion, which do not interrupt.
+    claimed: u64,
+    contexts: Vec<Context>,
+}
 
-        Self {
-            priority: (0..num_sources).map(|_| AtomicU32::new(0)).collect(),
-            pending: (0..num_words).map(|_| AtomicU32::new(0)).collect(),
-            enable: (0..num_contexts)
-                .map(|_| (0..num_words).map(|_| AtomicU32::new(0)).collect())
-                .collect(),
-            threshold: (0..num_contexts).map(|_| AtomicU32::new(0)).collect(),
-            claimed: (0..num_words).map(|_| AtomicU32::new(0)).collect(),
-            irq_out: RwLock::new(alloc::vec![None; num_contexts]),
-            config,
-        }
+impl State {
+    fn pending(&self) -> u64 {
+        self.levels & !self.claimed
     }
 
-    pub fn set_pending(&self, source: u32) {
-        if source == 0 || source as usize >= self.config.num_sources {
-            return;
-        }
-        let word = (source / 32) as usize;
-        let bit = source % 32;
-        self.pending[word].fetch_or(1 << bit, Ordering::Release);
-        // print!("[PLIC] set_pending({}) pending[0]={:#x}\n", source, self.pending[0].load(Ordering::Relaxed));
-        self.update_irq();
+    /// The source with the highest priority that interrupts a context, or 0. Of
+    /// equal ones, it is the first.
+    fn best(&self, context: &Context) -> usize {
+        let candidates = self.pending() & context.enabled;
+        (1..SOURCES)
+            .filter(|&source| candidates & 1 << source != 0)
+            .filter(|&source| self.priority[source] > context.threshold)
+            .min_by_key(|&source| u32::MAX - self.priority[source])
+            .unwrap_or(0)
     }
 
-    pub fn clear_pending(&self, source: u32) {
-        if source == 0 || source as usize >= self.config.num_sources {
-            return;
-        }
-        let word = (source / 32) as usize;
-        let bit = source % 32;
-        self.pending[word].fetch_and(!(1 << bit), Ordering::Release);
-        // print!("[PLIC] clear_pending({}) pending[0]={:#x}\n", source, self.pending[0].load(Ordering::Relaxed));
-        self.update_irq();
-    }
-
-    pub fn set_irq_out(&self, context: usize, irq: IrqLine) {
-        let mut irq_out = self.irq_out.write();
-        if context < self.config.num_contexts {
-            irq_out[context] = Some(irq);
-        }
-    }
-
-    fn update_irq(&self) {
-        let irq_out = self.irq_out.read();
-        for ctx in 0..self.config.num_contexts {
-            if let Some(ref irq_out) = irq_out[ctx] {
-                let best_id = self.highest_pending(ctx);
-                let level = best_id > 0;
-                // print!("[PLIC] update_irq ctx={} best_id={} -> set_level({})\n", ctx, best_id, level);
-                irq_out.set(level);
-            }
-        }
-    }
-
-    fn highest_pending(&self, context: usize) -> u32 {
-        let threshold = self.threshold[context].load(Ordering::Relaxed);
-        let mut best_id: u32 = 0;
-        let mut best_prio: u32 = 0;
-        let num_words = self.config.num_sources.div_ceil(32);
-
-        for word in 0..num_words {
-            let pending = self.pending[word].load(Ordering::Acquire);
-            let enabled = self.enable[context][word].load(Ordering::Relaxed);
-            let active = pending & enabled;
-
-            if active == 0 {
-                continue;
-            }
-
-            for bit in 0..32 {
-                if active & (1 << bit) == 0 {
-                    continue;
-                }
-                let id = (word * 32 + bit) as u32;
-                let prio = self.priority[id as usize].load(Ordering::Relaxed);
-                if prio > threshold && (best_id == 0 || prio > best_prio) {
-                    best_id = id;
-                    best_prio = prio;
+    fn update(&mut self) {
+        for index in 0..self.contexts.len() {
+            let level = self.best(&self.contexts[index]) != 0;
+            let context = &mut self.contexts[index];
+            if context.level != level {
+                context.level = level;
+                if let Some(output) = &context.output {
+                    output.set(level);
                 }
             }
         }
-        // print!("[PLIC] highest_pending(ctx={}, threshold={}, best_id={}, best_prio={})\n", context, threshold, best_id, best_prio);
-        best_id
-    }
-
-    fn read_priority(&self, source: u32) -> u32 {
-        if source as usize >= self.config.num_sources {
-            return 0;
-        }
-        self.priority[source as usize].load(Ordering::Relaxed)
-    }
-
-    fn write_priority(&self, source: u32, value: u32) {
-        if source as usize >= self.config.num_sources || source == 0 {
-            return;
-        }
-        let val = value & self.config.num_priorities;
-        self.priority[source as usize].store(val, Ordering::Relaxed);
-        // print!("[PLIC] write_priority(source={}, val={})\n", source, val);
-        self.update_irq();
-    }
-
-    fn read_pending(&self, word: u32) -> u32 {
-        let num_words = self.config.num_sources.div_ceil(32);
-        if word as usize >= num_words {
-            return 0;
-        }
-        self.pending[word as usize].load(Ordering::Acquire)
-    }
-
-    fn read_enable(&self, context: u32, word: u32) -> u32 {
-        let num_words = self.config.num_sources.div_ceil(32);
-        if context as usize >= self.config.num_contexts || word as usize >= num_words {
-            return 0;
-        }
-        self.enable[context as usize][word as usize].load(Ordering::Relaxed)
-    }
-
-    fn write_enable(&self, context: u32, word: u32, value: u32) {
-        let num_words = self.config.num_sources.div_ceil(32);
-        if context as usize >= self.config.num_contexts || word as usize >= num_words {
-            return;
-        }
-        self.enable[context as usize][word as usize].store(value, Ordering::Relaxed);
-        // print!("[PLIC] write_enable(ctx={}, word={}, val={:#x})\n", context, word, value);
-        self.update_irq();
-    }
-
-    fn read_threshold(&self, context: u32) -> u32 {
-        if context as usize >= self.config.num_contexts {
-            return 0;
-        }
-        self.threshold[context as usize].load(Ordering::Relaxed)
-    }
-
-    fn write_threshold(&self, context: u32, value: u32) {
-        if context as usize >= self.config.num_contexts {
-            return;
-        }
-        let val = value & self.config.num_priorities;
-        self.threshold[context as usize].store(val, Ordering::Relaxed);
-        // print!("[PLIC] write_threshold(ctx={}, val={})\n", context, val);
-        self.update_irq();
-    }
-
-    fn read_claim(&self, context: u32) -> u32 {
-        if context as usize >= self.config.num_contexts {
-            return 0;
-        }
-        let id = self.highest_pending(context as usize);
-        // print!("[PLIC] read_claim(ctx={}) -> id={} pending[0]={:#x} enabled[0]={:#x}\n", context, id, self.pending[0].load(Ordering::Relaxed), self.enable[context as usize][0].load(Ordering::Relaxed));
-        if id != 0 {
-            let word = (id / 32) as usize;
-            let bit = id % 32;
-            self.pending[word].fetch_and(!(1 << bit), Ordering::Release);
-            self.claimed[word].fetch_or(1 << bit, Ordering::Relaxed);
-            self.update_irq();
-        }
-        id
-    }
-
-    fn write_complete(&self, context: u32, id: u32) {
-        if context as usize >= self.config.num_contexts
-            || id == 0
-            || id as usize >= self.config.num_sources
-        {
-            return;
-        }
-        let word = (id / 32) as usize;
-        let bit = id % 32;
-        self.claimed[word].fetch_and(!(1 << bit), Ordering::Relaxed);
-        // print!("[PLIC] write_complete(ctx={}, id={})\n", context, id);
-        self.update_irq();
     }
 }
 
-impl Default for Plic {
-    fn default() -> Self {
-        Self::new(PlicConfig::default())
-    }
-}
+pub struct Plic(Mutex<State>);
 
-#[derive(Clone)]
-pub struct PlicDevice {
-    inner: Arc<Plic>,
-}
-
-struct PlicIrqSink {
-    plic: PlicDevice,
+struct Input {
+    plic: Arc<Plic>,
     source: u32,
 }
 
-impl IrqSink for PlicIrqSink {
+impl IrqSink for Input {
     fn set_level(&self, level: bool) {
-        if level {
-            self.plic.inner.set_pending(self.source);
-        } else {
-            self.plic.inner.clear_pending(self.source);
+        let mut state = self.plic.0.lock();
+        let levels = state.levels & !(1 << self.source) | u64::from(level) << self.source;
+        if levels != state.levels {
+            state.levels = levels;
+            state.update();
         }
     }
 }
 
-impl PlicDevice {
-    pub fn new(config: PlicConfig) -> Self {
-        Self {
-            inner: Arc::new(Plic::new(config)),
-        }
-    }
-
-    pub fn set_pending(&self, source: u32) {
-        self.inner.set_pending(source);
-    }
-
-    pub fn clear_pending(&self, source: u32) {
-        self.inner.clear_pending(source);
-    }
-
-    pub fn get_irq_in(&self, source: u32) -> IrqLine {
-        IrqLine::new(Arc::new(PlicIrqSink {
-            plic: self.clone(),
-            source,
+impl Plic {
+    /// `outputs` are the external interrupts of the harts.
+    pub fn new(outputs: impl Iterator<Item = IrqLine>) -> Self {
+        let context = |output| Context {
+            enabled: 0,
+            threshold: 0,
+            output,
+            level: false,
+        };
+        Self(Mutex::new(State {
+            priority: [0; SOURCES],
+            levels: 0,
+            claimed: 0,
+            contexts: outputs
+                .flat_map(|output| [context(None), context(Some(output))])
+                .collect(),
         }))
     }
 
-    pub fn set_irq_out(&self, context: usize, irq: IrqLine) {
-        self.inner.set_irq_out(context, irq);
-    }
-}
-
-impl Default for PlicDevice {
-    fn default() -> Self {
-        Self::new(PlicConfig::default())
-    }
-}
-
-impl MmioDevice for PlicDevice {
-    fn base(&self) -> u64 {
-        self.inner.config.base
-    }
-
-    fn size(&self) -> u64 {
-        self.inner.config.size()
-    }
-
-    fn read(&self, offset: u64, _size: u8) -> u64 {
-        if offset >= CONTEXT_BASE {
-            let ctx_offset = offset - CONTEXT_BASE;
-            let context = (ctx_offset / CONTEXT_STRIDE) as u32;
-            let reg_offset = ctx_offset % CONTEXT_STRIDE;
-
-            match reg_offset {
-                THRESHOLD_OFFSET => self.inner.read_threshold(context) as u64,
-                CLAIM_OFFSET => self.inner.read_claim(context) as u64,
-                _ => 0,
-            }
-        } else if offset >= ENABLE_BASE {
-            let enable_offset = offset - ENABLE_BASE;
-            let context = (enable_offset / ENABLE_STRIDE) as u32;
-            let word = ((enable_offset % ENABLE_STRIDE) / 4) as u32;
-            self.inner.read_enable(context, word) as u64
-        } else if offset >= PENDING_BASE {
-            let word = ((offset - PENDING_BASE) / 4) as u32;
-            self.inner.read_pending(word) as u64
-        } else if offset >= PRIORITY_BASE {
-            let source = ((offset - PRIORITY_BASE) / 4) as u32;
-            self.inner.read_priority(source) as u64
-        } else {
-            0
-        }
-    }
-
-    fn write(&self, offset: u64, _size: u8, data: u64) {
-        if offset >= CONTEXT_BASE {
-            let ctx_offset = offset - CONTEXT_BASE;
-            let context = (ctx_offset / CONTEXT_STRIDE) as u32;
-            let reg_offset = ctx_offset % CONTEXT_STRIDE;
-
-            match reg_offset {
-                THRESHOLD_OFFSET => self.inner.write_threshold(context, data as u32),
-                CLAIM_OFFSET => self.inner.write_complete(context, data as u32),
-                _ => {}
-            }
-        } else if offset >= ENABLE_BASE {
-            let enable_offset = offset - ENABLE_BASE;
-            let context = (enable_offset / ENABLE_STRIDE) as u32;
-            let word = ((enable_offset % ENABLE_STRIDE) / 4) as u32;
-            self.inner.write_enable(context, word, data as u32);
-        } else if offset >= PRIORITY_BASE {
-            let source = ((offset - PRIORITY_BASE) / 4) as u32;
-            self.inner.write_priority(source, data as u32);
-        }
-    }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl DeviceFdt for PlicDevice {
-    fn fdt_node(&self) -> Option<FdtNodeInfo> {
-        Some(FdtNodeInfo {
-            name: alloc::format!("plic@{:x}", self.inner.config.base),
-            compatible: String::from("sifive,plic-1.0.0"),
-            reg: vec![(self.inner.config.base, 0x600000)],
-            interrupts: vec![],
-            interrupt_parent: None,
-            extra: vec![
-                (String::from("#interrupt-cells"), FdtValue::U32(1)),
-                (
-                    String::from("riscv,ndev"),
-                    FdtValue::U32((self.inner.config.num_sources - 1) as u32),
-                ),
-            ],
+    pub fn input(self: &Arc<Self>, source: u32) -> IrqLine {
+        assert!((1..SOURCES as u32).contains(&source));
+        IrqLine::new(Input {
+            plic: Arc::clone(self),
+            source,
         })
+    }
+}
+
+/// A context and the register in it.
+fn split(offset: u64, stride: u64) -> (usize, u64) {
+    ((offset / stride) as usize, offset % stride)
+}
+
+/// Which bits a 32-bit register of a bitmap covers.
+fn shift(offset: u64) -> Option<u32> {
+    (offset < SOURCES as u64 / 8).then_some(offset as u32 / 4 * 32)
+}
+
+impl MmioDevice for Plic {
+    fn read(&self, offset: u64, size: u8) -> u64 {
+        if size != 4 {
+            return 0;
+        }
+        let mut state = self.0.lock();
+        let bits = |bitmap: u64, offset| shift(offset).map_or(0, |shift| (bitmap >> shift) as u32);
+        let value = match offset {
+            CONTEXTS.. => {
+                let (index, register) = split(offset - CONTEXTS, CONTEXT_STRIDE);
+                let Some(context) = state.contexts.get(index) else {
+                    return 0;
+                };
+                match register {
+                    CONTEXT_THRESHOLD => context.threshold,
+                    CONTEXT_CLAIM => {
+                        let source = state.best(context);
+                        if source != 0 {
+                            state.claimed |= 1 << source;
+                            state.update();
+                        }
+                        source as u32
+                    }
+                    _ => 0,
+                }
+            }
+            ENABLE.. => {
+                let (index, register) = split(offset - ENABLE, ENABLE_STRIDE);
+                let context = state.contexts.get(index);
+                context.map_or(0, |context| bits(context.enabled, register))
+            }
+            PENDING.. => bits(state.pending(), offset - PENDING),
+            _ => state
+                .priority
+                .get(offset as usize / 4)
+                .copied()
+                .unwrap_or(0),
+        };
+        value.into()
+    }
+
+    fn write(&self, offset: u64, size: u8, data: u64) {
+        if size != 4 {
+            return;
+        }
+        let value = data as u32;
+        let mut state = self.0.lock();
+        match offset {
+            CONTEXTS.. => {
+                let (index, register) = split(offset - CONTEXTS, CONTEXT_STRIDE);
+                let Some(context) = state.contexts.get_mut(index) else {
+                    return;
+                };
+                match register {
+                    CONTEXT_THRESHOLD => context.threshold = value & PRIORITY_MASK,
+                    // Only a context that has the source enabled can complete it.
+                    CONTEXT_CLAIM if (value as usize) < SOURCES => {
+                        let done = 1 << value & context.enabled;
+                        state.claimed &= !done;
+                    }
+                    _ => return,
+                }
+            }
+            ENABLE.. => {
+                let (index, register) = split(offset - ENABLE, ENABLE_STRIDE);
+                let (Some(context), Some(shift)) = (state.contexts.get_mut(index), shift(register))
+                else {
+                    return;
+                };
+                let kept = context.enabled & !(0xffff_ffff << shift);
+                context.enabled = (kept | u64::from(value) << shift) & !1;
+            }
+            PENDING.. => return,
+            _ => match state.priority.get_mut(offset as usize / 4) {
+                Some(priority) => *priority = value & PRIORITY_MASK,
+                None => return,
+            },
+        }
+        state.update();
     }
 }

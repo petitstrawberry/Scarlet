@@ -56,6 +56,10 @@ fn terminate_current_user_exception(
     vaddr: usize,
     exit_status: i32,
 ) {
+    #[cfg(not(feature = "unikernel"))]
+    if crate::abi::user_exception_dispatcher(trapframe, vaddr, cause as u64) {
+        return;
+    }
     print_traplog(trapframe);
     if let Some(task) = current_task(get_cpu().get_cpuid()) {
         println!(
@@ -84,6 +88,42 @@ fn terminate_current_user_exception(
     panic!(
         "Unhandled user {} at vaddr: {:#x} from PC: {:#x}",
         event_kind, vaddr, trapframe.epc
+    );
+}
+
+/// Resolve a page fault taken in user mode: map the page, hand the fault to the
+/// ABI of the task, or end the task.
+fn resolve_user_page_fault(
+    trapframe: &mut Trapframe,
+    cause: usize,
+    event_kind: &str,
+    access: crate::object::capability::memory_mapping::AccessKind,
+) {
+    use crate::vm::fault::UserFaultResolutionError;
+    let task = current_task(get_cpu().get_cpuid()).unwrap();
+    let vaddr = access.vaddr;
+    match task.vm_manager.resolve_user_memory_fault(access) {
+        Ok(()) => return,
+        Err(UserFaultResolutionError::User(_fault)) => {
+            #[cfg(not(feature = "unikernel"))]
+            if matches!(
+                crate::abi::dispatch_user_memory_fault(_fault, trapframe),
+                Ok(true)
+            ) {
+                return;
+            }
+        }
+        Err(UserFaultResolutionError::Internal(reason)) => {
+            println!("[Trap] cannot map {:#x}: {}", vaddr, reason);
+        }
+    }
+    drop(task);
+    terminate_current_user_exception(
+        trapframe,
+        cause,
+        event_kind,
+        vaddr,
+        USER_PAGE_FAULT_EXIT_STATUS,
     );
 }
 
@@ -300,108 +340,43 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, cause: usize) {
                 "trap syscall path is disabled in unikernel mode; call the linked entry points instead"
             );
         }
-        /* Instruction page fault */
-        INSTRUCTION_PAGE_FAULT => {
-            let mut vaddr = trapframe.epc as usize;
-            let task = current_task(get_cpu().get_cpuid()).unwrap();
+        /* Page faults */
+        INSTRUCTION_PAGE_FAULT | LOAD_PAGE_FAULT | STORE_PAGE_FAULT => {
             use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
-            loop {
-                let access = AccessKind {
-                    op: AccessOp::Instruction,
-                    vaddr,
-                    size: None,
-                };
-                match task.vm_manager.lazy_map_page_with(access) {
-                    Ok(_) => (),
-                    Err(_) => {
-                        if trap_from_user() {
-                            terminate_current_user_exception(
-                                trapframe,
-                                cause,
-                                "instruction page fault",
-                                vaddr,
-                                USER_PAGE_FAULT_EXIT_STATUS,
-                            );
-                            return;
-                        }
-                        print_traplog(trapframe);
-                        log_fatal_page_fault_context(
-                            trapframe,
-                            cause,
-                            vaddr,
-                            task.get_id(),
-                            &task.name.read(),
-                            task.vm_manager.get_asid(),
-                        );
-                        panic!(
-                            "Failed to map page for instruction page fault at vaddr: {:#x}",
-                            vaddr
-                        );
-                    }
-                }
-
-                if vaddr & 0b11 == 0 {
-                    // If the address is aligned, we can stop
-                    break;
-                }
-                vaddr = (vaddr + 4) & !0b11; // Align to the next 4-byte boundary
-            }
-        }
-        /* Load/Store page fault */
-        LOAD_PAGE_FAULT | STORE_PAGE_FAULT => {
-            let mut vaddr;
+            // The address of the part of the access that faulted. Nothing says that
+            // the rest of a misaligned one, or of an instruction, is on the next
+            // page: if it is, that faults on its own.
+            let vaddr: usize;
+            // SAFETY: reading stval has no effect.
             unsafe {
                 asm!("csrr {}, stval", out(reg) vaddr);
             }
+            let (op, event_kind) = match cause {
+                INSTRUCTION_PAGE_FAULT => (AccessOp::Instruction, "instruction page fault"),
+                LOAD_PAGE_FAULT => (AccessOp::Load, "load page fault"),
+                _ => (AccessOp::Store, "store page fault"),
+            };
+            let access = AccessKind {
+                op,
+                vaddr,
+                size: None,
+            };
+            if trap_from_user() {
+                resolve_user_page_fault(trapframe, cause, event_kind, access);
+                return;
+            }
             let task = current_task(get_cpu().get_cpuid()).unwrap();
-            use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
-            loop {
-                let op = if cause == LOAD_PAGE_FAULT {
-                    AccessOp::Load
-                } else {
-                    AccessOp::Store
-                };
-                let access = AccessKind {
-                    op,
+            if let Err(e) = task.vm_manager.lazy_map_page_with(access) {
+                print_traplog(trapframe);
+                log_fatal_page_fault_context(
+                    trapframe,
+                    cause,
                     vaddr,
-                    size: None,
-                };
-                match task.vm_manager.lazy_map_page_with(access) {
-                    Ok(_) => (),
-                    Err(e) => {
-                        if trap_from_user() {
-                            let event_kind = if cause == LOAD_PAGE_FAULT {
-                                "load page fault"
-                            } else {
-                                "store page fault"
-                            };
-                            terminate_current_user_exception(
-                                trapframe,
-                                cause,
-                                event_kind,
-                                vaddr,
-                                USER_PAGE_FAULT_EXIT_STATUS,
-                            );
-                            return;
-                        }
-                        print_traplog(trapframe);
-                        log_fatal_page_fault_context(
-                            trapframe,
-                            cause,
-                            vaddr,
-                            task.get_id(),
-                            &task.name.read(),
-                            task.vm_manager.get_asid(),
-                        );
-                        panic!("lazy_map_page_with failed for vaddr={:#x}: {}", vaddr, e);
-                    }
-                }
-
-                if vaddr & 0b11 == 0 {
-                    // If the address is aligned, we can stop
-                    break;
-                }
-                vaddr = (vaddr + 4) & !0b11;
+                    task.get_id(),
+                    &task.name.read(),
+                    task.vm_manager.get_asid(),
+                );
+                panic!("{} at vaddr {:#x}: {}", event_kind, vaddr, e);
             }
         }
         _ => {

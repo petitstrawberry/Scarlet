@@ -6,7 +6,7 @@ use crate::arch::Trapframe;
 use crate::arch::hv::csr::{self, read_htinst};
 use crate::arch::hv::guest_vcpu::GuestVcpu;
 use crate::arch::hv::vm::Riscv64VmObject;
-use crate::hypervisor::types::VmExit;
+use crate::hypervisor::types::{MmioExtend, VmExit};
 
 const INST_WFI: u32 = 0x1050_0073;
 
@@ -16,20 +16,27 @@ fn read_rdtime() -> u64 {
     t
 }
 
-/// The guest's time, which is the host's: `htimedelta` is always 0.
-fn guest_time_now() -> u64 {
-    read_rdtime()
+/// The time of a guest whose clock is `delta` ahead of the host's.
+pub fn guest_time_now(delta: u64) -> u64 {
+    read_rdtime().wrapping_add(delta)
+}
+
+pub fn time_frequency_hz() -> u64 {
+    let cpu_id = crate::arch::get_cpu().get_cpuid() as u32;
+    crate::interrupt::InterruptManager::global()
+        .get_timer_frequency_hz(cpu_id)
+        .unwrap_or(10_000_000)
 }
 
 /// Whether the guest's timer has expired since the last call. This disarms it,
 /// so the caller has to raise the timer interrupt.
 #[must_use]
-pub fn take_expired_sbi_timer(vcpu: &mut GuestVcpu) -> bool {
+pub fn take_expired_sbi_timer(vcpu: &mut GuestVcpu, delta: u64) -> bool {
     let next = vcpu.sbi_timer_next_event();
     if next == u64::MAX {
         return false;
     }
-    if guest_time_now() >= next {
+    if guest_time_now(delta) >= next {
         vcpu.clear_sbi_timer_next_event();
         return true;
     }
@@ -37,21 +44,18 @@ pub fn take_expired_sbi_timer(vcpu: &mut GuestVcpu) -> bool {
     false
 }
 
-pub fn sbi_timer_timeout_ns(vcpu: &GuestVcpu) -> Option<u64> {
+pub fn sbi_timer_timeout_ns(vcpu: &GuestVcpu, delta: u64) -> Option<u64> {
     let next = vcpu.sbi_timer_next_event();
     if next == u64::MAX {
         return None;
     }
 
-    let now = guest_time_now();
+    let now = guest_time_now(delta);
     if now >= next {
         return Some(0);
     }
 
-    let cpu_id = crate::arch::get_cpu().get_cpuid() as u32;
-    let freq = crate::interrupt::InterruptManager::global()
-        .get_timer_frequency_hz(cpu_id)
-        .unwrap_or(10_000_000);
+    let freq = time_frequency_hz();
     if freq == 0 {
         return Some(1);
     }
@@ -72,6 +76,7 @@ const CAUSE_ILLEGAL_INSTRUCTION: usize = 2;
 const CAUSE_BREAKPOINT: usize = 3;
 const SUPERVISOR_SOFTWARE_INTERRUPT: usize = 1;
 const SUPERVISOR_TIMER_INTERRUPT: usize = 5;
+const SUPERVISOR_EXTERNAL_INTERRUPT: usize = 9;
 const CAUSE_ECALL_FROM_VS: usize = 10;
 const CAUSE_INST_GUEST_PAGE_FAULT: usize = 20;
 const CAUSE_LOAD_GUEST_PAGE_FAULT: usize = 21;
@@ -107,6 +112,8 @@ struct MemoryAccess {
     store: bool,
     /// The register loaded or stored.
     reg: usize,
+    /// How a load fills the rest of the register.
+    extend: MmioExtend,
 }
 
 /// Decodes a load or store: an instruction from memory, or the transformed one
@@ -133,6 +140,7 @@ fn decode_access(inst: u32, transformed: bool) -> Option<MemoryAccess> {
             size,
             store,
             reg,
+            extend: load_extension(store, size == 8),
         });
     }
     let (store, reg) = match (inst | 0x2) & 0x7f {
@@ -145,7 +153,17 @@ fn decode_access(inst: u32, transformed: bool) -> Option<MemoryAccess> {
         size: 1 << (funct3 & 0x3),
         store,
         reg,
+        extend: load_extension(store, funct3 >= 3),
     })
+}
+
+/// Loads sign-extend, but for LBU, LHU and LWU.
+fn load_extension(store: bool, unsigned: bool) -> MmioExtend {
+    if store || unsigned {
+        MmioExtend::Zero
+    } else {
+        MmioExtend::Sign64
+    }
 }
 
 /// Reads the instruction at the guest's virtual address `pc`, as the guest
@@ -207,6 +225,7 @@ static PF_COUNT: AtomicU64 = AtomicU64::new(0);
 fn arch_guest_trap_handler_inner(
     trapframe: &mut Trapframe,
     vm: &Riscv64VmObject,
+    guest: &mut GuestVcpu,
 ) -> Option<VmExit> {
     let scause = csr::read_scause();
     let is_interrupt = (scause & 0x8000_0000_0000_0000) != 0;
@@ -233,6 +252,17 @@ fn arch_guest_trap_handler_inner(
             );
             return host_reschedule.then_some(VmExit::HostInterrupt);
         }
+        if cause == SUPERVISOR_EXTERNAL_INTERRUPT {
+            let cpu_id = crate::arch::get_cpu().get_cpuid();
+            if let Err(error) = crate::interrupt::InterruptManager::global()
+                .claim_and_handle_external_interrupt(cpu_id as u32)
+            {
+                crate::println!("[interrupt] Failed to handle external interrupt: {}", error);
+            }
+            // The device may have woken a thread that waits for this hart.
+            return crate::sched::scheduler::consume_guest_timer_reschedule(cpu_id)
+                .then_some(VmExit::HostInterrupt);
+        }
         return Some(VmExit::Unknown(scause));
     }
 
@@ -240,12 +270,8 @@ fn arch_guest_trap_handler_inner(
         CAUSE_ILLEGAL_INSTRUCTION => {
             let epc = csr::read_sepc();
             let inst = read_guest_instruction(epc)?;
-            let inst_len = if (inst & 0x3) == 0x3 { 4 } else { 2 };
-            Some(VmExit::IllegalInstruction {
-                epc,
-                inst: Some(inst),
-                inst_len: Some(inst_len),
-            })
+            guest.take_exception(trapframe, cause as u64, inst.into());
+            None
         }
         CAUSE_BREAKPOINT => {
             let epc = csr::read_sepc();
@@ -314,6 +340,7 @@ fn arch_guest_trap_handler_inner(
                     addr: gpa,
                     size: access.size,
                     reg: access.reg,
+                    extend: access.extend,
                 }
             })
         }
@@ -342,18 +369,23 @@ fn arch_guest_trap_handler_inner(
                 return Some(VmExit::Wfi);
             }
 
-            Some(VmExit::VirtualInstruction {
-                epc,
-                inst: Some(inst),
-                inst_len: Some(4),
-            })
+            // The hart has it, but guests cannot use it: most often a CSR of the
+            // hypervisor extension or a counter.
+            guest.take_exception(trapframe, CAUSE_ILLEGAL_INSTRUCTION as u64, inst.into());
+            None
         }
         _ => Some(VmExit::Unknown(cause as u64)),
     }
 }
 
-pub fn arch_guest_trap_handler(trapframe: &mut Trapframe, vm: &Riscv64VmObject) -> Option<VmExit> {
-    arch_guest_trap_handler_inner(trapframe, vm)
+/// Handle an exit of the guest, whose state has been saved in `guest`; only
+/// `trapframe` has its general registers. `None` if the guest can continue.
+pub fn arch_guest_trap_handler(
+    trapframe: &mut Trapframe,
+    vm: &Riscv64VmObject,
+    guest: &mut GuestVcpu,
+) -> Option<VmExit> {
+    arch_guest_trap_handler_inner(trapframe, vm, guest)
 }
 
 pub const HSTATUS_SPV: u64 = 1 << 7;
@@ -382,7 +414,7 @@ pub fn clear_guest_mode() {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryAccess, cycles_to_timeout_ns, decode_access};
+    use super::{MemoryAccess, MmioExtend, cycles_to_timeout_ns, decode_access};
 
     #[test_case]
     fn test_decode_access() {
@@ -392,17 +424,29 @@ mod tests {
                 size,
                 store,
                 reg,
+                extend: MmioExtend::Zero,
+            })
+        };
+        let signed = |inst_len, size, reg| {
+            Some(MemoryAccess {
+                inst_len,
+                size,
+                store: false,
+                reg,
+                extend: MmioExtend::Sign64,
             })
         };
         for (inst, expected) in [
             (0x0005_4703, access(4, 1, false, 14)), // lbu a4, 0(a0)
-            (0x0005_a603, access(4, 4, false, 12)), // lw a2, 0(a1)
+            (0x0005_a603, signed(4, 4, 12)),        // lw a2, 0(a1)
+            (0x0005_8603, signed(4, 1, 12)),        // lb a2, 0(a1)
+            (0x0005_e603, access(4, 4, false, 12)), // lwu a2, 0(a1)
             (0x00c5_b023, access(4, 8, true, 12)),  // sd a2, 0(a1)
-            (0x4190, access(2, 4, false, 12)),      // c.lw a2, 0(a1)
+            (0x4190, signed(2, 4, 12)),             // c.lw a2, 0(a1)
             (0x6190, access(2, 8, false, 12)),      // c.ld a2, 0(a1)
             (0xc190, access(2, 4, true, 12)),       // c.sw a2, 0(a1)
             (0xe190, access(2, 8, true, 12)),       // c.sd a2, 0(a1)
-            (0x4082, access(2, 4, false, 1)),       // c.lwsp ra, 0(sp)
+            (0x4082, signed(2, 4, 1)),              // c.lwsp ra, 0(sp)
             (0x6082, access(2, 8, false, 1)),       // c.ldsp ra, 0(sp)
             (0xc006, access(2, 4, true, 1)),        // c.swsp ra, 0(sp)
             (0xe006, access(2, 8, true, 1)),        // c.sdsp ra, 0(sp)
@@ -414,7 +458,7 @@ mod tests {
             assert_eq!(decode_access(inst, false), expected, "{inst:#x}");
         }
         // The transformed c.lw a2, 0(a1) and sd a2, 0(a1).
-        assert_eq!(decode_access(0x0000_2601, true), access(2, 4, false, 12));
+        assert_eq!(decode_access(0x0000_2601, true), signed(2, 4, 12));
         assert_eq!(decode_access(0x00c0_3023, true), access(4, 8, true, 12));
     }
 

@@ -32,7 +32,8 @@ so duplicated handles also work. It neither closes the handles nor consumes
 subsequent trigger writes. Disconnect explicitly before closing handles; VM
 handle closure currently does not release the global VM manager's ownership.
 
-Only vCPU 0 is supported. On AArch64, `interrupt` is a raw SPI INTID in
+Only vCPU 0 can be named. An AArch64 SPI still goes to the vCPU that the guest
+routes it to. On AArch64, `interrupt` is a raw SPI INTID in
 `32..256`, not a Linux GSI or a packed `KVM_IRQ_LINE` value. RISC-V supports
 edge notifications using its existing virtual interrupt injection path;
 resampling is rejected until guest completion can be detected there.
@@ -68,7 +69,7 @@ both system and VM `KVM_CHECK_EXTENSION` ioctls. Trigger and resample counters
 must differ, and a trigger cannot be registered twice on the same VM.
 
 AArch64 currently maps `GSI + 32` to SPI INTID, accepting GSI 0 through 223.
-This does not implement `KVM_SET_GSI_ROUTING`, MSI routing, or SMP targeting.
+This does not implement `KVM_SET_GSI_ROUTING`, or MSI routing.
 See the [Linux KVM IRQFD specification](https://docs.kernel.org/virt/kvm/api.html#kvm-irqfd).
 
 ## Validation

@@ -48,6 +48,7 @@ pub mod protocol_stack;
 pub mod receive;
 pub mod socket;
 pub mod syscall;
+pub mod tap;
 pub mod tcp;
 pub mod traffic;
 pub mod traffic_policy;

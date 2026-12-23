@@ -50,6 +50,31 @@ impl AbiModule for LinuxRiscv64Abi {
     fn execution_domain(&self) -> &'static str {
         "linux-riscv64"
     }
+    fn handle_user_memory_fault(
+        &mut self,
+        fault: crate::vm::fault::UserMemoryFault,
+        frame: &mut crate::arch::Trapframe,
+    ) -> Result<bool, &'static str> {
+        let task = crate::task::mytask().ok_or("memory fault without task")?;
+        self.0.bind_task_signals(&task);
+        let result = signal::deliver_memory_fault(&self.0, &task, frame, fault);
+        if !matches!(result, Ok(true)) {
+            task.mark_signal_termination(11);
+        }
+        result
+    }
+
+    fn handle_user_exception(
+        &mut self,
+        task: &crate::task::Task,
+        frame: &mut crate::arch::Trapframe,
+        address: usize,
+        cause: u64,
+    ) -> bool {
+        self.0.bind_task_signals(task);
+        signal::deliver_exception(&self.0, task, frame, address, cause)
+    }
+
     fn handle_execution_denial(
         &mut self,
         denial: crate::shield::execution::Denial,
@@ -74,11 +99,12 @@ impl AbiModule for LinuxRiscv64Abi {
             generic::dispatch_common_syscall(&mut self.0, trapframe, syscall_number)
         {
             generic::signal::deliver_pending_signals(&mut self.0);
-            return Ok(result);
+            return Ok(signal::deliver_pending_handler(&self.0, trapframe, result));
         }
 
         if let Some(result) = signal::dispatch_arch_syscall(self, trapframe, syscall_number) {
-            return Ok(result);
+            generic::signal::deliver_pending_signals(&mut self.0);
+            return Ok(signal::deliver_pending_handler(&self.0, trapframe, result));
         }
 
         crate::println!("Invalid Syscall number: {}", syscall_number);
@@ -94,10 +120,7 @@ impl AbiModule for LinuxRiscv64Abi {
             &self.0,
             &event,
             target_task_id,
-            |_abi, _task, frame, handler, signal_number, _info| {
-                signal::setup_signal_handler(frame, handler, signal_number);
-                Ok(())
-            },
+            signal::setup_signal_handler_with_info,
         )
     }
 

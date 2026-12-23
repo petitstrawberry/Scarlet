@@ -51,6 +51,20 @@ pub mod reg {
     pub const CNTV_CVAL_EL0: usize = 49;
     pub const CNTVOFF_EL2: usize = 50;
     pub const CNTKCTL_EL1: usize = 51;
+    pub const SP_EL0: usize = 52;
+    pub const TPIDR_EL0: usize = 53;
+    pub const TPIDRRO_EL0: usize = 54;
+    pub const TPIDR_EL1: usize = 55;
+    pub const PAR_EL1: usize = 56;
+    pub const CSSELR_EL1: usize = 57;
+    pub const MDSCR_EL1: usize = 58;
+    pub const FPCR: usize = 59;
+    pub const FPSR: usize = 60;
+    /// The virtual count. Writing it moves `CNTVOFF_EL2`.
+    pub const CNTVCT_EL0: usize = 61;
+    /// The lower half of V0, followed by its upper half and those of V1 to V31.
+    pub const V0: usize = 128;
+    pub const V31_HIGH: usize = V0 + 63;
 
     pub const A0: usize = X0;
     pub const A1: usize = X1;

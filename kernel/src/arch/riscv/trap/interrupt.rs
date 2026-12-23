@@ -6,6 +6,16 @@ const SUPERVISOR_TIMER_INTERRUPT: usize = 5;
 const SUPERVISOR_EXTERNAL_INTERRUPT: usize = 9;
 
 pub fn arch_interrupt_handler(trapframe: &mut Trapframe, cause: usize) {
+    // The vCPU's run loop handles what interrupts its guest. It holds the vCPU,
+    // so nothing here may schedule, or deliver events to the VMM's thread.
+    #[cfg(feature = "hypervisor")]
+    if crate::arch::hv::trap::is_from_guest() {
+        // SAFETY: the guest trapped out of arch_run_guest_loop, whose frame this
+        // returns to.
+        unsafe { crate::arch::hv::switch::arch_guest_trap_exit() };
+        unreachable!();
+    }
+
     let from_kernel = prev_mode() == PRIV_S_MODE;
     match cause {
         SUPERVISOR_SOFTWARE_INTERRUPT => handle_software_interrupt(trapframe, from_kernel),
@@ -51,17 +61,6 @@ fn handle_software_interrupt(trapframe: &mut Trapframe, from_kernel: bool) {
 
 /// Handle timer interrupt from CLINT
 fn handle_timer_interrupt(trapframe: &mut Trapframe, from_kernel: bool) {
-    #[cfg(feature = "hypervisor")]
-    {
-        if crate::arch::hv::trap::is_from_guest() {
-            use crate::arch::hv::switch::arch_guest_trap_exit;
-            unsafe {
-                arch_guest_trap_exit();
-            }
-            unreachable!();
-        }
-    }
-
     let cpu_id = get_cpu().get_cpuid();
     crate::sched::scheduler::record_current_task_pc(
         cpu_id,

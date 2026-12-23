@@ -16,10 +16,10 @@ operating systems. It provides Scarlet-native hypervisor objects and a Linux
 │  ┌─────────────────────────────────────────────────────┐│
 │  │                    U-SHV                            ││
 │  │  (Userspace VMM)                                    ││
-│  │  - Device emulation (UART/PL011, PLIC, etc.)        ││
+│  │  - Device emulation (UART, PLIC, virtio)            ││
 │  │  - Guest management                                 ││
 │  │  - MMIO handling                                    ││
-│  │  - SBI/PSCI firmware handling                       ││
+│  │  - SBI consoles, shutdown and reset                 ││
 │  │  - KVM-oriented VMMs through Linux /dev/kvm          ││
 │  └─────────────────────────────────────────────────────┘│
 └─────────────────────────────────────────────────────────┘
@@ -34,6 +34,8 @@ operating systems. It provides Scarlet-native hypervisor objects and a Linux
 │  │  - Stage-2 MMU management                           ││
 │  │  - vCPU state management                            ││
 │  │  - Timer handling                                   ││
+│  │  - PSCI and SBI, inter-processor interrupts         ││
+│  │  - GICv3 emulation (AArch64)                        ││
 │  └─────────────────────────────────────────────────────┘│
 └─────────────────────────────────────────────────────────┘
 ```
@@ -43,26 +45,67 @@ operating systems. It provides Scarlet-native hypervisor objects and a Linux
 | Architecture | Status | Notes |
 |--------------|--------|-------|
 | RISC-V 64-bit (H-extension) | Implemented | SHV and Linux `/dev/kvm` paths, primary development target |
-| AArch64 | Implemented | EL2 with VHE, or EL1 with an EL2 monitor on CPUs without it; Stage-2 translation, guest entry/exit, trap handling, timer support, VGIC/PSCI work, and Linux `/dev/kvm` compatibility |
+| AArch64 | Implemented | EL2 with VHE, or EL1 with an EL2 monitor on CPUs without it; Stage-2 translation, guest entry/exit, trap handling, timer support, GICv3 emulation, PSCI, and Linux `/dev/kvm` compatibility |
 
 ## Quick Start
 
 ### Running a Guest with U-SHV
 
 ```bash
-# Run a simple guest binary
+# Run a guest: a Linux Image, an ELF file, or a raw binary
 ushv /path/to/guest.bin
 
-# Specify memory size
-ushv -m 512 /path/to/guest.bin
+# Linux with two vCPUs, 512 MiB of memory, an initramfs and a disk
+ushv -s 2 -m 512 -i /path/to/initramfs.cpio -d /path/to/disk.img /path/to/Image
 
-# Specify initramfs
-ushv -i /path/to/initramfs.cpio /path/to/guest.bin
+# A read-only disk, more kernel parameters, and the terminal on virtio-console
+ushv -d /path/to/root.img,ro -a "root=/dev/vda" --console virtio /path/to/Image
+
+# A network device behind the TAP link tap0
+ushv -n tap0 -i /path/to/initramfs.cpio /path/to/Image
 ```
+
+The guest gets the terminal: `Ctrl-A x` ends the guest, and `Ctrl-A Ctrl-A`
+sends one `Ctrl-A`. `ushv -h` lists all options. A raw binary runs at
+`0x84000000` on RISC-V, as do the programs in `guest_tests/`. A guest that resets
+the system ends `ushv`, as one that shuts it down does.
+
+### Networking
+
+A guest's network device is one end of a TAP link; the other end is an ordinary
+interface of Scarlet. Without a persistent link of the given name, `ushv` creates
+one that goes away with it. To give a guest an address and, through NAT, the
+network behind `veth0`, prepare a link that stays:
+
+```bash
+netcfg --add-tap tap0
+netcfg --iface tap0 --ip 10.0.5.1/24
+netcfg --forwarding on
+netcfg --iface veth0 --masquerade 10.0.5.0/24
+```
+
+The guest then uses, for example, `10.0.5.2/24` with the gateway `10.0.5.1`.
+Nothing on the link hands out addresses. VMMs in a Linux userland attach to the
+same links through `/dev/net/tun`, such as QEMU with
+`-netdev tap,id=n,ifname=tap0,script=no,downscript=no`. QEMU's
+`-netdev user` needs no link at all. See
+[TAP links](../network/management.md#tap-links) for the interface.
+
+### Linux VMMs
 
 Linux ABI guests can also use Scarlet's `/dev/kvm` compatibility layer. That
 path maps KVM ioctls onto SHV and is intended for KVM-oriented VMMs such as
-kvmtool and Firecracker-class microVM workloads.
+QEMU, kvmtool and Firecracker-class microVM workloads.
+
+```bash
+# In a Linux userland on Scarlet, AArch64
+qemu-system-aarch64 -machine virt,gic-version=3 -cpu host -accel kvm -smp 2 -m 256 \
+    -nographic -kernel Image -initrd initramfs.cpio.gz -append "console=ttyAMA0"
+
+# RISC-V
+qemu-system-riscv64 -machine virt -cpu host -accel kvm -smp 2 -m 256 \
+    -nographic -kernel Image -initrd initramfs.cpio.gz -append "console=ttyS0"
+```
 
 ### Programmatic Usage
 
@@ -124,7 +167,8 @@ hypervisor = []
 
 Current implementation has the following limitations:
 
-- No SMP support (single vCPU only)
+- One queue pair for each network device in U-SHV, and no offloads towards the guest
+- No MSIs or GSI routing
 - No device passthrough
 - No IOMMU support
 - No nested virtualization

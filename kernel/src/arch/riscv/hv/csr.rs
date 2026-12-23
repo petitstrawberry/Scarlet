@@ -105,6 +105,12 @@ csr_write!(write_vsip, "vsip");
 csr_read!(read_vstimecmp, "vstimecmp");
 csr_write!(write_vstimecmp, "vstimecmp");
 
+// A guest changes these for the host as well.
+csr_read!(read_scounteren, "scounteren");
+csr_write!(write_scounteren, "scounteren");
+csr_read!(read_senvcfg, "0x10a");
+csr_write!(write_senvcfg, "0x10a");
+
 // Non-H-extension CSRs that we need to access in the hypervisor
 csr_read!(read_scause, "scause");
 csr_read!(read_stval, "stval");

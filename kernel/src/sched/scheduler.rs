@@ -2140,6 +2140,16 @@ pub fn kick_guest_cpu(target_cpu: usize) {
     request_remote_reschedule(target_cpu);
 }
 
+/// Have a task that runs a guest on another CPU return to the kernel, after a
+/// signal has been queued for it.
+#[cfg(feature = "hypervisor")]
+pub fn interrupt_running_task(task: &Task) {
+    let cpu = task.running_cpu.load(Ordering::SeqCst);
+    if cpu != NO_CPU {
+        request_remote_reschedule(cpu);
+    }
+}
+
 /// Return whether a CPU has completed its initial scheduler task publication.
 ///
 /// A CPU becomes ready only after `start_scheduler()` returns from its first

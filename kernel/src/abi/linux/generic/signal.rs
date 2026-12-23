@@ -566,7 +566,7 @@ impl SignalState {
             })
     }
 
-    fn install_sigaction(&mut self, signal: LinuxSignal, action: Sigaction) {
+    pub(crate) fn install_sigaction(&mut self, signal: LinuxSignal, action: Sigaction) {
         if !matches!(signal, LinuxSignal::SIGKILL | LinuxSignal::SIGSTOP) {
             let mut dispositions = self.dispositions.lock();
             dispositions
@@ -922,8 +922,8 @@ pub fn sys_rt_sigprocmask(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usiz
 
 /// Atomically replace the signal mask and wait for a caught or fatal signal.
 /// The architecture must save suspend_restore_mask in its signal frame before
-/// exposing this syscall; only AArch64 currently has that frame contract.
-#[cfg(target_arch = "aarch64")]
+/// exposing this syscall.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub fn sys_rt_sigsuspend(abi: &mut LinuxAbi, frame: &mut Trapframe) -> usize {
     use crate::library::std::usercopy::copy_from_user;
     let Some(task) = mytask() else {
@@ -1644,6 +1644,8 @@ fn resolve_task_by_linux_tid(current: &Task, tid: i32) -> Option<Arc<Task>> {
 ///
 /// * `target` - Task to make runnable again
 fn wake_target_for_signal(target: &Task) {
+    #[cfg(feature = "hypervisor")]
+    crate::sched::scheduler::interrupt_running_task(target);
     if matches!(target.get_state(), crate::task::TaskState::Blocked(_)) {
         target.set_state(crate::task::TaskState::Ready);
         unmark_blocked(target.get_id());
@@ -1827,6 +1829,8 @@ fn deliver_signal_to_remote_with_job(
             event.metadata.sender = Some(current.get_id() as u32);
             target.event_queue.lock().enqueue(event);
             crate::sched::scheduler::wake_task(target.get_id());
+            #[cfg(feature = "hypervisor")]
+            crate::sched::scheduler::interrupt_running_task(target);
         }
         SignalAction::Terminate | SignalAction::ForceTerminate => {
             let status = signal_death_status(signal);
@@ -1913,12 +1917,12 @@ pub fn deliver_signal(abi: &LinuxAbi, current: &Task, target: &Task, signal: Lin
             && !state.blocked.is_blocked(signal);
         drop(state);
         if unsupported_handler {
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             {
                 abi.signal_state.lock().add_pending(signal);
-                return 0; // aarch64's user-return hook installs the frame.
+                return 0; // The architecture's user-return hook installs the frame.
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
             return errno::to_result(errno::ENOSYS);
         }
         deliver_signal_to_self(abi, current, signal, job.as_ref());

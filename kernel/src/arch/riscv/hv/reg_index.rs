@@ -123,6 +123,10 @@ pub mod reg {
     // FPU control register
     pub const FCSR: usize = 96;
 
+    // CSRs without a VS-mode copy, which SHV switches
+    pub const SCOUNTEREN: usize = 97;
+    pub const SENVCFG: usize = 98;
+
     pub const FREG_BASE: usize = 64;
     pub const FREG_COUNT: usize = 32;
     pub const IS_FREG: fn(usize) -> bool = |i| i >= F0 && i <= F31;

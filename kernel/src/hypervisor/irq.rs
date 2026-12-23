@@ -149,18 +149,21 @@ impl InterruptEvents {
         }
     }
 
-    /// Capture the connection generation when a level IRQ enters a list register.
-    /// Newly bound devices must not receive completion of an older delivery.
+    /// The generation of a delivery made now.
+    #[cfg(test)]
     pub fn delivery_generation(&self, route: IrqRoute) -> u64 {
-        let state = self.state.lock();
-        Self::generation(&state, route)
+        Self::generation(&self.state.lock(), route)
     }
 
-    /// Serialize LR publication with trigger/deassign, including the target's
-    /// pending-bit check. The callback must not sleep or re-enter this registry.
-    pub fn with_delivery(&self, route: IrqRoute, deliver: impl FnOnce(u64)) {
+    /// Deliver interrupts to a guest. For each route, the function passed to
+    /// `deliver` returns the generation that [`Self::complete`] takes: devices
+    /// bound later must not receive completion of an older delivery.
+    ///
+    /// This serializes the delivery with trigger and deassign. The callback must
+    /// not sleep or re-enter this registry.
+    pub fn with_deliveries(&self, deliver: impl FnOnce(&dyn Fn(IrqRoute) -> u64)) {
         let state = self.state.lock();
-        deliver(Self::generation(&state, route));
+        deliver(&|route| Self::generation(&state, route));
     }
 
     fn generation(state: &State, route: IrqRoute) -> u64 {
@@ -254,21 +257,14 @@ pub struct VmInterruptTarget(pub Weak<crate::arch::hv::Vm>);
 
 impl InterruptTarget for VmInterruptTarget {
     fn set_level(&self, route: IrqRoute, asserted: bool) {
-        if let Some(vm) = self.0.upgrade()
-            && let Some(vcpu) = vm.get_vcpu(route.vcpu)
-        {
-            vcpu.set_irq_line(route.interrupt, asserted);
+        if let Some(vm) = self.0.upgrade() {
+            vm.set_irq_line(route.vcpu, route.interrupt, asserted);
         }
     }
     fn pulse(&self, route: IrqRoute) -> bool {
-        if let Some(vm) = self.0.upgrade()
-            && let Some(vcpu) = vm.get_vcpu(route.vcpu)
-        {
-            vcpu.trigger_irq(route.interrupt);
-            true
-        } else {
-            false
-        }
+        self.0
+            .upgrade()
+            .is_some_and(|vm| vm.trigger_irq(route.vcpu, route.interrupt))
     }
 }
 

@@ -47,7 +47,8 @@ A link record is 64 bytes, aligned to eight bytes: boot-local nonzero `u64` ID,
 `u64` generation, NUL-terminated 32-byte name, six-byte MAC, kind, state,
 `u32` MTU, reserved zero. Names are 1–31 bytes. IDs are never reused during a
 boot; removing and registering the same name produces a different ID.
-States are UNKNOWN (0), DOWN (1), UP (2); kinds are Ethernet (1), Wi-Fi (2).
+States are UNKNOWN (0), DOWN (1), UP (2); kinds are Ethernet (1), Wi-Fi (2),
+virtual pair (3), TAP (4).
 An unknown link is not considered ready.
 
 A zero capacity probes the count. Insufficient capacity writes no records and
@@ -137,13 +138,34 @@ transaction. A future overlay rename implementation can remove this limitation.
 One end of a virtual pair (link kind `LINK_KIND_VETH`), such as the host end
 of a container's network, belongs to whoever made the pair. netcfgd leaves it
 alone unless an entry names it exactly; the `*` wildcard does not take it
-over, so the address the container runtime gives it is kept.
+over, so the address the container runtime gives it is kept. The same goes for
+TAP links (`LINK_KIND_TAP`).
 
 Required entries delay initial service readiness until their selected interfaces
 are present, UP and configured, and resolver publication succeeds. A required
 wildcard includes matched down links. Readiness is an initial stemd notification,
 not a claim that connectivity cannot subsequently be lost. Internet reachability,
 captive portals and DNS query success are separate from carrier and address state.
+
+## TAP links
+
+The far end of a TAP link is a program, usually a VMM that passes the Ethernet
+frames on to a guest. Each open of `/dev/tap` is an endpoint, which
+`SCTL_TAP_ATTACH` makes the far end of a link of the caller's network; this needs
+the authority to manage that network. The kernel creates the link if there is
+none of the name. The link is UP while an endpoint is attached. Afterwards it
+goes away, unless `SCTL_TAP_SET_PERSISTENT` makes it stay, DOWN and with its
+configuration, for the next program.
+
+Each read returns one frame, and each write sends one. A frame longer than the
+buffer is cut. With `SCTL_TAP_SET_HEADER_SIZE`, a virtio network header precedes
+each frame. One that a program writes may then ask the kernel to fill in a
+checksum, or to split a large TCP segment. The kernel asks a program for neither.
+`scarlet_os::network::Tap` wraps these controls, and `netcfg` creates and removes
+persistent links.
+
+Linux programs reach the same links through `/dev/net/tun`, with `IFF_TAP` and
+`IFF_NO_PI`. There are no L3 (`IFF_TUN`) links and no multiple queues.
 
 ## Wireless integration
 
