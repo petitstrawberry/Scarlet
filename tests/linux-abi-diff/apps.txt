@@ -1,0 +1,49 @@
+# Command lines of real programs, run on both kernels. "name: command" compares
+# the output, "name sorted: command" its lines in any order. The replay suite
+# records the calls of the same commands on Linux and repeats them on both.
+true: /bin/busybox true
+echo: /bin/busybox echo hello world
+cat: /bin/busybox cat /etc/passwd
+cat-missing: /bin/busybox cat /missing
+ls sorted: /bin/busybox ls /etc
+ls-long sorted: /bin/busybox ls -ln /etc/passwd /etc/group
+stat: /bin/busybox stat -c '%n %s %a %u %g %h %F' /etc/passwd /etc /tmp
+wc: /bin/busybox wc /etc/passwd /etc/group
+sort: /bin/busybox sort -r /etc/passwd
+grep: /bin/busybox grep -n bin /etc/passwd
+sed: /bin/busybox sed s/bin/BIN/g /etc/passwd
+awk: /bin/busybox awk -F: '{ n += $3; print $1 } END { print n }' /etc/passwd
+id: /bin/busybox id
+uname: /bin/busybox uname -sm
+env sorted: /bin/busybox env
+pwd: /bin/busybox sh -c 'cd /etc && pwd && cd / && pwd'
+mkdir-mv-rm sorted: /bin/busybox sh -c 'mkdir -p a/b/c && touch a/x a/b/y && mv a z && find z && rm -r z && ls'
+cp-attributes: /bin/busybox sh -c 'cp -p /etc/passwd p && chmod 751 p && ls -ln p | cut -c1-10 && cmp p /etc/passwd && echo same'
+links: /bin/busybox sh -c 'echo hi >f; ln f g; ln -s f s; readlink s; cat s g; stat -c %h f; rm f; cat s; cat g'
+tar sorted: /bin/busybox sh -c 'mkdir d; echo 1 >d/a; ln -s a d/l; tar cf t.tar d; rm -r d; tar xvf t.tar; cat d/l'
+gzip: /bin/busybox sh -c 'cat /etc/passwd /etc/group >f; gzip f; gunzip f.gz; cat f | md5sum'
+dd: /bin/busybox sh -c 'dd if=/dev/zero of=f bs=1k count=8 2>/dev/null; dd if=/etc/passwd of=f bs=1 seek=100 count=5 conv=notrunc 2>/dev/null; wc -c f; md5sum f'
+truncate: /bin/busybox sh -c 'echo abc >f; truncate -s 10 f; od -c f; truncate -s 2 f; od -c f'
+pipeline: /bin/busybox sh -c 'seq 1 2000 | sort -rn | head -n 3 | tr 0-9 a-j'
+subshell-status: /bin/busybox sh -c '(exit 3); echo $?; false || echo no; sh -c "kill -9 \$\$"; echo $?'
+background: /bin/busybox sh -c 'sleep 0.1 & wait $!; echo $?; sleep 5 & kill $!; wait $!; echo $?'
+trap: /bin/busybox sh -c 'trap "echo caught" USR1; kill -USR1 $$; echo after; trap "echo bye" EXIT'
+heredoc: /bin/busybox sh -c 'cat <<X | tr a-z A-Z; echo done; X'
+timeout: /bin/busybox timeout 1 /bin/busybox sleep 5
+xargs: /bin/busybox sh -c 'seq 1 5 | xargs -n 2 echo'
+find sorted: /bin/busybox find /etc -type f
+touch-date: /bin/busybox sh -c 'touch -d "2001-02-03 04:05:06" f; stat -c %Y f; date -u -r f'
+test-perms: /bin/busybox sh -c 'touch f; chmod 0 f; test -r f && echo r; test -x f || echo nox; test -x / && echo x'
+umask: /bin/busybox sh -c 'umask 027; touch f; mkdir d; stat -c %a f d; umask'
+ulimit: /bin/busybox sh -c 'ulimit -n 64; ulimit -n; ulimit -c 0; ulimit -c'
+mkfifo: /bin/busybox sh -c 'mkfifo p; echo through >p & cat p; wait'
+nice: /bin/busybox nice -n 5 /bin/busybox nice
+setsid: /bin/busybox setsid /bin/busybox echo in-session
+flock: /bin/busybox flock lock /bin/busybox echo locked
+mktemp: /bin/busybox sh -c 'f=$(mktemp) && test -f $f && stat -c %a $f'
+df: /bin/busybox sh -c 'df /tmp | wc -l'
+mount: /bin/busybox sh -c 'mkdir m; mount -t tmpfs none m && touch m/f && ls m; umount m; ls m'
+chroot: /bin/busybox sh -c 'mkdir -p r/bin; cp /bin/busybox r/bin; chroot r /bin/busybox ls /'
+proc-self sorted: /bin/busybox sh -c 'cat /proc/self/comm; readlink /proc/self/exe; ls /proc/self/fd | wc -l'
+ps: /bin/busybox sh -c 'ps | grep -c "[P]ID"'
+su: /bin/busybox su -s /bin/busybox nobody sh -c 'id -u; cat /etc/passwd | wc -l'

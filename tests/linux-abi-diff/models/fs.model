@@ -1,0 +1,51 @@
+# Path calls over every kind of name.
+
+domain path
+  "f" with mknodat(AT_FDCWD, "f", S_IFREG|0644, 0)
+  "d" with mkdirat(AT_FDCWD, "d", 0755)
+  "l" with mknodat(AT_FDCWD, "f", S_IFREG|0644, 0) ; symlinkat("f", AT_FDCWD, "l")
+  "dl" with mkdirat(AT_FDCWD, "d", 0755) ; symlinkat("d", AT_FDCWD, "dl")
+  !"loop" with symlinkat("loop", AT_FDCWD, "loop")
+  !"dangling" with symlinkat("nowhere", AT_FDCWD, "dangling")
+  !"none" | !"" | !0 | !"f/x" with mknodat(AT_FDCWD, "f", S_IFREG|0644, 0)
+  "d/" with mkdirat(AT_FDCWD, "d", 0755)
+  !"f/" with mknodat(AT_FDCWD, "f", S_IFREG|0644, 0)
+  "." | ".." | "/"
+
+domain new
+  "new" | "f" with mknodat(AT_FDCWD, "f", S_IFREG|0644, 0)
+  "d" with mkdirat(AT_FDCWD, "d", 0755)
+  "e" with mkdirat(AT_FDCWD, "e", 0755) ; mkdirat(AT_FDCWD, "e/x", 0755)
+  !"none/x" | !"" | !0 | !"new/" | !"."
+
+call openat(AT_FDCWD, <path>, <O_RDONLY | O_RDWR | O_WRONLY|O_TRUNC | O_CREAT|O_RDWR | O_CREAT|O_EXCL|O_RDWR | O_DIRECTORY | O_NOFOLLOW | O_PATH | O_PATH|O_NOFOLLOW>, 0644)
+call newfstatat(AT_FDCWD, <path>, out:dirstat, <0 | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | !0x40>)
+call statx(AT_FDCWD, <path>, <0 | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | !0x40>, <0x7ff | 0 | !0x80000000>, out[4])
+call faccessat(AT_FDCWD, <path>, <F_OK | R_OK | X_OK | R_OK|W_OK | !8>)
+call readlinkat(AT_FDCWD, <path>, out[8], <8 | 1 | !0 | !-1>)
+call unlinkat(AT_FDCWD, <path>, <0 | AT_REMOVEDIR | !4>)
+call mkdirat(AT_FDCWD, <new>, <0755 | 07777>)
+  after newfstatat(AT_FDCWD, "new", out:dirstat, 0)
+call mknodat(AT_FDCWD, <new>, <S_IFREG|0644 | S_IFIFO|0600 | 0600 | !S_IFDIR|0755 | !0170000>, 0)
+  after newfstatat(AT_FDCWD, "new", out:dirstat, 0)
+call symlinkat(<"f" | "none" | !"" | !0>, AT_FDCWD, <new>)
+call linkat(AT_FDCWD, <path>, AT_FDCWD, <new>, <0 | AT_SYMLINK_FOLLOW | !8>)
+call renameat2(AT_FDCWD, <path>, AT_FDCWD, <new>, <0 | RENAME_NOREPLACE | RENAME_EXCHANGE | !RENAME_NOREPLACE|RENAME_EXCHANGE | !64>)
+call truncate(<path>, <0 | 5 | !-1>)
+call fchmodat(AT_FDCWD, <path>, <0600 | 07777>)
+call fchownat(AT_FDCWD, <path>, 1, 2, <0 | AT_SYMLINK_NOFOLLOW | !8>)
+call chdir(<path>)
+
+# The names of one directory under every order of changes.
+machine names depth=3
+  setup mkdirat(AT_FDCWD, "d", 0755)
+  setup f = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+  op linkat(AT_FDCWD, "f", AT_FDCWD, "g", 0)
+  op renameat2(AT_FDCWD, "f", AT_FDCWD, "g", 0)
+  op renameat2(AT_FDCWD, "f", AT_FDCWD, "d/f", 0)
+  op unlinkat(AT_FDCWD, "f", 0)
+  op unlinkat(AT_FDCWD, "d", AT_REMOVEDIR)
+  op symlinkat("g", AT_FDCWD, "f")
+  op renameat2(AT_FDCWD, "d", AT_FDCWD, "g", 0)
+  observe fstat($f, out:stat)
+  observe newfstatat(AT_FDCWD, "g", out:dirstat, AT_SYMLINK_NOFOLLOW)

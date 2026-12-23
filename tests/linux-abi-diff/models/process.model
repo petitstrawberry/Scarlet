@@ -1,0 +1,42 @@
+# Memory, signals, limits and times.
+
+domain address
+  $m with m = mmap(0, 16384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+  $m + 4096 with m = mmap(0, 16384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+  !$m + 1 with m = mmap(0, 16384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+  !0x7000000000
+
+call munmap(<address>, <4096 | 1 | 8192 | !0 | !-4096>)
+call mprotect(<address>, <4096 | 1 | 0 | !-4096>, <PROT_READ | PROT_NONE | PROT_READ|PROT_WRITE | !0x80>)
+call madvise(<address>, <4096 | 0 | !-4096>, <MADV_NORMAL | MADV_DONTNEED | MADV_WILLNEED | MADV_FREE | !99>)
+call msync(<address>, <4096 | 0>, <MS_SYNC | MS_ASYNC | 0 | !MS_SYNC|MS_ASYNC | !64>)
+call mincore(<address>, 4096, <out[1] | !0>)
+call mlock(<address>, <4096 | 0>)
+call mremap(<address>, <4096>, <4096 | 8192 | !0>, <MREMAP_MAYMOVE | !8 | !MREMAP_FIXED>)
+call mmap(0, <4096 | 1 | !0>, <PROT_READ | PROT_NONE | PROT_READ|PROT_WRITE>, <MAP_PRIVATE|MAP_ANONYMOUS | MAP_SHARED|MAP_ANONYMOUS | !MAP_ANONYMOUS | !MAP_PRIVATE>, -1, <0 | !1>)
+
+domain signal
+  SIGUSR1 | SIGCHLD | 40 | SIGKILL | SIGSTOP | !0 | !65 | !-1
+
+call rt_sigaction(<signal>, <in{u64 1, pad 24} | in{pad 32} | 0>, <out:sigaction | 0>, <8 | !16>)
+call rt_sigprocmask(<SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK | !9>, <in{u64 0xffffffffffffffff} | in{u64 0x200} | 0>, <out:sigset | 0>, <8 | !4>)
+  after rt_sigprocmask(SIG_BLOCK, 0, out:sigset, 8)
+call sigaltstack(<in{u64 0x10000, u32 0, u32 0, u64 8192} | in{u64 0, u32 2, u32 0, u64 0} | 0 | !in{u64 0x10000, u32 0, u32 0, u64 10} | !in{u64 0, u32 9, u32 0, u64 8192}>, <out:sigaltstack | 0>)
+  after sigaltstack(0, out:sigaltstack)
+call prlimit64(<0 | !-1 | !99999>, <RLIMIT_NOFILE | RLIMIT_STACK | RLIMIT_CORE | RLIMIT_AS | RLIMIT_FSIZE | !99>, <0 | in{u64 64, u64 64} | !in{u64 65, u64 64}>, <out:rlimit | 0>)
+  after prlimit64(0, RLIMIT_NOFILE, 0, out:rlimit)
+call clock_gettime(<CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID | CLOCK_BOOTTIME | CLOCK_TAI | !99 | !-1>, <out[0] | !0>)
+call clock_getres(<CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_REALTIME_COARSE | CLOCK_BOOTTIME | !99>, <out[16] | 0>)
+call getrandom(<out[0] | 0>, 0, <0 | GRND_NONBLOCK | GRND_RANDOM | !8>)
+call setpgid(<0 | !-1 | !99999>, <0 | !-1 | !99999>)
+
+machine signal-mask depth=3
+  setup x_handler(SIGUSR1, 0)
+  setup pid = getpid()
+  op rt_sigprocmask(SIG_BLOCK, in{u64 0x200}, 0, 8)
+  op rt_sigprocmask(SIG_UNBLOCK, in{u64 0x200}, 0, 8)
+  op kill($pid, SIGUSR1)
+  op rt_sigaction(SIGUSR1, in{u64 1, pad 24}, 0, 8)
+  op rt_sigtimedwait(in{u64 0x200}, out:siginfo, in{u64 0, u64 0}, 8)
+  observe rt_sigpending(out:sigset, 8)
+  observe x_sigcount(SIGUSR1)

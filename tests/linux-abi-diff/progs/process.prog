@@ -1,0 +1,285 @@
+# Processes, credentials, limits and scheduling.
+
+[wait-exit]
+p = x_fork_exit(7)
+wait4($p, out:u32, 0, 0)
+wait4($p, out:u32, 0, 0)
+wait4(-1, out:u32, WNOHANG, 0)
+
+[wait-options]
+p = x_fork_pause()
+wait4($p, 0, WNOHANG, 0) ~exact
+wait4($p, 0, 0x12345, 0)
+wait4(-1, 0, WNOHANG, 0) ~exact
+kill($p, SIGKILL)
+wait4($p, out:u32, 0, out:ignored)
+
+[wait-signal]
+p = x_fork_kill(SIGTERM)
+wait4($p, out:u32, 0, 0)
+q = x_fork_kill(SIGSEGV)
+wait4($q, out:u32, 0, 0)
+
+[wait-stopped]
+p = x_fork_pause()
+kill($p, SIGSTOP)
+wait4($p, out:u32, WUNTRACED, 0)
+kill($p, SIGCONT)
+wait4($p, out:u32, WCONTINUED, 0)
+kill($p, SIGKILL)
+wait4($p, out:u32, 0, 0)
+
+[waitid]
+p = x_fork_exit(3)
+waitid(P_PID, $p, out:siginfo, WEXITED|WNOWAIT, 0)
+waitid(P_PID, $p, out:siginfo, WEXITED, 0)
+waitid(P_PID, $p, out:siginfo, WEXITED, 0)
+waitid(P_ALL, 0, out:siginfo, 0, 0)
+waitid(9, 0, out:siginfo, WEXITED, 0)
+waitid(P_PID, -5, out:siginfo, WEXITED, 0)
+
+[pidfd]
+p = x_fork_pause()
+f = pidfd_open($p, 0)
+fcntl($f, F_GETFD, 0)
+pidfd_send_signal($f, 0, 0, 0)
+ppoll(inout:pollfd{u32 $f, u16 POLLIN, u16 0}, 1, in{u64 0, u64 0}, 0, 0)
+pidfd_send_signal($f, SIGKILL, 0, 0)
+waitid(P_PIDFD, $f, out:siginfo, WEXITED, 0)
+pidfd_open(-1, 0)
+pidfd_open(999999, 0)
+pidfd_open(1, 0x99)
+
+[process-groups]
+getpgid(0)
+getsid(0)
+setsid()
+setpgid(0, 0)
+p = x_fork_pause()
+setpgid($p, $p)
+getpgid($p)
+setpgid($p, 1)
+setpgid(999999, 0)
+setpgid(0, -1)
+getpgid(999999)
+getsid(999999)
+getpgid(-1)
+kill($p, SIGKILL)
+
+[credentials-root]
+getuid()
+geteuid()
+getgid()
+getegid()
+getresuid(out:u32, out:u32, out:u32)
+setresuid(-1, 1000, -1)
+getresuid(out:u32, out:u32, out:u32)
+setresuid(-1, 0, -1)
+setresgid(5, 6, 7)
+getresgid(out:u32, out:u32, out:u32)
+setgroups(2, in{u32 10, u32 20})
+getgroups(0, 0)
+getgroups(1, out[8])
+getgroups(2, out[8])
+setgroups(-1, 0)
+setfsuid(-1)
+setfsgid(-1)
+
+[credentials-drop]
+setgid(1000)
+setuid(1000)
+setuid(0)
+setgid(0)
+setresuid(-1, 0, -1)
+setreuid(-1, 0)
+setgroups(0, 0)
+setpriority(PRIO_PROCESS, 0, -5)
+kill(1, 0)
+kill(1, SIGTERM)
+sethostname("x", 1)
+capget(inout{u32 0x20080522, u32 0}, out[24])
+
+[capabilities]
+capget(inout{u32 0x20080522, u32 0}, 0)
+capget(inout{u32 0x1234, u32 0}, 0)
+capget(inout{u32 0x20080522, u32 -1}, out[24])
+capget(inout{u32 0x20080522, u32 999999}, out[24])
+
+[rlimits]
+prlimit64(0, RLIMIT_NOFILE, 0, out:rlimit)
+prlimit64(0, RLIMIT_NOFILE, in{u64 100, u64 200}, out:rlimit)
+prlimit64(0, RLIMIT_NOFILE, 0, out:rlimit)
+prlimit64(0, RLIMIT_NOFILE, in{u64 300, u64 200}, 0)
+prlimit64(0, 99, 0, out:rlimit)
+prlimit64(999999, RLIMIT_NOFILE, 0, out:rlimit)
+prlimit64(0, RLIMIT_CORE, in{u64 0, u64 0}, 0)
+prlimit64(0, RLIMIT_CORE, 0, out:rlimit)
+getrlimit(RLIMIT_CORE, out:rlimit)
+setrlimit(RLIMIT_CORE, in{u64 0, u64 0})
+getrlimit(99, out:rlimit)
+prlimit64(0, RLIMIT_NOFILE, 8, 0)
+
+[rlimit-defaults]
+prlimit64(0, RLIMIT_STACK, 0, out:rlimit)
+prlimit64(0, RLIMIT_AS, 0, out:rlimit)
+prlimit64(0, RLIMIT_CPU, 0, out:rlimit)
+prlimit64(0, RLIMIT_CORE, 0, out:rlimit)
+prlimit64(0, RLIMIT_FSIZE, 0, out:rlimit)
+prlimit64(0, RLIMIT_DATA, 0, out:rlimit)
+
+[rlimit-nofile-enforced]
+prlimit64(0, RLIMIT_NOFILE, in{u64 5, u64 5}, 0)
+openat(AT_FDCWD, "a", O_CREAT|O_RDWR, 0644)
+openat(AT_FDCWD, "b", O_CREAT|O_RDWR, 0644)
+openat(AT_FDCWD, "c", O_CREAT|O_RDWR, 0644)
+dup(0)
+dup3(0, 7, 0)
+fcntl(0, F_DUPFD, 6)
+
+[rlimit-fsize]
+x_handler(SIGXFSZ, 0)
+prlimit64(0, RLIMIT_FSIZE, in{u64 4, u64 4}, 0)
+a = openat(AT_FDCWD, "a", O_CREAT|O_RDWR, 0644)
+write($a, "123456", 6)
+write($a, "7", 1)
+x_sigcount(SIGXFSZ)
+ftruncate($a, 100)
+
+[prctl]
+prctl(PR_SET_NAME, "tester", 0, 0, 0)
+prctl(PR_GET_NAME, out[16], 0, 0, 0)
+prctl(PR_GET_DUMPABLE, 0, 0, 0, 0)
+prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+prctl(PR_GET_DUMPABLE, 0, 0, 0, 0)
+prctl(PR_SET_DUMPABLE, 7, 0, 0, 0)
+prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0)
+prctl(PR_GET_PDEATHSIG, out:u32, 0, 0, 0)
+prctl(PR_SET_PDEATHSIG, 100, 0, 0, 0)
+prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0)
+prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+prctl(PR_GET_CHILD_SUBREAPER, out:u32, 0, 0, 0)
+prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0)
+prctl(PR_CAPBSET_READ, 0, 0, 0, 0)
+prctl(PR_CAPBSET_READ, 99, 0, 0, 0)
+prctl(PR_GET_SECCOMP, 0, 0, 0, 0)
+prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0)
+prctl(PR_SET_KEEPCAPS, 2, 0, 0, 0)
+prctl(99999, 0, 0, 0, 0)
+
+[scheduling]
+sched_getscheduler(0)
+sched_getscheduler(-1)
+sched_getscheduler(999999)
+sched_getparam(0, out:u32)
+sched_setscheduler(0, SCHED_BATCH, in{u32 0})
+sched_getscheduler(0)
+sched_setscheduler(0, SCHED_NORMAL, in{u32 1})
+sched_setscheduler(0, 99, in{u32 0})
+sched_setscheduler(0, SCHED_FIFO, in{u32 10})
+sched_getscheduler(0)
+sched_getparam(0, out:u32)
+sched_rr_get_interval(0, out:timespec)
+sched_get_priority_max(SCHED_FIFO)
+sched_get_priority_min(SCHED_RR)
+sched_get_priority_max(SCHED_NORMAL)
+sched_get_priority_max(99)
+sched_yield()
+sched_getattr(0, out:ignored, 48, 0)
+
+[affinity]
+sched_getaffinity(0, 8, out:u64)
+sched_getaffinity(0, 1, out:u64)
+sched_setaffinity(0, 8, in{u64 1})
+sched_setaffinity(0, 8, in{u64 0})
+sched_setaffinity(999999, 8, in{u64 1})
+sched_getaffinity(999999, 8, out:u64)
+getcpu(out:u32, out:u32, 0)
+
+[priority]
+getpriority(PRIO_PROCESS, 0)
+setpriority(PRIO_PROCESS, 0, 5)
+getpriority(PRIO_PROCESS, 0)
+setpriority(PRIO_PROCESS, 0, 100)
+getpriority(PRIO_PROCESS, 0)
+getpriority(9, 0)
+setpriority(PRIO_PROCESS, 999999, 0)
+getpriority(PRIO_PROCESS, 999999)
+
+[uname]
+uname(out:utsname)
+uname(0)
+sethostname("abi", 3)
+sethostname("abi", -1)
+setdomainname("abi", 3)
+
+[personality]
+personality(0xffffffff)
+personality(0)
+
+[usage]
+getrusage(RUSAGE_SELF, out:ignored)
+getrusage(RUSAGE_CHILDREN, out:ignored)
+getrusage(77, out:ignored)
+getrusage(RUSAGE_SELF, 0)
+times(out:ignored) ~any
+times(0) ~any
+sysinfo(out:ignored)
+sysinfo(0)
+
+[clone-errors]
+clone(CLONE_THREAD|SIGCHLD, 0, 0, 0, 0)
+clone(CLONE_SIGHAND|SIGCHLD, 0, 0, 0, 0)
+clone(CLONE_NEWNS|CLONE_FS|SIGCHLD, 0, 0, 0, 0)
+clone3(in{u64 0}, 8)
+clone3(0, 64)
+clone3(in{u64 0, pad 56}, 0)
+unshare(0)
+unshare(CLONE_FILES)
+unshare(CLONE_FS)
+unshare(0x12)
+
+[exec-errors]
+execve("missing", in{ptr "x", u64 0}, in{u64 0})
+openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+execve("f", in{ptr "x", u64 0}, in{u64 0})
+fchmodat(AT_FDCWD, "f", 0755)
+execve("f", in{ptr "x", u64 0}, in{u64 0})
+execve(".", in{ptr "x", u64 0}, in{u64 0})
+execve(0, 0, 0)
+execveat(AT_FDCWD, "missing", in{ptr "x", u64 0}, in{u64 0}, 0)
+execveat(AT_FDCWD, "f", in{ptr "x", u64 0}, in{u64 0}, 0x1)
+
+[seccomp]
+seccomp(2, 0, in{u32 0x7fff0000})
+seccomp(99, 0, 0)
+seccomp(1, 0, 0)
+
+[getrandom]
+getrandom(out:ignored, 16, 0)
+getrandom(out:ignored, 16, GRND_NONBLOCK)
+getrandom(out:ignored, 16, 0x99)
+getrandom(out:ignored, 16, GRND_INSECURE|GRND_RANDOM)
+getrandom(0, 16, 0)
+getrandom(0, 0, 0)
+
+[robust-list]
+set_robust_list(in[24]{u64 0}, 24)
+set_robust_list(0, 8)
+get_robust_list(0, out:ignored, out:u64)
+
+[membarrier]
+membarrier(MEMBARRIER_CMD_QUERY, 0, 0) ~any
+membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0)
+membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0)
+membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0)
+membarrier(0x4000000, 0, 0)
+membarrier(MEMBARRIER_CMD_QUERY, 5, 0)
+
+[process-vm]
+process_vm_readv(1, 0, 0, 0, 0, 0)
+process_vm_readv(999999, in{ptr out[8]@a, u64 8}, 1, in{ptr "abcdefg", u64 8}, 1, 0)
+process_vm_writev(999999, in{ptr out[8]@b, u64 8}, 1, in{ptr "abcdefg", u64 8}, 1, 0)
+process_vm_readv(1, 0, 0, 0, 0, 1)

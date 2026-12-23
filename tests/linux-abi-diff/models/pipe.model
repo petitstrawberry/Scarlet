@@ -1,0 +1,36 @@
+# The life of a pipe, a socket pair, an eventfd and what poll says about each.
+
+machine pipe depth=4
+  setup pipe2(out:fds@p, O_NONBLOCK)
+  setup rt_sigaction(SIGPIPE, in{u64 1, pad 24}, 0, 8)
+  op write($p.1, "ab", 2)
+  op read($p.0, out[1], 1)
+  op close($p.0)
+  op close($p.1)
+  op q = dup($p.1)
+  observe ppoll(inout:pollfd{u32 $p.0, u16 0x1f, u16 0}, 1, in{u64 0, u64 0}, 0, 0)
+  observe ppoll(inout:pollfd{u32 $p.1, u16 0x1f, u16 0}, 1, in{u64 0, u64 0}, 0, 0)
+
+machine socketpair depth=3
+  setup socketpair(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, 0, out:fds@s)
+  setup rt_sigaction(SIGPIPE, in{u64 1, pad 24}, 0, 8)
+  op write($s.0, "ab", 2)
+  op read($s.1, out[1], 1)
+  op shutdown($s.0, SHUT_WR)
+  op shutdown($s.1, SHUT_RD)
+  op close($s.0)
+  op close($s.1)
+  observe ppoll(inout:pollfd{u32 $s.0, u16 0x201f, u16 0}, 1, in{u64 0, u64 0}, 0, 0)
+  observe ppoll(inout:pollfd{u32 $s.1, u16 0x201f, u16 0}, 1, in{u64 0, u64 0}, 0, 0)
+
+machine eventfd depth=3
+  setup e = eventfd2(1, EFD_NONBLOCK)
+  setup ep = epoll_create1(0)
+  op epoll_ctl($ep, EPOLL_CTL_ADD, $e, in{u32 0x80000005, u32 0, u64 7})
+  op epoll_ctl($ep, EPOLL_CTL_MOD, $e, in{u32 0x40000001, u32 0, u64 8})
+  op epoll_ctl($ep, EPOLL_CTL_DEL, $e, 0)
+  op read($e, out:u64, 8)
+  op write($e, in{u64 2}, 8)
+  op write($e, in{u64 0xfffffffffffffffe}, 8)
+  op close($e)
+  observe epoll_pwait($ep, out:epoll, 1, 0, 0, 8)

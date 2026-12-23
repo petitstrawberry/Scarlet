@@ -1,0 +1,23 @@
+# LTP system call test directories to build and run (testcases/kernel/syscalls/*).
+access accept accept4 brk chdir chmod chown clock_getres clock_gettime clone
+close close_range copy_file_range creat dup dup2 dup3 epoll_create1 epoll_ctl
+epoll_wait eventfd eventfd2 execve exit_group faccessat faccessat2 fallocate
+fchdir fchmod fchmodat fchown fcntl flock fork fstat ftruncate futex getcwd
+getdents getpgid getpid getppid getpriority getrandom getrlimit getrusage
+getsockname getsockopt kill link linkat listen lseek madvise mincore mkdir
+mkdirat mlock mmap mprotect mremap msync munmap nanosleep open openat openat2
+pause personality pipe pipe2 poll ppoll prctl pread preadv pwrite pwritev read
+readlink readlinkat readv recvmsg rename renameat renameat2 rmdir rt_sigaction
+rt_sigprocmask rt_sigsuspend sched_getparam sched_getscheduler
+sched_get_priority_max sched_get_priority_min sched_getaffinity
+sched_rr_get_interval sched_setparam sched_setscheduler sched_yield select
+sendfile sendmsg setitimer setpgid setpriority setrlimit setsid sigaltstack
+signal signalfd socket socketpair stat statfs statx symlink sysinfo tgkill
+timer_create timer_delete timer_getoverrun timer_gettime timer_settime timerfd
+times truncate umask uname unlink unlinkat utimensat vfork wait4 waitid waitpid
+write writev
+
+# Left out, by name:
+-fork13        # exhausts process IDs for minutes
+-fork14        # maps 16 TiB
+-mmap1         # stress loops with a fixed long duration

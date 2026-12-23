@@ -1,0 +1,147 @@
+# Address space management.
+
+[mmap-errors]
+mmap(0, 0, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+mmap(0, 4096, PROT_READ, MAP_ANONYMOUS, -1, 0)
+mmap(0, 4096, PROT_READ, MAP_PRIVATE, -1, 0)
+mmap(0, 4096, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS, -1, 1)
+mmap(1, 4096, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED, -1, 0)
+mmap(0, -4096, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+mmap(0, 100, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+
+[mmap-file]
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+write($a, "abcd", 4)
+m = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, $a, 0)
+x_load($m)
+x_store($m, 0x64636261)
+msync($m, 4096, MS_SYNC)
+pread64($a, out[4], 4, 0)
+p = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE, $a, 0)
+x_store($p, 0)
+pread64($a, out[4], 4, 0)
+mmap(0, 4096, PROT_READ, MAP_PRIVATE, $a, 100)
+r = openat(AT_FDCWD, "f", O_RDONLY, 0)
+mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, $r, 0)
+mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE, $r, 0)
+w = openat(AT_FDCWD, "f", O_WRONLY, 0)
+mmap(0, 4096, PROT_READ, MAP_PRIVATE, $w, 0)
+mmap(0, 4096, PROT_READ, 0, $a, 0)
+
+[mmap-directory]
+d = openat(AT_FDCWD, ".", O_RDONLY|O_DIRECTORY, 0)
+mmap(0, 4096, PROT_READ, MAP_PRIVATE, $d, 0)
+
+[mmap-noreplace]
+m = mmap(0, 8192, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+mmap($m, 4096, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, -1, 0)
+munmap($m, 4096)
+mmap($m, 4096, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, -1, 0)
+
+[munmap-errors]
+munmap(0, 0)
+munmap(1, 4096)
+munmap(0x10000000, 4096)
+m = mmap(0, 12288, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+munmap($m + 4096, 4096)
+munmap($m, 12288)
+munmap($m, -1)
+
+[mprotect]
+m = mmap(0, 8192, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+mprotect($m, 4096, PROT_READ|PROT_WRITE)
+x_store($m, 5)
+mprotect($m + 1, 4096, PROT_READ)
+mprotect($m, 0, PROT_READ)
+mprotect(0x10000000, 4096, PROT_READ)
+mprotect($m, 4096, 0x100)
+munmap($m + 4096, 4096)
+mprotect($m, 8192, PROT_READ)
+mprotect($m, -1, PROT_READ)
+
+[mremap]
+m = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+x_store($m, 77)
+n = mremap($m, 4096, 65536, MREMAP_MAYMOVE, 0)
+x_load($n)
+x_store($n + 65532, 1)
+mremap($n, 65536, 4096, 0, 0)
+mremap($n, 0, 4096, MREMAP_MAYMOVE, 0)
+mremap($n, 4096, 0, MREMAP_MAYMOVE, 0)
+mremap($n + 1, 4096, 4096, 0, 0)
+mremap(0x10000000, 4096, 8192, MREMAP_MAYMOVE, 0)
+mremap($n, 4096, 4096, 0x10, 0)
+mremap($n, 4096, 4096, MREMAP_FIXED, 0x20000000)
+
+[madvise]
+m = mmap(0, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+x_store($m, 9)
+madvise($m, 4096, MADV_DONTNEED)
+x_load($m)
+madvise($m, 4096, MADV_WILLNEED)
+madvise($m, 4096, 9999)
+madvise($m + 1, 4096, MADV_NORMAL)
+madvise(0x10000000, 4096, MADV_DONTNEED)
+madvise($m, 0, MADV_NORMAL)
+madvise($m, 4096, MADV_FREE)
+madvise($m, 4096, MADV_DONTFORK)
+
+[msync-mincore]
+m = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+msync($m, 4096, MS_SYNC|MS_ASYNC)
+msync($m, 4096, 0x100)
+msync($m + 1, 4096, MS_SYNC)
+msync(0x10000000, 4096, MS_SYNC)
+x_store($m, 1)
+mincore($m, 4096, out[1])
+mincore($m + 1, 4096, out[1])
+mincore(0x10000000, 4096, out[1])
+mincore($m, 4096, 0)
+
+[mlock]
+m = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+mlock($m, 4096)
+munlock($m, 4096)
+mlock(0x10000000, 4096)
+munlock(0x10000000, 4096)
+mlockall(0)
+mlockall(8)
+mlockall(MCL_CURRENT)
+munlockall()
+mlock2($m, 4096, MLOCK_ONFAULT)
+mlock2($m, 4096, 0x10)
+
+[brk]
+b = brk(0) ~ignore
+brk($b + 4096) ~ignore
+x_store($b, 3)
+x_load($b)
+
+[shared-fork]
+m = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0)
+x_store($m, 1)
+p = x_fork_exit(0)
+wait4($p, out:u32, 0, 0)
+x_load($m)
+
+[sysv-shm]
+s = shmget(0, 4096, 01000|0600) ~any
+m = shmat($s, 0, 0)
+x_store($m, 5)
+x_load($m)
+shmdt($m)
+shmctl($s, 0, 0)
+shmget(0x1234, 4096, 0)
+shmat(-1, 0, 0)
+
+[segfault]
+x_load(0x10)
+
+[write-to-readonly]
+m = mmap(0, 4096, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+read(0, $m, 4)
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+write($a, "abcd", 4)
+pread64($a, $m, 4, 0)
+newfstatat(AT_FDCWD, "f", $m, 0)
+x_store($m, 1)

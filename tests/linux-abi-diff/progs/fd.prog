@@ -1,0 +1,187 @@
+# Descriptors, pipes and fcntl.
+
+[dup-lowest]
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+b = dup($a)
+close($a)
+c = dup($b)
+dup(-1)
+dup(999)
+fcntl($c, F_GETFD, 0)
+fcntl($c, F_GETFL, 0)
+
+[dup3-errors]
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+dup3($a, $a, 0)
+dup3($a, 20, O_CLOEXEC)
+fcntl(20, F_GETFD, 0)
+dup3($a, 21, O_NONBLOCK)
+dup3($a, -1, 0)
+dup3($a, 100000, 0)
+dup3(55, 22, 0)
+
+[fcntl-dupfd]
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR|O_APPEND, 0644)
+fcntl($a, F_DUPFD, 10)
+fcntl($a, F_DUPFD_CLOEXEC, 10)
+fcntl(11, F_GETFD, 0)
+fcntl(11, F_GETFL, 0)
+fcntl($a, F_DUPFD, -1)
+fcntl($a, F_DUPFD, 100000)
+fcntl($a, 9999, 0)
+fcntl(77, F_GETFD, 0)
+
+[fcntl-setfl]
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+fcntl($a, F_SETFL, O_NONBLOCK|O_APPEND)
+fcntl($a, F_GETFL, 0)
+write($a, "abc", 3)
+lseek($a, 0, SEEK_SET)
+write($a, "def", 3)
+pread64($a, out[8], 8, 0)
+fcntl($a, F_SETFL, 0)
+fcntl($a, F_GETFL, 0)
+
+[close-errors]
+close(-1)
+close(500)
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+close($a)
+close($a)
+
+[close-range]
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+b = dup($a)
+c = dup($a)
+close_range($b, $c, 0)
+fcntl($a, F_GETFD, 0)
+fcntl($b, F_GETFD, 0)
+fcntl($c, F_GETFD, 0)
+
+[close-range-cloexec]
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+close_range($a, $a, CLOSE_RANGE_CLOEXEC)
+fcntl($a, F_GETFD, 0)
+close_range(5, 4, 0)
+close_range(5, 6, 0x80)
+
+[pipe-basic]
+pipe2(out:fds@p, 0)
+write($p.1, "hello", 5)
+read($p.0, out[3], 3)
+read($p.0, out[8], 8)
+close($p.1)
+read($p.0, out[8], 8)
+
+[pipe-errors]
+pipe2(0, 0)
+pipe2(out:fds, 0x1)
+pipe2(out:fds@p, O_NONBLOCK|O_CLOEXEC)
+fcntl($p.0, F_GETFD, 0)
+fcntl($p.0, F_GETFL, 0)
+fcntl($p.1, F_GETFL, 0)
+read($p.0, out[4], 4)
+write($p.0, "x", 1)
+read($p.1, out[4], 4)
+lseek($p.0, 0, SEEK_CUR)
+pread64($p.0, out[4], 4, 0)
+pwrite64($p.1, "x", 1, 0)
+ftruncate($p.1, 0)
+fsync($p.0)
+
+[pipe-epipe]
+x_handler(SIGPIPE, 0)
+pipe2(out:fds@p, 0)
+close($p.0)
+write($p.1, "x", 1)
+x_sigcount(SIGPIPE)
+
+[pipe-size]
+pipe2(out:fds@p, O_NONBLOCK)
+fcntl($p.0, F_GETPIPE_SZ, 0)
+fcntl($p.1, F_SETPIPE_SZ, 4096)
+fcntl($p.1, F_GETPIPE_SZ, 0)
+write($p.1, "abc", 3)
+ioctl($p.0, FIONREAD, out:i32)
+
+[pipe-stat]
+pipe2(out:fds@p, 0)
+fstat($p.0, out:stat)
+
+[pipe-packet]
+pipe2(out:fds@p, O_DIRECT)
+fcntl($p.1, F_GETFL, 0)
+write($p.1, "ab", 2)
+write($p.1, "cd", 2)
+read($p.0, out[8], 8)
+
+[eventfd-counter]
+e = eventfd2(3, EFD_NONBLOCK)
+read($e, out:u64, 8)
+read($e, out:u64, 8)
+write($e, in{u64 5}, 8)
+write($e, in{u64 7}, 8)
+read($e, out:u64, 8)
+write($e, in{u64 0xffffffffffffffff}, 8)
+write($e, in{u64 0xfffffffffffffffe}, 8)
+write($e, in{u64 1}, 8)
+read($e, out:u64, 4)
+write($e, in{u64 1}, 4)
+
+[eventfd-semaphore]
+e = eventfd2(2, EFD_SEMAPHORE|EFD_NONBLOCK)
+read($e, out:u64, 8)
+read($e, out:u64, 16)
+read($e, out:u64, 8)
+eventfd2(0, 0x1234)
+lseek($e, 0, SEEK_SET)
+
+[ioctl-errors]
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+ioctl($a, TCGETS, out[64])
+ioctl($a, TIOCGWINSZ, out[8])
+ioctl($a, 0xdeadbeef, 0)
+ioctl(99, TCGETS, out[64])
+write($a, "12345", 5)
+lseek($a, 1, SEEK_SET)
+ioctl($a, FIONREAD, out:i32)
+ioctl($a, FIOCLEX, 0)
+fcntl($a, F_GETFD, 0)
+ioctl($a, FIONCLEX, 0)
+fcntl($a, F_GETFD, 0)
+ioctl($a, FIONBIO, in{u32 1})
+fcntl($a, F_GETFL, 0)
+
+[flock-modes]
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+b = openat(AT_FDCWD, "f", O_RDWR, 0)
+flock($a, LOCK_EX)
+flock($b, LOCK_EX|LOCK_NB)
+flock($b, LOCK_SH|LOCK_NB)
+flock($a, LOCK_SH)
+flock($b, LOCK_SH|LOCK_NB)
+flock($a, LOCK_UN)
+flock($a, 0)
+flock($a, 64)
+flock(99, LOCK_SH)
+
+[record-locks]
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+fcntl($a, F_SETLK, in:flock{u16 F_WRLCK, u16 SEEK_SET, pad 4, u64 0, u64 10})
+fcntl($a, F_GETLK, inout:flock{u16 F_WRLCK, u16 SEEK_SET, pad 4, u64 0, u64 10})
+fcntl($a, F_OFD_GETLK, inout:flock{u16 F_WRLCK, u16 SEEK_SET, pad 4, u64 5, u64 1})
+fcntl($a, F_SETLK, in:flock{u16 9, u16 SEEK_SET, pad 4, u64 0, u64 10})
+fcntl($a, F_SETLK, in:flock{u16 F_RDLCK, u16 7, pad 4, u64 0, u64 10})
+fcntl($a, F_SETLK, in:flock{u16 F_RDLCK, u16 SEEK_SET, pad 4, u64 -5, u64 10})
+
+[splice-tee]
+pipe2(out:fds@p, 0)
+pipe2(out:fds@q, 0)
+write($p.1, "splice", 6)
+tee($p.0, $q.1, 6, 0)
+read($q.0, out[6], 6)
+a = openat(AT_FDCWD, "f", O_CREAT|O_RDWR, 0644)
+splice($p.0, 0, $a, 0, 6, 0)
+pread64($a, out[6], 6, 0)
+vmsplice($p.1, in{ptr "vm", u64 2}, 1, 0)
+read($p.0, out[2], 2)

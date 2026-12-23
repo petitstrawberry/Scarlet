@@ -1,0 +1,137 @@
+# Signals.
+
+[handler]
+x_handler(SIGUSR1, 0)
+p = getpid()
+kill($p, SIGUSR1)
+x_sigcount(SIGUSR1)
+t = gettid()
+tgkill($p, $t, SIGUSR1)
+tkill($t, SIGUSR1)
+x_sigcount(SIGUSR1)
+
+[sigaction-errors]
+rt_sigaction(SIGKILL, in:sigaction{u64 1}, 0, 8)
+rt_sigaction(0, in:sigaction{u64 1}, 0, 8)
+rt_sigaction(65, in:sigaction{u64 1}, 0, 8)
+rt_sigaction(SIGUSR1, in:sigaction{u64 1}, 0, 4)
+rt_sigaction(SIGUSR1, in:sigaction{u64 1}, out:sigaction, 8)
+rt_sigaction(SIGUSR1, 0, out:sigaction, 8)
+rt_sigaction(SIGKILL, 0, out:sigaction, 8)
+rt_sigaction(SIGUSR1, 8, 0, 8)
+
+[sigprocmask]
+rt_sigprocmask(SIG_BLOCK, in{u64 0x200}, out:sigset, 8)
+rt_sigprocmask(SIG_BLOCK, 0, out:sigset, 8)
+rt_sigprocmask(SIG_SETMASK, in{u64 0xffffffffffffffff}, 0, 8)
+rt_sigprocmask(9, 0, out:sigset, 8)
+rt_sigprocmask(9, in{u64 0}, out:sigset, 8)
+rt_sigprocmask(SIG_BLOCK, in{u64 0}, 0, 4)
+rt_sigprocmask(SIG_UNBLOCK, in{u64 0x200}, out:sigset, 8)
+
+[pending]
+x_handler(SIGUSR1, 0)
+rt_sigprocmask(SIG_BLOCK, in{u64 0x200}, 0, 8)
+p = getpid()
+kill($p, SIGUSR1)
+kill($p, SIGUSR1)
+x_sigcount(SIGUSR1)
+rt_sigpending(out:sigset, 8)
+rt_sigprocmask(SIG_UNBLOCK, in{u64 0x200}, 0, 8)
+x_sigcount(SIGUSR1)
+rt_sigpending(out:sigset, 8)
+rt_sigpending(out:sigset, 16)
+
+[sigtimedwait]
+rt_sigprocmask(SIG_BLOCK, in{u64 0x200}, 0, 8)
+rt_sigtimedwait(in{u64 0x200}, out:siginfo, in{u64 0, u64 1000000}, 8)
+p = getpid()
+kill($p, SIGUSR1)
+rt_sigtimedwait(in{u64 0x200}, out:siginfo, in{u64 1, u64 0}, 8)
+rt_sigtimedwait(in{u64 0x200}, 0, in{u64 0, u64 -1}, 8)
+rt_sigtimedwait(in{u64 0x200}, 0, in{u64 0, u64 0}, 4)
+
+[sigsuspend]
+x_handler(SIGUSR1, 0)
+rt_sigprocmask(SIG_BLOCK, in{u64 0x200}, 0, 8)
+p = getpid()
+kill($p, SIGUSR1)
+rt_sigsuspend(in{u64 0}, 8)
+x_sigcount(SIGUSR1)
+rt_sigprocmask(SIG_BLOCK, 0, out:sigset, 8)
+rt_sigsuspend(in{u64 0}, 4)
+
+[kill-errors]
+p = getpid()
+kill($p, 0)
+kill($p, 65)
+kill($p, -1)
+kill(999999, 0)
+kill(-999999, 0)
+tkill(-1, 0)
+tkill(999999, 0)
+tgkill(-1, 1, 0)
+tgkill($p, 999999, 0)
+
+[sigqueue]
+rt_sigprocmask(SIG_BLOCK, in{u64 0x200}, 0, 8)
+p = getpid()
+rt_sigqueueinfo($p, SIGUSR1, in:siginfo{u32 SIGUSR1, u32 0, u32 -1, pad 4, u32 0, u32 0, u64 42})
+rt_sigtimedwait(in{u64 0x200}, out:siginfo, in{u64 1, u64 0}, 8)
+rt_tgsigqueueinfo($p, $p, SIGUSR1, in:siginfo{u32 SIGUSR1, u32 0, u32 -1, pad 4})
+rt_sigtimedwait(in{u64 0x200}, out:siginfo, in{u64 1, u64 0}, 8)
+
+[altstack]
+sigaltstack(0, out:sigaltstack)
+sigaltstack(in{ptr out[16384], u32 0, pad 4, u64 16384}, 0)
+sigaltstack(in{ptr out[64], u32 0, pad 4, u64 64}, 0)
+sigaltstack(in{ptr out[16384], u32 77, pad 4, u64 16384}, 0)
+sigaltstack(in{u64 0, u32 2, pad 4, u64 0}, 0)
+sigaltstack(0, out:sigaltstack)
+
+[signalfd]
+rt_sigprocmask(SIG_BLOCK, in{u64 0x200}, 0, 8)
+s = signalfd4(-1, in{u64 0x200}, 8, SFD_NONBLOCK)
+read($s, out:sigfd, 128)
+p = getpid()
+kill($p, SIGUSR1)
+read($s, out:sigfd, 128)
+read($s, out:sigfd, 16)
+signalfd4(-1, in{u64 0x200}, 4, 0)
+signalfd4(-1, in{u64 0x200}, 8, 0x1)
+signalfd4(99, in{u64 0x200}, 8, 0)
+signalfd4(0, in{u64 0x200}, 8, 0)
+
+[sigchld]
+x_handler(SIGCHLD, 0)
+p = x_fork_exit(0)
+waitid(P_PID, $p, 0, WEXITED, 0)
+x_sigcount(SIGCHLD)
+
+[interrupted-sleep]
+x_handler(SIGALRM, 0)
+setitimer(ITIMER_REAL, in{u64 0, u64 0, u64 0, u64 50000}, 0)
+nanosleep(in{u64 1, u64 0}, out:timespec)
+x_sigcount(SIGALRM)
+
+[restart-read]
+x_handler(SIGALRM, SA_RESTART)
+pipe2(out:fds@p, 0)
+setitimer(ITIMER_REAL, in{u64 0, u64 0, u64 0, u64 50000}, 0)
+wait4(-1, 0, 0, 0)
+ppoll(in{u32 $p.0, u16 POLLIN, u16 0}, 1, in{u64 1, u64 0}, 0, 0)
+x_sigcount(SIGALRM)
+
+[reset-hand]
+x_handler(SIGUSR1, 0x80000000)
+p = getpid()
+kill($p, SIGUSR1)
+x_sigcount(SIGUSR1)
+kill($p, SIGUSR1)
+x_sigcount(SIGUSR1)
+
+[ignored-signal]
+rt_sigaction(SIGTERM, in:sigaction{u64 1}, 0, 8)
+p = getpid()
+kill($p, SIGTERM)
+getuid()
