@@ -58,6 +58,7 @@ use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 
 use self::time::PosixTimer;
 use crate::arch::Trapframe;
+use crate::fs::vfs_v2::range_lock;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::sync::Mutex;
 use crate::sync::{IrqRwSpinLock, IrqSpinLock};
@@ -178,8 +179,8 @@ pub struct LinuxAbi {
     pub signal_state: Arc<IrqSpinLock<signal::SignalState>>,
     pub thread_state: LinuxThreadState,
     posix_timers: Arc<IrqSpinLock<PosixTimerTable>>,
-    record_locks: Arc<record_lock::ProcessLocks>,
-    exec_unlocks: Vec<record_lock::FileKey>,
+    record_locks: Arc<range_lock::RangeLocks>,
+    exec_unlocks: Vec<range_lock::FileKey>,
     pub(crate) umask: u32,
     pub(crate) keep_caps: bool,
     pub(crate) keep_caps_locked: bool,
@@ -198,7 +199,7 @@ impl Default for LinuxAbi {
             signal_state: Arc::new(IrqSpinLock::new(signal::SignalState::new())),
             thread_state: LinuxThreadState::default(),
             posix_timers: Arc::new(IrqSpinLock::new(PosixTimerTable::new())),
-            record_locks: Arc::new(record_lock::ProcessLocks::new()),
+            record_locks: Arc::new(range_lock::RangeLocks::new()),
             exec_unlocks: Vec::new(),
             umask: 0o022,
             keep_caps: false,
@@ -318,7 +319,7 @@ impl LinuxAbi {
                     if source.is_some() {
                         if let Some(key) = crate::task::mytask()
                             .and_then(|task| task.handle_table.get(handle))
-                            .and_then(|object| record_lock::file_key(&object))
+                            .and_then(|object| range_lock::file_key(&object))
                         {
                             self.exec_unlocks.push(key);
                         }
@@ -344,7 +345,7 @@ impl LinuxAbi {
     }
 
     pub fn reset_record_locks(&mut self) {
-        self.record_locks = Arc::new(record_lock::ProcessLocks::new());
+        self.record_locks = Arc::new(range_lock::RangeLocks::new());
         self.exec_unlocks.clear();
     }
 
@@ -359,7 +360,7 @@ impl LinuxAbi {
     }
 
     pub(crate) fn release_record_locks_for_object(&self, object: &crate::object::KernelObject) {
-        if let Some(key) = record_lock::file_key(object) {
+        if let Some(key) = range_lock::file_key(object) {
             self.record_locks.unlock_file(key);
         }
     }

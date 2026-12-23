@@ -25,10 +25,38 @@ const LOCK_EX: usize = 2;
 const LOCK_NB: usize = 4;
 const LOCK_UN: usize = 8;
 
+/// The identity that advisory locks on a file use.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FileKey {
+pub(crate) struct FileKey {
     filesystem: u64,
     inode: u64,
+}
+
+impl FileKey {
+    /// Find the file that `file` stands for. A stacked filesystem such as the
+    /// overlay, whose node IDs follow paths, opens a backing file, so every
+    /// alias gets that file's identity.
+    pub(super) fn of(file: &VfsFileObject) -> Result<Self, i32> {
+        let mut target = file;
+        loop {
+            let node = target.get_vfs_entry().node();
+            let filesystem = node
+                .filesystem()
+                .and_then(|fs| fs.upgrade())
+                .ok_or(ERRNO_EIO)?;
+            if filesystem.supports_advisory_locks() {
+                return Ok(Self {
+                    filesystem: filesystem.fs_id().get(),
+                    inode: node.id(),
+                });
+            }
+            target = target
+                .inner()
+                .as_any()
+                .downcast_ref::<VfsFileObject>()
+                .ok_or(ERRNO_EOPNOTSUPP)?;
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,32 +178,11 @@ fn lock_object(object: &KernelObject, value: usize) -> Result<(), i32> {
     {
         return Err(ERRNO_EOPNOTSUPP);
     }
-    // The lock belongs to this open description, but its identity is the
-    // file's: a stacked filesystem such as the overlay, whose node IDs follow
-    // paths, opens a backing file, so every alias locks that file.
-    let mut target = file;
-    let (node, filesystem) = loop {
-        let node = target.get_vfs_entry().node();
-        let filesystem = node
-            .filesystem()
-            .and_then(|fs| fs.upgrade())
-            .ok_or(ERRNO_EIO)?;
-        if filesystem.supports_advisory_locks() {
-            break (node, filesystem);
-        }
-        target = target
-            .inner()
-            .as_any()
-            .downcast_ref::<VfsFileObject>()
-            .ok_or(ERRNO_EOPNOTSUPP)?;
-    };
+    // The lock belongs to this open description, but its identity is the file's.
+    let key = FileKey::of(file)?;
     let Some(mode) = mode else {
         file.lock_owner().unlock();
         return Ok(());
-    };
-    let key = FileKey {
-        filesystem: filesystem.fs_id().get(),
-        inode: node.id(),
     };
     file.lock_owner().acquire(key, mode)
 }

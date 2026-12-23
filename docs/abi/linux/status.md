@@ -77,7 +77,7 @@ The following system calls are currently handled by the Linux ABI module.
 | `dup`, `dup3` | ✅ Supported | |
 | `pipe2` | ✅ Supported | Supports `O_CLOEXEC` and `O_NONBLOCK`. |
 | `ioctl` | ✅ Supported | Dispatches command to underlying device driver. |
-| `fcntl` | ⚠️ Partial | Descriptor flags/duplication, `F_SETFL` (`O_NONBLOCK` only), memfd seals and supported byte-range locks. Sleeping lock acquisition under contention remains unsupported. |
+| `fcntl` | ⚠️ Partial | Descriptor flags/duplication, `F_SETFL` (`O_NONBLOCK` only), memfd seals and byte-range locks owned by a process (`F_SETLK`) or an open file description (`F_OFD_SETLK`), on devices and on regular files of ext2, tmpfs and overlays of those. Sleeping lock acquisition under contention remains unsupported. |
 | `getcwd` | ✅ Supported | |
 | `chdir` | ✅ Supported | |
 | `mkdirat` | ⚠️ Partial | Only `AT_FDCWD` supported. |

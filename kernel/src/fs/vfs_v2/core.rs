@@ -573,6 +573,7 @@ impl fmt::Debug for dyn FileSystemOperations {
 struct OpenFileState {
     status_flags: AtomicU32,
     lock_owner: super::file_lock::LockOwner,
+    range_locks: super::range_lock::RangeLocks,
 }
 
 pub struct VfsFileObject {
@@ -609,6 +610,7 @@ impl VfsFileObject {
             state: Arc::new(OpenFileState {
                 status_flags: AtomicU32::new(flags & scarlet_abi::fs::VFS_O_APPEND),
                 lock_owner: super::file_lock::LockOwner::new(),
+                range_locks: super::range_lock::RangeLocks::new(),
             }),
         }
     }
@@ -642,6 +644,10 @@ impl VfsFileObject {
 
     pub(crate) fn lock_owner(&self) -> &super::file_lock::LockOwner {
         &self.state.lock_owner
+    }
+
+    pub(crate) fn range_locks(&self) -> &super::range_lock::RangeLocks {
+        &self.state.range_locks
     }
 
     pub fn set_append(&self, append: bool) {
