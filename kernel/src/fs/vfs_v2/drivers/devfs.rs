@@ -272,6 +272,11 @@ impl FileSystemOperations for DevFS {
         true
     }
 
+    fn supports_advisory_locks(&self) -> bool {
+        // A device node's ID is its device ID, and those are never reused.
+        true
+    }
+
     // DevFS is read-only - these operations are not supported
     fn create(
         &self,

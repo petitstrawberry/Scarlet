@@ -44,6 +44,7 @@ pub mod mount_tree;
 pub mod namespace;
 pub mod notify;
 pub mod propagation;
+pub mod range_lock;
 pub mod syscall;
 pub mod userfs;
 pub mod xattr;

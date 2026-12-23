@@ -761,6 +761,9 @@ pub const F_SETOWN: u32 = 8; // Set owner (process receiving SIGIO/SIGURG)
 pub const F_GETOWN: u32 = 9; // Get owner (process receiving SIGIO/SIGURG)
 pub const F_SETSIG: u32 = 10; // Set signal sent when I/O is possible
 pub const F_GETSIG: u32 = 11; // Get signal sent when I/O is possible
+pub const F_OFD_GETLK: u32 = 36; // F_GETLK for the open file description
+pub const F_OFD_SETLK: u32 = 37; // F_SETLK owned by the open file description
+pub const F_OFD_SETLKW: u32 = 38; // F_SETLKW owned by the open file description
 pub const F_SETLEASE: u32 = 1024; // Set a lease
 pub const F_GETLEASE: u32 = 1025; // Get current lease
 pub const F_NOTIFY: u32 = 1026; // Request notifications on a directory
@@ -4147,7 +4150,9 @@ pub fn sys_fcntl(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                 return usize::MAX;
             }
         }
-        F_GETLK | F_SETLK | F_SETLKW => return super::record_lock::fcntl(abi, &task, fd, cmd, arg),
+        F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
+            return super::record_lock::fcntl(abi, &task, fd, cmd, arg);
+        }
         F_SETOWN => {
             if LOG_FCNTL {
                 crate::println!(
