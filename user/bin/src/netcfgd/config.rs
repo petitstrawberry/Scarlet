@@ -233,9 +233,11 @@ pub fn load_config_dir(directory: &str) -> Result<NetworkConfig, String> {
 /// A cloned effective configuration, or `None` when no selector matches.
 /// Whether netcfgd manages a link of `kind` named `interface`. One end of a
 /// virtual pair belongs to whoever made the pair, such as the container
-/// runtime: only an entry naming it exactly, not the wildcard, takes it over.
+/// runtime, and a TAP link to the virtual machine behind it: only an entry
+/// naming it exactly, not the wildcard, takes it over.
 pub fn manages_link(config: &NetworkConfig, interface: &str, kind: u8) -> bool {
-    kind != scarlet_abi::network::LINK_KIND_VETH
+    use scarlet_abi::network::{LINK_KIND_TAP, LINK_KIND_VETH};
+    !matches!(kind, LINK_KIND_VETH | LINK_KIND_TAP)
         || config
             .interfaces
             .iter()

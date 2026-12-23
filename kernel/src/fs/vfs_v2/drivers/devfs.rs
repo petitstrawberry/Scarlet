@@ -592,6 +592,11 @@ impl DevFileObject {
         })
     }
 
+    /// The endpoint of the device that this file was opened with.
+    pub(crate) fn device(&self) -> Option<&dyn Device> {
+        self.device_open.as_deref()
+    }
+
     fn tty_device(&self) -> Option<&crate::device::char::tty::TtyDevice> {
         self.device_open
             .as_ref()?

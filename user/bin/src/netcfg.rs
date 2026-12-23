@@ -5,6 +5,12 @@
 
 extern crate scarlet_std as std;
 
+use scarlet_abi::network::{
+    FORWARDING_CONFIGURE_DISABLE, FORWARDING_CONFIGURE_ENABLE, FORWARDING_CONFIGURE_MASQUERADE_ADD,
+    FORWARDING_CONFIGURE_MASQUERADE_REMOVE, FORWARDING_CONFIGURE_VERSION_V1,
+    NetworkForwardingConfigureV1,
+};
+use scarlet_os::network::{Tap, configure_forwarding};
 use std::{
     env,
     network::{
@@ -51,6 +57,9 @@ fn print_usage() {
     println!("Usage: netcfg --list");
     println!("       netcfg --iface <name> [--ip <addr/prefix>] [--mask <addr>] [--gw <addr>]");
     println!("              [--no-gateway] [--metric <value>] [--default]");
+    println!("       netcfg --iface <name> --masquerade|--no-masquerade <addr/prefix>");
+    println!("       netcfg --add-tap <name> | --remove-tap <name>");
+    println!("       netcfg --forwarding on|off");
     println!();
     println!("Options:");
     println!("  --list             Show per-interface addresses and routes");
@@ -61,6 +70,71 @@ fn print_usage() {
     println!("  --no-gateway       Remove this interface's default route");
     println!("  --metric <value>   Set the default route metric");
     println!("  --default          Prefer this interface for unbound sockets");
+    println!("  --masquerade <addr/prefix>");
+    println!(
+        "                     Give packets from there that leave by the interface its address"
+    );
+    println!("  --no-masquerade <addr/prefix>");
+    println!("                     Stop doing so");
+    println!(
+        "  --add-tap <name>   Create a TAP link that stays, for a virtual machine to attach to"
+    );
+    println!("  --remove-tap <name>");
+    println!("                     Remove a TAP link that no virtual machine is attached to");
+    println!("  --forwarding on|off");
+    println!("                     Route IPv4 packets between interfaces");
+}
+
+/// Create a TAP link that outlives this program, or remove one.
+fn change_tap(name: &str, keep: bool) -> i32 {
+    if !keep && find_interface(name).is_none() {
+        println!("netcfg: interface {} does not exist", name);
+        return 1;
+    }
+    let changed = Tap::attach(name).and_then(|tap| {
+        tap.set_persistent(keep)?;
+        Ok(println!("{}", tap.name()))
+    });
+    match changed {
+        Ok(()) => 0,
+        Err(_) => {
+            println!("netcfg: cannot attach to TAP link {}", name);
+            1
+        }
+    }
+}
+
+fn change_forwarding(request: NetworkForwardingConfigureV1) -> i32 {
+    match configure_forwarding(&NetworkForwardingConfigureV1 {
+        version: FORWARDING_CONFIGURE_VERSION_V1,
+        ..request
+    }) {
+        Ok(()) => 0,
+        Err(_) => {
+            println!("netcfg: failed to configure forwarding");
+            1
+        }
+    }
+}
+
+fn change_masquerade(interface: &str, source: &str, add: bool) -> i32 {
+    let Some((address, Some(mask))) = parse_address(source) else {
+        println!("netcfg: invalid IPv4 network {}", source);
+        return 1;
+    };
+    let mut request = NetworkForwardingConfigureV1 {
+        operation: if add {
+            FORWARDING_CONFIGURE_MASQUERADE_ADD
+        } else {
+            FORWARDING_CONFIGURE_MASQUERADE_REMOVE
+        },
+        source: address.0,
+        prefix_len: prefix_length(mask.0) as u8,
+        ..Default::default()
+    };
+    // `interface` exists, so its name fits.
+    request.interface[..interface.len()].copy_from_slice(interface.as_bytes());
+    change_forwarding(request)
 }
 
 fn prefix_length(netmask: [u8; 4]) -> u32 {
@@ -158,6 +232,7 @@ fn main() -> i32 {
     let mut gateway: Option<Option<Ipv4Address>> = None;
     let mut metric = None;
     let mut make_default = false;
+    let mut masquerade = None;
     let mut index = 1;
 
     while index < arguments.len() {
@@ -227,6 +302,35 @@ fn main() -> i32 {
                 metric = Some(parsed);
             }
             "--default" => make_default = true,
+            option @ ("--masquerade" | "--no-masquerade") => {
+                index += 1;
+                let Some(value) = arguments.get(index) else {
+                    println!("netcfg: {} requires a network", option);
+                    return 1;
+                };
+                masquerade = Some((value.as_str(), option == "--masquerade"));
+            }
+            option @ ("--add-tap" | "--remove-tap") => {
+                let Some(name) = arguments.get(index + 1).filter(|name| !name.is_empty()) else {
+                    println!("netcfg: {} requires a name", option);
+                    return 1;
+                };
+                return change_tap(name, option == "--add-tap");
+            }
+            "--forwarding" => {
+                let operation = match arguments.get(index + 1).map(|value| value.as_str()) {
+                    Some("on") => FORWARDING_CONFIGURE_ENABLE,
+                    Some("off") => FORWARDING_CONFIGURE_DISABLE,
+                    _ => {
+                        println!("netcfg: --forwarding requires on or off");
+                        return 1;
+                    }
+                };
+                return change_forwarding(NetworkForwardingConfigureV1 {
+                    operation,
+                    ..Default::default()
+                });
+            }
             "--help" | "-h" => {
                 print_usage();
                 return 0;
@@ -249,6 +353,9 @@ fn main() -> i32 {
         println!("netcfg: interface {} does not exist", interface_name);
         return 1;
     };
+    if let Some((source, add)) = masquerade {
+        return change_masquerade(interface_name, source, add);
+    }
     let address =
         address.or_else(|| (current.ip_set != 0).then_some(Ipv4Address(current.ip_address)));
     let Some(address) = address else {

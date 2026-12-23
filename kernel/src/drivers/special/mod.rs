@@ -7,4 +7,6 @@ pub mod kmsg;
 pub mod net_profile;
 pub mod null;
 pub mod power_supply;
+#[cfg(feature = "network")]
+pub mod tap;
 pub mod thermal;

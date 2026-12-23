@@ -12,5 +12,7 @@ pub mod tty;
 #[cfg(not(terminal))]
 #[path = "tty_disabled.rs"]
 pub mod tty;
+#[cfg(feature = "network")]
+pub mod tun;
 
 pub mod evdev;

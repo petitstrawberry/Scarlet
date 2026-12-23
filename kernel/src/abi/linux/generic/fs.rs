@@ -1713,6 +1713,13 @@ pub fn sys_openat(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
             path_str.clone()
         }
     } else {
+        #[cfg(feature = "network")]
+        if path_str == crate::abi::linux::device::tun::PATH {
+            crate::abi::linux::device::tun::NATIVE_PATH.to_string()
+        } else {
+            path_str.clone()
+        }
+        #[cfg(not(feature = "network"))]
         path_str.clone()
     };
 
@@ -3637,6 +3644,12 @@ fn ioctl_for_task(
         request,
         arg,
     ) {
+        return result;
+    }
+    #[cfg(feature = "network")]
+    if let Some(result) =
+        crate::abi::linux::device::tun::ioctl(kernel_object.as_kernel_object(), task, request, arg)
+    {
         return result;
     }
     if matches!(

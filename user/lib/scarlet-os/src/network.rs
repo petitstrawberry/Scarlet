@@ -251,6 +251,70 @@ pub fn configure_forwarding(
     HandleError::from_syscall_result(result).map(|_| ())
 }
 
+/// The far end of a TAP link: an Ethernet link of the caller's network whose
+/// frames a program exchanges through a handle.
+pub struct Tap {
+    handle: crate::Handle,
+    name: alloc::string::String,
+}
+
+impl Tap {
+    /// Create the link `name`, or attach to it if it is persistent. For an empty
+    /// name, or a `%d` at its end, the kernel picks a free number.
+    ///
+    /// The link is up until the last duplicate of the handle is closed, and then
+    /// goes away unless it is persistent.
+    pub fn attach(name: &str) -> Result<Self, HandleError> {
+        const READ_WRITE: usize = 2;
+        let handle = crate::Handle::open("/dev/tap", READ_WRITE)?;
+        let mut request = scarlet_abi::network::NetworkTapAttachV1::new(name)
+            .ok_or(HandleError::InvalidParameter)?;
+        // SAFETY: the control reads and writes one initialized record, which is
+        // exclusively borrowed until it returns.
+        unsafe {
+            handle.control(
+                scarlet_abi::network::SCTL_TAP_ATTACH,
+                &mut request as *mut scarlet_abi::network::NetworkTapAttachV1 as usize,
+            )
+        }?;
+        let name = request.interface_name().unwrap_or(name).into();
+        Ok(Self { handle, name })
+    }
+
+    /// The name of the link.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Reads take one frame each, and writes send one.
+    pub fn handle(&self) -> &crate::Handle {
+        &self.handle
+    }
+
+    /// Choose whether the link stays when the handle is closed.
+    pub fn set_persistent(&self, persistent: bool) -> Result<(), HandleError> {
+        // SAFETY: the argument of this control is a scalar.
+        unsafe {
+            self.handle.control(
+                scarlet_abi::network::SCTL_TAP_SET_PERSISTENT,
+                usize::from(persistent),
+            )
+        }
+        .map(|_| ())
+    }
+
+    /// Put a header of `size` bytes in front of each frame. See
+    /// [`scarlet_abi::network::SCTL_TAP_SET_HEADER_SIZE`].
+    pub fn set_header_size(&self, size: usize) -> Result<(), HandleError> {
+        // SAFETY: the argument of this control is a scalar.
+        unsafe {
+            self.handle
+                .control(scarlet_abi::network::SCTL_TAP_SET_HEADER_SIZE, size)
+        }
+        .map(|_| ())
+    }
+}
+
 /// Return a complete link snapshot, retrying if devices were added during sizing.
 pub fn list_links() -> Result<Vec<NetworkLinkInfoV1>, HandleError> {
     let mut records = alloc::vec![NetworkLinkInfoV1::default(); 8];

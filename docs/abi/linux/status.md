@@ -192,6 +192,7 @@ Socket syscalls have real implementations backed by the kernel network stack.
 | `sendmsg`, `recvmsg` | ✅ Supported | |
 | `setsockopt`, `getsockopt` | ✅ Supported | |
 | `shutdown` | ✅ Supported | |
+| `/dev/net/tun` | ⚠️ Partial | TAP links (`IFF_TAP`, `IFF_NO_PI`, `IFF_VNET_HDR`) with one queue. Addresses, routes and NAT are configured with native tools. |
 
 ### Hypervisor / KVM
 | Interface | Status | Notes |
