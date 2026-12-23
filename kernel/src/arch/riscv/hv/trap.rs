@@ -76,6 +76,7 @@ const CAUSE_ILLEGAL_INSTRUCTION: usize = 2;
 const CAUSE_BREAKPOINT: usize = 3;
 const SUPERVISOR_SOFTWARE_INTERRUPT: usize = 1;
 const SUPERVISOR_TIMER_INTERRUPT: usize = 5;
+const SUPERVISOR_EXTERNAL_INTERRUPT: usize = 9;
 const CAUSE_ECALL_FROM_VS: usize = 10;
 const CAUSE_INST_GUEST_PAGE_FAULT: usize = 20;
 const CAUSE_LOAD_GUEST_PAGE_FAULT: usize = 21;
@@ -250,6 +251,17 @@ fn arch_guest_trap_handler_inner(
                 crate::arch::get_cpu().get_cpuid(),
             );
             return host_reschedule.then_some(VmExit::HostInterrupt);
+        }
+        if cause == SUPERVISOR_EXTERNAL_INTERRUPT {
+            let cpu_id = crate::arch::get_cpu().get_cpuid();
+            if let Err(error) = crate::interrupt::InterruptManager::global()
+                .claim_and_handle_external_interrupt(cpu_id as u32)
+            {
+                crate::println!("[interrupt] Failed to handle external interrupt: {}", error);
+            }
+            // The device may have woken a thread that waits for this hart.
+            return crate::sched::scheduler::consume_guest_timer_reschedule(cpu_id)
+                .then_some(VmExit::HostInterrupt);
         }
         return Some(VmExit::Unknown(scause));
     }

@@ -499,8 +499,11 @@ fn handle_host_irq_from_guest(
                 crate::sched::scheduler::debug_log_reschedule_ipi(cpu_id as usize, false, false);
                 crate::sched::scheduler::defer_reschedule(cpu_id as usize);
                 must_exit_guest = true;
-            } else if interrupt_id == crate::drivers::pic::arm_generic_timer::timer_ppi_irq() {
-                crate::timer::handle_local_timer_irq();
+            } else {
+                if interrupt_id == crate::drivers::pic::arm_generic_timer::timer_ppi_irq() {
+                    crate::timer::handle_local_timer_irq();
+                }
+                // A device may have woken a thread that waits for this CPU.
                 must_exit_guest |=
                     crate::sched::scheduler::consume_guest_timer_reschedule(cpu_id as usize);
             }
