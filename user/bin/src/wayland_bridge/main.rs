@@ -20,6 +20,7 @@ mod decoration_state;
 mod gpu;
 mod input;
 mod output;
+mod popup;
 mod protocol;
 mod region;
 mod registry;
@@ -50,6 +51,8 @@ use surface::SurfaceManager;
 use sws_protocol as protocol_sws;
 use xdg_shell::XdgShellManager;
 
+/// Pixels SWS reports per wheel notch.
+const WHEEL_PIXELS_PER_NOTCH: i32 = 10;
 const MAX_PENDING_DAMAGE_RECTS: usize = 8;
 const DAMAGE_MERGE_AREA_FACTOR: u64 = 2;
 const MAX_WAYLAND_RECORD_SIZE: usize = 1024 * 1024 + MessageHeader::SIZE;
@@ -84,6 +87,18 @@ fn take_message_handle<T>(
     } else {
         None
     }
+}
+
+/// Positions within an SWS window, in its physical pixels.
+#[derive(Default)]
+struct WindowLayout {
+    /// The origin of the root surface
+    origin: (i32, i32),
+    /// How far popups past the left and top edges push the rest
+    shift: (i32, i32),
+    /// The window geometry (x, y, width, height) SWS has, and the window size
+    /// it belongs to. Shadows and popups are outside of the geometry.
+    geometry: Option<((i32, i32, i32, i32), (u32, u32))>,
 }
 
 /// Log level for the Wayland bridge
@@ -412,8 +427,15 @@ struct WaylandBridge {
     objects_for_input_thread: Arc<StdMutex<BTreeMap<u32, String>>>,
     /// Pointer position shared with input thread
     pointer_position_for_thread: Arc<StdMutex<(i32, i32)>>,
-    /// Currently focused surface (for keyboard enter/leave events)
+    /// Toplevel surface whose window has the pointer
     focused_surface: Option<u32>,
+    /// Toplevel surface that has the keyboard focus
+    keyboard_surface: Option<u32>,
+    /// The window SWS last gave the focus, whoever owns it
+    sws_focused_window: Option<u32>,
+    positioners: BTreeMap<u32, popup::Positioner>,
+    /// Where the parts of each SWS window are, by root surface
+    window_layouts: BTreeMap<u32, WindowLayout>,
     /// Last focused keyboard (for sending leave events)
     focused_keyboard: Option<u32>,
     pressed_keys: BTreeSet<u16>,
@@ -534,6 +556,10 @@ impl WaylandBridge {
             objects_for_input_thread,
             pointer_position_for_thread,
             focused_surface: None,
+            keyboard_surface: None,
+            sws_focused_window: None,
+            positioners: BTreeMap::new(),
+            window_layouts: BTreeMap::new(),
             focused_keyboard: None,
             pressed_keys: BTreeSet::new(),
             locked_modifiers: 0,
@@ -868,12 +894,15 @@ impl WaylandBridge {
             .and_then(|(_, wl_surface_id)| self.surface_to_window.get(&wl_surface_id).copied())
     }
 
-    fn xdg_toplevel_state_bytes(maximized: bool, fullscreen: bool) -> Vec<u8> {
+    fn xdg_toplevel_state_bytes(maximized: bool, fullscreen: bool, activated: bool) -> Vec<u8> {
         let mut states = Vec::new();
         if fullscreen {
             states.extend_from_slice(&xdg_shell::xdg_toplevel_state::FULLSCREEN.to_ne_bytes());
         } else if maximized {
             states.extend_from_slice(&xdg_shell::xdg_toplevel_state::MAXIMIZED.to_ne_bytes());
+        }
+        if activated {
+            states.extend_from_slice(&xdg_shell::xdg_toplevel_state::ACTIVATED.to_ne_bytes());
         }
         states
     }
@@ -894,33 +923,13 @@ impl WaylandBridge {
 
         toplevel.fullscreen = (state_flags & protocol_sws::window_state::FULLSCREEN) != 0;
         toplevel.maximized = (state_flags & protocol_sws::window_state::MAXIMIZED) != 0;
+        toplevel.tablet = (state_flags & protocol_sws::window_state::TABLET_MANAGED) != 0;
     }
 
     fn queue_xdg_window_configure(&mut self, window_id: u32, width: u32, height: u32) {
         let Some(wl_surface_id) = self.surface_id_for_window(window_id) else {
             return;
         };
-        let Some((xdg_surface_id, toplevel_id, maximized, fullscreen)) = self
-            .xdg_shell_manager
-            .get_xdg_surface_ids_by_wl_surface(wl_surface_id)
-            .and_then(|(xdg_surface_id, toplevel_id)| {
-                let toplevel_id = toplevel_id?;
-                let toplevel = self
-                    .xdg_shell_manager
-                    .get_xdg_surface(xdg_surface_id)?
-                    .toplevel
-                    .as_ref()?;
-                Some((
-                    xdg_surface_id,
-                    toplevel_id,
-                    toplevel.maximized,
-                    toplevel.fullscreen,
-                ))
-            })
-        else {
-            return;
-        };
-
         let scale = if self.scene.enabled(wl_surface_id) {
             self.output_scale.max(1) as u32
         } else {
@@ -930,28 +939,87 @@ impl WaylandBridge {
                 .unwrap_or(1)
         };
         let (_, _, extra_width, extra_height) = self.decoration_insets(wl_surface_id);
-        let logical_width = width.saturating_sub(extra_width).div_ceil(scale).max(1);
-        let logical_height = height.saturating_sub(extra_height).div_ceil(scale).max(1);
-        let serial = self.allocate_serial();
-        if let Some(xdg_surface) = self.xdg_shell_manager.get_xdg_surface_mut(xdg_surface_id) {
-            xdg_surface.last_configure_serial = Some(serial);
+        let logical =
+            |size: u32, extra: u32| size.saturating_sub(extra).div_ceil(scale).max(1) as i32;
+        self.queue_toplevel_configure(
+            wl_surface_id,
+            (logical(width, extra_width), logical(height, extra_height)),
+        );
+    }
+
+    /// Whether SWS decides the size and position of a toplevel.
+    fn is_managed(&self, wl_surface_id: u32) -> bool {
+        self.xdg_shell_manager
+            .get_by_wl_surface(wl_surface_id)
+            .and_then(|surface| surface.toplevel.as_ref())
+            .is_some_and(xdg_shell::XdgToplevel::is_managed)
+    }
+
+    /// The window geometry of a toplevel whose root surface is at `origin` in
+    /// contents of `size`, all of them if the client did not set one.
+    fn physical_geometry(
+        &self,
+        wl_surface_id: u32,
+        origin: (i32, i32),
+        size: (u32, u32),
+        scale: i32,
+    ) -> (i32, i32, i32, i32) {
+        let all = (0, 0, size.0 as i32, size.1 as i32);
+        let Some((x, y, width, height)) = self
+            .xdg_shell_manager
+            .get_by_wl_surface(wl_surface_id)
+            .and_then(|surface| surface.geometry)
+        else {
+            return all;
+        };
+        let span = |start: i32, length: i32, origin: i32, size: i32| {
+            let at = |value: i32| value.saturating_mul(scale).saturating_add(origin);
+            let begin = at(start).clamp(0, size);
+            (
+                begin,
+                at(start.saturating_add(length)).clamp(begin, size) - begin,
+            )
+        };
+        let (x, width) = span(x, width, origin.0, all.2);
+        let (y, height) = span(y, height, origin.1, all.3);
+        if width == 0 || height == 0 {
+            return all;
         }
+        (x, y, width, height)
+    }
 
-        let mut toplevel_configure =
-            WaylandMessage::new(toplevel_id, xdg_shell::xdg_toplevel_event::CONFIGURE);
-        toplevel_configure.add_arg(WaylandArg::Int(logical_width as i32));
-        toplevel_configure.add_arg(WaylandArg::Int(logical_height as i32));
-        toplevel_configure.add_arg(WaylandArg::Array(Self::xdg_toplevel_state_bytes(
-            maximized, fullscreen,
-        )));
-
-        let mut surface_configure =
-            WaylandMessage::new(xdg_surface_id, xdg_shell::xdg_surface_event::CONFIGURE);
-        surface_configure.add_arg(WaylandArg::Uint(serial));
-        let mut messages = Vec::new();
-        messages.push(toplevel_configure);
-        messages.push(surface_configure);
-        self.queue_input_messages(messages);
+    /// Tell SWS which part of a window it places, resizes and restores.
+    fn update_window_geometry(
+        &mut self,
+        wl_surface_id: u32,
+        geometry: (i32, i32, i32, i32),
+        size: (u32, u32),
+    ) -> Result<(), &'static str> {
+        if self.is_managed(wl_surface_id) {
+            // SWS keeps its own copy, so tell it again when it lets go.
+            if let Some(layout) = self.window_layouts.get_mut(&wl_surface_id) {
+                layout.geometry = None;
+            }
+            return Ok(());
+        }
+        let Some(&window_id) = self.surface_to_window.get(&wl_surface_id) else {
+            return Ok(());
+        };
+        let layout = self.window_layouts.entry(wl_surface_id).or_default();
+        if layout.geometry == Some((geometry, size)) {
+            return Ok(());
+        }
+        layout.geometry = Some((geometry, size));
+        let payload = protocol_sws::payload_set_window_geometry(
+            window_id,
+            protocol_sws::WindowGeometry {
+                x: geometry.0,
+                y: geometry.1,
+                width: geometry.2 as u32,
+                height: geometry.3 as u32,
+            },
+        );
+        self.send_sws_async_message(protocol_sws::client_msg::SET_WINDOW_GEOMETRY, &payload)
     }
 
     fn apply_xdg_toplevel_state_to_sws(&mut self, wl_surface_id: u32, window_id: u32) {
@@ -1040,26 +1108,56 @@ impl WaylandBridge {
         self.object_versions.get(&seat_id).copied().unwrap_or(1) >= 5
     }
 
+    /// Give a surface both the pointer and the keyboard.
     fn queue_focus_events(&mut self, surface_id: u32) {
-        if self.focused_surface == Some(surface_id) {
+        self.set_pointer_window(Some(surface_id));
+        self.set_keyboard_focus(Some(surface_id));
+    }
+
+    /// Focus a surface that just appeared, if SWS did. Until SWS says which
+    /// window has the focus, the first surface gets it.
+    fn focus_mapped_surface(&mut self, surface_id: u32) {
+        match self.sws_focused_window {
+            None if self.keyboard_surface.is_none() => self.queue_focus_events(surface_id),
+            Some(window) if self.surface_to_window.get(&surface_id) == Some(&window) => {
+                self.set_keyboard_focus(Some(surface_id));
+            }
+            _ => {}
+        }
+    }
+
+    /// SWS moved the keyboard focus, possibly to another client's window.
+    fn handle_sws_focus(&mut self, window_id: u32) {
+        self.sws_focused_window = Some(window_id);
+        let surface_id = self.surface_id_for_window(window_id);
+        self.set_keyboard_focus(surface_id);
+        if surface_id.is_none() {
+            self.set_pointer_window(None);
+            // Releases go to the window that has the focus now.
+            self.pressed_keys.clear();
+        }
+    }
+
+    fn set_pointer_window(&mut self, surface_id: Option<u32>) {
+        if self.focused_surface == surface_id {
             return;
         }
+        let old_pointer_surface = core::mem::replace(&mut self.pointer_surface, surface_id);
+        self.focused_surface = surface_id;
+        self.pointer_buttons.clear();
 
-        let old_surface = self.focused_surface;
-        let old_pointer_surface = self.pointer_surface;
-        self.pointer_surface = Some(surface_id);
-        self.focused_surface = Some(surface_id);
-
+        let Some(pointer_id) = self.focused_pointer else {
+            return;
+        };
         let mut messages = Vec::new();
-
-        if let Some(pointer_id) = self.focused_pointer {
-            if let Some(old_id) = old_pointer_surface {
-                let serial = self.allocate_serial();
-                let mut leave = WaylandMessage::new(pointer_id, input::pointer_event::LEAVE);
-                leave.add_arg(WaylandArg::Uint(serial));
-                leave.add_arg(WaylandArg::Object(old_id));
-                messages.push(leave);
-            }
+        if let Some(old_id) = old_pointer_surface {
+            let serial = self.allocate_serial();
+            let mut leave = WaylandMessage::new(pointer_id, input::pointer_event::LEAVE);
+            leave.add_arg(WaylandArg::Uint(serial));
+            leave.add_arg(WaylandArg::Object(old_id));
+            messages.push(leave);
+        }
+        if let Some(surface_id) = surface_id {
             let serial = self.allocate_serial();
             let mut enter = WaylandMessage::new(pointer_id, input::pointer_event::ENTER);
             enter.add_arg(WaylandArg::Uint(serial));
@@ -1072,7 +1170,21 @@ impl WaylandBridge {
             ));
             messages.push(enter);
         }
+        if self.pointer_frame_supported(pointer_id) {
+            messages.push(WaylandMessage::new(pointer_id, input::pointer_event::FRAME));
+        }
+        self.queue_input_messages(messages);
+    }
 
+    fn set_keyboard_focus(&mut self, surface_id: Option<u32>) {
+        if self.keyboard_surface == surface_id {
+            return;
+        }
+        // The keyboard is on toplevels only, so this is a change of window.
+        self.dismiss_popups();
+        let old_surface = core::mem::replace(&mut self.keyboard_surface, surface_id);
+
+        let mut messages = Vec::new();
         if let Some(keyboard_id) = self.focused_keyboard {
             if let Some(old_id) = old_surface {
                 let serial = self.allocate_serial();
@@ -1081,26 +1193,128 @@ impl WaylandBridge {
                 leave.add_arg(WaylandArg::Object(old_id));
                 messages.push(leave);
             }
-            let serial = self.allocate_serial();
-            let mut enter = WaylandMessage::new(keyboard_id, input::keyboard_event::ENTER);
-            enter.add_arg(WaylandArg::Uint(serial));
-            enter.add_arg(WaylandArg::Object(surface_id));
-            enter.add_arg(WaylandArg::Array(self.pressed_key_array()));
-            messages.push(enter);
-            messages.push(self.keyboard_modifiers_event(keyboard_id));
+            if let Some(surface_id) = surface_id {
+                let serial = self.allocate_serial();
+                let mut enter = WaylandMessage::new(keyboard_id, input::keyboard_event::ENTER);
+                enter.add_arg(WaylandArg::Uint(serial));
+                enter.add_arg(WaylandArg::Object(surface_id));
+                enter.add_arg(WaylandArg::Array(self.pressed_key_array()));
+                messages.push(enter);
+                messages.push(self.keyboard_modifiers_event(keyboard_id));
+            }
         }
-
         self.queue_input_messages(messages);
+        for surface_id in [old_surface, surface_id].into_iter().flatten() {
+            self.queue_activation_configure(surface_id);
+        }
     }
 
-    fn handle_sws_input_event(
-        &mut self,
-        window_id: u32,
-        time: u64,
-        type_: u16,
-        code: u16,
-        value: i32,
-    ) {
+    /// Tell a configured toplevel whether it is activated now.
+    fn queue_activation_configure(&mut self, wl_surface_id: u32) {
+        let Some(xdg_surface) = self
+            .xdg_shell_manager
+            .get_by_wl_surface(wl_surface_id)
+            .filter(|surface| surface.last_configure_serial.is_some())
+        else {
+            return;
+        };
+        let Some(toplevel) = xdg_surface.toplevel.as_ref() else {
+            return;
+        };
+        // GTK takes a zero size as the one from before the last configure, so
+        // name the current size, or the new one that is still on its way.
+        let size = toplevel
+            .pending_size
+            .map(|pending| pending.size)
+            .or(xdg_surface
+                .geometry
+                .map(|geometry| (geometry.2, geometry.3)))
+            .or_else(|| self.scene.size(wl_surface_id))
+            .unwrap_or((0, 0));
+        self.queue_toplevel_configure(wl_surface_id, size);
+    }
+
+    fn queue_toplevel_configure(&mut self, wl_surface_id: u32, size: (i32, i32)) {
+        let activated = self.keyboard_surface == Some(wl_surface_id);
+        let serial = self.allocate_serial();
+        let Some(xdg_surface) = self
+            .xdg_shell_manager
+            .get_xdg_surface_by_wl_surface_mut(wl_surface_id)
+        else {
+            return;
+        };
+        let xdg_surface_id = xdg_surface.xdg_surface_id;
+        let Some(toplevel) = xdg_surface.toplevel.as_mut() else {
+            return;
+        };
+        if size != (0, 0) {
+            toplevel.pending_size = Some(xdg_shell::PendingSize {
+                size,
+                serial,
+                acked: false,
+            });
+        }
+        let mut configure = WaylandMessage::new(
+            toplevel.xdg_toplevel_id,
+            xdg_shell::xdg_toplevel_event::CONFIGURE,
+        );
+        configure.add_arg(WaylandArg::Int(size.0));
+        configure.add_arg(WaylandArg::Int(size.1));
+        configure.add_arg(WaylandArg::Array(Self::xdg_toplevel_state_bytes(
+            toplevel.maximized,
+            toplevel.fullscreen,
+            activated,
+        )));
+        xdg_surface.last_configure_serial = Some(serial);
+        let mut surface_configure =
+            WaylandMessage::new(xdg_surface_id, xdg_shell::xdg_surface_event::CONFIGURE);
+        surface_configure.add_arg(WaylandArg::Uint(serial));
+        self.queue_input_messages(Vec::from([configure, surface_configure]));
+    }
+
+    /// Forget a destroyed surface without naming it in a leave event.
+    fn forget_focus(&mut self, surface_id: u32) {
+        if self.keyboard_surface == Some(surface_id) {
+            self.keyboard_surface = None;
+        }
+        if self.focused_surface == Some(surface_id) {
+            self.focused_surface = None;
+            self.pointer_buttons.clear();
+        }
+        if self.pointer_surface == Some(surface_id) {
+            self.pointer_surface = None;
+        }
+    }
+
+    fn queue_wheel_axis(&mut self, axis: u32, value: i32, time: u32) {
+        let Some(pointer_id) = self.focused_pointer else {
+            return;
+        };
+        self.queue_pending_pointer_motion();
+        if self.pointer_surface.is_none() {
+            return;
+        }
+        if self.pointer_frame_supported(pointer_id) {
+            let mut source = WaylandMessage::new(pointer_id, input::pointer_event::AXIS_SOURCE);
+            source.add_arg(WaylandArg::Uint(0)); // wheel
+            self.pending_pointer_messages.push(source);
+            let mut discrete = WaylandMessage::new(pointer_id, input::pointer_event::AXIS_DISCRETE);
+            discrete.add_arg(WaylandArg::Uint(axis));
+            discrete.add_arg(WaylandArg::Int(value / WHEEL_PIXELS_PER_NOTCH));
+            self.pending_pointer_messages.push(discrete);
+        }
+        let mut msg = WaylandMessage::new(pointer_id, input::pointer_event::AXIS);
+        msg.add_arg(WaylandArg::Uint(time));
+        msg.add_arg(WaylandArg::Uint(axis));
+        msg.add_arg(WaylandArg::Fixed(value.saturating_mul(256)));
+        self.pending_pointer_messages.push(msg);
+        self.pending_pointer_id = Some(pointer_id);
+    }
+
+    fn handle_sws_input_event(&mut self, window_id: u32, type_: u16, code: u16, value: i32) {
+        // SWS mixes units and sends 0 for input it makes up. Wayland wants
+        // milliseconds, here on the clock of the frame callbacks.
+        let time = (monotonic_time_ns() / 1_000_000) as u32;
         const EV_KEY: u16 = 0x01;
         const EV_REL: u16 = 0x02;
         const EV_ABS: u16 = 0x03;
@@ -1119,7 +1333,13 @@ impl WaylandBridge {
         const WL_POINTER_AXIS_HORIZONTAL_SCROLL: u32 = 1;
 
         if let Some(surface_id) = self.surface_id_for_window(window_id) {
-            self.queue_focus_events(surface_id);
+            let button = (BTN_MOUSE_MIN..=BTN_MOUSE_MAX).contains(&code);
+            if type_ == EV_REL || type_ == EV_ABS || (type_ == EV_KEY && button) {
+                self.set_pointer_window(Some(surface_id));
+            }
+            if type_ == EV_KEY && value != 0 {
+                self.set_keyboard_focus(Some(surface_id));
+            }
         }
 
         match type_ {
@@ -1127,41 +1347,22 @@ impl WaylandBridge {
                 if code == REL_X {
                     self.pointer_x = self.pointer_x.saturating_add(value);
                     self.pending_pointer_motion = true;
-                    self.pending_pointer_time = time as u32;
+                    self.pending_pointer_time = time;
                     self.pending_pointer_id = self.focused_pointer;
                 } else if code == REL_Y {
                     self.pointer_y = self.pointer_y.saturating_add(value);
                     self.pending_pointer_motion = true;
-                    self.pending_pointer_time = time as u32;
+                    self.pending_pointer_time = time;
                     self.pending_pointer_id = self.focused_pointer;
                 } else if code == REL_WHEEL {
-                    if let Some(pointer_id) = self.focused_pointer {
-                        self.queue_pending_pointer_motion();
-                        if self.pointer_surface.is_none() {
-                            return;
-                        }
-                        let mut msg = WaylandMessage::new(pointer_id, input::pointer_event::AXIS);
-                        msg.add_arg(WaylandArg::Uint(time as u32));
-                        msg.add_arg(WaylandArg::Uint(WL_POINTER_AXIS_VERTICAL_SCROLL));
-                        let axis_value = (value as i64 * 256) as i32;
-                        msg.add_arg(WaylandArg::Fixed(axis_value));
-                        self.pending_pointer_messages.push(msg);
-                        self.pending_pointer_id = Some(pointer_id);
-                    }
+                    // evdev counts up as positive, Wayland down.
+                    self.queue_wheel_axis(
+                        WL_POINTER_AXIS_VERTICAL_SCROLL,
+                        value.saturating_neg(),
+                        time,
+                    );
                 } else if code == REL_HWHEEL {
-                    if let Some(pointer_id) = self.focused_pointer {
-                        self.queue_pending_pointer_motion();
-                        if self.pointer_surface.is_none() {
-                            return;
-                        }
-                        let mut msg = WaylandMessage::new(pointer_id, input::pointer_event::AXIS);
-                        msg.add_arg(WaylandArg::Uint(time as u32));
-                        msg.add_arg(WaylandArg::Uint(WL_POINTER_AXIS_HORIZONTAL_SCROLL));
-                        let axis_value = (value as i64 * 256) as i32;
-                        msg.add_arg(WaylandArg::Fixed(axis_value));
-                        self.pending_pointer_messages.push(msg);
-                        self.pending_pointer_id = Some(pointer_id);
-                    }
+                    self.queue_wheel_axis(WL_POINTER_AXIS_HORIZONTAL_SCROLL, value, time);
                 }
             }
             EV_ABS => {
@@ -1171,7 +1372,7 @@ impl WaylandBridge {
                     self.pointer_y = value;
                 }
                 self.pending_pointer_motion = true;
-                self.pending_pointer_time = time as u32;
+                self.pending_pointer_time = time;
                 self.pending_pointer_id = self.focused_pointer;
             }
             EV_KEY => {
@@ -1180,26 +1381,30 @@ impl WaylandBridge {
                         self.left_button_down = value != 0;
                     }
                     self.queue_pending_pointer_motion();
+                    if value != 0 && self.pointer_surface.is_none() {
+                        self.dismiss_popups();
+                    }
                     if self.decoration_button(code, value) {
                         return;
                     }
                     if let Some(pointer_id) = self.focused_pointer {
+                        if value == 0 {
+                            self.pointer_buttons.remove(&code);
+                        }
                         if self.pointer_surface.is_none() {
                             return;
                         }
                         if value != 0 {
                             self.pointer_buttons.insert(code);
-                        } else {
-                            self.pointer_buttons.remove(&code);
                         }
                         let serial = self.allocate_serial();
                         if code == BTN_LEFT && value != 0 {
                             self.last_left_button_serial = Some(serial);
-                            self.last_left_button_time = Some(time as u32);
+                            self.last_left_button_time = Some(time);
                         }
                         let mut msg = WaylandMessage::new(pointer_id, input::pointer_event::BUTTON);
                         msg.add_arg(WaylandArg::Uint(serial));
-                        msg.add_arg(WaylandArg::Uint(time as u32));
+                        msg.add_arg(WaylandArg::Uint(time));
                         msg.add_arg(WaylandArg::Uint(code as u32));
                         msg.add_arg(WaylandArg::Uint(if value != 0 {
                             input::pointer_button_state::PRESSED
@@ -1225,7 +1430,7 @@ impl WaylandBridge {
                     }
                     let mut msg = WaylandMessage::new(keyboard_id, input::keyboard_event::KEY);
                     msg.add_arg(WaylandArg::Uint(self.allocate_serial()));
-                    msg.add_arg(WaylandArg::Uint(time as u32));
+                    msg.add_arg(WaylandArg::Uint(time));
                     msg.add_arg(WaylandArg::Uint(code as u32));
                     msg.add_arg(WaylandArg::Uint(value as u32));
                     let mut messages = Vec::new();
@@ -1483,23 +1688,23 @@ impl WaylandBridge {
         match message {
             protocol_sws::ServerMessage::InputEvent {
                 window_id,
-                time,
                 type_,
                 code,
                 value,
+                ..
             } => {
                 if handle.is_some() {
                     return Err("Unexpected handle attached to SWS input event");
                 }
-                self.handle_sws_input_event(window_id, time, type_, code, value);
+                self.handle_sws_input_event(window_id, type_, code, value);
             }
             protocol_sws::ServerMessage::ExtensionInputEvent {
                 external_client_id,
                 window_id,
-                time,
                 type_,
                 code,
                 value,
+                ..
             } => {
                 if handle.is_some() {
                     return Err("Unexpected handle attached to SWS extension input event");
@@ -1514,7 +1719,7 @@ impl WaylandBridge {
                         surface_id
                     );
                 }
-                self.handle_sws_input_event(window_id, time, type_, code, value);
+                self.handle_sws_input_event(window_id, type_, code, value);
             }
             protocol_sws::ServerMessage::OutputScaleChanged { scale_milli } => {
                 let scale = (scale_milli.saturating_add(500) / 1000).max(1) as i32;
@@ -1550,6 +1755,26 @@ impl WaylandBridge {
                         }
                     }
                     self.queue_input_messages(messages);
+                }
+            }
+            protocol_sws::ServerMessage::FocusChanged { window_id, .. } => {
+                self.handle_sws_focus(window_id);
+            }
+            protocol_sws::ServerMessage::ExtensionPressedOutside { window_id } => {
+                if self.surface_id_for_window(window_id).is_some() {
+                    self.dismiss_popups();
+                }
+            }
+            protocol_sws::ServerMessage::WindowCloseRequested { window_id } => {
+                if let Some(toplevel_id) = self
+                    .surface_id_for_window(window_id)
+                    .and_then(|id| self.xdg_shell_manager.get_xdg_surface_ids_by_wl_surface(id))
+                    .and_then(|(_, toplevel_id)| toplevel_id)
+                {
+                    self.queue_input_messages(Vec::from([WaylandMessage::new(
+                        toplevel_id,
+                        xdg_shell::xdg_toplevel_event::CLOSE,
+                    )]));
                 }
             }
             protocol_sws::ServerMessage::WindowStateChanged {
@@ -2128,6 +2353,14 @@ impl WaylandBridge {
         )?;
         self.submitted_surface_buffers
             .insert(pending.surface_id, pending.sws_buffer_id);
+        if pending.sws_buffer_id.is_some()
+            && let Some(surface) = self.surface_manager.get_surface(pending.surface_id)
+        {
+            let size = (surface.width, surface.height);
+            let scale = self.scene.scale(pending.surface_id) as i32;
+            let geometry = self.physical_geometry(pending.surface_id, (0, 0), size, scale);
+            self.update_window_geometry(pending.surface_id, geometry, size)?;
+        }
         self.ensure_sws_frame_request(pending.surface_id, true)?;
         Ok(true)
     }
@@ -2699,6 +2932,8 @@ impl WaylandBridge {
             "wl_region" => self.handle_region_message(object_id, opcode, payload),
             "xdg_wm_base" => self.handle_xdg_wm_base_message(opcode, payload),
             "xdg_surface" => self.handle_xdg_surface_message(object_id, opcode, payload),
+            "xdg_positioner" => self.handle_positioner_message(object_id, opcode, payload),
+            "xdg_popup" => self.handle_popup_message(object_id, opcode, payload),
             "xdg_toplevel" => self.handle_xdg_toplevel_message(object_id, opcode, payload),
             "xdg_toplevel_dead" => Ok(Vec::new()),
             "xdg_surface_dead" => Ok(Vec::new()),
@@ -2994,9 +3229,8 @@ impl WaylandBridge {
                         *target = 0;
                     }
                 }
-                if self.pointer_surface == Some(surface_id) {
-                    self.pointer_surface = None;
-                }
+                self.forget_focus(surface_id);
+                self.window_layouts.remove(&surface_id);
                 if let Some(root) = root {
                     self.publish_scene(root)?;
                 }
@@ -3072,6 +3306,14 @@ impl WaylandBridge {
             }
             protocol::surface_request::COMMIT => {
                 self.decoration_commit(surface_id)?;
+                self.place_popup(surface_id);
+                if let Some(toplevel) = self
+                    .xdg_shell_manager
+                    .get_xdg_surface_by_wl_surface_mut(surface_id)
+                    .and_then(|surface| surface.toplevel.as_mut())
+                {
+                    toplevel.pending_size.take_if(|pending| pending.acked);
+                }
                 if is_debug_enabled() {
                     bridge_log!("[Bridge] wl_surface.commit on surface {}", surface_id);
                 }
@@ -3207,7 +3449,9 @@ impl WaylandBridge {
                     toplevel_configure.add_arg(WaylandArg::Int(0));
                     toplevel_configure.add_arg(WaylandArg::Int(0));
                     toplevel_configure.add_arg(WaylandArg::Array(Self::xdg_toplevel_state_bytes(
-                        maximized, fullscreen,
+                        maximized,
+                        fullscreen,
+                        self.keyboard_surface == Some(surface_id),
                     )));
 
                     let mut surface_configure = WaylandMessage::new(
@@ -3255,8 +3499,8 @@ impl WaylandBridge {
                             Vec::new()
                         },
                     );
-                    if self.focused_surface.is_none() && mapped_window.is_some() {
-                        self.queue_focus_events(surface_id);
+                    if mapped_window.is_some() {
+                        self.focus_mapped_surface(surface_id);
                     }
                 }
 
@@ -3603,6 +3847,7 @@ impl WaylandBridge {
                 }
                 Ok(Vec::new())
             }
+            xdg_shell::wm_base_request::CREATE_POSITIONER => self.create_positioner(payload),
             xdg_shell::wm_base_request::PONG => {
                 bridge_log!("[Bridge] xdg_wm_base.pong");
                 Ok(Vec::new())
@@ -3659,16 +3904,19 @@ impl WaylandBridge {
                 }
                 Ok(Vec::new())
             }
-            xdg_shell::xdg_surface_request::GET_POPUP => {
-                bridge_warn!(
-                    "[wayland-bridge] client={} requested unsupported xdg_popup on xdg_surface={}",
-                    self.client_id,
-                    xdg_surface_id
-                );
-                Ok(Vec::new())
-            }
+            xdg_shell::xdg_surface_request::GET_POPUP => self.create_popup(xdg_surface_id, payload),
             xdg_shell::xdg_surface_request::SET_WINDOW_GEOMETRY => {
-                bridge_log!("[Bridge] xdg_surface.set_window_geometry");
+                let mut values = [0; 4];
+                for (index, value) in values.iter_mut().enumerate() {
+                    *value = Self::parse_i32(payload, index * 4).ok_or("Short window geometry")?;
+                }
+                let [x, y, width, height] = values;
+                if width <= 0 || height <= 0 {
+                    return Err("Invalid window geometry");
+                }
+                if let Some(surface) = self.xdg_shell_manager.get_xdg_surface_mut(xdg_surface_id) {
+                    surface.geometry = Some((x, y, width, height));
+                }
                 Ok(Vec::new())
             }
             xdg_shell::xdg_surface_request::ACK_CONFIGURE => {
@@ -3681,6 +3929,14 @@ impl WaylandBridge {
                         self.xdg_shell_manager.get_xdg_surface_mut(xdg_surface_id)
                     {
                         surface.last_ack_serial = Some(serial);
+                        if let Some(pending) = surface
+                            .toplevel
+                            .as_mut()
+                            .and_then(|toplevel| toplevel.pending_size.as_mut())
+                            && serial.wrapping_sub(pending.serial) as i32 >= 0
+                        {
+                            pending.acked = true;
+                        }
                     }
                 }
                 Ok(Vec::new())
@@ -3974,7 +4230,7 @@ impl WaylandBridge {
                     }
 
                     // If there's a focused surface, send enter and modifiers events
-                    if let Some(surface_id) = self.focused_surface {
+                    if let Some(surface_id) = self.keyboard_surface {
                         let serial = self.allocate_serial();
                         let mut enter_msg =
                             WaylandMessage::new(keyboard_id, input::keyboard_event::ENTER);
@@ -4628,18 +4884,18 @@ mod tests {
     fn keyboard_modifiers_follow_press_release_and_lock_state() {
         let mut bridge = WaylandBridge::new_client(1).unwrap();
         bridge.focused_keyboard = Some(10);
-        bridge.handle_sws_input_event(0, 1, 1, 42, 1);
-        bridge.handle_sws_input_event(0, 2, 1, 29, 1);
+        bridge.handle_sws_input_event(0, 1, 42, 1);
+        bridge.handle_sws_input_event(0, 1, 29, 1);
         let modifiers = bridge.keyboard_modifiers_event(10);
         assert!(matches!(modifiers.args[1], super::WaylandArg::Uint(5)));
-        bridge.handle_sws_input_event(0, 3, 1, 42, 0);
+        bridge.handle_sws_input_event(0, 1, 42, 0);
         let modifiers = bridge.keyboard_modifiers_event(10);
         assert!(matches!(modifiers.args[1], super::WaylandArg::Uint(4)));
-        bridge.handle_sws_input_event(0, 4, 1, 58, 1);
-        bridge.handle_sws_input_event(0, 5, 1, 58, 1);
+        bridge.handle_sws_input_event(0, 1, 58, 1);
+        bridge.handle_sws_input_event(0, 1, 58, 1);
         assert_eq!(bridge.locked_modifiers, 2);
-        bridge.handle_sws_input_event(0, 6, 1, 58, 0);
-        bridge.handle_sws_input_event(0, 7, 1, 58, 1);
+        bridge.handle_sws_input_event(0, 1, 58, 0);
+        bridge.handle_sws_input_event(0, 1, 58, 1);
         assert_eq!(bridge.locked_modifiers, 0);
     }
 

@@ -6384,12 +6384,54 @@ impl Compositor {
         // println!("[Boundary Check] Window #{}: cursor=({}, {}), window pos=({}, {}), size={}x{}, window_local=({}, {})",
         //     window_id, self.cursor.x, self.cursor.y, window.x, window.y, window.width, window.height, window_x, window_y);
 
-        if window.contains_point(self.cursor.x, self.cursor.y) {
+        // Popups and shadows of an extension window are outside its geometry.
+        // The extension finds out itself what is under the pointer.
+        if window.contains_point(self.cursor.x, self.cursor.y)
+            || (window.extension_owner.is_some()
+                && window.contains_surface_point(self.cursor.x, self.cursor.y))
+        {
             // println!("[Boundary Check] -> INSIDE");
             Some((window_x, window_y))
         } else {
             // println!("[Boundary Check] -> OUTSIDE");
             None
+        }
+    }
+
+    /// Whether a popup of an extension window covers it at the cursor.
+    fn popup_under_cursor(&self, window: &super::window::Window) -> bool {
+        let Some((_, scene)) = self.extension_scenes.get(&window.id) else {
+            return false;
+        };
+        let (x, y) = window.surface_input_coordinates(self.cursor.x, self.cursor.y);
+        scene
+            .layers
+            .iter()
+            .rev()
+            .take(scene.popup_layers as usize)
+            .any(|l| {
+                x >= l.x
+                    && y >= l.y
+                    && i64::from(x) < i64::from(l.x) + i64::from(l.width)
+                    && i64::from(y) < i64::from(l.y) + i64::from(l.height)
+            })
+    }
+
+    /// Tell a focused extension window with popups that a press did not go to it.
+    fn report_press_outside(&self, target: Option<u32>) {
+        let Some(focused) = self.window_manager.get_focused_window() else {
+            return;
+        };
+        let has_popups = self
+            .extension_scenes
+            .get(&focused.id)
+            .is_some_and(|(_, scene)| scene.popup_layers != 0);
+        if has_popups && target != Some(focused.id) {
+            super::ipc::send_message_to_window(
+                focused.id,
+                sws_protocol::server_msg::EXTENSION_PRESSED_OUTSIDE,
+                focused.id.to_le_bytes().to_vec(),
+            );
         }
     }
 
@@ -7972,6 +8014,7 @@ impl Compositor {
             let legacy_primary =
                 !native && direct_touch_legacy_primary_available(&self.direct_touch_grabs);
             if native || legacy_primary {
+                self.report_press_outside(Some(window_id));
                 self.activate_window_from_input(window_id);
                 redraw = true;
             }
@@ -8072,7 +8115,7 @@ impl Compositor {
             return sws_protocol::CursorIcon::Arrow;
         };
 
-        if window.resizable && !window.fullscreen {
+        if window.resizable && !window.fullscreen && !self.popup_under_cursor(window) {
             let (geometry_x, geometry_y, geometry_width, geometry_height) =
                 window.window_geometry();
             let inside = window.contains_point(self.cursor.x, self.cursor.y);
@@ -9464,6 +9507,16 @@ impl Compositor {
                     }
                 }
 
+                if pressed {
+                    self.report_press_outside(
+                        self.window_manager
+                            .window_at_point(self.cursor.x, self.cursor.y),
+                    );
+                    if button != key_codes::BTN_LEFT {
+                        self.handle_click()?;
+                    }
+                }
+
                 if button == key_codes::BTN_LEFT && pressed {
                     self.last_left_down_cursor = Some((self.cursor.x, self.cursor.y));
                     // Determine target window under cursor.
@@ -9487,7 +9540,9 @@ impl Compositor {
 
                         // Start interactive resize if we're near the bottom/right edge.
                         if let Some(window) = self.window_manager.get_window(win_id) {
-                            if self.cursor_position_in_window(window).is_some() {
+                            if window.contains_point(self.cursor.x, self.cursor.y)
+                                && !self.popup_under_cursor(window)
+                            {
                                 let (geometry_x, geometry_y, geometry_width, geometry_height) =
                                     window.window_geometry();
                                 let near_right = self.cursor.x
@@ -9507,6 +9562,7 @@ impl Compositor {
                                         (false, true) => sws_protocol::CursorIcon::ResizeNs,
                                         (false, false) => sws_protocol::CursorIcon::Arrow,
                                     };
+                                    self.report_press_outside(None);
                                     self.move_drag = None;
                                     self.resize_drag = Some(ResizeDragState {
                                         window_id: win_id,
@@ -10570,6 +10626,12 @@ impl Compositor {
                 return Err("Destroyed scene buffer");
             }
         }
+        // The layout places a fixed-size window without choosing its size. Such
+        // a window still grows for its popups.
+        let follows_scene = self
+            .extension_scenes
+            .get(&scene.window_id)
+            .is_some_and(|(_, s)| (s.width, s.height) == (window.width, window.height));
         let view = Self::extension_scene_view(
             client_id,
             &scene,
@@ -10593,7 +10655,10 @@ impl Compositor {
         let previous = window.detach_external_buffer();
         // Keep the root surface anchored when children extend past its origin,
         // including unmap/remap transitions.
-        let managed = window.fullscreen || window.maximized || window.workspace_layout_managed;
+        let managed = window.fullscreen
+            || window.maximized
+            || window.tablet_managed
+            || (window.workspace_layout_managed && !follows_scene);
         if !managed {
             window.x = window
                 .x
@@ -10601,6 +10666,14 @@ impl Compositor {
             window.y = window
                 .y
                 .saturating_add(scene.origin_y.saturating_sub(old_origin.1));
+            // The window geometry stays on the root surface as well.
+            let insets = &mut window.window_geometry_insets;
+            insets.left = insets
+                .left
+                .saturating_add_signed(old_origin.0.saturating_sub(scene.origin_x));
+            insets.top = insets
+                .top
+                .saturating_add_signed(old_origin.1.saturating_sub(scene.origin_y));
         }
         if !scene.layers.is_empty() {
             // A Wayland client may retain a larger scene while responding to a
@@ -10645,6 +10718,14 @@ impl Compositor {
                     );
                     released.push(layer.buffer_id);
                 }
+            }
+        }
+        if mapped && (new_rect.0, new_rect.1) != (old_rect.0, old_rect.1) {
+            // The pointer has another position in the window now.
+            if self.pointer_grab_window_id != Some(window_id) {
+                self.route_pointer_motion_at_cursor();
+            } else if let Some(window) = self.window_manager.get_window(window_id) {
+                self.send_mouse_position_to_window_unclipped(window_id, window);
             }
         }
         Ok(())
@@ -11443,8 +11524,8 @@ impl Compositor {
         let Some(window) = self.window_manager.get_window(window_id) else {
             return;
         };
-        let payload =
-            sws_protocol::payload_window_configure(window_id, window.width, window.height);
+        let (width, height) = window.configure_size();
+        let payload = sws_protocol::payload_window_configure(window_id, width, height);
         super::ipc::send_message_to_window(
             window_id,
             sws_protocol::server_msg::WINDOW_CONFIGURE,
@@ -15394,6 +15475,14 @@ impl Compositor {
                             self.route_pointer_motion_at_cursor();
                         }
                     }
+                    // An extension describes the contents it just committed. A
+                    // resize from here can overtake that, and the commit which
+                    // answers the resize brings its own geometry.
+                    Err(_)
+                        if self
+                            .window_manager
+                            .get_window(window_id)
+                            .is_some_and(|window| window.extension_owner.is_some()) => {}
                     Err(error) => {
                         println!(
                             "[Compositor] Rejecting window geometry for #{}: {}",

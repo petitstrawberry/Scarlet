@@ -111,6 +111,8 @@ pub mod pointer_event {
     pub const BUTTON: u16 = 3;
     pub const AXIS: u16 = 4;
     pub const FRAME: u16 = 5;
+    pub const AXIS_SOURCE: u16 = 6;
+    pub const AXIS_DISCRETE: u16 = 8;
 }
 
 /// wl_keyboard events
