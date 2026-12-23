@@ -2215,6 +2215,17 @@ fn vfs_file(
     object.as_file()?.as_any().downcast_ref()
 }
 
+/// `pwrite` on an `O_APPEND` file: append, but leave the file position alone.
+fn append_in_place(
+    file: &dyn crate::object::capability::FileObject,
+    buffer: &[u8],
+) -> Result<usize, StreamError> {
+    let position = file.seek(SeekFrom::Current(0))?;
+    let written = file.append(buffer);
+    file.seek(SeekFrom::Start(position))?;
+    written
+}
+
 fn appends(object: &crate::object::KernelObject) -> bool {
     vfs_file(object).is_some_and(|file| file.status_flags() & scarlet_abi::fs::VFS_O_APPEND != 0)
 }
@@ -2635,7 +2646,7 @@ fn positional_vector_io(abi: &mut LinuxAbi, trapframe: &mut Trapframe, write: bo
                 }
             }
             let written = if appends(&object) {
-                file.append(&buffer)
+                append_in_place(file, &buffer)
             } else {
                 file.write_at(position as u64, &buffer)
             };
@@ -2857,7 +2868,7 @@ pub fn sys_pwrite64(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
 
     // Linux appends whatever the offset: `O_APPEND` wins over `pwrite`.
     let written = if appends(&kernel_obj) {
-        file.append(&buffer)
+        append_in_place(file, &buffer)
     } else {
         file.write_at(position as u64, &buffer)
     };
