@@ -16,10 +16,10 @@ operating systems. It provides Scarlet-native hypervisor objects and a Linux
 │  ┌─────────────────────────────────────────────────────┐│
 │  │                    U-SHV                            ││
 │  │  (Userspace VMM)                                    ││
-│  │  - Device emulation (UART/PL011, PLIC, etc.)        ││
+│  │  - Device emulation (UART, PLIC, virtio)            ││
 │  │  - Guest management                                 ││
 │  │  - MMIO handling                                    ││
-│  │  - SBI/PSCI firmware handling                       ││
+│  │  - SBI consoles, shutdown and reset                 ││
 │  │  - KVM-oriented VMMs through Linux /dev/kvm          ││
 │  └─────────────────────────────────────────────────────┘│
 └─────────────────────────────────────────────────────────┘
@@ -34,6 +34,8 @@ operating systems. It provides Scarlet-native hypervisor objects and a Linux
 │  │  - Stage-2 MMU management                           ││
 │  │  - vCPU state management                            ││
 │  │  - Timer handling                                   ││
+│  │  - PSCI and SBI, inter-processor interrupts         ││
+│  │  - GICv3 emulation (AArch64)                        ││
 │  └─────────────────────────────────────────────────────┘│
 └─────────────────────────────────────────────────────────┘
 ```
@@ -43,26 +45,41 @@ operating systems. It provides Scarlet-native hypervisor objects and a Linux
 | Architecture | Status | Notes |
 |--------------|--------|-------|
 | RISC-V 64-bit (H-extension) | Implemented | SHV and Linux `/dev/kvm` paths, primary development target |
-| AArch64 | Implemented | EL2 with VHE, or EL1 with an EL2 monitor on CPUs without it; Stage-2 translation, guest entry/exit, trap handling, timer support, VGIC/PSCI work, and Linux `/dev/kvm` compatibility |
+| AArch64 | Implemented | EL2 with VHE, or EL1 with an EL2 monitor on CPUs without it; Stage-2 translation, guest entry/exit, trap handling, timer support, GICv3 emulation, PSCI, and Linux `/dev/kvm` compatibility |
 
 ## Quick Start
 
 ### Running a Guest with U-SHV
 
 ```bash
-# Run a simple guest binary
+# Run a guest: a Linux Image, an ELF file, or a raw binary
 ushv /path/to/guest.bin
 
-# Specify memory size
-ushv -m 512 /path/to/guest.bin
+# Linux with two vCPUs, 512 MiB of memory, an initramfs and a disk
+ushv -s 2 -m 512 -i /path/to/initramfs.cpio -d /path/to/disk.img /path/to/Image
 
-# Specify initramfs
-ushv -i /path/to/initramfs.cpio /path/to/guest.bin
+# A read-only disk, more kernel parameters, and the terminal on virtio-console
+ushv -d /path/to/root.img,ro -a "root=/dev/vda" --console virtio /path/to/Image
 ```
+
+The guest gets the terminal: `Ctrl-A x` ends the guest, and `Ctrl-A Ctrl-A`
+sends one `Ctrl-A`. `ushv -h` lists all options. A raw binary runs at
+`0x84000000` on RISC-V, as do the programs in `guest_tests/`. A guest that resets
+the system ends `ushv`, as one that shuts it down does.
 
 Linux ABI guests can also use Scarlet's `/dev/kvm` compatibility layer. That
 path maps KVM ioctls onto SHV and is intended for KVM-oriented VMMs such as
-kvmtool and Firecracker-class microVM workloads.
+QEMU, kvmtool and Firecracker-class microVM workloads.
+
+```bash
+# In a Linux userland on Scarlet, AArch64
+qemu-system-aarch64 -machine virt,gic-version=3 -cpu host -accel kvm -smp 2 -m 256 \
+    -nographic -kernel Image -initrd initramfs.cpio.gz -append "console=ttyAMA0"
+
+# RISC-V
+qemu-system-riscv64 -machine virt -cpu host -accel kvm -smp 2 -m 256 \
+    -nographic -kernel Image -initrd initramfs.cpio.gz -append "console=ttyS0"
+```
 
 ### Programmatic Usage
 
@@ -124,7 +141,8 @@ hypervisor = []
 
 Current implementation has the following limitations:
 
-- No SMP support (single vCPU only)
+- No network device in U-SHV
+- No MSIs or GSI routing
 - No device passthrough
 - No IOMMU support
 - No nested virtualization

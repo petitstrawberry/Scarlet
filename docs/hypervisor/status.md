@@ -13,7 +13,9 @@ This document tracks the implementation status of the Scarlet Hypervisor (SHV).
 | Trap handling | ✅ Implemented | ✅ Implemented |
 | CSR/sysreg management | ✅ Implemented | ✅ Implemented |
 | Timer virtualization | ✅ Implemented | ✅ Implemented |
-| Interrupt injection | ⚠️ Partial | ⚠️ Partial |
+| SMP (multi-vCPU) | ✅ Implemented | ✅ Implemented |
+| Interrupt injection | ✅ Implemented | ✅ Implemented |
+| In-kernel interrupt controller | ❌ PLIC in the VMM | ✅ GICv3, without an ITS |
 | Native IRQ events / IRQFD disconnect | ✅ Implemented | ✅ Implemented |
 | IRQFD resample | ❌ No guest completion path | ⚠️ Implemented; guest integration pending |
 | Linux `/dev/kvm` compatibility | ✅ Implemented | ✅ Implemented |
@@ -41,21 +43,26 @@ This document tracks the implementation status of the Scarlet Hypervisor (SHV).
 | ECALL from VS-mode | ✅ | SBI firmware calls |
 | Virtual instruction (WFI) | ✅ | |
 | Timer interrupts | ✅ | Kernel-handled |
-| External interrupts | ⚠️ Partial | Injection supported, routing limited |
-| Software interrupts | ⚠️ Partial | Injection supported |
+| External interrupts | ✅ | The VMM's controller sets the line of each vCPU |
+| Software interrupts | ✅ | Between vCPUs through SBI IPI |
+| Illegal instructions | ✅ | Taken by the guest itself |
 | Breakpoint | ✅ | |
 
 ### SBI Firmware
 
+The kernel handles these calls for KVM guests, and for native VMMs that set
+`FAST_PATH_FIRMWARE`. Those marked VMM reach the VMM.
+
 | Feature | Status | Notes |
 |---------|--------|-------|
-| DBCN (Debug Console) | ✅ | WRITE supported |
+| DBCN (Debug Console) | ✅ | VMM; U-SHV and QEMU implement it |
+| Legacy console | ✅ | VMM |
 | TIME | ✅ | |
 | Base | ✅ | |
-| HSM | ❌ | |
-| IPI | ❌ | |
-| RFENCE | ❌ | |
-| SRST | ❌ | |
+| HSM | ✅ | Start, stop, status and retentive suspend |
+| IPI | ✅ | |
+| RFENCE | ✅ | |
+| SRST | ✅ | The VMM shuts down or resets |
 
 ### Device Emulation (U-SHV)
 
@@ -63,7 +70,10 @@ This document tracks the implementation status of the Scarlet Hypervisor (SHV).
 |--------|--------|-------|
 | UART (NS16550A) | ✅ | |
 | PLIC | ✅ | Interrupt controller |
-| VirtIO devices | ❌ | Planned |
+| VirtIO block | ✅ | `-d`, virtio-mmio |
+| VirtIO console | ✅ | `--console virtio` |
+| VirtIO entropy | ✅ | Always present |
+| VirtIO net | ❌ | Planned |
 
 ### Linux KVM Compatibility
 
@@ -73,16 +83,16 @@ This document tracks the implementation status of the Scarlet Hypervisor (SHV).
 | VM/vCPU lifecycle ioctls | ✅ | `KVM_CREATE_VM`, `KVM_CREATE_VCPU`, `KVM_RUN` |
 | User memory regions | ✅ | `KVM_SET_USER_MEMORY_REGION` |
 | Register access | ✅ | RISC-V one-reg/core/timer/SBI registers |
-| IRQ line / interrupt ioctls | ⚠️ Partial | Enough for current guests, not complete |
+| MP state | ✅ | `KVM_GET_MP_STATE`, `KVM_SET_MP_STATE` |
+| IRQ line / interrupt ioctls | ⚠️ Partial | `KVM_INTERRUPT`; no in-kernel AIA |
+| QEMU `-accel kvm` | ✅ | `virt` machine, 1 and 2 vCPUs, Linux guest |
 
 ### Missing Features
 
 | Feature | Priority | Notes |
 |---------|----------|-------|
-| SMP (multi-vCPU) | High | Currently single vCPU only |
-| VirtIO block | Medium | For guest storage |
 | VirtIO net | Medium | For guest networking |
-| VirtIO console | Medium | |
+| In-kernel AIA | Low | |
 | Device passthrough | Low | Requires IOMMU |
 | IOMMU | Low | |
 | Guest debug (GDB stub) | Low | |
@@ -95,8 +105,7 @@ This document tracks the implementation status of the Scarlet Hypervisor (SHV).
 **Status: Implemented, active bring-up**
 
 The AArch64 hypervisor path is implemented under `kernel/src/arch/aarch64/hv/`.
-It is newer than the RISC-V path and still has rough edges around broader
-VGIC/device-model coverage, but it is no longer stub-only.
+It runs SMP guests with an emulated GICv3.
 
 ### Core Features
 
@@ -121,7 +130,7 @@ VGIC/device-model coverage, but it is no longer stub-only.
 | Guest page faults | ✅ | Auto-maps RAM, exits on MMIO |
 | MMIO read/write | ✅ | Decodes trapped data aborts |
 | WFI/WFE | ✅ | |
-| HVC/SMC firmware calls | ✅ | PSCI/SMCCC handling is wired through the KVM compatibility path |
+| HVC/SMC firmware calls | ✅ | PSCI, with CPU_ON and CPU_OFF, and SMCCC, in the kernel for KVM guests and for native VMMs that set `FAST_PATH_FIRMWARE` |
 | System register traps | ✅ | Timer and selected ID/cache/sysreg emulation |
 | Breakpoint / illegal instruction | ✅ | Exits to userspace |
 | Host interrupts while guest is running | ✅ | Exit path exists |
@@ -133,8 +142,9 @@ VGIC/device-model coverage, but it is no longer stub-only.
 | Virtual timer state | ✅ | CNTV registers and virtual counter offset |
 | Guest timer PPI | ✅ | PPI 27 path |
 | VGICv3 list registers | ✅ | Probed and saved/restored |
-| GIC distributor/CPU interface MMIO | ⚠️ Partial | Emulation exists for the current guest path |
-| External interrupt injection | ⚠️ Partial | SPI/PPI injection paths exist, routing is still limited |
+| GIC distributor and redistributor MMIO | ✅ | One redistributor for each vCPU, no ITS |
+| SGIs | ✅ | Through `ICC_SGI1R_EL1` |
+| External interrupt injection | ✅ | SPIs follow the guest's routing; no MSIs |
 
 ### Linux KVM Compatibility
 
@@ -145,23 +155,28 @@ VGIC/device-model coverage, but it is no longer stub-only.
 | User memory regions | ✅ | `KVM_SET_USER_MEMORY_REGION` |
 | AArch64 register API | ✅ | Core registers, one-reg sysregs, PSCI firmware registers |
 | ARM vCPU init ioctls | ✅ | `KVM_ARM_PREFERRED_TARGET`, `KVM_ARM_VCPU_INIT`, finalize path |
-| VGIC device ioctls | ⚠️ Partial | vGICv3/ITS attributes handled for current VMM needs |
+| VGIC device ioctls | ⚠️ Partial | vGICv3 as QEMU and kvmtool use it; no working ITS |
+| QEMU `-accel kvm` | ✅ | `virt` machine with GICv3, 1 and 2 vCPUs, Linux guest |
+| kvmtool | ✅ | 1 and 2 vCPUs, Linux guest |
 | Firecracker-class VMM workloads | ✅ | Current compatibility target; full Linux KVM API parity is not claimed |
 
 ### Device Emulation (U-SHV)
 
 | Device | Status | Notes |
 |--------|--------|-------|
-| PL011 UART | ✅ | |
-| VirtIO devices | ❌ | Planned |
+| UART (NS16550A) | ✅ | |
+| GICv3 | ✅ | In the kernel |
+| VirtIO block | ✅ | `-d`, virtio-mmio |
+| VirtIO console | ✅ | `--console virtio` |
+| VirtIO entropy | ✅ | Always present |
+| VirtIO net | ❌ | Planned |
 
 ### Missing / Rough Areas
 
 | Feature | Priority | Notes |
 |---------|----------|-------|
-| SMP (multi-vCPU) | High | Current path is effectively single-vCPU focused |
-| Broader VGIC/GIC emulation | High | Enough for current bring-up, not complete |
-| VirtIO block/net/console | Medium | For guest storage, networking, and console |
+| ITS and MSIs | Medium | |
+| VirtIO net | Medium | For guest networking |
 | Device passthrough | Low | Requires IOMMU |
 | Guest debug (GDB stub) | Low | |
 | Snapshot/restore | Low | |
@@ -172,7 +187,13 @@ VGIC/device-model coverage, but it is no longer stub-only.
 
 The [virtual interrupt event API](irq-events.md) defines Scarlet-native trigger
 and resample counters, with Linux `KVM_IRQFD` layered on the same implementation.
-Routing remains limited to the current single-vCPU paths.
+A binding names vCPU 0 only; on AArch64 the guest's GIC routing then decides which
+vCPU takes the interrupt.
+
+`scarlet_abi::hypervisor` documents the VM controls that a VMM uses to leave
+firmware calls to the kernel (`VM_SET_FAST_PATH`), to create a GICv3
+(`VM_CREATE_INTERRUPT_CONTROLLER`), to set an interrupt line (`VM_SET_IRQ_LINE`)
+and to learn the timer frequency (`VM_GET_TIMER_FREQUENCY`).
 
 The hypervisor API is **experimental** and subject to change. Breaking changes may occur without notice until the API stabilizes.
 
@@ -186,6 +207,7 @@ Guest test programs are available in `guest_tests/`:
 | `timer_test` | Timer interrupt test |
 | `uart_test` | UART MMIO test |
 | `sbi_dbcn_test` | SBI debug console test |
+| `smp_test` | Hart start and stop, IPIs and remote fences; run it with `ushv -s 4` |
 
 ## Contributing
 
