@@ -1257,6 +1257,20 @@ pub fn sys_shield_file_acl(tf: &mut Trapframe) -> usize {
 }
 
 pub fn sys_enter_user_session(tf: &mut Trapframe) -> usize {
+    enter_session(tf, 0)
+}
+
+pub fn sys_enter_granted_session(tf: &mut Trapframe) -> usize {
+    match u32::try_from(tf.get_arg(4)) {
+        Ok(authority) => enter_session(tf, authority),
+        Err(_) => {
+            tf.increment_pc_next(&crate::task::mytask().unwrap());
+            usize::MAX
+        }
+    }
+}
+
+fn enter_session(tf: &mut Trapframe, authority: u32) -> usize {
     let task = crate::task::mytask().unwrap();
     tf.increment_pc_next(&task);
     let result = (|| -> Option<()> {
@@ -1279,7 +1293,12 @@ pub fn sys_enter_user_session(tf: &mut Trapframe) -> usize {
             .collect();
         task.credentials
             .write()
-            .enter_user_session(identity::Principal(uid), identity::Group(gid), groups)
+            .enter_granted_session(
+                identity::Principal(uid),
+                identity::Group(gid),
+                groups,
+                authority,
+            )
             .ok()?;
         // Only the terminal streams cross the login boundary. This includes
         // handles that the caller explicitly inherited without close-on-exec.

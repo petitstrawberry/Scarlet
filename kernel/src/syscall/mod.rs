@@ -328,6 +328,7 @@ syscall_table! {
     ShieldFileAcl = 1348 => crate::shield::syscall::sys_shield_file_acl,
     ShieldEnterUserSession = 1349 => crate::shield::syscall::sys_enter_user_session,
     ShieldInodeAccess = 1352 => crate::shield::syscall::sys_inode_access,
+    ShieldEnterGrantedSession = 1353 => crate::shield::syscall::sys_enter_granted_session,
     VmLayoutConfigure = 1350 => crate::vm::layout::syscall::configure,
     VmLayoutQuery = 1351 => crate::vm::layout::syscall::query,
     ShieldPolicyCreate = 1310 => crate::shield::syscall::sys_shield_policy_create,

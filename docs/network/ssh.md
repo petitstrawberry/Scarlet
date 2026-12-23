@@ -17,7 +17,8 @@ sftp -P HOST_PORT alice@127.0.0.1
 
 Shells, commands and SFTP workers enter a per-connection Shield process scope
 with the account's UID, GID and supplementary groups. They start in
-`/home/NAME` (`/root` for root) with all management authorities cleared.
+`/home/NAME` (`/root` for root) with all management authorities cleared, except
+those that [a root session keeps](../security/shield.md#local-console-accounts).
 The SFTP worker uses a binary socket pair. The listener defaults to port 22
 and accepts a port override via `SCARLET_SSH_PORT`. Host private keys under
 `/etc/ssh` must be regular, root-owned files with no group or other access.

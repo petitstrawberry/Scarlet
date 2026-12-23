@@ -991,6 +991,9 @@ pub enum Syscall {
     ShieldFileAcl = 1348,
     ShieldEnterUserSession = 1349,
     ShieldInodeAccess = 1352,
+    /// As `ShieldEnterUserSession`, keeping the authority in a fifth argument.
+    /// The caller must hold every authority it leaves to the session.
+    ShieldEnterGrantedSession = 1353,
     VmLayoutConfigure = 1350,
     VmLayoutQuery = 1351,
     ShieldPolicyCreate = 1310,

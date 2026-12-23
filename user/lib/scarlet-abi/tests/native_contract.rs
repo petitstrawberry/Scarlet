@@ -427,6 +427,7 @@ fn native_syscall_numbers() {
         ShieldFileAcl = 1348,
         ShieldEnterUserSession = 1349,
         ShieldInodeAccess = 1352,
+        ShieldEnterGrantedSession = 1353,
 
     }
 }

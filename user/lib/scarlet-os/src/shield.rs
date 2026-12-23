@@ -20,7 +20,7 @@ pub use scarlet_abi::shield::{
     RawPrincipalRangeTransition as PrincipalRangeTransition, RawSetFileRule as SetFileRule,
     RawSetGrant as SetGrant, RawSetMember as SetMember,
 };
-use scarlet_sys::{Syscall, syscall0, syscall1, syscall2, syscall4, syscall6};
+use scarlet_sys::{Syscall, syscall0, syscall1, syscall2, syscall4, syscall5, syscall6};
 
 #[derive(Default)]
 pub struct LabelSetUpdate<'a> {
@@ -626,6 +626,36 @@ pub unsafe fn enter_user_session(uid: u32, gid: u32, groups: &[u32]) -> HandleRe
             gid as usize,
             groups.as_ptr() as usize,
             groups.len(),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(HandleError::PermissionDenied)
+    }
+}
+
+/// As [`enter_user_session`], leaving the session `authority`, a union of
+/// `scarlet_abi::shield::authority` bits that this process holds. The session
+/// keeps it through exec and can hand it on, but never gain more.
+///
+/// # Safety
+/// As for [`enter_user_session`].
+pub unsafe fn enter_granted_session(
+    uid: u32,
+    gid: u32,
+    groups: &[u32],
+    authority: u32,
+) -> HandleResult<()> {
+    // SAFETY: the group slice is borrowed through the synchronous kernel copy.
+    let result = unsafe {
+        syscall5(
+            Syscall::ShieldEnterGrantedSession,
+            uid as usize,
+            gid as usize,
+            groups.as_ptr() as usize,
+            groups.len(),
+            authority as usize,
         )
     };
     if result == 0 {
