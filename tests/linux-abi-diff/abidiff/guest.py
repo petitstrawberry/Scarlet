@@ -187,8 +187,14 @@ def boot(target, archive, collector, serial, timeouts):
                     now = time.monotonic()
                     if panicked and now > panicked + 0.5:
                         return "panic"
-                    limit = 20 if collector.current is None else \
-                        timeouts[collector.current] / 1000 + 5
+                    # A busy host can take long to bring a kernel up; between
+                    # and in cases the guest is never silent for as long.
+                    if not collector.started:
+                        limit = 90
+                    elif collector.current is None:
+                        limit = 20
+                    else:
+                        limit = timeouts[collector.current] / 1000 + 5
                     if now > last + limit:
                         return "hang"
                     if not selector.select(0.25):
