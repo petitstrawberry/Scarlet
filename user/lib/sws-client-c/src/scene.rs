@@ -389,6 +389,7 @@ impl Scenes {
             origin_y: 0,
             width,
             height,
+            popup_layers: 0,
             layers,
         };
         let sent = scene

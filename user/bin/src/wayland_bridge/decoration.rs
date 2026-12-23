@@ -122,7 +122,11 @@ impl WaylandBridge {
         let xdg = self.xdg_shell_manager.get_xdg_surface_mut(surface).unwrap();
         xdg.last_configure_serial = Some(serial);
         let top = xdg.toplevel.as_ref().unwrap();
-        let states = Self::xdg_toplevel_state_bytes(top.maximized, top.fullscreen);
+        let states = Self::xdg_toplevel_state_bytes(
+            top.maximized,
+            top.fullscreen,
+            self.keyboard_surface == Some(root),
+        );
         let mut mode_event = WaylandMessage::new(object, 0);
         mode_event.add_arg(WaylandArg::Uint(mode as u32));
         // Zero lets the client retain its size; decorations aren't client area.
@@ -268,8 +272,23 @@ impl WaylandBridge {
     }
 
     pub(super) fn scene_pointer_position(&self, root: u32, x: i32, y: i32) -> (i32, i32) {
-        let (dx, dy, _, _) = self.decoration_insets(root);
+        let (dx, dy) = self
+            .window_layouts
+            .get(&root)
+            .map_or((0, 0), |layout| layout.origin);
         (x.saturating_sub(dx), y.saturating_sub(dy))
+    }
+
+    /// The pointer relative to the frame, which popups can push into the window.
+    fn frame_pointer(&self, root: u32) -> (i32, i32) {
+        let (dx, dy) = self
+            .window_layouts
+            .get(&root)
+            .map_or((0, 0), |layout| layout.shift);
+        (
+            self.pointer_x.saturating_sub(dx),
+            self.pointer_y.saturating_sub(dy),
+        )
     }
 
     fn retire_decoration_resource(
@@ -552,13 +571,8 @@ impl WaylandBridge {
         if let Some(root) = self.focused_surface
             && self.decoration_visible(root)
         {
-            self.decoration_mouse(
-                root,
-                MouseEvent::Moved {
-                    x: self.pointer_x,
-                    y: self.pointer_y,
-                },
-            );
+            let (x, y) = self.frame_pointer(root);
+            self.decoration_mouse(root, MouseEvent::Moved { x, y });
         }
     }
 
@@ -566,9 +580,14 @@ impl WaylandBridge {
         let Some(root) = self.focused_surface else {
             return false;
         };
-        if !self.decoration_visible(root) {
+        if !self.decoration_visible(root)
+            || self
+                .pointer_surface
+                .is_some_and(|surface| self.scene.in_popup(surface))
+        {
             return false;
         }
+        let (x, y) = self.frame_pointer(root);
         let Some(frame) = self
             .decorations
             .get_mut(&root)
@@ -582,10 +601,10 @@ impl WaylandBridge {
             grabbed
         } else {
             let content = frame.chrome.content();
-            let in_content = self.pointer_x >= content.x as i32
-                && self.pointer_y >= content.y as i32
-                && self.pointer_x < (content.x + content.width) as i32
-                && self.pointer_y < (content.y + content.height) as i32;
+            let in_content = x >= content.x as i32
+                && y >= content.y as i32
+                && x < (content.x + content.width) as i32
+                && y < (content.y + content.height) as i32;
             // A client press retains its implicit grab across frame boundaries.
             let capture = grabbed || (!in_content && self.pointer_buttons.is_empty());
             if capture {
@@ -594,8 +613,6 @@ impl WaylandBridge {
             capture
         };
         if captured && code == 0x110 {
-            let x = self.pointer_x;
-            let y = self.pointer_y;
             let event = if value == 0 {
                 MouseEvent::ButtonReleased {
                     button: MouseButton::Left,

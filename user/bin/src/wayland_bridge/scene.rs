@@ -107,6 +107,8 @@ struct Node {
     enabled: bool,
     position: (i32, i32),
     order: Vec<u32>,
+    popup: bool,
+    popups: Vec<u32>,
     view: View,
     input: Option<super::region::Region>,
     current: State,
@@ -122,6 +124,8 @@ impl Node {
             enabled: false,
             position: (0, 0),
             order: std::vec![id],
+            popup: false,
+            popups: Vec::new(),
             view: View::default(),
             input: None,
             current: State::default(),
@@ -135,6 +139,23 @@ pub struct Scene {
     nodes: BTreeMap<u32, Node>,
     output_scale: i32,
 }
+/// Cut one axis of a layer to `0..limit`. False if nothing is left.
+fn crop(at: &mut i32, size: &mut u32, source: &mut i32, source_size: &mut i32, limit: u32) -> bool {
+    let start = i64::from(*at).max(0);
+    let end = (i64::from(*at) + i64::from(*size)).min(i64::from(limit));
+    if end <= start {
+        return false;
+    }
+    let scale = |v: i64| v * i64::from(*source_size) / i64::from(*size);
+    let source_start = scale(start - i64::from(*at));
+    let source_end = scale(end - i64::from(*at)).max(source_start + 1);
+    *source += source_start as i32;
+    *source_size = (source_end - source_start) as i32;
+    *size = (end - start) as u32;
+    *at = start as i32;
+    true
+}
+
 impl Scene {
     pub fn new() -> Self {
         Self {
@@ -223,6 +244,59 @@ impl Scene {
         self.nodes.get_mut(&id).ok_or("Dead subsurface")?.position = (x, y);
         Ok(())
     }
+    /// Attach a popup. It is stacked above the whole surface tree of its
+    /// toplevel, and neither its state nor its position waits for the parent.
+    pub fn attach_popup(&mut self, id: u32, parent: u32) -> Result<(), &'static str> {
+        self.attach_child(id, parent)?;
+        let n = self.nodes.get_mut(&parent).unwrap();
+        n.order.retain(|child| *child != id);
+        n.popups.push(id);
+        let n = self.nodes.get_mut(&id).unwrap();
+        n.popup = true;
+        // Without its parent a popup must not become a window of its own.
+        n.enabled = true;
+        Ok(())
+    }
+    /// Whether a surface is a popup or belongs to the tree of one.
+    pub fn in_popup(&self, mut id: u32) -> bool {
+        while let Some(n) = self.nodes.get(&id) {
+            if n.popup {
+                return true;
+            }
+            let Some(parent) = n.parent else {
+                break;
+            };
+            id = parent;
+        }
+        false
+    }
+    /// Logical position of a surface relative to its root.
+    pub fn offset(&self, mut id: u32) -> (i32, i32) {
+        let mut offset = (0i32, 0i32);
+        while let Some((n, parent)) = self.nodes.get(&id).and_then(|n| Some((n, n.parent?))) {
+            offset.0 = offset.0.saturating_add(n.position.0);
+            offset.1 = offset.1.saturating_add(n.position.1);
+            id = parent;
+        }
+        offset
+    }
+    /// Logical size of the committed contents of a surface.
+    pub fn size(&self, id: u32) -> Option<(i32, i32)> {
+        let n = self.nodes.get(&id)?;
+        let layer = n.current.view.layer(id, n.current.buffer?, 0, 0, 1).ok()?;
+        Some((
+            i32::try_from(layer.width).ok()?,
+            i32::try_from(layer.height).ok()?,
+        ))
+    }
+    pub fn depth(&self, mut id: u32) -> usize {
+        let mut depth = 0;
+        while let Some(p) = self.nodes.get(&id).and_then(|n| n.parent) {
+            id = p;
+            depth += 1;
+        }
+        depth
+    }
     pub fn restack(&mut self, id: u32, sibling: u32, above: bool) -> Result<(), &'static str> {
         let parent = self
             .nodes
@@ -240,7 +314,7 @@ impl Scene {
     }
     pub fn synchronized(&self, mut id: u32) -> bool {
         while let Some(n) = self.nodes.get(&id) {
-            let Some(p) = n.parent else {
+            let Some(p) = n.parent.filter(|_| !n.popup) else {
                 return false;
             };
             if n.sync {
@@ -316,6 +390,7 @@ impl Scene {
         let root = self.root(parent);
         if let Some(n) = self.nodes.get_mut(&parent) {
             n.order.retain(|v| *v != id);
+            n.popups.retain(|v| *v != id);
             n.current.children.retain(|v| v.0 != id);
             if let Some(c) = n.cached.as_mut() {
                 c.children.retain(|v| v.0 != id);
@@ -323,6 +398,7 @@ impl Scene {
         }
         let n = self.nodes.get_mut(&id)?;
         n.parent = None;
+        n.popup = false;
         n.current.buffer = None;
         n.cached = None;
         Some(root)
@@ -421,6 +497,95 @@ impl Scene {
         }
         Ok(())
     }
+    fn popup_layers(
+        &self,
+        id: u32,
+        x: i32,
+        y: i32,
+        out: &mut Vec<Layer>,
+    ) -> Result<(), &'static str> {
+        let Some(n) = self.nodes.get(&id).filter(|n| n.current.buffer.is_some()) else {
+            return Ok(());
+        };
+        let at = |start: i32, offset: i32| {
+            i32::try_from(start as i64 + offset as i64 * self.output_scale as i64)
+                .map_err(|_| "Surface position overflow")
+        };
+        for &(child, cx, cy) in &n.current.children {
+            if child != id {
+                self.popup_layers(child, at(x, cx)?, at(y, cy)?, out)?;
+            }
+        }
+        for popup in &n.popups {
+            let position = self.nodes[popup].position;
+            let (x, y) = (at(x, position.0)?, at(y, position.1)?);
+            self.layers(*popup, x, y, self.output_scale as u32, out)?;
+            self.popup_layers(*popup, x, y, out)?;
+        }
+        Ok(())
+    }
+    /// Every layer of a root, bottom to top, relative to the root surface.
+    fn all_layers(&self, root: u32) -> Result<Vec<Layer>, &'static str> {
+        let mut layers = Vec::new();
+        self.layers(root, 0, 0, self.output_scale as u32, &mut layers)?;
+        self.popup_layers(root, 0, 0, &mut layers)?;
+        Ok(layers)
+    }
+    /// Add the popups to the scene of a toplevel, whose root surface is at
+    /// `origin`. Returns how far the scene moved to make room for them. SWS
+    /// fits the scene of a managed window to a fixed place, so there popups
+    /// are cut off at the edges instead.
+    pub fn join_popups(
+        &self,
+        root: u32,
+        scene: &mut Commit,
+        origin: (i32, i32),
+        managed: bool,
+    ) -> Result<(i32, i32), &'static str> {
+        let mut popups = Vec::new();
+        if !scene.layers.is_empty() {
+            self.popup_layers(root, origin.0, origin.1, &mut popups)?;
+        }
+        if managed {
+            popups.retain_mut(|l| {
+                crop(
+                    &mut l.x,
+                    &mut l.width,
+                    &mut l.source_x,
+                    &mut l.source_width,
+                    scene.width,
+                ) && crop(
+                    &mut l.y,
+                    &mut l.height,
+                    &mut l.source_y,
+                    &mut l.source_height,
+                    scene.height,
+                )
+            });
+        }
+        let min = |f: fn(&Layer) -> i32| popups.iter().map(f).min().unwrap_or(0).min(0);
+        let shift = (
+            min(|l| l.x).checked_neg().ok_or("Popup too far away")?,
+            min(|l| l.y).checked_neg().ok_or("Popup too far away")?,
+        );
+        let extent = |size: u32, shift: i32, f: fn(&Layer) -> i64| {
+            let end = popups.iter().map(f).max().unwrap_or(0).max(size as i64);
+            u32::try_from(end + shift as i64).map_err(|_| "Scene size overflow")
+        };
+        scene.width = extent(scene.width, shift.0, |l| l.x as i64 + l.width as i64)?;
+        scene.height = extent(scene.height, shift.1, |l| l.y as i64 + l.height as i64)?;
+        scene.popup_layers = popups.len() as u32;
+        scene.layers.append(&mut popups);
+        for l in &mut scene.layers {
+            l.x = l.x.checked_add(shift.0).ok_or("Scene origin overflow")?;
+            l.y = l.y.checked_add(shift.1).ok_or("Scene origin overflow")?;
+        }
+        scene.origin_x = scene.origin_x.saturating_sub(shift.0);
+        scene.origin_y = scene.origin_y.saturating_sub(shift.1);
+        scene.validate().map_err(|_| "Invalid surface scene")?;
+        Ok(shift)
+    }
+    /// The scene of a toplevel without its popups.
     pub fn scene(&self, root: u32, window_id: u32, serial: u64) -> Result<Commit, &'static str> {
         let scale = self.output_scale as u32;
         let mut layers = Vec::new();
@@ -447,6 +612,7 @@ impl Scene {
             serial,
             origin_x: x,
             origin_y: y,
+            popup_layers: 0,
             width: u32::try_from(right - x as i64).map_err(|_| "Scene width overflow")?,
             height: u32::try_from(bottom - y as i64).map_err(|_| "Scene height overflow")?,
             layers,
@@ -454,19 +620,21 @@ impl Scene {
         scene.validate().map_err(|_| "Invalid surface scene")?;
         Ok(scene)
     }
+    /// Surface coordinates of a physical position relative to the root surface.
     pub fn coordinates(&self, root: u32, target: u32, x: i32, y: i32) -> Option<(i32, i32)> {
-        let scene = self.scene(root, 0, 1).ok()?;
+        let layers = self.all_layers(root).ok()?;
         let scale = self.output_scale;
-        let layer = scene.layers.iter().find(|l| l.surface_id == target)?;
+        let layer = layers.iter().find(|l| l.surface_id == target)?;
         Some((
             x.saturating_sub(layer.x) / scale,
             y.saturating_sub(layer.y) / scale,
         ))
     }
+    /// The surface at a physical position relative to the root surface.
     pub fn hit(&self, root: u32, x: i32, y: i32) -> Option<(u32, i32, i32)> {
-        let scene = self.scene(root, 0, 1).ok()?;
+        let layers = self.all_layers(root).ok()?;
         let scale = self.output_scale;
-        for l in scene.layers.iter().rev() {
+        for l in layers.iter().rev() {
             let lx = x as i64 - l.x as i64;
             let ly = y as i64 - l.y as i64;
             if lx >= 0 && ly >= 0 && lx < l.width as i64 && ly < l.height as i64 {
@@ -530,7 +698,9 @@ mod tests {
         s.commit(1, None, Vec::new()).unwrap();
         let c = s.scene(1, 1, 1).unwrap();
         assert_eq!((c.origin_x, c.width, c.height), (-3, 11, 12));
-        assert_eq!(s.hit(1, 0, 4), Some((2, 0, 0)));
+        // Positions are relative to the root surface, not to the scene.
+        assert_eq!(s.hit(1, -3, 4), Some((2, 0, 0)));
+        assert_eq!(s.hit(1, 0, 0), Some((1, 0, 0)));
     }
     #[test]
     fn ancestor_sync_caches_desync_descendants_and_desync_flushes_them() {

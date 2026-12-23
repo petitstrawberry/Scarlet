@@ -615,7 +615,7 @@ mod damage_profile_tests {
             ..Default::default()
         };
         profile
-            .record([now; 6], &timings, 8, 789, Some(&damage))
+            .record([now; 6], &timings, 8, 789, Some(&damage), 0, 0)
             .unwrap();
         profile.file.flush().unwrap();
         let data = std::fs::read_to_string(&name).unwrap();

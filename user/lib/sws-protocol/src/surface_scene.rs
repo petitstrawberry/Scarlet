@@ -62,12 +62,16 @@ pub struct Commit {
     pub origin_y: i32,
     pub width: u32,
     pub height: u32,
+    /// How many of the last layers belong to popups, which cover the edges of
+    /// the window instead of being part of it.
+    pub popup_layers: u32,
     pub layers: Vec<Layer>,
 }
 impl Commit {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         if self.serial == 0
             || self.layers.len() > MAX_LAYERS
+            || self.popup_layers as usize > self.layers.len()
             || self.width > 16384
             || self.height > 16384
             || self.width as u64 * self.height as u64 > MAX_PIXELS as u64
@@ -108,7 +112,7 @@ impl Commit {
             self.origin_y as u32,
             self.width,
             self.height,
-            self.layers.len() as u32,
+            self.layers.len() as u32 | self.popup_layers << 16,
         ] {
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -132,7 +136,8 @@ impl Commit {
         Ok(())
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let count = read_u32(bytes, 32)? as usize;
+        let counts = read_u32(bytes, 32)?;
+        let count = (counts & 0xffff) as usize;
         if count > MAX_LAYERS || bytes.len() != HEADER_BYTES + count * LAYER_BYTES {
             return Err(ProtocolError::MalformedPayload);
         }
@@ -161,6 +166,7 @@ impl Commit {
             origin_y: read_i32(bytes, 20)?,
             width: read_u32(bytes, 24)?,
             height: read_u32(bytes, 28)?,
+            popup_layers: counts >> 16,
             layers,
         };
         result.validate()?;
@@ -180,6 +186,7 @@ mod tests {
             origin_y: 0,
             width: 20,
             height: 10,
+            popup_layers: 1,
             layers: std::vec![Layer {
                 surface_id: 1,
                 buffer_id: 2,
@@ -222,6 +229,9 @@ mod tests {
         c.width = u32::MAX;
         assert!(c.encode().is_err());
         let mut c = commit();
+        c.popup_layers = 2;
+        assert!(c.encode().is_err());
+        let mut c = commit();
         c.serial = 0;
         assert!(c.encode().is_err());
     }
@@ -240,6 +250,7 @@ mod tests {
     fn empty_scene_unmaps() {
         let mut c = commit();
         c.layers.clear();
+        c.popup_layers = 0;
         c.width = 0;
         c.height = 0;
         assert_eq!(Commit::decode(&c.encode().unwrap()).unwrap(), c);

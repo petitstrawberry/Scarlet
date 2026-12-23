@@ -285,6 +285,8 @@ pub struct Window {
     native_sgfx_generation: Option<(u32, u32)>,
     /// Decoration outsets retained while tablet presentation requires zero outsets.
     tablet_restore_insets: Option<WindowGeometryInsets>,
+    /// Insets of an extension window while it is maximized without them.
+    maximize_restore_insets: Option<WindowGeometryInsets>,
     /// Ignore a queued tablet zero-inset report until normal geometry is reported.
     pending_desktop_geometry: bool,
     /// Desktop window geometry (excluding shadow insets) retained during tablet layout.
@@ -807,6 +809,7 @@ impl Window {
             native_transition_frame: None,
             native_sgfx_generation: None,
             tablet_restore_insets: None,
+            maximize_restore_insets: None,
             pending_desktop_geometry: false,
             workspace_restore_geometry: None,
             has_presented_frame: false,
@@ -888,6 +891,7 @@ impl Window {
             native_transition_frame: None,
             native_sgfx_generation: None,
             tablet_restore_insets: None,
+            maximize_restore_insets: None,
             pending_desktop_geometry: false,
             workspace_restore_geometry: None,
             has_presented_frame: false,
@@ -997,6 +1001,7 @@ impl Window {
             native_transition_frame: None,
             native_sgfx_generation: None,
             tablet_restore_insets: None,
+            maximize_restore_insets: None,
             pending_desktop_geometry: false,
             workspace_restore_geometry: None,
             has_presented_frame: false,
@@ -1189,6 +1194,28 @@ impl Window {
         if self.tablet_managed {
             return Ok(false);
         }
+        if let (Some(restore), Some((_, _, width_before, height_before))) =
+            (self.maximize_restore_insets, self.saved_geometry)
+        {
+            // This report was sent before the window was maximized.
+            let right = i64::from(self.client_length(width_before)) - i64::from(x);
+            let bottom = i64::from(self.client_length(height_before)) - i64::from(y);
+            self.maximize_restore_insets = Some(
+                match (
+                    u32::try_from(right - i64::from(width)),
+                    u32::try_from(bottom - i64::from(height)),
+                ) {
+                    (Ok(right), Ok(bottom)) => WindowGeometryInsets {
+                        left: x as u32,
+                        top: y as u32,
+                        right,
+                        bottom,
+                    },
+                    _ => restore,
+                },
+            );
+            return Ok(false);
+        }
         let left = x as u32;
         let top = y as u32;
         let right_edge = left
@@ -1228,6 +1255,19 @@ impl Window {
         self.x = next_x;
         self.y = next_y;
         Ok(changed)
+    }
+
+    /// Size for a configure. An extension passes it to a client that sizes its
+    /// window geometry and adds the shadows itself.
+    pub(super) fn configure_size(&self) -> (u32, u32) {
+        if self.extension_owner.is_none() || self.fullscreen {
+            return (self.width, self.height);
+        }
+        let insets = self.window_geometry_insets;
+        (
+            self.width.saturating_sub(insets.horizontal()).max(1),
+            self.height.saturating_sub(insets.vertical()).max(1),
+        )
     }
 
     pub(super) fn reconcile_window_geometry_after_resize(&mut self) {
@@ -1831,6 +1871,7 @@ impl WindowManager {
             native_transition_frame: None,
             native_sgfx_generation: None,
             tablet_restore_insets: None,
+            maximize_restore_insets: None,
             pending_desktop_geometry: false,
             workspace_restore_geometry: None,
             has_presented_frame: false,
@@ -1932,6 +1973,7 @@ impl WindowManager {
             native_transition_frame: None,
             native_sgfx_generation: None,
             tablet_restore_insets: None,
+            maximize_restore_insets: None,
             pending_desktop_geometry: false,
             workspace_restore_geometry: None,
             has_presented_frame: false,
@@ -2348,12 +2390,20 @@ impl WindowManager {
         let Some(w) = self.get_window(id) else {
             return (width.max(1), height.max(1));
         };
-        let (pixels_w, pixels_h) = w
-            .size_limits
-            .clamp(w.client_length(width), w.client_length(height));
+        // The limits of a Wayland client do not count its shadows.
+        let (h, v) = if w.extension_owner.is_some() {
+            let insets = w.window_geometry_insets;
+            (insets.horizontal(), insets.vertical())
+        } else {
+            (0, 0)
+        };
+        let (pixels_w, pixels_h) = w.size_limits.clamp(
+            w.client_length(width).saturating_sub(h),
+            w.client_length(height).saturating_sub(v),
+        );
         (
-            w.scene_length(pixels_w).max(1),
-            w.scene_length(pixels_h).max(1),
+            w.scene_length(pixels_w.saturating_add(h)).max(1),
+            w.scene_length(pixels_h.saturating_add(v)).max(1),
         )
     }
 
@@ -2609,6 +2659,11 @@ impl WindowManager {
             if !w.maximized {
                 // Save current geometry for restore
                 w.saved_geometry = Some(w.surface_geometry());
+                if w.extension_owner.is_some() {
+                    // A Wayland client drops its shadows when it is maximized.
+                    w.maximize_restore_insets = Some(w.window_geometry_insets);
+                    w.window_geometry_insets = WindowGeometryInsets::default();
+                }
                 let (x, y, surface_width, surface_height) =
                     w.surface_geometry_for_window_geometry(0, 0, screen_width, screen_height);
                 let (width, height) = w.size_limits.clamp(surface_width, surface_height);
@@ -2841,6 +2896,9 @@ impl WindowManager {
                     w.y = y;
                     w.set_scene_extent(width, height);
                     w.maximized = false;
+                    if let Some(insets) = w.maximize_restore_insets.take() {
+                        w.window_geometry_insets = insets;
+                    }
                     w.focused_mode_managed = false;
                     w.saved_geometry = None;
                     println!("[WindowManager] Window #{} restored from maximized", id);
@@ -3573,6 +3631,39 @@ mod tests {
         assert_eq!(window.surface_geometry(), desktop);
         assert!(window.set_tablet_managed(false));
         assert_eq!(window.state_flags(), sws_protocol::window_state::SUSPENDED);
+    }
+
+    #[test]
+    fn maximized_extension_window_has_no_insets_until_it_is_restored() {
+        let mut manager = WindowManager::new();
+        let id = manager.create_window_no_buffer(100, 100, 820, 620);
+        let window = manager.get_window_mut(id).unwrap();
+        window.extension_owner = Some((1, 1));
+        window.set_window_geometry(10, 10, 800, 600).unwrap();
+        let desktop = window.surface_geometry();
+        let insets = window.window_geometry_insets;
+        assert_eq!(window.configure_size(), (800, 600));
+        window.size_limits.max_width = 800;
+        assert_eq!(
+            manager.clamp_scene_size_for_window(id, 900, 620),
+            (820, 620)
+        );
+        manager.get_window_mut(id).unwrap().size_limits.max_width = 0;
+
+        assert!(manager.maximize_window(id, 1920, 1000));
+        let window = manager.get_window_mut(id).unwrap();
+        assert_eq!(window.surface_geometry(), (0, 0, 1920, 1000));
+        assert_eq!(window.configure_size(), (1920, 1000));
+        // A late report changes only what comes back.
+        assert_eq!(window.set_window_geometry(20, 20, 780, 580), Ok(false));
+        assert_eq!(window.surface_geometry(), (0, 0, 1920, 1000));
+        assert_eq!(window.set_window_geometry(10, 10, 800, 600), Ok(false));
+
+        assert!(manager.restore_window(id));
+        let window = manager.get_window(id).unwrap();
+        assert_eq!(window.surface_geometry(), desktop);
+        assert_eq!(window.window_geometry_insets, insets);
+        assert_eq!(window.configure_size(), (800, 600));
     }
 
     #[test]

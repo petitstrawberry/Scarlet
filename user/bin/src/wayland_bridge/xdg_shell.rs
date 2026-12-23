@@ -15,10 +15,27 @@ pub struct XdgSurface {
     pub wl_surface_id: u32,
     /// XDG toplevel (if this is a toplevel window)
     pub toplevel: Option<XdgToplevel>,
+    /// XDG popup (if this is a popup)
+    pub popup: Option<XdgPopup>,
+    /// Window geometry within the surface (x, y, width, height), if set
+    pub geometry: Option<(i32, i32, i32, i32)>,
     /// Serial from the last configure event sent
     pub last_configure_serial: Option<u32>,
     /// Serial from the last ack_configure received
     pub last_ack_serial: Option<u32>,
+}
+
+/// XDG popup state
+#[derive(Debug)]
+pub struct XdgPopup {
+    /// XDG popup object ID
+    pub xdg_popup_id: u32,
+    /// The parent's wl_surface ID
+    pub parent: u32,
+    /// Window geometry relative to the parent's (x, y, width, height)
+    pub geometry: (i32, i32, i32, i32),
+    /// Whether the client asked for a grab, which a click elsewhere breaks
+    pub grabbed: bool,
 }
 
 /// XDG toplevel (application window) state
@@ -38,6 +55,25 @@ pub struct XdgToplevel {
     pub maximized: bool,
     /// Whether the compositor has configured fullscreen state.
     pub fullscreen: bool,
+    /// Whether SWS puts the window in a tablet slot
+    pub tablet: bool,
+    /// The last size asked for in a configure, until the client commits it.
+    pub pending_size: Option<PendingSize>,
+}
+
+/// A configured size that the client has not committed yet
+#[derive(Debug, Clone, Copy)]
+pub struct PendingSize {
+    pub size: (i32, i32),
+    pub serial: u32,
+    pub acked: bool,
+}
+
+impl XdgToplevel {
+    /// Whether SWS, not the client, decides the size and position.
+    pub fn is_managed(&self) -> bool {
+        self.maximized || self.fullscreen || self.tablet
+    }
 }
 
 impl XdgToplevel {
@@ -50,6 +86,8 @@ impl XdgToplevel {
             max_size: None,
             maximized: false,
             fullscreen: false,
+            tablet: false,
+            pending_size: None,
         }
     }
 }
@@ -76,6 +114,8 @@ impl XdgShellManager {
                 xdg_surface_id,
                 wl_surface_id,
                 toplevel: None,
+                popup: None,
+                geometry: None,
                 last_configure_serial: None,
                 last_ack_serial: None,
             },
@@ -100,6 +140,30 @@ impl XdgShellManager {
         self.surfaces
             .values_mut()
             .find(|surface| surface.wl_surface_id == wl_surface_id)
+    }
+
+    /// Get an XDG surface by wl_surface ID
+    pub fn get_by_wl_surface(&self, wl_surface_id: u32) -> Option<&XdgSurface> {
+        self.surfaces
+            .values()
+            .find(|surface| surface.wl_surface_id == wl_surface_id)
+    }
+
+    /// Get the XDG surface that has the popup `xdg_popup_id`
+    pub fn popup_surface_mut(&mut self, xdg_popup_id: u32) -> Option<&mut XdgSurface> {
+        self.surfaces.values_mut().find(|surface| {
+            surface
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.xdg_popup_id == xdg_popup_id)
+        })
+    }
+
+    /// Every popup with its wl_surface ID
+    pub fn popups(&self) -> impl Iterator<Item = (u32, &XdgPopup)> {
+        self.surfaces
+            .values()
+            .filter_map(|surface| Some((surface.wl_surface_id, surface.popup.as_ref()?)))
     }
 
     /// Get XDG surface IDs by wl_surface ID
@@ -221,4 +285,12 @@ pub mod xdg_toplevel_state {
     pub const MAXIMIZED: u32 = 1;
     /// The surface occupies the complete output.
     pub const FULLSCREEN: u32 = 2;
+    /// The surface has the keyboard focus.
+    pub const ACTIVATED: u32 = 4;
+}
+
+/// xdg_popup opcodes (events from server)
+pub mod xdg_popup_event {
+    pub const CONFIGURE: u16 = 0;
+    pub const POPUP_DONE: u16 = 1;
 }

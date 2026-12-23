@@ -1577,7 +1577,8 @@ The little-endian payload consists of:
 | 20 | i32 | scene origin Y relative to root |
 | 24 | u32 | scene width in physical pixels |
 | 28 | u32 | scene height in physical pixels |
-| 32 | u32 | layer count, at most 256 |
+| 32 | u16 | layer count, at most 256 |
+| 34 | u16 | how many of the last layers belong to popups |
 | 36 | 44 bytes × count | layer records |
 
 Each layer contains, in order, `surface_id: u32`, `buffer_id: u32`, `x: i32`,
@@ -1599,6 +1600,13 @@ image is allocated on the GPU path. The software backend/fallback composites
 into a CPU window backing and converts to its existing straight-alpha format.
 Scene input remains window-local, with the extension responsible for mapping it
 to its protocol's child surfaces.
+
+Popup layers cover the edges of the window instead of being part of it, so SWS
+does not start an interactive resize on them. They may reach out of the window
+geometry, and still get pointer input there. While a scene has popup layers and
+its window has the focus, SWS reports each pointer or touch press that goes
+elsewhere with `EXTENSION_PRESSED_OUTSIDE` (server type 106), whose payload is
+`window_id: u32`.
 
 Selected buffers retain their pools until all selecting windows/scenes replace
 them or close. Destroy requests are deferred while selected. Retirement uses the

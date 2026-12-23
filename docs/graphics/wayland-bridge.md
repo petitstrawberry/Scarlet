@@ -27,7 +27,8 @@ user/bin/src/wayland_bridge/
 ├── protocol.rs   - Wayland wire framing
 ├── registry.rs   - globals and object binding
 ├── surface.rs    - pending/committed wl_surface state
-├── xdg_shell.rs  - xdg_surface and xdg_toplevel state
+├── xdg_shell.rs  - xdg_surface, xdg_toplevel and xdg_popup state
+├── popup.rs      - xdg_positioner placement and xdg_popup lifecycle
 ├── shm.rs        - wl_shm pool and buffer objects
 ├── input.rs      - keyboard and pointer translation
 ├── output.rs     - physical modes and xdg-output logical geometry
@@ -167,14 +168,31 @@ The currently useful path includes:
 - `wl_shm`, `wl_shm_pool`, `wl_buffer`, `wl_callback`
 - `wl_seat`, `wl_pointer`, `wl_keyboard`
 - `wl_output` and `zxdg_output_manager_v1` / `zxdg_output_v1`
-- `xdg_wm_base`, `xdg_surface`, and `xdg_toplevel`
+- `xdg_wm_base`, `xdg_surface`, `xdg_toplevel`, `xdg_positioner`, and `xdg_popup`
 - `wp_scarlet_sgfx_v1` when SWS GPU scene imports are available
 
 `xdg_toplevel` maximize and fullscreen map to the corresponding independent
 SWS states. Configure dimensions are converted from SWS physical pixels to
-Wayland logical units with the surface buffer scale.
+Wayland logical units with the surface buffer scale. The bridge passes the
+client's window geometry on to SWS, which then places, resizes and restores the
+window without the shadows around it. Configure sizes from SWS leave them out for
+extension windows, and a maximized or fullscreen window has none. The
+`activated` state follows the SWS focus, and a close request from SWS becomes
+`xdg_toplevel.close`.
 
-Important current gaps include `xdg_popup`, complete data-device behavior,
+A popup is part of its toplevel's SWS scene. The window grows to hold it, and
+the window geometry stays on the toplevel. SWS does not tell the bridge where an
+ordinary window is, so its popups are not flipped or moved at the edges of the
+output. Popups of maximized and fullscreen windows are kept inside the window,
+and their shadows are cut off at its edges. SWS reports a press outside of the
+focused window, and the bridge then dismisses a popup with a grab.
+
+SWS focuses windows, not pointers, so keyboard and pointer focus are separate:
+the pointer may be over a window that does not have the keyboard. Input events
+get the bridge's own millisecond timestamps, because the times in SWS input
+events do not have one unit.
+
+Important current gaps include complete data-device behavior,
 touch, relative-pointer/pointer-constraints protocols, presentation feedback,
 and general dma-buf/EGL buffer import. Applications may also fail independently
 of the bridge when the Linux rootfs lacks desktop runtime data such as D-Bus

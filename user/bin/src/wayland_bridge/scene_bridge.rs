@@ -95,13 +95,17 @@ impl WaylandBridge {
         let Some(root) = self.focused_surface else {
             return;
         };
-        if !self.scene.enabled(root) || !self.pointer_buttons.is_empty() {
+        // A press holds the pointer on its surface, but a popup grab lets it
+        // reach the menu that the press opened.
+        if !self.scene.enabled(root)
+            || (!self.pointer_buttons.is_empty() && !self.popup_grab_active())
+        {
             return;
         }
         let (x, y) = self.scene_pointer_position(root, self.pointer_x, self.pointer_y);
         let target = self.scene.hit(root, x, y);
         let next = target.map(|v| v.0);
-        if self.pointer_surface == next {
+        if self.pointer_surface == next || (next.is_none() && !self.pointer_buttons.is_empty()) {
             return;
         }
         let Some(pointer) = self.focused_pointer else {
@@ -125,13 +129,13 @@ impl WaylandBridge {
         self.pending_pointer_id = Some(pointer);
     }
 
-    fn delete_scene_object(&mut self, id: u32) -> Vec<WaylandMessage> {
+    pub(super) fn delete_scene_object(&mut self, id: u32) -> Vec<WaylandMessage> {
         self.remove_object(id);
         let mut message = WaylandMessage::new(1, protocol::display_event::DELETE_ID);
         message.add_arg(WaylandArg::Uint(id));
         Vec::from([message])
     }
-    fn scene_new_id(&self, payload: &[u8]) -> Result<u32, &'static str> {
+    pub(super) fn scene_new_id(&self, payload: &[u8]) -> Result<u32, &'static str> {
         let id = Self::parse_u32(payload, 0).ok_or("Missing new object ID")?;
         if id == 0 || self.objects.contains_key(&id) {
             return Err("Invalid new object ID");
@@ -298,6 +302,13 @@ impl WaylandBridge {
         if !empty {
             return messages;
         }
+        if self
+            .surface_manager
+            .get_surface(surface_id)
+            .is_some_and(|s| s.role == Some(surface::SurfaceRole::XdgPopup))
+        {
+            return self.popup_initial_configure(surface_id);
+        }
         let Some((xdg_id, Some(toplevel_id))) = self
             .xdg_shell_manager
             .get_xdg_surface_ids_by_wl_surface(surface_id)
@@ -323,7 +334,11 @@ impl WaylandBridge {
             WaylandMessage::new(toplevel_id, xdg_shell::xdg_toplevel_event::CONFIGURE);
         configure.add_arg(WaylandArg::Int(0));
         configure.add_arg(WaylandArg::Int(0));
-        configure.add_arg(WaylandArg::Array(Self::xdg_toplevel_state_bytes(max, full)));
+        configure.add_arg(WaylandArg::Array(Self::xdg_toplevel_state_bytes(
+            max,
+            full,
+            self.keyboard_surface == Some(surface_id),
+        )));
         messages.push(configure);
         let mut configure = WaylandMessage::new(xdg_id, xdg_shell::xdg_surface_event::CONFIGURE);
         configure.add_arg(WaylandArg::Uint(serial));
@@ -332,12 +347,11 @@ impl WaylandBridge {
     }
     /// Coalesce state, not pixels, while a previous scene is being presented.
     pub(super) fn publish_scene(&mut self, root: u32) -> Result<(), &'static str> {
-        if !self.surface_manager.get_surface(root).is_some_and(|s| {
-            matches!(
-                s.role,
-                Some(surface::SurfaceRole::XdgToplevel | surface::SurfaceRole::XdgPopup)
-            )
-        }) {
+        if !self
+            .surface_manager
+            .get_surface(root)
+            .is_some_and(|s| s.role == Some(surface::SurfaceRole::XdgToplevel))
+        {
             return Ok(());
         }
         if self.surface_frame_request_outstanding.contains_key(&root) {
@@ -352,8 +366,20 @@ impl WaylandBridge {
         }
         let serial = self.allocate_extension_commit_serial();
         let mut commit = self.scene.scene(root, 0, serial)?;
-        let surfaces = commit.layers.iter().map(|layer| layer.surface_id).collect();
+        let mut surfaces: Vec<_> = commit.layers.iter().map(|layer| layer.surface_id).collect();
         self.decorate_scene(root, &mut commit)?;
+        let body = (commit.width, commit.height);
+        let own_layers = commit.layers.len();
+        let (dx, dy, _, _) = self.decoration_insets(root);
+        let origin = (dx - commit.origin_x, dy - commit.origin_y);
+        let shift = self
+            .scene
+            .join_popups(root, &mut commit, origin, self.is_managed(root))?;
+        surfaces.extend(
+            commit.layers[own_layers..]
+                .iter()
+                .map(|layer| layer.surface_id),
+        );
         if !self.surface_to_window.contains_key(&root) {
             if commit.layers.is_empty() {
                 return Ok(());
@@ -367,6 +393,26 @@ impl WaylandBridge {
             self.sws_busy_buffers.insert(layer.buffer_id, commit.serial);
         }
         self.update_surface_output(root, surfaces);
+        if !commit.layers.is_empty() {
+            let geometry = if self.decoration_visible(root) {
+                (0, 0, body.0 as i32, body.1 as i32)
+            } else {
+                self.physical_geometry(root, origin, body, self.output_scale)
+            };
+            let layout = self.window_layouts.entry(root).or_default();
+            layout.origin = (origin.0 + shift.0, origin.1 + shift.1);
+            layout.shift = shift;
+            self.update_window_geometry(
+                root,
+                (
+                    geometry.0 + shift.0,
+                    geometry.1 + shift.1,
+                    geometry.2,
+                    geometry.3,
+                ),
+                (commit.width, commit.height),
+            )?;
+        }
         self.submitted_scenes
             .insert(root, commit.layers.iter().map(|l| l.buffer_id).collect());
         self.submitted_surface_buffers.remove(&root);
@@ -385,9 +431,7 @@ impl WaylandBridge {
                 .or_insert_with(Vec::new)
                 .extend(callbacks);
             self.ensure_sws_frame_request(root, true)?;
-            if self.focused_surface.is_none() {
-                self.queue_focus_events(root);
-            }
+            self.focus_mapped_surface(root);
         }
         Ok(())
     }

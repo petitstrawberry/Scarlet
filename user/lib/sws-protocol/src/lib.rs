@@ -494,6 +494,9 @@ pub mod server_msg {
     /// Notification that SWS no longer samples an external buffer.
     pub const EXTENSION_BUFFER_RELEASED: u32 = 104;
     pub const EXTENSION_GPU_BUFFER_DEFINED: u32 = 105;
+    /// A pointer or touch press went elsewhere while an extension window with
+    /// popups has the focus. The popups close, even if the focus stays.
+    pub const EXTENSION_PRESSED_OUTSIDE: u32 = 106;
     pub const SCREEN_SIZE: u32 = 16;
     pub const WINDOW_LIST: u32 = 17;
     pub const FOCUS_CHANGED: u32 = 18;
@@ -2069,6 +2072,10 @@ pub enum ServerMessage {
     ExtensionBufferReleased {
         buffer_id: u32,
         commit_serial: u64,
+    },
+    /// A press went elsewhere while this window with popups has the focus.
+    ExtensionPressedOutside {
+        window_id: u32,
     },
     ExtensionGpuBufferDefined {
         buffer_id: u32,
@@ -3865,6 +3872,14 @@ pub fn parse_server_message(msg_type: u32, payload: &[u8]) -> Result<ServerMessa
                 commit_serial: read_u64(payload, 4)?,
             })
         }
+        server_msg::EXTENSION_PRESSED_OUTSIDE => {
+            if payload.len() != 4 {
+                return Err(ProtocolError::MalformedPayload);
+            }
+            Ok(ServerMessage::ExtensionPressedOutside {
+                window_id: read_u32(payload, 0)?,
+            })
+        }
         server_msg::EXTENSION_GPU_BUFFER_DEFINED => {
             if payload.len() != 4 {
                 return Err(ProtocolError::MalformedPayload);
@@ -4605,6 +4620,9 @@ pub fn payload_window_resized(window_id: u32, shm_size: u64, width: u32, height:
 }
 
 /// Build payload for server->client `WINDOW_CONFIGURE`.
+///
+/// The size is the one of the complete surface. Extensions get the size of the
+/// window geometry instead, which is what a Wayland client is told.
 pub fn payload_window_configure(window_id: u32, width: u32, height: u32) -> [u8; 12] {
     let mut payload = [0u8; 12];
     payload[0..4].copy_from_slice(&window_id.to_le_bytes());
