@@ -197,7 +197,9 @@ impl AbiModule for LinuxRiscv64Abi {
             file_obj.seek(SeekFrom::Start(7)).ok();
             match file_obj.read(&mut osabi_buffer) {
                 Ok(bytes_read) if bytes_read == 1 => {
-                    if osabi_buffer[0] == 0 {
+                    // ELFOSABI_NONE, or ELFOSABI_GNU: static glibc binaries
+                    // that contain IFUNC relocations are marked GNU.
+                    if matches!(osabi_buffer[0], 0 | 3) {
                         confidence += 50;
                     }
                 }
