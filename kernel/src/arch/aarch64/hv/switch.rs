@@ -5,7 +5,10 @@ use crate::arch::{Arch, Trapframe};
 use crate::environment::MAX_NUM_CPUS;
 
 use super::guest_vcpu::GuestVcpu;
-use super::sysreg::{GuestSystemRegs, HypervisorSystemRegs, capture_guest_sysregs};
+use super::sysreg::{
+    GuestSystemRegs, HypervisorSystemRegs, SYS_CNTV_CTL_EL02, SYS_CNTV_CVAL_EL02,
+    capture_guest_sysregs,
+};
 
 const fn sys_reg(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
     (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2
@@ -50,8 +53,7 @@ pub(crate) struct HostHvContext {
     pub(crate) hcr_el2: u64,
     pub(crate) vbar_el2: u64,
     pub(crate) vbar_el1: u64,
-    pub(crate) ich_hcr_el2: u64,
-    pub(crate) ich_vmcr_el2: u64,
+    pub(crate) _reserved: [u64; 2],
     pub(crate) tpidr_el1: u64,
     pub(crate) daif: u64,
     pub(crate) cnthctl_el2: u64,
@@ -62,6 +64,7 @@ pub(crate) struct HostHvContext {
     pub(crate) tpidr_el0: u64,
     pub(crate) tpidrro_el0: u64,
     pub(crate) cntkctl_el1: u64,
+    pub(crate) mdscr_el1: u64,
 }
 
 impl HostHvContext {
@@ -70,8 +73,7 @@ impl HostHvContext {
             hcr_el2: 0,
             vbar_el2: 0,
             vbar_el1: 0,
-            ich_hcr_el2: 0,
-            ich_vmcr_el2: 0,
+            _reserved: [0; 2],
             tpidr_el1: 0,
             daif: 0,
             cnthctl_el2: 0,
@@ -82,9 +84,21 @@ impl HostHvContext {
             tpidr_el0: 0,
             tpidrro_el0: 0,
             cntkctl_el1: 0,
+            mdscr_el1: 0,
         }
     }
 }
+
+// The entry path indexes contexts with a shift, and vCPU state with offsets.
+const _: () = {
+    assert!(core::mem::size_of::<HostHvContext>() == 128);
+    assert!(core::mem::offset_of!(HostHvContext, mdscr_el1) == 120);
+    let sysregs = core::mem::offset_of!(GuestVcpu, sysregs);
+    assert!(sysregs == 264);
+    assert!(sysregs + core::mem::offset_of!(GuestSystemRegs, cntv_ctl_el0) == 408);
+    assert!(sysregs + core::mem::offset_of!(GuestSystemRegs, cntkctl_el1) == 456);
+    assert!(sysregs + core::mem::offset_of!(GuestSystemRegs, vmpidr_el2) == 488);
+};
 
 pub(crate) const HCR_EL2_VM: u64 = 1 << 0;
 pub(crate) const HCR_EL2_SWIO: u64 = 1 << 1;
@@ -130,18 +144,10 @@ const HCR_EL2_GUEST_LO16: u16 = (HCR_EL2_GUEST & 0xffff) as u16;
 const HCR_EL2_GUEST_HI16: u16 = ((HCR_EL2_GUEST >> 16) & 0xffff) as u16;
 const HCR_EL2_GUEST_HI32: u16 = ((HCR_EL2_GUEST >> 32) & 0xffff) as u16;
 
-// In VHE mode (E2H=1), CNTHCTL_EL2 uses a different bit layout:
-//   bit 0  = EL0VTEN  (EL0 virtual timer access)
-//   bit 1  = EL0VCTEN (EL0 virtual counter access)
-//   bit 10 = EL1PCTEN (EL1 physical counter access, shifted by 10 in VHE)
-//   bit 11 = EL1PCEN  (EL1 physical timer access, shifted by 10 in VHE)
-//   bit 13 = EL1TVT   (trap EL1 virtual timer accesses in VHE)
-//   bit 14 = EL1TVCT  (trap EL1 virtual counter accesses in VHE)
-const CNTHCTL_EL2_EL0VTEN: u64 = 1 << 0;
-const CNTHCTL_EL2_EL0VCTEN: u64 = 1 << 1;
-const CNTHCTL_EL2_EL1TVT: u64 = 1 << 13; // VHE: trap EL1 virtual timer (CNTV_CTL/CVAL/TVAL)
-const CNTHCTL_EL2_GUEST: u64 = CNTHCTL_EL2_EL0VTEN | CNTHCTL_EL2_EL0VCTEN | CNTHCTL_EL2_EL1TVT;
-const CNTHCTL_EL2_GUEST_LO16: u16 = (CNTHCTL_EL2_GUEST & 0xffff) as u16;
+// With E2H set, bits 10 and 11 of CNTHCTL_EL2 let EL1 and EL0 use the physical
+// counter and timer. Left clear, a guest's accesses to them trap. The guest has
+// the virtual counter and timer for itself.
+const CNTHCTL_EL2_GUEST: u16 = 0;
 
 pub(crate) static mut HOST_HV_CTXS: [HostHvContext; MAX_NUM_CPUS] =
     [HostHvContext::zero(); MAX_NUM_CPUS];
@@ -403,11 +409,12 @@ pub unsafe extern "C" fn arch_run_guest_loop(
         "ldr x4, [x3, #400]",
         "msr tpidr_el1, x4",
         "ldr x4, [x3, #408]",
-        "msr cntv_ctl_el0, x4",
-        "ldr x4, [x3, #416]",
-        "msr cntv_cval_el0, x4",
+        "mov x5, x4",
         "ldr x4, [x3, #424]",
         "msr cntvoff_el2, x4",
+        "ldr x4, [x3, #416]",
+        ".inst 0xd5000000 | ({sys_cntv_cval_el02} << 5) | 4",
+        ".inst 0xd5000000 | ({sys_cntv_ctl_el02} << 5) | 5",
         "ldr x4, [x3, #432]",
         "msr sp_el0, x4",
         "ldr x4, [x3, #440]",
@@ -416,6 +423,14 @@ pub unsafe extern "C" fn arch_run_guest_loop(
         "msr tpidrro_el0, x4",
         "ldr x4, [x3, #456]",
         ".inst 0xd5000000 | ({sys_cntkctl_el12} << 5) | 4",
+        "ldr x4, [x3, #464]",
+        "msr par_el1, x4",
+        "ldr x4, [x3, #472]",
+        "msr csselr_el1, x4",
+        "ldr x4, [x3, #480]",
+        "msr mdscr_el1, x4",
+        "ldr x4, [x3, #488]",
+        "msr vmpidr_el2, x4",
         "isb",
         "ldp x19, x20, [x3, #152]",
         "ldp x21, x22, [x3, #168]",
@@ -455,7 +470,7 @@ pub unsafe extern "C" fn arch_run_guest_loop(
         guest_hcr_lo = const HCR_EL2_GUEST_LO16,
         guest_hcr_hi16 = const HCR_EL2_GUEST_HI16,
         guest_hcr_hi32 = const HCR_EL2_GUEST_HI32,
-        guest_cnthctl_lo = const CNTHCTL_EL2_GUEST_LO16,
+        guest_cnthctl_lo = const CNTHCTL_EL2_GUEST,
         sys_vbar_el12 = const SYS_VBAR_EL12,
         sys_sctlr_el12 = const SYS_SCTLR_EL12,
         sys_tcr_el12 = const SYS_TCR_EL12,
@@ -470,6 +485,8 @@ pub unsafe extern "C" fn arch_run_guest_loop(
         sys_cpacr_el12 = const SYS_CPACR_EL12,
         sys_contextidr_el12 = const SYS_CONTEXTIDR_EL12,
         sys_cntkctl_el12 = const SYS_CNTKCTL_EL12,
+        sys_cntv_ctl_el02 = const SYS_CNTV_CTL_EL02,
+        sys_cntv_cval_el02 = const SYS_CNTV_CVAL_EL02,
     );
 }
 
@@ -512,6 +529,7 @@ pub extern "C" fn arch_guest_trap_exit() {
         "ldr x13, [x0, #96]",
         "ldr x14, [x0, #104]",
         "ldr x15, [x0, #112]",
+        "ldr x5, [x0, #120]",
         "msr hcr_el2, x1",
         "msr vbar_el2, x2",
         "msr vbar_el1, x3",
@@ -524,6 +542,7 @@ pub extern "C" fn arch_guest_trap_exit() {
         "msr tpidr_el0, x13",
         "msr tpidrro_el0, x14",
         "msr cntkctl_el1, x15",
+        "msr mdscr_el1, x5",
         // HCR_EL2 has restored the host VHE regime (VM=0). Retain VTTBR
         // across internal traps; run() clears it before returning to its caller.
         "isb",

@@ -11,43 +11,34 @@ use super::mmu::{
     alloc_vmid, flush_local_stage2_tlb, free_stage2, get_stage2_root, init_stage2,
     map_stage2_page_at_level, set_guest_root_stage2, unmap_stage2_range,
 };
-use super::switch::{
-    HostHvContext, arch_run_guest_loop, current_host_hv_context, save_current_host_hv_context,
-};
+use super::reg_index::reg;
+use super::switch::{HostHvContext, arch_run_guest_loop, save_current_host_hv_context};
 use super::sysreg::GuestSystemRegs;
 use super::trap::arch_guest_trap_handler;
-use super::vgic::VgicState;
+use super::vgic::{VIRTUAL_TIMER_PPI, VcpuSignal, Vgic, VgicCpu, affinity};
+use super::vgic_mmio::{Accessor, Frame, GicMap};
 use crate::arch::{Mode, Trapframe};
 use crate::environment::MAX_NUM_CPUS;
+use crate::hypervisor::irq::IrqRoute;
 use crate::hypervisor::memory::{MemorySlot, MemorySlotFlags, MemorySlotManager};
 use crate::hypervisor::mmio::VirtualMmioDeviceRef;
-use crate::hypervisor::types::{InterruptType, VmExit};
-use crate::hypervisor::vcpu::{RunningCpu, VcpuId, VcpuObject};
-use crate::hypervisor::vm::{ScarletVmMemoryRegion, VmId, VmObject, vm_ctl};
+use crate::hypervisor::types::{FirmwareCall, InterruptType, VmExit};
+use crate::hypervisor::vcpu::{VcpuId, VcpuObject, is_interrupted};
+use crate::hypervisor::vm::{ScarletVmMemoryRegion, VmId, VmObject, read_record, vm_ctl};
 use crate::object::capability::ControlOps;
-use crate::sync::Waker;
 use crate::task::mytask;
 use crate::vm::manager::{MappingBusy, UserPage, VirtualMemoryManager};
 use crate::vm::observer::HostMappingObserver;
 
-const IRQ_BIT_SOFTWARE: u64 = 1 << 0;
-const IRQ_BIT_TIMER: u64 = 1 << 1;
-const IRQ_BIT_EXTERNAL: u64 = 1 << 2;
-const IRQ_BIT_EXTERNAL_LINE: u64 = 1 << 3;
-const GUEST_TIMER_PPI: u32 = 27;
 // Maintenance PPI of the GICv3 platform used by Scarlet's AArch64 VMM.
 const VGIC_MAINTENANCE_PPI: u32 = 25;
-const GUEST_IRQ_PRIORITY: u8 = 0x80;
+/// What `InterruptType` stands for if the VMM emulates the GIC.
+const SOFTWARE_INTID: u32 = 3;
+const EXTERNAL_INTID: u32 = 32;
 const TIMER_CTL_ENABLE: u64 = 1 << 0;
 const TIMER_CTL_IMASK: u64 = 1 << 1;
 const TIMER_CTL_ISTATUS: u64 = 1 << 2;
-const EXTERNAL_IRQ_BITMAP_WORDS: usize = 4;
-const KVM_ARM_IRQ_TYPE_SHIFT: u32 = 24;
-const KVM_ARM_IRQ_TYPE_MASK: u32 = 0xf;
-const KVM_ARM_IRQ_NUM_MASK: u32 = 0xffff;
-const KVM_ARM_IRQ_TYPE_CPU: u32 = 0;
-const KVM_ARM_IRQ_TYPE_SPI: u32 = 1;
-const KVM_ARM_IRQ_TYPE_PPI: u32 = 2;
+const DEFAULT_PSCI_VERSION: u32 = 0x1_0001;
 static GUEST_TIMER_PPI_ENABLED_CPUS: AtomicU64 = AtomicU64::new(0);
 static GUEST_TIMER_PPI_ENABLE_WARNED: AtomicU32 = AtomicU32::new(0);
 
@@ -60,22 +51,10 @@ fn cycles_to_timeout_ns(delta_cycles: u64, frequency_hz: u64) -> u64 {
     .min(u64::MAX as u128) as u64
 }
 
-fn sgi1r_targets_vcpu(value: u64, source: VcpuId, target: VcpuId) -> bool {
-    if value & (1 << 40) != 0 {
-        return source != target;
-    }
-    // The current virtual topology uses Aff0 = vCPU ID, Aff1..3 = 0.
-    let affinity = ((value >> 16) & 0xff) | ((value >> 32) & 0xff) | ((value >> 48) & 0xff);
-    let range = (value >> 44) & 0xf;
-    affinity == 0
-        && target < 256
-        && u64::from(target / 16) == range
-        && value & (1 << (target % 16)) != 0
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{cycles_to_timeout_ns, sgi1r_targets_vcpu};
+    use super::*;
+    use crate::task::{Task, TaskType};
 
     #[test_case]
     fn guest_timer_timeout_saturates() {
@@ -83,17 +62,39 @@ mod tests {
         assert_eq!(cycles_to_timeout_ns(u64::MAX, 1), u64::MAX);
     }
 
+    /// A VM with vCPUs 0 and 1 whose guest has enabled SPI 40 for the second.
+    fn guest_with_an_spi() -> [Arc<Vcpu>; 2] {
+        const GICD_CTLR: u64 = 0;
+        const GICD_IGROUPR1: u64 = 0x84;
+        const GICD_ISENABLER1: u64 = 0x104;
+        const GICD_IROUTER40: u64 = 0x6000 + 8 * 40;
+        let task = Task::new("vgic-test".into(), 1, TaskType::Kernel);
+        let vm = Arc::new(Vm::new(0, task.vm_manager.clone()).unwrap());
+        let vcpus = [0, 1].map(|id| Vcpu::new(id, &vm).unwrap());
+        vm.init_gic(64).unwrap();
+        for (register, value) in [
+            (GICD_CTLR, 3),
+            (GICD_IGROUPR1, 1 << 8),
+            (GICD_ISENABLER1, 1 << 8),
+            (GICD_IROUTER40, 1),
+        ] {
+            vm.set_gic_register(None, register, value);
+        }
+        vcpus
+    }
+
     #[test_case]
-    fn guest_sgi_targets_and_broadcast() {
-        assert!(sgi1r_targets_vcpu((5 << 24) | 1, 0, 0));
-        assert!(!sgi1r_targets_vcpu((5 << 24) | 1, 0, 1));
-        assert!(!sgi1r_targets_vcpu((1 << 16) | 1, 0, 0));
-        assert!(!sgi1r_targets_vcpu((1 << 32) | 1, 0, 0));
-        assert!(!sgi1r_targets_vcpu((1 << 48) | 1, 0, 0));
-        assert!(sgi1r_targets_vcpu((1 << 44) | 1, 0, 16));
-        assert!(!sgi1r_targets_vcpu((1 << 44) | 1, 0, 0));
-        assert!(!sgi1r_targets_vcpu(1 << 40, 0, 0));
-        assert!(sgi1r_targets_vcpu(1 << 40, 0, 1));
+    fn an_spi_enters_the_guest_that_it_is_routed_to() {
+        let vcpus = guest_with_an_spi();
+        assert!(vcpus[0].vm.set_irq_line(0, 40, true));
+        let held = vcpus.each_ref().map(|vcpu| {
+            let mut state = vcpu.state.lock();
+            vcpu.load_interrupts(&mut state.vgic);
+            let held = state.vgic.holds(40);
+            vcpu.store_interrupts(&mut state.vgic);
+            held
+        });
+        assert_eq!(held, [false, true]);
     }
 }
 
@@ -115,7 +116,7 @@ fn read_cntfrq_el0() -> u64 {
     value
 }
 
-pub(crate) fn guest_virtual_count(sysregs: &GuestSystemRegs) -> u64 {
+pub(super) fn guest_virtual_count(sysregs: &GuestSystemRegs) -> u64 {
     read_cntpct_el0().wrapping_sub(sysregs.cntvoff_el2)
 }
 
@@ -129,7 +130,7 @@ fn enable_guest_timer_ppi_for_current_cpu() {
         return;
     }
 
-    match crate::arch::interrupt::set_ppi_enabled(GUEST_TIMER_PPI, true) {
+    match crate::arch::interrupt::set_ppi_enabled(VIRTUAL_TIMER_PPI, true) {
         Ok(()) => {
             // Software LRs with EOI set raise this PPI when deactivated. The
             // world-switch exit saves their state and clears the live LRs
@@ -161,8 +162,7 @@ fn save_vhe_host_context() {
     let hcr: u64;
     let vbar_el2: u64;
     let vbar_el1: u64;
-    let ich_hcr: u64;
-    let ich_vmcr: u64;
+    let mdscr_el1: u64;
     let tpidr_el1: u64;
     let daif: u64;
     let cnthctl_el2: u64;
@@ -184,8 +184,7 @@ fn save_vhe_host_context() {
             "mrs {hcr}, hcr_el2",
             "mrs {vbar_el2}, vbar_el2",
             "mrs {vbar_el1}, vbar_el1",
-            "mrs {ich_hcr}, ich_hcr_el2",
-            "mrs {ich_vmcr}, ich_vmcr_el2",
+            "mrs {mdscr_el1}, mdscr_el1",
             "mrs {tpidr_el1}, tpidr_el1",
             "mrs {cnthctl_el2}, cnthctl_el2",
             "mrs {cntv_ctl_el0}, cntv_ctl_el0",
@@ -194,8 +193,7 @@ fn save_vhe_host_context() {
             hcr = out(reg) hcr,
             vbar_el2 = out(reg) vbar_el2,
             vbar_el1 = out(reg) vbar_el1,
-            ich_hcr = out(reg) ich_hcr,
-            ich_vmcr = out(reg) ich_vmcr,
+            mdscr_el1 = out(reg) mdscr_el1,
             tpidr_el1 = out(reg) tpidr_el1,
             daif = out(reg) daif,
             cnthctl_el2 = out(reg) cnthctl_el2,
@@ -213,8 +211,6 @@ fn save_vhe_host_context() {
         hcr_el2: hcr,
         vbar_el2,
         vbar_el1,
-        ich_hcr_el2: ich_hcr,
-        ich_vmcr_el2: ich_vmcr,
         tpidr_el1,
         daif,
         cnthctl_el2,
@@ -225,13 +221,15 @@ fn save_vhe_host_context() {
         tpidr_el0,
         tpidrro_el0,
         cntkctl_el1,
+        mdscr_el1,
+        ..HostHvContext::zero()
     });
 }
 
 /// Keep the guest timer's interrupt line off at this CPU's GIC while `masked`.
 ///
-/// Without VHE the guest programs the timer itself, and the line stays high
-/// until it handles the interrupt. An enabled line would end every entry at
+/// The guest programs the timer itself, and the line stays high until it handles
+/// the interrupt. An enabled line would end every entry at
 /// once. The guest cannot see this mask, unlike one in `CNTV_CTL_EL0`.
 fn mask_guest_timer_line(masked: bool) {
     static MASKED_CPUS: AtomicU64 = AtomicU64::new(0);
@@ -240,20 +238,9 @@ fn mask_guest_timer_line(masked: bool) {
         return;
     }
     MASKED_CPUS.fetch_xor(cpu_mask, Ordering::Relaxed);
-    let result = crate::arch::interrupt::set_ppi_enabled(GUEST_TIMER_PPI, !masked);
+    let result = crate::arch::interrupt::set_ppi_enabled(VIRTUAL_TIMER_PPI, !masked);
     if let Err(error) = result {
         crate::println!("[AARCH64-HV] guest timer PPI: {}", error);
-    }
-}
-
-/// Run the guest until its next exit.
-fn enter_guest(trapframe: &mut Trapframe, guest: &GuestVcpu, arch: &crate::arch::Arch) {
-    if super::super::has_el2_monitor() {
-        super::nvhe::run(trapframe, guest);
-    } else {
-        // SAFETY: the guest world switch restores host EL2 state before
-        // returning.
-        unsafe { arch_run_guest_loop(trapframe, guest, arch) };
     }
 }
 
@@ -271,400 +258,264 @@ fn restore_host_user_fpu(task: &crate::task::Task) {
     }
 }
 
+/// Where a vCPU starts when another one turns it on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Boot {
+    pub pc: u64,
+    /// The value of x0.
+    pub context: u64,
+}
+
+/// Whether a vCPU may enter the guest. Others change this while it runs, which
+/// it notices before its next entry.
+struct Power {
+    on: bool,
+    /// Start from here, out of reset, at the next entry.
+    boot: Option<Boot>,
+}
+
 struct VcpuInternalState {
     guest: GuestVcpu,
-    vgic: VgicState,
-    /// Some external interrupt may be in a list register, so its completion
-    /// has to be folded back after an exit.
-    external_injected: bool,
-    /// Some pending external interrupt may still need a list register, even
-    /// if no line changes before the next entry.
-    external_waiting: bool,
+    vgic: VgicCpu,
 }
+
+pub type Vcpu = Aarch64VcpuObject;
 
 pub struct Aarch64VcpuObject {
     id: VcpuId,
     /// Keeps the VM alive as long as the vCPU; the VM refers back weakly.
     vm: Arc<Aarch64VmObject>,
+    /// What the VM's GIC calls this vCPU.
+    gic_index: usize,
     state: IrqSpinLock<VcpuInternalState>,
-    irqs_pending: AtomicU64,
-    irqs_pending_mask: AtomicU64,
-    external_irqs_pending: IrqSpinLock<[u64; EXTERNAL_IRQ_BITMAP_WORDS]>,
-    external_irqs_changed: IrqSpinLock<[u64; EXTERNAL_IRQ_BITMAP_WORDS]>,
-    external_irqs_edge: IrqSpinLock<[u64; EXTERNAL_IRQ_BITMAP_WORDS]>,
-    external_irqs_injected: IrqSpinLock<[u64; EXTERNAL_IRQ_BITMAP_WORDS]>,
-    wfi_waker: Waker,
-    running_cpu: RunningCpu,
-    last_irq_state: AtomicU64,
-    vgic_num_lrs: usize,
+    power: IrqSpinLock<Power>,
+    signal: Arc<VcpuSignal>,
 }
 
 impl Aarch64VcpuObject {
-    pub fn new(id: VcpuId, vm: &Arc<Aarch64VmObject>) -> Arc<Self> {
-        let num_lrs = super::vgic::probe_vgic();
-        Arc::new(Self {
+    pub fn new(id: VcpuId, vm: &Arc<Aarch64VmObject>) -> Result<Arc<Self>, &'static str> {
+        let signal = VcpuSignal::new();
+        let gic_index = vm.vgic.add_cpu(id, Arc::clone(&signal))?;
+        let mut vgic = VgicCpu::new();
+        if vm.vgic.is_initialized() {
+            vgic.reset();
+        }
+        Ok(Arc::new(Self {
             id,
             vm: Arc::clone(vm),
+            gic_index,
             state: IrqSpinLock::new(VcpuInternalState {
                 guest: GuestVcpu::new(vm.id(), id),
-                vgic: VgicState::new(num_lrs),
-                external_injected: false,
-                external_waiting: false,
+                vgic,
             }),
-            irqs_pending: AtomicU64::new(0),
-            irqs_pending_mask: AtomicU64::new(0),
-            external_irqs_pending: IrqSpinLock::new([0; EXTERNAL_IRQ_BITMAP_WORDS]),
-            external_irqs_changed: IrqSpinLock::new([0; EXTERNAL_IRQ_BITMAP_WORDS]),
-            external_irqs_edge: IrqSpinLock::new([0; EXTERNAL_IRQ_BITMAP_WORDS]),
-            external_irqs_injected: IrqSpinLock::new([0; EXTERNAL_IRQ_BITMAP_WORDS]),
-            wfi_waker: Waker::new_interruptible("aarch64-vcpu-wfi"),
-            running_cpu: RunningCpu::new(),
-            last_irq_state: AtomicU64::new(0),
-            vgic_num_lrs: num_lrs,
-        })
+            power: IrqSpinLock::new(Power {
+                on: true,
+                boot: None,
+            }),
+            signal,
+        }))
     }
 
     pub fn vm_id(&self) -> VmId {
         self.vm.id()
     }
 
-    fn setup_for_guest(
-        &self,
-        task: &crate::task::Task,
-        vcpu: &mut GuestVcpu,
-        vgic: &mut VgicState,
-        vm: &Aarch64VmObject,
-        install_stage2: bool,
-    ) {
-        // Step 1: Save host EL2 state
-        enable_guest_timer_ppi_for_current_cpu();
+    pub(crate) fn vm(&self) -> &Arc<Aarch64VmObject> {
+        &self.vm
+    }
 
+    /// Put the vCPU into the state out of reset.
+    pub(crate) fn reset(&self, on: bool) {
+        let mut state = self.state.lock();
+        *self.power.lock() = Power { on, boot: None };
+        self.reset_state(&mut state);
+    }
+
+    fn reset_state(&self, state: &mut VcpuInternalState) {
+        state.guest.reset();
+        if self.vm.vgic.is_initialized() {
+            state.vgic.reset();
+        }
+    }
+
+    pub(crate) fn is_on(&self) -> bool {
+        self.power.lock().on
+    }
+
+    /// Have the vCPU start at `boot`. `false` if it is on already.
+    pub(crate) fn power_on(&self, boot: Boot) -> bool {
+        let mut power = self.power.lock();
+        if power.on {
+            return false;
+        }
+        *power = Power {
+            on: true,
+            boot: Some(boot),
+        };
+        drop(power);
+        self.signal.notify();
+        true
+    }
+
+    /// Keep the vCPU out of the guest, or have it continue where it was.
+    pub(crate) fn set_on(&self, on: bool) {
+        self.power.lock().on = on;
+        self.signal.notify();
+    }
+
+    pub(crate) fn power_off(&self) {
+        self.set_on(false);
+    }
+
+    /// Look at the power state before a guest entry. `false` if the vCPU is off.
+    fn apply_power(&self, state: &mut VcpuInternalState) -> bool {
+        let mut power = self.power.lock();
+        let boot = if power.on { power.boot.take() } else { None };
+        let on = power.on;
+        drop(power);
+        if let Some(boot) = boot {
+            self.reset_state(state);
+            // These indexes exist.
+            let _ = state.guest.set_reg(reg::PC, boot.pc);
+            let _ = state.guest.set_reg(reg::X0, boot.context);
+        }
+        on
+    }
+
+    /// A register of the GIC's CPU interface, by its (CRn, CRm, op2).
+    pub(crate) fn gic_register(&self, register: (u32, u32, u32)) -> Option<u64> {
+        self.state.lock().vgic.read_register(register)
+    }
+
+    pub(crate) fn set_gic_register(&self, register: (u32, u32, u32), value: u64) -> Option<()> {
+        self.state.lock().vgic.write_register(register, value)
+    }
+
+    pub(crate) fn feature_register(&self, register: u32) -> Option<u64> {
+        super::id_regs::read(register, self.vm.vgic.is_initialized())
+    }
+
+    /// Whether a VMM may write `value` to a feature register.
+    pub(crate) fn accepts_feature_register(register: u32, value: u64) -> bool {
+        super::id_regs::accepts(register, value)
+    }
+
+    pub(crate) fn mpidr(&self) -> u64 {
+        super::vgic::mpidr(self.id)
+    }
+
+    /// Prepare this CPU to run the guest from now on.
+    fn install(&self, task: &crate::task::Task, guest: &GuestVcpu) {
+        enable_guest_timer_ppi_for_current_cpu();
         if !super::super::has_el2_monitor() {
             save_vhe_host_context();
         }
-
-        // Step 2: Set VTTBR_EL2 to guest stage-2 page table
-        if install_stage2 {
-            vm.set_guest_root_pagetable(self.id);
-        }
-
-        // Step 3: Restore guest VGIC state while still using the host VHE
-        // translation regime. HCR_EL2 is switched only after this point so the
-        // host does not execute general Rust code with guest trapping enabled.
-        if super::super::has_el2_monitor() {
-            // The line also stays off if no list register was free.
-            let pending = self.irqs_pending.load(Ordering::Acquire) & IRQ_BIT_TIMER != 0;
-            let in_flight = super::vgic::arm_shadow_eoi(vgic, GUEST_TIMER_PPI);
-            mask_guest_timer_line(in_flight || pending);
-            super::vgic::restore_guest_state(vgic);
-        } else if vgic.hcr == 0 && vgic.vmcr == 0 {
-            super::vgic::vgic_guest_entry_init(self.vgic_num_lrs);
-            vgic.hcr = super::vgic::read_hcr();
-            vgic.vmcr = super::vgic::read_vmcr();
-            super::vgic::save_lrs(self.vgic_num_lrs, &mut vgic.lr_shadow);
-        } else {
-            super::vgic::restore_guest_state(vgic);
-        }
-
-        task.vcpu.lock().set_mode(vcpu.get_mode());
-
-        // Ensure all the above setup is visible before guest entry.
-        fence(Ordering::SeqCst);
-
-        // The final HCR_EL2 switch and EL12 sysreg restore are performed in
-        // the naked entry path immediately before eret. Keeping Rust execution
-        // under the host HCR avoids trapping host sysreg and memory accesses.
+        self.vm.set_guest_root_pagetable(self.id);
+        task.vcpu.lock().set_mode(guest.get_mode());
     }
 
-    fn save_guest_vgic_state(&self, vgic: &mut VgicState) {
-        super::vgic::save_guest_state(vgic);
-    }
-
-    fn restore_host_vgic_state(&self) {
-        if super::super::has_el2_monitor() {
-            return;
-        }
-        let host_context = current_host_hv_context();
-        let (ich_hcr, ich_vmcr) = (host_context.ich_hcr_el2, host_context.ich_vmcr_el2);
-        super::vgic::restore_host_vgic(self.vgic_num_lrs, ich_hcr, ich_vmcr);
-    }
-
-    fn update_virtual_timer_irq(&self, guest: &mut GuestVcpu) {
+    /// Set the guest's timer interrupt to what its registers say.
+    fn update_virtual_timer(&self, guest: &mut GuestVcpu) -> bool {
         guest.sysregs.take_pending_into();
+        guest.sysregs.cntvoff_el2 = self.vm.counter_offset.load(Ordering::Relaxed);
 
-        let enabled = (guest.sysregs.cntv_ctl_el0 & TIMER_CTL_ENABLE) != 0;
-        let masked = (guest.sysregs.cntv_ctl_el0 & TIMER_CTL_IMASK) != 0;
-        let count = guest_virtual_count(&guest.sysregs);
-        let expired = enabled && count >= guest.sysregs.cntv_cval_el0;
-
+        let sysregs = &mut guest.sysregs;
+        let enabled = (sysregs.cntv_ctl_el0 & TIMER_CTL_ENABLE) != 0;
+        let masked = (sysregs.cntv_ctl_el0 & TIMER_CTL_IMASK) != 0;
+        let expired = enabled && guest_virtual_count(sysregs) >= sysregs.cntv_cval_el0;
         if expired {
-            guest.sysregs.cntv_ctl_el0 |= TIMER_CTL_ISTATUS;
+            sysregs.cntv_ctl_el0 |= TIMER_CTL_ISTATUS;
         } else {
-            guest.sysregs.cntv_ctl_el0 &= !TIMER_CTL_ISTATUS;
+            sysregs.cntv_ctl_el0 &= !TIMER_CTL_ISTATUS;
         }
+        let line = expired && !masked;
+        self.vm
+            .vgic
+            .set_own_line(self.gic_index, VIRTUAL_TIMER_PPI, line);
+        line
+    }
 
-        if expired && !masked {
-            self.irqs_pending.fetch_or(IRQ_BIT_TIMER, Ordering::Release);
+    /// Run the guest until its next exit.
+    fn enter_guest(
+        &self,
+        state: &mut VcpuInternalState,
+        trapframe: &mut Trapframe,
+        arch: &crate::arch::Arch,
+    ) {
+        let timer_line = self.update_virtual_timer(&mut state.guest);
+        // The hardware must not report what the guest has been told already.
+        mask_guest_timer_line(timer_line);
+        self.load_interrupts(&mut state.vgic);
+        super::vgic::restore_guest_state(&state.vgic);
+
+        // Ensure all the above setup is visible before guest entry. The final
+        // HCR_EL2 switch and EL12 sysreg restore are performed in the naked
+        // entry path immediately before eret. Keeping Rust execution under the
+        // host HCR avoids trapping host sysreg and memory accesses.
+        fence(Ordering::SeqCst);
+        if super::super::has_el2_monitor() {
+            super::nvhe::run(trapframe, &state.guest);
         } else {
-            self.irqs_pending
-                .fetch_and(!IRQ_BIT_TIMER, Ordering::AcqRel);
+            // SAFETY: the guest world switch restores host EL2 state before
+            // returning.
+            unsafe { arch_run_guest_loop(trapframe, &state.guest, arch) };
         }
-        self.irqs_pending_mask
-            .fetch_or(IRQ_BIT_TIMER, Ordering::Release);
+
+        super::vgic::save_guest_state(&mut state.vgic);
+        // Report completions before a WFI reaches userspace, otherwise the
+        // device waiting on resample could never wake the guest again.
+        self.store_interrupts(&mut state.vgic);
     }
 
-    fn sync_interrupts(&self, state: &mut VcpuInternalState) {
-        let vgic = &mut state.vgic;
-        if vgic.resample_generation.iter().any(|token| *token != 0) {
-            for (interrupt, generation) in super::vgic::take_resample_completions(vgic) {
-                if generation != 0 {
-                    let index = interrupt as usize / 64;
-                    if index < EXTERNAL_IRQ_BITMAP_WORDS {
-                        self.external_irqs_injected.lock()[index] &= !(1u64 << (interrupt % 64));
-                    }
-                    // A line that is still high is delivered again.
-                    state.external_waiting = true;
-                    self.vm.irq_events.complete(
-                        crate::hypervisor::irq::IrqRoute {
-                            vcpu: self.id,
-                            interrupt,
-                        },
-                        generation,
-                    );
-                }
-            }
-        }
-        let last_irq_state = self.last_irq_state.load(Ordering::Acquire);
-        let timer_shadowed = last_irq_state & IRQ_BIT_TIMER;
-        if timer_shadowed != 0 {
-            let timer_active = super::vgic::is_shadow_virq_pending(vgic, GUEST_TIMER_PPI);
-            if !timer_active {
-                self.irqs_pending
-                    .fetch_and(!IRQ_BIT_TIMER, Ordering::AcqRel);
-                self.irqs_pending_mask
-                    .fetch_or(IRQ_BIT_TIMER, Ordering::Release);
-                self.last_irq_state
-                    .fetch_and(!IRQ_BIT_TIMER, Ordering::AcqRel);
-            }
-        }
+    fn load_interrupts(&self, interface: &mut VgicCpu) {
+        // This looks at the GIC, which is locked once it asks for generations.
+        let route = self.event_routes();
+        let vm = &*self.vm;
+        vm.irq_events.with_deliveries(|generation| {
+            vm.vgic.load(self.gic_index, interface, |interrupt| {
+                generation(route(interrupt))
+            });
+        });
+    }
 
-        if !state.external_injected {
-            return;
-        }
-        let edge_snapshot = *self.external_irqs_edge.lock();
-        let injected_snapshot = *self.external_irqs_injected.lock();
-        if injected_snapshot.iter().all(|word| *word == 0) {
-            state.external_injected = false;
-            return;
-        }
-        let mut completed = [0u64; EXTERNAL_IRQ_BITMAP_WORDS];
-        for (word_index, word) in edge_snapshot.iter().enumerate() {
-            let mut bits = *word & injected_snapshot[word_index];
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                let virq = (word_index * 64 + bit) as u32;
-                if !super::vgic::is_shadow_virq_pending(vgic, virq) {
-                    completed[word_index] |= 1u64 << bit;
-                }
-                bits &= !(1u64 << bit);
+    fn store_interrupts(&self, interface: &mut VgicCpu) {
+        for (interrupt, generation) in self.vm.vgic.store(self.gic_index, interface) {
+            if generation != 0 {
+                let route = self.event_routes()(interrupt);
+                self.vm.irq_events.complete(route, generation);
             }
-        }
-
-        if completed.iter().any(|word| *word != 0) {
-            {
-                let mut pending = self.external_irqs_pending.lock();
-                let mut edge = self.external_irqs_edge.lock();
-                let mut injected = self.external_irqs_injected.lock();
-                for i in 0..EXTERNAL_IRQ_BITMAP_WORDS {
-                    pending[i] &= !completed[i];
-                    edge[i] &= !completed[i];
-                    injected[i] &= !completed[i];
-                }
-                state.external_injected = injected.iter().any(|word| *word != 0);
-            }
-            {
-                let mut changed = self.external_irqs_changed.lock();
-                for i in 0..EXTERNAL_IRQ_BITMAP_WORDS {
-                    changed[i] |= completed[i];
-                }
-            }
-            self.irqs_pending_mask
-                .fetch_or(IRQ_BIT_EXTERNAL_LINE, Ordering::Release);
         }
     }
 
-    fn inject_pending_interrupts(&self, state: &mut VcpuInternalState) {
-        let vgic = &mut state.vgic;
-        let mask = self.irqs_pending_mask.swap(0, Ordering::AcqRel);
-        let pending = self.irqs_pending.load(Ordering::Acquire);
-        let val = pending & mask;
-        let mut shadowed = self.last_irq_state.load(Ordering::Acquire);
-
-        if (mask & IRQ_BIT_TIMER) != 0 {
-            if (val & IRQ_BIT_TIMER) != 0 {
-                let _ = super::vgic::inject_shadow_virq(
-                    vgic,
-                    GUEST_TIMER_PPI,
-                    GUEST_IRQ_PRIORITY,
-                    true,
-                );
+    /// What `irq_events` calls the interrupts that this vCPU handles. Events are
+    /// bound for vCPU 0, but the guest may have an SPI go to any.
+    fn event_routes(&self) -> impl Fn(u32) -> IrqRoute + use<> {
+        let vcpu = self.id;
+        let shares_spis = self.vm.has_gic();
+        move |interrupt| IrqRoute {
+            vcpu: if interrupt >= 32 && shares_spis {
+                0
             } else {
-                let _ = super::vgic::clear_shadow_virq(vgic, GUEST_TIMER_PPI);
-            }
-            shadowed = (shadowed & !IRQ_BIT_TIMER) | (val & IRQ_BIT_TIMER);
-        }
-
-        if (mask & IRQ_BIT_EXTERNAL) != 0 {
-            if (val & IRQ_BIT_EXTERNAL) != 0 {
-                let _ = super::vgic::inject_shadow_virq(vgic, 32, GUEST_IRQ_PRIORITY, true);
-            } else {
-                let _ = super::vgic::clear_shadow_virq(vgic, 32);
-            }
-            shadowed = (shadowed & !IRQ_BIT_EXTERNAL) | (val & IRQ_BIT_EXTERNAL);
-        }
-
-        if (mask & IRQ_BIT_SOFTWARE) != 0 {
-            if (val & IRQ_BIT_SOFTWARE) != 0 {
-                let _ = super::vgic::inject_shadow_virq(vgic, 3, GUEST_IRQ_PRIORITY, false);
-            } else {
-                let _ = super::vgic::clear_shadow_virq(vgic, 3);
-            }
-            shadowed = (shadowed & !IRQ_BIT_SOFTWARE) | (val & IRQ_BIT_SOFTWARE);
-        }
-
-        if mask != 0 {
-            self.last_irq_state.store(shadowed, Ordering::Release);
-        }
-
-        if (mask & IRQ_BIT_EXTERNAL_LINE) != 0 {
-            let changed = {
-                let mut changed = self.external_irqs_changed.lock();
-                let copy = *changed;
-                *changed = [0; EXTERNAL_IRQ_BITMAP_WORDS];
-                copy
-            };
-            let external = *self.external_irqs_pending.lock();
-            for (word_index, word) in changed.iter().enumerate() {
-                let mut bits = *word;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    let virq = (word_index * 64 + bit) as u32;
-                    if (external[word_index] & (1u64 << bit)) == 0 {
-                        let _ = super::vgic::clear_shadow_virq(vgic, virq);
-                    }
-                    bits &= !(1u64 << bit);
-                }
-            }
-        }
-
-        if (mask & IRQ_BIT_EXTERNAL_LINE) == 0 && !state.external_waiting {
-            return;
-        }
-        state.external_waiting = false;
-        let external = *self.external_irqs_pending.lock();
-        let injected_snapshot = *self.external_irqs_injected.lock();
-        for (word_index, word) in external.iter().enumerate() {
-            // Edge IRQs remain pending until the LR is consumed, but must not be
-            // re-injected on every VM exit while the previous LR is still live.
-            let mut bits = *word & !injected_snapshot[word_index];
-            if bits != 0 {
-                // Delivery can fail for want of a list register; look again
-                // on the next entry.
-                state.external_waiting = true;
-                state.external_injected = true;
-            }
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                let virq = (word_index * 64 + bit) as u32;
-                self.vm.irq_events.with_delivery(
-                    crate::hypervisor::irq::IrqRoute {
-                        vcpu: self.id,
-                        interrupt: virq,
-                    },
-                    |generation| {
-                        // A disconnect may have invalidated our earlier
-                        // snapshot. Publish LR, token and injected bit
-                        // together before another registry update runs.
-                        if self.external_irqs_pending.lock()[word_index] & (1u64 << bit) != 0
-                            && super::vgic::inject_shadow_virq(vgic, virq, GUEST_IRQ_PRIORITY, true)
-                        {
-                            self.external_irqs_injected.lock()[word_index] |= 1u64 << bit;
-                            super::vgic::arm_resample(vgic, virq, generation);
-                        }
-                    },
-                );
-                bits &= !(1u64 << bit);
-            }
+                vcpu
+            },
+            interrupt,
         }
     }
 
-    fn decode_kvm_irq(&self, irq: u32) -> Option<u32> {
-        let irq_type = (irq >> KVM_ARM_IRQ_TYPE_SHIFT) & KVM_ARM_IRQ_TYPE_MASK;
-        let irq_num = irq & KVM_ARM_IRQ_NUM_MASK;
-        match irq_type {
-            KVM_ARM_IRQ_TYPE_SPI | KVM_ARM_IRQ_TYPE_PPI => Some(irq_num),
-            KVM_ARM_IRQ_TYPE_CPU => Some(irq_num),
-            _ => None,
+    /// Whether the vCPU has a reason to leave [`VcpuObject::wait_for_interrupt`].
+    fn is_awake(&self) -> bool {
+        if !self.is_on() {
+            return false;
         }
-    }
-
-    fn set_external_irq_line(&self, irq: u32, level: bool, edge: bool) {
-        let Some(virq) = self.decode_kvm_irq(irq) else {
-            return;
-        };
-        let word_index = (virq / 64) as usize;
-        let bit = 1u64 << (virq % 64);
-        if word_index >= EXTERNAL_IRQ_BITMAP_WORDS {
-            return;
-        }
-
-        {
-            let mut pending = self.external_irqs_pending.lock();
-            if level {
-                pending[word_index] |= bit;
-            } else {
-                pending[word_index] &= !bit;
-            }
-        }
-        {
-            let mut edge_bits = self.external_irqs_edge.lock();
-            let mut injected = self.external_irqs_injected.lock();
-            if level && edge {
-                edge_bits[word_index] |= bit;
-            } else if !level {
-                edge_bits[word_index] &= !bit;
-                injected[word_index] &= !bit;
-            }
-        }
-        {
-            let mut changed = self.external_irqs_changed.lock();
-            changed[word_index] |= bit;
-        }
-        self.irqs_pending_mask
-            .fetch_or(IRQ_BIT_EXTERNAL_LINE, Ordering::Release);
-        if level {
-            self.notify_interrupt();
-        }
-    }
-
-    fn has_pending_wfi_interrupt(&self) -> bool {
-        {
-            let mut state = self.state.lock();
-            self.update_virtual_timer_irq(&mut state.guest);
-        }
-
-        let pending = self.irqs_pending.load(Ordering::Acquire);
-        if (pending & (IRQ_BIT_TIMER | IRQ_BIT_EXTERNAL | IRQ_BIT_SOFTWARE)) != 0 {
-            return true;
-        }
-
-        self.external_irqs_pending
-            .lock()
-            .iter()
-            .any(|word| *word != 0)
+        let mut state = self.state.lock();
+        self.update_virtual_timer(&mut state.guest);
+        self.vm.vgic.is_due(self.gic_index, &state.vgic)
     }
 
     fn guest_timer_timeout_ns(&self) -> Option<u64> {
+        if !self.is_on() {
+            return None;
+        }
         let state = self.state.lock();
         let sysregs = &state.guest.sysregs;
         let enabled = (sysregs.cntv_ctl_el0 & TIMER_CTL_ENABLE) != 0;
@@ -675,7 +526,8 @@ impl Aarch64VcpuObject {
 
         let count = guest_virtual_count(sysregs);
         if count >= sysregs.cntv_cval_el0 {
-            return Some(0);
+            // Its interrupt is off at the GIC, or the vCPU would be awake.
+            return None;
         }
 
         let freq = read_cntfrq_el0();
@@ -684,26 +536,6 @@ impl Aarch64VcpuObject {
         }
 
         Some(cycles_to_timeout_ns(sysregs.cntv_cval_el0 - count, freq))
-    }
-
-    /// Have the vCPU notice an interrupt that was just recorded, whether it
-    /// sleeps in WFI or runs.
-    fn notify_interrupt(&self) {
-        self.wfi_waker.wake_all();
-        self.running_cpu.kick();
-    }
-
-    fn prepare_normal_task_and_save_guest(
-        &self,
-        task: &crate::task::Task,
-        vcpu: &mut GuestVcpu,
-        guest_tf: &mut Trapframe,
-    ) {
-        vcpu.sysregs.take_pending_into();
-        vcpu.save(guest_tf);
-
-        let mut task_vcpu = task.vcpu.lock();
-        task_vcpu.set_mode(Mode::User);
     }
 }
 
@@ -719,154 +551,136 @@ impl VcpuObject for Aarch64VcpuObject {
         self.id
     }
 
-    fn inject_interrupt(&self, irq_type: InterruptType) {
-        let bit = match irq_type {
-            InterruptType::Software => IRQ_BIT_SOFTWARE,
-            InterruptType::Timer => IRQ_BIT_TIMER,
-            InterruptType::External => IRQ_BIT_EXTERNAL,
-        };
+    fn as_arch(&self) -> Option<&Vcpu> {
+        Some(self)
+    }
 
-        self.irqs_pending.fetch_or(bit, Ordering::Release);
-        self.irqs_pending_mask.fetch_or(bit, Ordering::Release);
-        self.notify_interrupt();
+    fn handle_firmware_call(&self) -> FirmwareCall {
+        if self.vm.has_kernel_firmware() {
+            super::psci::handle(self)
+        } else {
+            FirmwareCall::Forward
+        }
+    }
+
+    fn inject_interrupt(&self, irq_type: InterruptType) {
+        let vgic = &self.vm.vgic;
+        match irq_type {
+            InterruptType::Software => vgic.set_latch(self.gic_index, SOFTWARE_INTID, true),
+            InterruptType::External => vgic.set_line(self.gic_index, EXTERNAL_INTID, true),
+            // The timer's registers alone decide about its interrupt.
+            InterruptType::Timer => self.signal.notify(),
+        }
     }
 
     fn clear_interrupt(&self, irq_type: InterruptType) {
-        let bit = match irq_type {
-            InterruptType::Software => IRQ_BIT_SOFTWARE,
-            InterruptType::Timer => IRQ_BIT_TIMER,
-            InterruptType::External => IRQ_BIT_EXTERNAL,
-        };
-
-        self.irqs_pending.fetch_and(!bit, Ordering::AcqRel);
-        self.irqs_pending_mask.fetch_or(bit, Ordering::Release);
+        let vgic = &self.vm.vgic;
+        match irq_type {
+            InterruptType::Software => vgic.set_latch(self.gic_index, SOFTWARE_INTID, false),
+            InterruptType::External => vgic.set_line(self.gic_index, EXTERNAL_INTID, false),
+            InterruptType::Timer => {}
+        }
     }
 
     fn set_irq_line(&self, irq: u32, level: bool) {
-        self.set_external_irq_line(irq, level, false);
+        self.vm.vgic.set_line(self.gic_index, irq, level);
     }
 
     fn trigger_irq(&self, irq: u32) {
-        self.set_external_irq_line(irq, true, true);
+        self.vm.vgic.set_latch(self.gic_index, irq, true);
     }
 
     fn wait_for_interrupt(&self, trapframe: &mut Trapframe) {
-        if self.has_pending_wfi_interrupt() {
+        if self.is_awake() {
             return;
         }
-
-        let timeout_ns = self.guest_timer_timeout_ns();
-        if matches!(timeout_ns, Some(0)) {
-            return;
-        }
-
         let Some(task) = mytask() else {
             return;
         };
-        self.wfi_waker.wait_with_timeout_precision(
+        self.signal.waker.wait_with_timeout_precision_until(
             task.get_id(),
             trapframe,
-            timeout_ns,
+            self.guest_timer_timeout_ns(),
             crate::timer::TimerPrecision::Exact,
+            || self.is_awake(),
         );
     }
 
     fn get_reg(&self, index: usize) -> Result<u64, &'static str> {
-        self.state.lock().guest.get_reg(index)
+        let offset = self.vm.counter_offset.load(Ordering::Relaxed);
+        match index {
+            reg::CNTVOFF_EL2 => Ok(offset),
+            reg::CNTVCT_EL0 => Ok(read_cntpct_el0().wrapping_sub(offset)),
+            _ => self.state.lock().guest.get_reg(index),
+        }
     }
 
     fn set_reg(&self, index: usize, value: u64) -> Result<(), &'static str> {
-        self.state.lock().guest.set_reg(index, value)
+        let offset = &self.vm.counter_offset;
+        match index {
+            reg::CNTVOFF_EL2 => offset.store(value, Ordering::Relaxed),
+            reg::CNTVCT_EL0 => {
+                offset.store(read_cntpct_el0().wrapping_sub(value), Ordering::Relaxed);
+            }
+            _ => return self.state.lock().guest.set_reg(index, value),
+        }
+        Ok(())
     }
 
     fn run(&self) -> Result<VmExit, &'static str> {
-        let vm = &self.vm;
-        let mut vcpu = self.state.lock();
+        let mut state = self.state.lock();
+        let state = &mut *state;
         let arch = crate::arch::get_cpu();
         let task = mytask().ok_or("No current task")?;
-        let mut guest_tf = Trapframe::new();
+
+        // From here on a change to the power state or an interrupt makes the
+        // guest exit, unless it is seen below.
+        self.signal.running.enter(arch.get_cpuid());
+        if is_interrupted(&task) {
+            self.signal.running.leave();
+            return Ok(VmExit::HostInterrupt);
+        }
+        if !self.apply_power(state) {
+            self.signal.running.leave();
+            return Ok(VmExit::Wfi);
+        }
 
         save_host_user_fpu(&task);
-        self.running_cpu.enter(arch.get_cpuid());
-
-        {
-            let vcpu_state = &mut *vcpu;
-            self.update_virtual_timer_irq(&mut vcpu_state.guest);
-            self.sync_interrupts(vcpu_state);
-            self.inject_pending_interrupts(vcpu_state);
-        }
-
-        {
-            let vcpu_state = &mut *vcpu;
-            self.setup_for_guest(
-                &task,
-                &mut vcpu_state.guest,
-                &mut vcpu_state.vgic,
-                &vm,
-                true,
-            );
-        }
-        vcpu.guest.restore_fpu();
-        enter_guest(&mut guest_tf, &vcpu.guest, arch);
-
-        loop {
-            self.save_guest_vgic_state(&mut vcpu.vgic);
-            self.restore_host_vgic_state();
-            // Fold completions before returning WFI to userspace, otherwise
-            // the device waiting on resample could never wake the guest again.
-            self.sync_interrupts(&mut vcpu);
-            vcpu.guest.save(&guest_tf);
-
-            match arch_guest_trap_handler(&mut guest_tf, &vm, &mut vcpu.guest) {
-                Some(exit) => {
-                    self.running_cpu.leave();
-                    // Internal re-entry retains VTTBR while HCR disables stage-2
-                    // for host Rust code. Retire it before releasing the IRQ lock
-                    // and returning to a caller that can schedule or run another VM.
-                    super::trap::clear_guest_mode();
-                    // The kernel is built without FP/SIMD, so the guest's
-                    // registers stay live until something else may run.
-                    vcpu.guest.save_fpu();
-                    self.prepare_normal_task_and_save_guest(&task, &mut vcpu.guest, &mut guest_tf);
-                    restore_host_user_fpu(&task);
-                    return Ok(exit);
-                }
-                None => {
-                    vcpu.guest.save(&guest_tf);
-                    {
-                        let vcpu_state = &mut *vcpu;
-                        self.update_virtual_timer_irq(&mut vcpu_state.guest);
-                        // Completions were folded right after the exit.
-                        self.inject_pending_interrupts(vcpu_state);
-                        self.setup_for_guest(
-                            &task,
-                            &mut vcpu_state.guest,
-                            &mut vcpu_state.vgic,
-                            &vm,
-                            // No scheduler switch is possible while the vCPU
-                            // IRQ lock is held, and the world switch retains
-                            // VTTBR until this KVM_RUN returns.
-                            false,
-                        );
-                    }
-                    enter_guest(&mut guest_tf, &vcpu.guest, arch);
-                }
+        self.install(&task, &state.guest);
+        state.guest.restore_fpu();
+        let mut trapframe = Trapframe::new();
+        let exit = loop {
+            self.enter_guest(state, &mut trapframe, arch);
+            let exit =
+                arch_guest_trap_handler(&mut trapframe, &self.vm, self.gic_index, &mut state.guest);
+            state.guest.save(&trapframe);
+            if let Some(exit) = exit {
+                break exit;
             }
-        }
+            if !self.apply_power(state) {
+                break VmExit::Wfi;
+            }
+        };
+
+        self.signal.running.leave();
+        // Internal re-entry retains VTTBR while HCR disables stage-2 for host
+        // Rust code. Retire it before releasing the IRQ lock and returning to a
+        // caller that can schedule or run another VM.
+        super::trap::clear_guest_mode();
+        // The kernel is built without FP/SIMD, so the guest's registers stay
+        // live until something else may run.
+        state.guest.save_fpu();
+        task.vcpu.lock().set_mode(Mode::User);
+        restore_host_user_fpu(&task);
+        Ok(exit)
     }
 }
 
 struct VmInternalState {
-    vcpus: Vec<(VcpuId, Weak<dyn VcpuObject>)>,
+    vcpus: Vec<(VcpuId, Weak<Aarch64VcpuObject>)>,
     memory_slots: MemorySlotManager,
     vmid: u16,
-    fast_path_flags: u32,
-    gic_dist_addr: Option<u64>,
-    gic_cpu_addr: Option<u64>,
-    gic_redist_addr: Option<u64>,
     mmio_devices: Vec<VirtualMmioDeviceRef>,
-    vgic_nr_irqs: u32,
-    vgic_initialized: bool,
 }
 
 pub type Vm = Aarch64VmObject;
@@ -875,7 +689,15 @@ pub struct Aarch64VmObject {
     id: VmId,
     owner_mm: VirtualMemoryManager,
     state: IrqSpinLock<VmInternalState>,
+    vcpu_creation: crate::sync::Mutex<()>,
     irq_events: Arc<crate::hypervisor::irq::InterruptEvents>,
+    /// What a native VMM leaves to the kernel.
+    fast_path_flags: AtomicU32,
+    vgic: Vgic,
+    gic_map: GicMap,
+    /// How far the guest's counter is behind the CPU's.
+    counter_offset: AtomicU64,
+    psci_version: AtomicU32,
     /// Generation and number in the hardware VMID space; 0 before first entry.
     hardware_vmid: AtomicU64,
     /// The vCPU each CPU last ran for this VM.
@@ -903,19 +725,19 @@ impl Aarch64VmObject {
             id,
             owner_mm,
             irq_events: crate::hypervisor::irq::InterruptEvents::new(),
+            fast_path_flags: AtomicU32::new(0),
+            vgic: Vgic::new(),
+            gic_map: GicMap::new(),
+            counter_offset: AtomicU64::new(read_cntpct_el0()),
+            psci_version: AtomicU32::new(DEFAULT_PSCI_VERSION),
             hardware_vmid: AtomicU64::new(0),
             last_vcpu: [const { AtomicU32::new(VcpuId::MAX) }; MAX_NUM_CPUS],
+            vcpu_creation: crate::sync::Mutex::new(()),
             state: IrqSpinLock::new(VmInternalState {
                 vcpus: Vec::new(),
                 memory_slots: MemorySlotManager::new(),
                 vmid,
-                fast_path_flags: 0,
-                gic_dist_addr: None,
-                gic_cpu_addr: None,
-                gic_redist_addr: None,
                 mmio_devices: Vec::new(),
-                vgic_nr_irqs: 64,
-                vgic_initialized: false,
             }),
         })
     }
@@ -932,38 +754,6 @@ impl Aarch64VmObject {
         self.state.lock().vmid
     }
 
-    pub fn set_gic_device_addr(&self, device_id: u64, addr_type: u64, addr: u64) {
-        let mut state = self.state.lock();
-        const KVM_ARM_DEVICE_VGIC_V2: u64 = 0;
-        const KVM_VGIC_V2_ADDR_TYPE_DIST: u64 = 0;
-        const KVM_VGIC_V2_ADDR_TYPE_CPU: u64 = 1;
-
-        if device_id == KVM_ARM_DEVICE_VGIC_V2 {
-            match addr_type {
-                KVM_VGIC_V2_ADDR_TYPE_DIST => state.gic_dist_addr = Some(addr),
-                KVM_VGIC_V2_ADDR_TYPE_CPU => state.gic_cpu_addr = Some(addr),
-                _ => {}
-            }
-        }
-    }
-
-    pub fn gic_mmio_range(&self) -> Option<(u64, u64, Option<u64>)> {
-        let state = self.state.lock();
-        let dist = state.gic_dist_addr?;
-        // GICv3: redist present
-        if state.gic_redist_addr.is_some() {
-            return Some((dist, 0x10000, state.gic_redist_addr));
-        }
-        // GICv2: cpu interface present
-        Some((dist, 0x10000, state.gic_cpu_addr))
-    }
-
-    pub fn set_gicv3_addrs(&self, dist_addr: u64, redist_addr: u64) {
-        let mut state = self.state.lock();
-        state.gic_dist_addr = Some(dist_addr);
-        state.gic_redist_addr = Some(redist_addr);
-    }
-
     pub fn register_mmio_device(&self, device: VirtualMmioDeviceRef) {
         self.state.lock().mmio_devices.push(device);
     }
@@ -978,48 +768,134 @@ impl Aarch64VmObject {
         None
     }
 
-    pub fn set_vgicv3_dist_addr(&self, addr: u64) {
-        self.state.lock().gic_dist_addr = Some(addr);
-    }
-
-    pub fn set_vgicv3_redist_addr(&self, addr: u64) {
-        self.state.lock().gic_redist_addr = Some(addr);
-    }
-
-    pub fn set_vgic_nr_irqs(&self, nr_irqs: u32) {
-        self.state.lock().vgic_nr_irqs = nr_irqs;
-    }
-
-    pub fn vgic_init(&self) -> Result<(), ()> {
-        let mut state = self.state.lock();
-        if state.vgic_initialized {
-            return Ok(());
+    /// Have the kernel emulate the guest's GICv3, with `irqs` interrupts. It
+    /// answers at the addresses the VMM sets with [`Self::set_gic_base`].
+    pub(crate) fn init_gic(&self, irqs: usize) -> Result<(), &'static str> {
+        self.vgic.init(irqs)?;
+        for vcpu in self.live_vcpus() {
+            vcpu.state.lock().vgic.reset();
         }
-        let dist_addr = state.gic_dist_addr.ok_or(())?;
-        let redist_addr = state.gic_redist_addr.ok_or(())?;
-        let nr_irqs = if state.vgic_nr_irqs == 0 {
-            64
-        } else {
-            state.vgic_nr_irqs
-        };
-        let num_lrs = super::vgic::probe_vgic();
-
-        let dist: VirtualMmioDeviceRef =
-            Arc::new(super::vgic_mmio::VgicDist::new(dist_addr, nr_irqs, num_lrs));
-        let redist: VirtualMmioDeviceRef =
-            Arc::new(super::vgic_mmio::VgicRedist::new(redist_addr, num_lrs));
-
-        state.mmio_devices.push(dist);
-        state.mmio_devices.push(redist);
-        state.vgic_initialized = true;
-        drop(state);
-        // crate::println!(
-        //     "[VGIC] INIT: dist={:#x} redist={:#x} nr_irqs={}",
-        //     dist_addr,
-        //     redist_addr,
-        //     nr_irqs
-        // );
         Ok(())
+    }
+
+    pub(crate) fn has_gic(&self) -> bool {
+        self.vgic.is_initialized()
+    }
+
+    /// Where the guest finds the distributor and the first redistributor.
+    pub(crate) fn gic_bases(&self) -> (Option<u64>, Option<u64>) {
+        (self.gic_map.distributor(), self.gic_map.redistributors())
+    }
+
+    pub(crate) fn set_gic_distributor(&self, base: u64) {
+        self.gic_map.set_distributor(base);
+    }
+
+    pub(crate) fn set_gic_redistributors(&self, base: u64) {
+        self.gic_map.set_redistributors(base);
+    }
+
+    /// The registers of the GIC that `ipa` belongs to, and the offset in them.
+    pub(super) fn gic_frame(&self, ipa: u64) -> Option<(Frame, u64)> {
+        self.vgic.decode(&self.gic_map, ipa)
+    }
+
+    pub(super) fn vgic(&self) -> &Vgic {
+        &self.vgic
+    }
+
+    /// Read a 32-bit register of the distributor or, with a `vcpu`, of its
+    /// redistributor, to save it.
+    pub(crate) fn gic_register(&self, vcpu: Option<&Vcpu>, offset: u64) -> u32 {
+        let frame = Self::frame_of(vcpu);
+        self.vgic.read(Accessor::Vmm, frame, offset, 4) as u32
+    }
+
+    /// Restore a register that [`Self::gic_register`] has read.
+    pub(crate) fn set_gic_register(&self, vcpu: Option<&Vcpu>, offset: u64, value: u32) {
+        let frame = Self::frame_of(vcpu);
+        self.vgic
+            .write(Accessor::Vmm, frame, offset, 4, value.into());
+    }
+
+    fn frame_of(vcpu: Option<&Vcpu>) -> Frame {
+        vcpu.map_or(Frame::Distributor, |vcpu| {
+            Frame::Redistributor(vcpu.gic_index)
+        })
+    }
+
+    /// The lines of the 32 interrupts from `first` on.
+    pub(crate) fn gic_lines(&self, vcpu: &Vcpu, first: usize) -> u32 {
+        self.vgic.read_lines(vcpu.gic_index, first)
+    }
+
+    pub(crate) fn set_gic_lines(&self, vcpu: &Vcpu, first: usize, lines: u32) {
+        self.vgic.write_lines(vcpu.gic_index, first, lines);
+    }
+
+    pub(super) fn has_kernel_firmware(&self) -> bool {
+        self.fast_path_flags.load(Ordering::Relaxed) & FAST_PATH_FIRMWARE != 0
+    }
+
+    /// Set the line of an interrupt, for the vCPU `vcpu` if each has its own.
+    pub(crate) fn set_irq_line(&self, vcpu: VcpuId, irq: u32, level: bool) -> bool {
+        self.raise(vcpu, irq, |cpu| self.vgic.set_line(cpu, irq, level))
+    }
+
+    /// Make an interrupt pending once.
+    pub(crate) fn trigger_irq(&self, vcpu: VcpuId, irq: u32) -> bool {
+        self.raise(vcpu, irq, |cpu| self.vgic.set_latch(cpu, irq, true))
+    }
+
+    /// `false` if there is no such interrupt or vCPU.
+    fn raise(&self, vcpu: VcpuId, irq: u32, change: impl FnOnce(usize)) -> bool {
+        let shared = irq >= 32 && self.has_gic();
+        let cpu = self.vgic.state.lock().cpu_by_id(vcpu);
+        let known = self.vgic.has_irq(irq) && (cpu.is_some() || shared);
+        if known {
+            change(cpu.unwrap_or(0));
+        }
+        known
+    }
+
+    pub(crate) fn psci_version(&self) -> u32 {
+        self.psci_version.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_psci_version(&self, version: u32) {
+        self.psci_version.store(version, Ordering::Relaxed);
+    }
+
+    fn live_vcpus(&self) -> Vec<Arc<Vcpu>> {
+        let state = self.state.lock();
+        let vcpus = state.vcpus.iter();
+        vcpus.filter_map(|(_, vcpu)| vcpu.upgrade()).collect()
+    }
+
+    pub(crate) fn find_vcpu(&self, vcpu_id: VcpuId) -> Option<Arc<Vcpu>> {
+        let state = self.state.lock();
+        let (_, vcpu) = state.vcpus.iter().find(|(id, _)| *id == vcpu_id)?;
+        vcpu.upgrade()
+    }
+
+    /// The vCPU with these affinity fields, as in `MPIDR_EL1`.
+    pub(crate) fn vcpu_by_affinity(&self, fields: u64) -> Option<Arc<Vcpu>> {
+        let mut vcpus = self.live_vcpus().into_iter();
+        vcpus.find(|vcpu| u64::from(affinity(vcpu.id)) == fields)
+    }
+
+    /// Whether a vCPU is on among those whose affinity is `fields` under
+    /// `mask`. `None` if there are none.
+    pub(crate) fn is_any_on(&self, fields: u64, mask: u64) -> Option<bool> {
+        self.live_vcpus()
+            .iter()
+            .filter(|vcpu| u64::from(affinity(vcpu.id)) & mask == fields)
+            .map(|vcpu| vcpu.is_on())
+            .reduce(|any, on| any || on)
+    }
+
+    pub(crate) fn power_off_all(&self) {
+        self.live_vcpus().iter().for_each(|vcpu| vcpu.power_off());
     }
 
     /// The slot of `gpa`, and the generation that `map_stage2_page` needs for a
@@ -1108,31 +984,12 @@ impl Aarch64VmObject {
 
     pub fn vcpu_count(&self) -> usize {
         let state = self.state.lock();
-        let alive = |vcpu: &&(VcpuId, Weak<dyn VcpuObject>)| vcpu.1.strong_count() != 0;
+        let alive = |vcpu: &&(VcpuId, Weak<Vcpu>)| vcpu.1.strong_count() != 0;
         state.vcpus.iter().filter(alive).count()
     }
 
     pub fn get_vcpu(&self, vcpu_id: VcpuId) -> Option<Arc<dyn VcpuObject>> {
-        let state = self.state.lock();
-        let (_, vcpu) = state.vcpus.iter().find(|(id, _)| *id == vcpu_id)?;
-        vcpu.upgrade()
-    }
-
-    pub fn send_sgi1r(&self, source: VcpuId, value: u64) {
-        let interrupt = ((value >> 24) & 0xf) as u32;
-        let targets: Vec<_> = self
-            .state
-            .lock()
-            .vcpus
-            .iter()
-            .filter(|(id, _)| sgi1r_targets_vcpu(value, source, *id))
-            .filter_map(|(_, vcpu)| vcpu.upgrade())
-            .collect();
-        // Queue through the existing edge IRQ path, retaining pending SGIs if
-        // all list registers are occupied. Never execute the host SGI register.
-        for target in targets {
-            target.trigger_irq(interrupt);
-        }
+        self.find_vcpu(vcpu_id).map(|vcpu| vcpu as _)
     }
 
     fn set_memory_region_impl(
@@ -1181,6 +1038,11 @@ impl HostMappingObserver for Aarch64VmObject {
     }
 }
 
+use scarlet_abi::hypervisor::*;
+
+/// The interrupts of a GIC for a native VMM, enough for 224 devices.
+const NATIVE_GIC_IRQS: usize = 256;
+
 impl VmObject for Aarch64VmObject {
     fn irq_events(&self) -> &Arc<crate::hypervisor::irq::InterruptEvents> {
         &self.irq_events
@@ -1197,14 +1059,23 @@ impl VmObject for Aarch64VmObject {
         if !super::super::is_hv_available() {
             return Err("EL2 is not available");
         }
-        let vcpu: Arc<dyn VcpuObject> = Aarch64VcpuObject::new(vcpu_id, self);
+        // Serialize creations: a vCPU takes the place of a former one with the
+        // same ID in the GIC.
+        let _creation = self.vcpu_creation.lock();
         {
             let mut state = self.state.lock();
             state.vcpus.retain(|(_, vcpu)| vcpu.strong_count() != 0);
             if state.vcpus.iter().any(|(id, _)| *id == vcpu_id) {
                 return Err("vCPU ID already exists");
             }
-            state.vcpus.push((vcpu_id, Arc::downgrade(&vcpu)));
+        }
+        let vcpu = Aarch64VcpuObject::new(vcpu_id, self)?;
+        let mut state = self.state.lock();
+        let is_first = state.vcpus.is_empty();
+        state.vcpus.push((vcpu_id, Arc::downgrade(&vcpu)));
+        drop(state);
+        if self.has_kernel_firmware() && !is_first {
+            vcpu.set_on(false);
         }
         self.irq_events.replay_levels(vcpu_id);
         Ok(vcpu)
@@ -1231,8 +1102,7 @@ impl VmObject for Aarch64VmObject {
 impl ControlOps for Aarch64VmObject {
     fn control(&self, command: u32, arg: usize) -> Result<i32, &'static str> {
         match command {
-            scarlet_abi::hypervisor::VM_CREATE_IRQ_EVENT
-            | scarlet_abi::hypervisor::VM_REMOVE_IRQ_EVENT => {
+            VM_CREATE_IRQ_EVENT | VM_REMOVE_IRQ_EVENT => {
                 crate::hypervisor::irq::native_control(self.id, command, arg)
             }
             vm_ctl::SET_MEMORY_REGION => {
@@ -1256,8 +1126,30 @@ impl ControlOps for Aarch64VmObject {
                 Ok(0)
             }
             vm_ctl::GET_VCPU_COUNT => Ok(self.vcpu_count() as i32),
-            vm_ctl::SET_FAST_PATH => {
-                self.state.lock().fast_path_flags = arg as u32;
+            VM_SET_FAST_PATH => {
+                self.fast_path_flags.store(arg as u32, Ordering::Relaxed);
+                Ok(0)
+            }
+            VM_SET_IRQ_LINE => {
+                // SAFETY: the record consists of integers.
+                let line: VmIrqLine = unsafe { read_record(arg) }?;
+                if line.reserved != 0
+                    || !self.set_irq_line(line.vcpu, line.interrupt, line.level != 0)
+                {
+                    return Err("No such interrupt");
+                }
+                Ok(0)
+            }
+            VM_CREATE_INTERRUPT_CONTROLLER => {
+                // SAFETY: the record consists of integers.
+                let gic: VmInterruptController = unsafe { read_record(arg) }?;
+                const DISTRIBUTOR_ALIGNMENT: u64 = 0x1_0000;
+                if (gic.distributor | gic.redistributors) % DISTRIBUTOR_ALIGNMENT != 0 {
+                    return Err("Misaligned interrupt controller");
+                }
+                self.init_gic(NATIVE_GIC_IRQS)?;
+                self.set_gic_distributor(gic.distributor);
+                self.set_gic_redistributors(gic.redistributors);
                 Ok(0)
             }
             _ => Err("Unsupported VM control command"),
@@ -1266,17 +1158,16 @@ impl ControlOps for Aarch64VmObject {
 
     fn supported_control_commands(&self) -> Vec<(u32, &'static str)> {
         alloc::vec![
-            (
-                scarlet_abi::hypervisor::VM_CREATE_IRQ_EVENT,
-                "Create virtual interrupt event"
-            ),
-            (
-                scarlet_abi::hypervisor::VM_REMOVE_IRQ_EVENT,
-                "Disconnect virtual interrupt event"
-            ),
+            (VM_CREATE_IRQ_EVENT, "Create virtual interrupt event"),
+            (VM_REMOVE_IRQ_EVENT, "Disconnect virtual interrupt event"),
             (vm_ctl::SET_MEMORY_REGION, "Set memory region"),
             (vm_ctl::GET_VCPU_COUNT, "Get vCPU count"),
-            (vm_ctl::SET_FAST_PATH, "Set fast path flags"),
+            (VM_SET_FAST_PATH, "Set fast path flags"),
+            (VM_SET_IRQ_LINE, "Set an interrupt line"),
+            (
+                VM_CREATE_INTERRUPT_CONTROLLER,
+                "Create an interrupt controller"
+            ),
         ]
     }
 }

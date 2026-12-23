@@ -26,6 +26,9 @@ const SYS_FAR_EL12: u32 = sys_reg(3, 5, 6, 0, 0);
 const SYS_CPACR_EL12: u32 = sys_reg(3, 5, 1, 0, 2);
 const SYS_CONTEXTIDR_EL12: u32 = sys_reg(3, 5, 13, 0, 1);
 const SYS_CNTKCTL_EL12: u32 = sys_reg(3, 5, 14, 1, 0);
+// At EL2 with E2H set, the names without a suffix mean the EL2 virtual timer.
+pub(super) const SYS_CNTV_CTL_EL02: u32 = sys_reg(3, 5, 14, 3, 1);
+pub(super) const SYS_CNTV_CVAL_EL02: u32 = sys_reg(3, 5, 14, 3, 2);
 
 /// Build a system register encoding in the pre-shifted format used by
 /// read_sysreg / write_sysreg.  `value << 5` yields the instruction bits
@@ -118,32 +121,42 @@ fn guest_context_active() -> bool {
 
 #[inline(always)]
 fn read_guest_sysregs() -> GuestSystemRegs {
-    let cntv_ctl_el0: u64;
-    let cntv_cval_el0: u64;
     let cntvoff_el2: u64;
     let tpidr_el1: u64;
     let tpidr_el0: u64;
     let tpidrro_el0: u64;
     let sp_el0: u64;
+    let par_el1: u64;
+    let csselr_el1: u64;
+    let mdscr_el1: u64;
+    let vmpidr_el2: u64;
 
-    // SAFETY: guest timer state is read from architected timer registers
-    // while executing at EL2 in guest context (HCR_EL2.VM=1, TGE=0).
+    let cntv_ctl_el0 = read_sysreg::<{ SYS_CNTV_CTL_EL02 }>();
+    // Keep the guest's timer from interrupting the host.
+    write_sysreg::<{ SYS_CNTV_CTL_EL02 }>(0);
+
+    // SAFETY: this only reads registers that hold guest state while executing
+    // at EL2 in guest context (HCR_EL2.VM=1, TGE=0).
     unsafe {
         asm!(
             "mrs {sp_el0}, sp_el0",
             "mrs {tpidr_el1}, tpidr_el1",
             "mrs {tpidr_el0}, tpidr_el0",
             "mrs {tpidrro_el0}, tpidrro_el0",
-            "mrs {cntv_ctl_el0}, cntv_ctl_el0",
-            "mrs {cntv_cval_el0}, cntv_cval_el0",
             "mrs {cntvoff_el2}, cntvoff_el2",
+            "mrs {par_el1}, par_el1",
+            "mrs {csselr_el1}, csselr_el1",
+            "mrs {mdscr_el1}, mdscr_el1",
+            "mrs {vmpidr_el2}, vmpidr_el2",
             sp_el0 = out(reg) sp_el0,
             tpidr_el1 = out(reg) tpidr_el1,
             tpidr_el0 = out(reg) tpidr_el0,
             tpidrro_el0 = out(reg) tpidrro_el0,
-            cntv_ctl_el0 = out(reg) cntv_ctl_el0,
-            cntv_cval_el0 = out(reg) cntv_cval_el0,
             cntvoff_el2 = out(reg) cntvoff_el2,
+            par_el1 = out(reg) par_el1,
+            csselr_el1 = out(reg) csselr_el1,
+            mdscr_el1 = out(reg) mdscr_el1,
+            vmpidr_el2 = out(reg) vmpidr_el2,
             options(nostack),
         );
     }
@@ -169,11 +182,15 @@ fn read_guest_sysregs() -> GuestSystemRegs {
         cntkctl_el1: read_sysreg::<{ SYS_CNTKCTL_EL12 }>(),
         tpidr_el1,
         cntv_ctl_el0,
-        cntv_cval_el0,
+        cntv_cval_el0: read_sysreg::<{ SYS_CNTV_CVAL_EL02 }>(),
         cntvoff_el2,
         sp_el0,
         tpidr_el0,
         tpidrro_el0,
+        par_el1,
+        csselr_el1,
+        mdscr_el1,
+        vmpidr_el2,
     }
 }
 
@@ -186,6 +203,73 @@ fn read_guest_sysregs() -> GuestSystemRegs {
 /// Must be called only while guest context is still active.
 pub unsafe extern "C" fn capture_guest_sysregs() {
     publish_guest_sysregs(read_guest_sysregs());
+    capture_fault_addresses();
+}
+
+/// `HPFAR_EL2` and `FAR_EL2` of the last exit on each CPU, and whether the
+/// first is valid.
+struct FaultAddresses(UnsafeCell<(u64, u64, bool)>);
+
+// SAFETY: as for `PendingSnapshot`.
+unsafe impl Sync for FaultAddresses {}
+
+static FAULT_ADDRESSES: [FaultAddresses; MAX_NUM_CPUS] =
+    [const { FaultAddresses(UnsafeCell::new((0, 0, false))) }; MAX_NUM_CPUS];
+
+/// Read the addresses of a stage-2 fault while the guest's stage 1 is loaded.
+///
+/// The architecture does not define `HPFAR_EL2` for a permission fault outside
+/// a stage-1 walk. `FAR_EL2` has to be translated then, which fails if the
+/// guest has changed the mapping since.
+fn capture_fault_addresses() {
+    const S1PTW_AND_FAULT_TYPE: u64 = (1 << 7) | 0x3c;
+    const PERMISSION_FAULT: u64 = 0x0c;
+
+    let (esr, far, mut hpfar): (u64, u64, u64);
+    // SAFETY: these registers describe the exit at hand and are only read.
+    unsafe {
+        asm!(
+            "mrs {esr}, esr_el2",
+            "mrs {far}, far_el2",
+            "mrs {hpfar}, hpfar_el2",
+            esr = out(reg) esr,
+            far = out(reg) far,
+            hpfar = out(reg) hpfar,
+            options(nomem, nostack),
+        );
+    }
+    let mut valid = true;
+    let is_guest_abort = matches!(esr >> 26 & 0x3f, 0x20 | 0x24);
+    if is_guest_abort && esr & S1PTW_AND_FAULT_TYPE == PERMISSION_FAULT {
+        let par: u64;
+        // SAFETY: with TGE clear this uses the guest's translation regime. The
+        // guest's PAR_EL1 has been saved already.
+        unsafe {
+            asm!(
+                "at s1e1r, {far}",
+                "isb",
+                "mrs {par}, par_el1",
+                far = in(reg) far,
+                par = out(reg) par,
+                options(nostack),
+            );
+        }
+        valid = par & 1 == 0;
+        hpfar = (par & 0x000f_ffff_ffff_f000) >> 8;
+    }
+    if let Some(slot) = FAULT_ADDRESSES.get(current_host_cpu_id_from_mpidr()) {
+        // SAFETY: only this CPU uses its slot, on its way out of a guest.
+        unsafe { *slot.0.get() = (hpfar, far, valid) };
+    }
+}
+
+/// `HPFAR_EL2` and `FAR_EL2` of this CPU's last guest exit. `None` if the guest
+/// has to repeat the access for the first.
+pub(super) fn fault_addresses() -> Option<(u64, u64)> {
+    let slot = FAULT_ADDRESSES.get(current_host_cpu_id_from_mpidr())?;
+    // SAFETY: as in `capture_fault_addresses`.
+    let (hpfar, far, valid) = unsafe { *slot.0.get() };
+    valid.then_some((hpfar, far))
 }
 
 /// Leave the registers of a guest that just exited for the next
@@ -228,6 +312,11 @@ pub struct GuestSystemRegs {
     pub tpidr_el0: u64,
     pub tpidrro_el0: u64,
     pub cntkctl_el1: u64,
+    pub par_el1: u64,
+    pub csselr_el1: u64,
+    pub mdscr_el1: u64,
+    /// What the guest reads from `MPIDR_EL1`.
+    pub vmpidr_el2: u64,
 }
 
 impl GuestSystemRegs {
@@ -291,24 +380,31 @@ impl GuestSystemRegs {
         write_sysreg::<{ SYS_CONTEXTIDR_EL12 }>(self.contextidr_el1);
         write_sysreg::<{ SYS_CNTKCTL_EL12 }>(self.cntkctl_el1);
 
-        // SAFETY: guest timer state is restored to architected timer registers
-        // while executing at EL2.
+        write_sysreg::<{ SYS_CNTV_CVAL_EL02 }>(self.cntv_cval_el0);
+        write_sysreg::<{ SYS_CNTV_CTL_EL02 }>(self.cntv_ctl_el0);
+
+        // SAFETY: these registers hold guest state while a guest is loaded, and
+        // the kernel executes at EL2.
         unsafe {
             asm!(
                 "msr tpidr_el1, {tpidr_el1}",
-                "msr cntv_ctl_el0, {cntv_ctl_el0}",
-                "msr cntv_cval_el0, {cntv_cval_el0}",
                 "msr cntvoff_el2, {cntvoff_el2}",
                 "msr sp_el0, {sp_el0}",
                 "msr tpidr_el0, {tpidr_el0}",
                 "msr tpidrro_el0, {tpidrro_el0}",
+                "msr par_el1, {par_el1}",
+                "msr csselr_el1, {csselr_el1}",
+                "msr mdscr_el1, {mdscr_el1}",
+                "msr vmpidr_el2, {vmpidr_el2}",
                 tpidr_el1 = in(reg) self.tpidr_el1,
-                cntv_ctl_el0 = in(reg) self.cntv_ctl_el0,
-                cntv_cval_el0 = in(reg) self.cntv_cval_el0,
                 cntvoff_el2 = in(reg) self.cntvoff_el2,
                 sp_el0 = in(reg) self.sp_el0,
                 tpidr_el0 = in(reg) self.tpidr_el0,
                 tpidrro_el0 = in(reg) self.tpidrro_el0,
+                par_el1 = in(reg) self.par_el1,
+                csselr_el1 = in(reg) self.csselr_el1,
+                mdscr_el1 = in(reg) self.mdscr_el1,
+                vmpidr_el2 = in(reg) self.vmpidr_el2,
                 options(nostack),
             );
         }

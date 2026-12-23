@@ -4,6 +4,7 @@ pub mod csr;
 pub mod guest_vcpu;
 pub mod mmu;
 pub mod reg_index;
+pub(crate) mod sbi;
 pub mod switch;
 pub mod trap;
 pub mod vm;
@@ -14,7 +15,7 @@ use alloc::sync::Arc;
 pub use guest_vcpu::GuestVcpu;
 pub use switch::{arch_guest_trap_exit, arch_run_guest_loop};
 pub use trap::{arch_guest_trap_handler, clear_guest_mode, is_from_guest};
-pub use vm::{Riscv64VmObject, Vm};
+pub use vm::{Riscv64VmObject, Vcpu, Vm};
 
 use crate::{
     arch::hv::csr::{
@@ -47,7 +48,7 @@ pub fn init_hv_per_cpu(cpu_id: usize) {
     write_hstatus(HSTATUS_VTW); // An idle guest gives the hart back
     write_hcounteren(0x2); // Enable guest access to the time register (rdtime)
     write_hgatp(0); // Start with no guest page tables mapped
-    write_htimedelta(0); // Guests see the host's time
+    write_htimedelta(0); // Each guest entry sets it
 
     // Delegate virtual supervisor software, timer, and external interrupts to guest mode by default
     write_hideleg(
@@ -59,6 +60,7 @@ pub fn init_hv_per_cpu(cpu_id: usize) {
     // Delegate common exceptions to guest mode by default (guest can always modify this later)
     write_hedeleg(
         1 << EXCEPTION_INSTRUCTION_ADDRESS_MISALIGNED
+            | 1 << EXCEPTION_ILLEGAL_INSTRUCTION
             | 1 << EXCEPTION_BREAKPOINT
             | 1 << EXCEPTION_ENVIRONMENT_CALL_FROM_UMODE_OR_VUMODE
             | 1 << EXCEPTION_INSTRUCTION_PAGE_FAULT

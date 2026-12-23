@@ -24,6 +24,8 @@ pub struct GuestVcpu {
     vm_id: u32,
     vcpu_id: u32,
     sbi_timer_next_event: u64,
+    scounteren: u64,
+    senvcfg: u64,
 }
 
 impl GuestVcpu {
@@ -41,7 +43,46 @@ impl GuestVcpu {
             vm_id,
             vcpu_id,
             sbi_timer_next_event: u64::MAX,
+            // The time, as the host lets the guest read it.
+            scounteren: 0x2,
+            senvcfg: 0,
         }
+    }
+
+    /// The state in which firmware starts a hart, apart from its registers.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.vm_id, self.vcpu_id);
+    }
+
+    /// Exchange the CSRs that guest and host share with the ones on the hart.
+    pub fn swap_shared_csrs(&mut self) {
+        let hart = (csr::read_scounteren(), csr::read_senvcfg());
+        csr::write_scounteren(self.scounteren);
+        csr::write_senvcfg(self.senvcfg);
+        (self.scounteren, self.senvcfg) = hart;
+    }
+
+    /// Have the guest take an exception at its current instruction, as the hart
+    /// would. `trapframe` is that of its last exit.
+    pub fn take_exception(&mut self, trapframe: &mut Trapframe, cause: u64, value: u64) {
+        const SIE: u64 = 1 << 1;
+        const SPIE: u64 = 1 << 5;
+        const SPP: u64 = 1 << 8;
+        let old = self.csrs.sstatus;
+        let mut sstatus = old & !(SIE | SPIE | SPP);
+        if old & SIE != 0 {
+            sstatus |= SPIE;
+        }
+        if self.mode == Mode::GuestKernel {
+            sstatus |= SPP;
+        }
+        self.csrs.sstatus = sstatus;
+        self.csrs.sepc = trapframe.get_current_pc();
+        self.csrs.scause = cause;
+        self.csrs.stval = value;
+        self.mode = Mode::GuestKernel;
+        // Only interrupts are vectored.
+        trapframe.set_pc(self.csrs.stvec & !0x3);
     }
 
     pub fn store(&mut self, vcpu: &Vcpu) {
@@ -223,6 +264,8 @@ impl GuestVcpu {
             reg::SATP => Ok(self.csrs.satp),
             reg::SSCRATCH => Ok(self.csrs.sscratch),
             reg::SIE => Ok(self.csrs.sie),
+            reg::SCOUNTEREN => Ok(self.scounteren),
+            reg::SENVCFG => Ok(self.senvcfg),
             i if reg::IS_FREG(i) => {
                 let fidx = (i - reg::FREG_BASE) as usize;
                 if fidx < 32 {
@@ -285,6 +328,14 @@ impl GuestVcpu {
                 self.csrs.sie = value;
                 Ok(())
             }
+            reg::SCOUNTEREN => {
+                self.scounteren = value;
+                Ok(())
+            }
+            reg::SENVCFG => {
+                self.senvcfg = value;
+                Ok(())
+            }
             i if reg::IS_FREG(i) => {
                 let fidx = (i - reg::FREG_BASE) as usize;
                 if fidx < 32 {
@@ -315,5 +366,34 @@ impl GuestVcpu {
         other.mode = self.mode;
         other.csrs = self.csrs;
         other.sbi_timer_next_event = self.sbi_timer_next_event;
+        other.scounteren = self.scounteren;
+        other.senvcfg = self.senvcfg;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test_case]
+    fn exceptions_enter_the_handler_of_the_guest() {
+        const SIE: u64 = 1 << 1;
+        const SPIE: u64 = 1 << 5;
+        const SPP: u64 = 1 << 8;
+        let mut guest = GuestVcpu::new(0, 0);
+        guest.set_mode(Mode::GuestUser);
+        guest.set_reg(reg::STVEC, 0x8000_1001).unwrap();
+        guest.set_reg(reg::SSTATUS, SIE | SPP).unwrap();
+        let mut trapframe = Trapframe::new();
+        trapframe.set_pc(0x1234);
+        guest.take_exception(&mut trapframe, 2, 0xc000_2573);
+        assert_eq!(trapframe.get_current_pc(), 0x8000_1000);
+        assert_eq!(guest.get_mode(), Mode::GuestKernel);
+        assert_eq!(guest.get_reg(reg::SSTATUS), Ok(SPIE));
+        assert_eq!(guest.get_reg(reg::SEPC), Ok(0x1234));
+        assert_eq!(guest.get_reg(reg::SCAUSE), Ok(2));
+        assert_eq!(guest.get_reg(reg::STVAL), Ok(0xc000_2573));
+        guest.take_exception(&mut trapframe, 2, 0);
+        assert_eq!(guest.get_reg(reg::SSTATUS), Ok(SPP));
     }
 }

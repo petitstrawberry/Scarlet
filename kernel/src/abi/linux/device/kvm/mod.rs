@@ -7,19 +7,19 @@
 
 extern crate alloc;
 
-use crate::sync::{IrqRwSpinLock, Once};
+use crate::sync::{IrqRwSpinLock, IrqSpinLock, Once};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
-use crate::abi::linux::generic::LinuxAbi;
+use crate::abi::linux::generic::{LinuxAbi, errno};
 use crate::device::manager::DeviceManager;
 use crate::device::{Device, DeviceType};
 use crate::fs::{FileMetadata, FilePermission, FileType};
 use crate::hypervisor::irq::{IrqRoute, VmInterruptTarget};
 use crate::hypervisor::memory::MemorySlotFlags;
-use crate::hypervisor::types::InterruptType;
+use crate::hypervisor::types::{FirmwareCall, InterruptType, MmioExtend};
 use crate::hypervisor::vm::VmObject;
 use crate::hypervisor::{VcpuObject, VmRef};
 use crate::ipc::counter::CounterObject;
@@ -55,6 +55,70 @@ pub use riscv64::KvmRegs;
 
 const KVMIO: u32 = 0xAE;
 
+/// The error number an ioctl fails with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Errno(pub usize);
+
+pub(super) const EINVAL: Errno = Errno(errno::EINVAL);
+pub(super) const EFAULT: Errno = Errno(errno::EFAULT);
+
+impl From<()> for Errno {
+    fn from(_: ()) -> Self {
+        EINVAL
+    }
+}
+
+/// `None` if the ioctl is unknown.
+pub type IoctlResult = Result<Option<usize>, Errno>;
+
+/// Records that userspace passes to an ioctl.
+///
+/// # Safety
+///
+/// Every bit pattern is a valid value, and there is no padding.
+pub(super) unsafe trait UserRecord: Copy {}
+
+// SAFETY: integers and C records of integers without gaps.
+unsafe impl UserRecord for u32 {}
+unsafe impl UserRecord for u64 {}
+unsafe impl UserRecord for KvmUserspaceMemoryRegion {}
+unsafe impl UserRecord for KvmCreateDevice {}
+unsafe impl UserRecord for KvmIoEventFd {}
+unsafe impl UserRecord for KvmIrqFd {}
+unsafe impl UserRecord for KvmDeviceAttr {}
+unsafe impl UserRecord for KvmIrqLevel {}
+unsafe impl UserRecord for KvmRegs {}
+unsafe impl UserRecord for arch::KvmOneReg {}
+
+pub(super) fn read_user_bytes(address: usize, bytes: &mut [u8]) -> Result<(), Errno> {
+    let task = mytask().ok_or(EINVAL)?;
+    crate::library::std::usercopy::copy_from_user(&task, address, bytes).map_err(|_| EFAULT)
+}
+
+pub(super) fn write_user_bytes(address: usize, bytes: &[u8]) -> Result<(), Errno> {
+    let task = mytask().ok_or(EINVAL)?;
+    crate::library::std::usercopy::copy_to_user(&task, address, bytes).map_err(|_| EFAULT)
+}
+
+pub(super) fn read_user<T: UserRecord>(address: usize) -> Result<T, Errno> {
+    let mut value = core::mem::MaybeUninit::<T>::zeroed();
+    // SAFETY: the bytes are initialized and belong to `value` alone.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(value.as_mut_ptr().cast(), core::mem::size_of::<T>())
+    };
+    read_user_bytes(address, bytes)?;
+    // SAFETY: any content is valid for a UserRecord.
+    Ok(unsafe { value.assume_init() })
+}
+
+pub(super) fn write_user<T: UserRecord>(address: usize, value: &T) -> Result<(), Errno> {
+    // SAFETY: a UserRecord has no padding, so all its bytes are initialized.
+    let bytes = unsafe {
+        core::slice::from_raw_parts((value as *const T).cast(), core::mem::size_of::<T>())
+    };
+    write_user_bytes(address, bytes)
+}
+
 const fn io_none(ty: u32, nr: u32) -> u32 {
     (ty << 8) | nr
 }
@@ -78,6 +142,7 @@ pub const KVM_CHECK_EXTENSION: u32 = io_none(KVMIO, 0x03);
 pub const KVM_GET_VCPU_MMAP_SIZE: u32 = io_none(KVMIO, 0x04);
 pub const KVM_CREATE_VCPU: u32 = io_none(KVMIO, 0x41);
 pub const KVM_RUN: u32 = io_none(KVMIO, 0x80);
+const KVM_GET_REG_LIST: u32 = io_read_write(KVMIO, 0xb0, 8);
 pub const KVM_CREATE_IRQCHIP: u32 = io_none(KVMIO, 0x60);
 const KVM_CREATE_DEVICE: u32 =
     io_read_write(KVMIO, 0xe0, core::mem::size_of::<KvmCreateDevice>() as u32);
@@ -121,7 +186,7 @@ pub const KVM_GET_REGS: u32 = io_read(KVMIO, 0x81, 256);
 pub const KVM_GET_ONE_REG: u32 = io_write(KVMIO, 0xAB, 16);
 
 pub const KVM_MP_STATE_RUNNABLE: u32 = 0;
-pub const KVM_MP_STATE_STOPPED: u32 = 1;
+pub const KVM_MP_STATE_STOPPED: u32 = 5;
 
 const KVM_API_VERSION: usize = 12;
 
@@ -208,7 +273,7 @@ struct KvmIrqFd {
 
 fn irqfd_route(gsi: u32) -> Result<IrqRoute, ()> {
     #[cfg(target_arch = "aarch64")]
-    let interrupt = gsi.checked_add(32).filter(|irq| *irq < 256).ok_or(())?;
+    let interrupt = gsi.checked_add(32).filter(|irq| *irq < 1020).ok_or(())?;
     #[cfg(target_arch = "riscv64")]
     let interrupt = arch::irqfd_route_to_vcpu_irq(gsi);
     Ok(IrqRoute { vcpu: 0, interrupt })
@@ -263,9 +328,10 @@ pub struct KvmDeviceAttr {
     pub addr: u64,
 }
 
-struct KvmCreatedDevice {
-    vm: VmRef,
+pub struct KvmCreatedDevice {
+    pub(super) vm: VmRef,
     device_type: u32,
+    state: arch::DeviceState,
 }
 
 impl StreamOps for KvmCreatedDevice {
@@ -279,12 +345,8 @@ impl StreamOps for KvmCreatedDevice {
 }
 
 impl ControlOps for KvmCreatedDevice {
-    fn control(&self, command: u32, arg: usize) -> Result<i32, &'static str> {
-        match handle_device_ioctl(command, arg, &self.vm, self.device_type) {
-            Ok(Some(value)) => i32::try_from(value).map_err(|_| "KVM ioctl return out of range"),
-            Ok(None) => Err("Unsupported KVM device ioctl"),
-            Err(_) => Err("KVM device ioctl failed"),
-        }
+    fn control(&self, _command: u32, _arg: usize) -> Result<i32, &'static str> {
+        Err("Use ioctl dispatch, not ControlOps")
     }
 }
 
@@ -346,12 +408,6 @@ impl FileObject for KvmCreatedDevice {
 pub struct KvmIrqLevel {
     pub irq: u32,
     pub level: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct KvmMpState {
-    pub mp_state: u32,
 }
 
 #[repr(C)]
@@ -453,12 +509,20 @@ struct KvmRunPageEntry {
     vcpu_key: usize,
     vm_key: usize,
     page: Arc<KvmRunPage>,
-    /// Destination register of an MMIO read that userspace still has to
-    /// complete, or `NO_PENDING_READ`.
-    pending_read: AtomicUsize,
+    /// What userspace still has to complete.
+    pending: IrqSpinLock<Option<PendingExit>>,
 }
 
-const NO_PENDING_READ: usize = usize::MAX;
+/// An exit whose result the guest gets with the next `KVM_RUN`.
+#[derive(Clone, Copy)]
+enum PendingExit {
+    /// The register that an MMIO read loads.
+    MmioRead {
+        reg: usize,
+        extend: MmioExtend,
+    },
+    FirmwareCall,
+}
 
 static KVM_RUN_PAGES: Once<IrqRwSpinLock<Vec<KvmRunPageEntry>>> = Once::new();
 static KVM_IOEVENTS: Once<IrqRwSpinLock<Vec<KvmIoEvent>>> = Once::new();
@@ -495,25 +559,41 @@ pub fn register_vcpu_run_page(vcpu: &dyn VcpuObject, vm: &VmRef) -> Result<(), (
         vcpu_key: vcpu_key(vcpu),
         vm_key: vm_key(vm),
         page: Arc::new(KvmRunPage { vaddr, paddr }),
-        pending_read: AtomicUsize::new(NO_PENDING_READ),
+        pending: IrqSpinLock::new(None),
     });
     Ok(())
 }
 
-fn set_pending_mmio_read(vcpu: &dyn VcpuObject, reg: usize) -> Result<(), ()> {
+fn set_pending_exit(vcpu: &dyn VcpuObject, exit: PendingExit) -> Result<(), Errno> {
     let key = vcpu_key(vcpu);
     let pages = get_run_pages().read();
     let entry = pages.iter().find(|entry| entry.vcpu_key == key).ok_or(())?;
-    entry.pending_read.store(reg, Ordering::Release);
+    *entry.pending.lock() = Some(exit);
     Ok(())
 }
 
-fn take_pending_mmio_read(vcpu: &dyn VcpuObject) -> Option<usize> {
+fn take_pending_exit(vcpu: &dyn VcpuObject) -> Option<PendingExit> {
     let key = vcpu_key(vcpu);
     let pages = get_run_pages().read();
     let entry = pages.iter().find(|entry| entry.vcpu_key == key)?;
-    let reg = entry.pending_read.swap(NO_PENDING_READ, Ordering::AcqRel);
-    (reg != NO_PENDING_READ).then_some(reg)
+    entry.pending.lock().take()
+}
+
+/// Give the guest what userspace has put into the run page.
+fn complete_exit(vcpu: &dyn VcpuObject, exit: PendingExit, run: &KvmRun) {
+    match exit {
+        PendingExit::MmioRead { reg, extend } => {
+            // SAFETY: all fields of the union are integers.
+            let mmio = unsafe { &run.exit_data.mmio };
+            if run.exit_reason == KVM_EXIT_MMIO
+                && let Some((size, value)) = decode_mmio_read_data(mmio)
+                && arch::is_general_register(reg)
+            {
+                let _ = vcpu.set_reg(reg, extend.apply(value, size));
+            }
+        }
+        PendingExit::FirmwareCall => arch::complete_firmware_call(vcpu, run),
+    }
 }
 
 fn get_vcpu_vm_key(vcpu: &dyn VcpuObject) -> Option<usize> {
@@ -566,23 +646,6 @@ fn decode_mmio_read_data(mmio: &KvmRunMmio) -> Option<(u8, u64)> {
     Some((len as u8, value))
 }
 
-fn read_vcpu_run_mmio_data(vcpu: &dyn VcpuObject) -> Option<(u8, u64)> {
-    let key = vcpu_key(vcpu);
-    let pages = get_run_pages().read();
-    for entry in pages.iter() {
-        if entry.vcpu_key == key {
-            refresh_run_page_from_poc(entry.page.vaddr);
-            let kvm_run = unsafe { &*(entry.page.vaddr as *const KvmRun) };
-            if kvm_run.exit_reason == KVM_EXIT_MMIO {
-                let mmio = unsafe { &kvm_run.exit_data.mmio };
-                return decode_mmio_read_data(mmio);
-            }
-            return None;
-        }
-    }
-    None
-}
-
 /// Read the userspace-owned flag without taking a Rust reference to shared data.
 fn run_immediate_exit(vcpu: &dyn VcpuObject, arg: usize) -> Result<bool, ()> {
     if arg != 0 {
@@ -618,14 +681,16 @@ fn signal_counter(counter: &dyn CounterObject) -> Result<(), ()> {
     counter.write(&value).map(|_| ()).map_err(|_| ())
 }
 
+const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 1 << 0;
+const KVM_IOEVENTFD_FLAG_PIO: u32 = 1 << 1;
+const KVM_IOEVENTFD_FLAG_DEASSIGN: u32 = 1 << 2;
+
 fn handle_ioeventfd_mmio(
     vcpu: &dyn VcpuObject,
     addr: u64,
     size: u8,
     data: u64,
 ) -> Result<bool, ()> {
-    const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 1 << 1;
-
     let Some(vm_key) = get_vcpu_vm_key(vcpu) else {
         return Ok(false);
     };
@@ -634,6 +699,9 @@ fn handle_ioeventfd_mmio(
         let mask = mmio_data_mask(size);
         event.vm_key == vm_key
             && event.addr == addr
+            // No guest has an I/O port to write to, but kvmtool also registers
+            // the notifications of its virtio devices there.
+            && event.flags & KVM_IOEVENTFD_FLAG_PIO == 0
             && (event.len == 0 || event.len == size as u32)
             && (event.flags & KVM_IOEVENTFD_FLAG_DATAMATCH == 0
                 || (event.datamatch & mask) == (data & mask))
@@ -697,59 +765,64 @@ pub fn free_vcpu_run_page(vcpu: &dyn VcpuObject) {
 // System-level (/dev/kvm) ioctl dispatcher
 // ---------------------------------------------------------------------------
 
-pub fn handle_system_ioctl(
-    request: u32,
-    arg: usize,
-    abi: &mut LinuxAbi,
-) -> Result<Option<usize>, ()> {
+pub fn handle_system_ioctl(request: u32, arg: usize, abi: &mut LinuxAbi) -> IoctlResult {
     match request {
         KVM_GET_API_VERSION => Ok(Some(KVM_API_VERSION)),
 
         KVM_CREATE_VM => {
-            // crate::println!("[KVM] CREATE_VM");
+            arch::validate_vm_type(arg)?;
             let task = mytask().ok_or(())?;
             let owner_mm = task.vm_manager.clone();
             let vm = crate::hypervisor::vm::GLOBAL_VM_MANAGER
                 .create_vm(owner_mm)
-                .map_err(|_| ())?;
+                .map_err(|_| Errno(errno::ENOMEM))?;
             let kernel_obj = KernelObject::HypervisorVm(vm);
             let handle = task.handle_table.insert(kernel_obj).map_err(|_| ())?;
-            let fd = abi.allocate_fd(handle).map_err(|_| ())?;
+            let fd = abi.allocate_fd(handle).map_err(|_| Errno(errno::EMFILE))?;
             Ok(Some(fd))
         }
 
         KVM_CHECK_EXTENSION => {
-            const KVM_CAP_IRQCHIP: usize = 0;
             const KVM_CAP_USER_MEMORY: usize = 3;
             const KVM_CAP_NR_VCPUS: usize = 9;
             const KVM_CAP_MP_STATE: usize = 14;
-            const KVM_CAP_COALESCED_MMIO: usize = 15;
+            const KVM_CAP_SYNC_MMU: usize = 16;
+            const KVM_CAP_DESTROY_MEMORY_REGION_WORKS: usize = 21;
+            const KVM_CAP_JOIN_MEMORY_REGIONS_WORKS: usize = 30;
             const KVM_CAP_IRQFD: usize = 32;
             const KVM_CAP_IOEVENTFD: usize = 36;
-            const KVM_CAP_ONE_REG: usize = 70;
+            const KVM_CAP_INTERNAL_ERROR_DATA: usize = 40;
             const KVM_CAP_MAX_VCPUS: usize = 66;
-            const KVM_CAP_DEVICE_CTRL: usize = 89;
+            const KVM_CAP_ONE_REG: usize = 70;
+            const KVM_CAP_READONLY_MEM: usize = 81;
             const KVM_CAP_IRQFD_RESAMPLE: usize = 82;
+            const KVM_CAP_IOEVENTFD_NO_LENGTH: usize = 100;
+            const KVM_CAP_CHECK_EXTENSION_VM: usize = 105;
+            const KVM_CAP_IOEVENTFD_ANY_LENGTH: usize = 122;
+            const KVM_CAP_MAX_VCPU_ID: usize = 128;
             const KVM_CAP_IMMEDIATE_EXIT: usize = 136;
-            let result = match arg {
-                KVM_CAP_IRQCHIP => Ok(Some(1)),
-                KVM_CAP_USER_MEMORY => Ok(Some(1)),
-                KVM_CAP_ONE_REG => Ok(Some(1)),
-                KVM_CAP_NR_VCPUS => Ok(Some(1)),
-                KVM_CAP_MP_STATE => Ok(Some(1)),
-                KVM_CAP_MAX_VCPUS => Ok(Some(1)),
-                KVM_CAP_DEVICE_CTRL => Ok(Some(1)),
-                KVM_CAP_IRQFD => Ok(Some(1)),
-                KVM_CAP_IRQFD_RESAMPLE => Ok(Some(usize::from(cfg!(target_arch = "aarch64")))),
-                KVM_CAP_IOEVENTFD => Ok(Some(1)),
-                KVM_CAP_IMMEDIATE_EXIT => Ok(Some(1)),
-                _ => match arch::check_extension(arg) {
-                    Some(val) => Ok(Some(val)),
-                    None => Ok(Some(0)),
-                },
-            };
-            // crate::println!("[KVM] CHECK_EXTENSION: cap={} => {:?}", arg, result);
-            result
+            Ok(Some(match arg {
+                KVM_CAP_USER_MEMORY
+                | KVM_CAP_MP_STATE
+                | KVM_CAP_SYNC_MMU
+                | KVM_CAP_DESTROY_MEMORY_REGION_WORKS
+                | KVM_CAP_JOIN_MEMORY_REGIONS_WORKS
+                | KVM_CAP_IRQFD
+                | KVM_CAP_IOEVENTFD
+                | KVM_CAP_INTERNAL_ERROR_DATA
+                | KVM_CAP_ONE_REG
+                | KVM_CAP_READONLY_MEM
+                | KVM_CAP_IOEVENTFD_NO_LENGTH
+                | KVM_CAP_CHECK_EXTENSION_VM
+                | KVM_CAP_IOEVENTFD_ANY_LENGTH
+                | KVM_CAP_IMMEDIATE_EXIT => 1,
+                KVM_CAP_NR_VCPUS => {
+                    crate::sched::scheduler::num_online_cpus().clamp(1, arch::MAX_VCPUS)
+                }
+                KVM_CAP_MAX_VCPUS | KVM_CAP_MAX_VCPU_ID => arch::MAX_VCPUS,
+                KVM_CAP_IRQFD_RESAMPLE => usize::from(cfg!(target_arch = "aarch64")),
+                _ => arch::check_extension(arg).unwrap_or(0),
+            }))
         }
 
         KVM_GET_VCPU_MMAP_SIZE => Ok(Some(core::mem::size_of::<KvmRun>())),
@@ -762,20 +835,21 @@ pub fn handle_system_ioctl(
 // VM-level ioctl dispatcher
 // ---------------------------------------------------------------------------
 
-pub fn handle_vm_ioctl(
-    request: u32,
-    arg: usize,
-    vm: &VmRef,
-    abi: &mut LinuxAbi,
-) -> Result<Option<usize>, ()> {
+pub fn handle_vm_ioctl(request: u32, arg: usize, vm: &VmRef, abi: &mut LinuxAbi) -> IoctlResult {
     match request {
         KVM_CHECK_EXTENSION => handle_system_ioctl(request, arg, abi),
         KVM_CREATE_VCPU => {
+            if arg >= arch::MAX_VCPUS {
+                return Err(EINVAL);
+            }
             let vcpu_id = arg as u32;
-            // crate::println!("[KVM] CREATE_VCPU(id={})", vcpu_id);
             let task = mytask().ok_or(())?;
+            if vm.get_vcpu(vcpu_id).is_some() {
+                return Err(Errno(errno::EEXIST));
+            }
             let vcpu = vm.create_vcpu(vcpu_id).map_err(|_| ())?;
             register_vcpu_run_page(vcpu.as_ref(), vm).map_err(|_| ())?;
+            arch::prepare_vcpu(vm, vcpu.as_ref());
             let kernel_obj = KernelObject::HypervisorVcpu(vcpu);
             let handle = task.handle_table.insert(kernel_obj).map_err(|_| ())?;
             let fd = abi.allocate_fd(handle).map_err(|_| ())?;
@@ -783,31 +857,7 @@ pub fn handle_vm_ioctl(
         }
 
         KVM_SET_USER_MEMORY_REGION => {
-            let task = match mytask() {
-                Some(t) => t,
-                None => {
-                    crate::println!("[KVM] SET_MEM: no task");
-                    return Err(());
-                }
-            };
-            let kva = match task.vm_manager.translate_to_kva(arg) {
-                Some(k) => k,
-                None => {
-                    crate::println!("[KVM] SET_MEM: translate_to_kva({:#x}) failed", arg);
-                    return Err(());
-                }
-            };
-            // SAFETY: caller guarantees arg points to a valid KvmUserspaceMemoryRegion
-            let region = unsafe { &*(kva as *const KvmUserspaceMemoryRegion) };
-            // crate::println!(
-            //     "[KVM] SET_MEM: slot={} gpa={:#x} size={:#x} ua={:#x} flags={}",
-            //     region.slot,
-            //     region.guest_phys_addr,
-            //     region.memory_size,
-            //     region.userspace_addr,
-            //     region.flags
-            // );
-
+            let region: KvmUserspaceMemoryRegion = read_user(arg)?;
             let flags = MemorySlotFlags {
                 readonly: (region.flags & KVM_MEM_READONLY) != 0,
             };
@@ -822,69 +872,34 @@ pub fn handle_vm_ioctl(
                 Ok(()) => Ok(Some(0)),
                 Err(e) => {
                     crate::println!("[KVM] SET_MEM: set_memory_region err: {}", e);
-                    Err(())
+                    Err(EINVAL)
                 }
             }
         }
 
         KVM_IRQ_LINE => {
-            if arg == 0 {
-                return Err(());
-            }
-
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmIrqLevel
-            let irq_level = unsafe { &*(kva as *const KvmIrqLevel) };
-
-            if let Some(vcpu) = vm.get_vcpu(0) {
-                vcpu.set_irq_line(irq_level.irq, irq_level.level != 0);
-            }
-
+            let request: KvmIrqLevel = read_user(arg)?;
+            arch::set_irq_line(vm, request.irq, request.level != 0)?;
             Ok(Some(0))
         }
 
-        KVM_CREATE_IRQCHIP => {
-            // crate::println!("[KVM] CREATE_IRQCHIP");
-            Ok(Some(0))
-        }
+        KVM_CREATE_IRQCHIP => arch::create_irqchip().map(|()| Some(0)),
 
         KVM_REGISTER_COALESCED_MMIO | KVM_UNREGISTER_COALESCED_MMIO => Ok(Some(0)),
 
         KVM_IRQFD => {
-            let task = mytask().ok_or(())?;
-            let mut bytes = [0u8; core::mem::size_of::<KvmIrqFd>()];
-            crate::library::std::usercopy::copy_from_user(&task, arg, &mut bytes)
-                .map_err(|_| ())?;
-            // SAFETY: all bit patterns are valid for this integer-only C record.
-            let irqfd = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<KvmIrqFd>()) };
+            let irqfd: KvmIrqFd = read_user(arg)?;
             configure_irqfd(vm, abi, &irqfd)?;
             Ok(Some(0))
         }
 
         KVM_IOEVENTFD => {
-            const KVM_IOEVENTFD_FLAG_PIO: u32 = 1 << 0;
-            const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 1 << 1;
-            const KVM_IOEVENTFD_FLAG_DEASSIGN: u32 = 1 << 2;
-            const SUPPORTED_FLAGS: u32 = KVM_IOEVENTFD_FLAG_DATAMATCH | KVM_IOEVENTFD_FLAG_DEASSIGN;
+            const SUPPORTED_FLAGS: u32 =
+                KVM_IOEVENTFD_FLAG_DATAMATCH | KVM_IOEVENTFD_FLAG_PIO | KVM_IOEVENTFD_FLAG_DEASSIGN;
 
-            if arg == 0 {
-                return Err(());
-            }
-
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmIoEventFd.
-            let event = unsafe { &*(kva as *const KvmIoEventFd) };
-            // crate::println!(
-            //     "[KVM] IOEVENTFD: addr={:#x} len={} fd={} flags={:#x}",
-            //     event.addr,
-            //     event.len,
-            //     event.fd,
-            //     event.flags
-            // );
-            if event.flags & KVM_IOEVENTFD_FLAG_PIO != 0 || event.flags & !SUPPORTED_FLAGS != 0 {
-                return Err(());
+            let event: KvmIoEventFd = read_user(arg)?;
+            if event.flags & !SUPPORTED_FLAGS != 0 {
+                return Err(EINVAL);
             }
             if event.flags & KVM_IOEVENTFD_FLAG_DEASSIGN != 0 {
                 let mut events = get_ioevents().write();
@@ -894,17 +909,18 @@ pub fn handle_vm_ioctl(
                         && registered.addr == event.addr
                         && registered.len == event.len
                         && registered.datamatch == event.datamatch
-                        && registered.flags & KVM_IOEVENTFD_FLAG_DATAMATCH
-                            == event.flags & KVM_IOEVENTFD_FLAG_DATAMATCH)
+                        && registered.flags & !KVM_IOEVENTFD_FLAG_DEASSIGN
+                            == event.flags & !KVM_IOEVENTFD_FLAG_DEASSIGN)
                 });
                 return Ok(Some(0));
             }
 
+            let task = mytask().ok_or(())?;
             let handle = abi.get_handle(event.fd as usize).ok_or(())?;
             let object = task.handle_table.get_arc_clone(handle).ok_or(())?;
             let counter = match object {
                 KernelObject::Counter(counter) => counter,
-                _ => return Err(()),
+                _ => return Err(EINVAL),
             };
             get_ioevents().write().push(KvmIoEvent {
                 vm_key: vm_key(vm),
@@ -918,137 +934,52 @@ pub fn handle_vm_ioctl(
         }
 
         KVM_CREATE_DEVICE => {
-            if arg == 0 {
-                return Err(());
-            }
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmCreateDevice.
-            let create = unsafe { &mut *(kva as *mut KvmCreateDevice) };
-            // crate::println!("[KVM] CREATE_DEVICE: type={:#x}", create.type_);
-
+            const KVM_CREATE_DEVICE_TEST: u32 = 1;
+            let mut create: KvmCreateDevice = read_user(arg)?;
             arch::validate_device_type(create.type_)?;
-
+            if create.flags & KVM_CREATE_DEVICE_TEST != 0 {
+                return Ok(Some(0));
+            }
             let device = Arc::new(KvmCreatedDevice {
                 vm: Arc::clone(vm),
                 device_type: create.type_,
+                state: arch::DeviceState::default(),
             });
             let kernel_obj = KernelObject::from_file_object(device as Arc<dyn FileObject>);
+            let task = mytask().ok_or(())?;
             let handle = task.handle_table.insert(kernel_obj).map_err(|_| ())?;
-            let fd = abi.allocate_fd(handle).map_err(|_| ())?;
+            let fd = abi.allocate_fd(handle).map_err(|_| Errno(errno::EMFILE))?;
             create.fd = fd as u32;
+            write_user(arg, &create)?;
             Ok(Some(0))
         }
 
-        KVM_SET_DEVICE_ATTR => {
-            if arg == 0 {
-                return Err(());
-            }
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmDeviceAttr.
-            let attr = unsafe { &*(kva as *const KvmDeviceAttr) };
-            // crate::println!(
-            //     "[KVM] SET_DEVICE_ATTR: group={} attr={:#x}",
-            //     attr.group,
-            //     attr.attr
-            // );
-            arch::set_device_attr(vm, arch::default_device_type(), attr)
-        }
-
-        KVM_GET_DEVICE_ATTR => {
-            if arg == 0 {
-                return Err(());
-            }
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmDeviceAttr.
-            let attr = unsafe { &*(kva as *const KvmDeviceAttr) };
-            // crate::println!(
-            //     "[KVM] GET_DEVICE_ATTR: group={} attr={:#x}",
-            //     attr.group,
-            //     attr.attr
-            // );
-            arch::get_device_attr(vm, arch::default_device_type(), attr)
-        }
-
-        KVM_HAS_DEVICE_ATTR => {
-            if arg == 0 {
-                return Err(());
-            }
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmDeviceAttr.
-            let attr = unsafe { &*(kva as *const KvmDeviceAttr) };
-            // crate::println!(
-            //     "[KVM] HAS_DEVICE_ATTR: group={} attr={:#x}",
-            //     attr.group,
-            //     attr.attr
-            // );
-            arch::has_device_attr(vm, arch::default_device_type(), attr)
-        }
-
-        _ => {
-            crate::println!("[KVM] VM_IOCTL unknown: request={:#x}", request);
-            arch::handle_vm_ioctl(request, arg, vm, abi)
-        }
+        _ => arch::handle_vm_ioctl(request, arg, vm, abi),
     }
 }
 
-fn handle_device_ioctl(
-    request: u32,
-    arg: usize,
-    vm: &VmRef,
-    device_type: u32,
-) -> Result<Option<usize>, ()> {
-    match request {
-        KVM_SET_DEVICE_ATTR => {
-            if arg == 0 {
-                return Err(());
-            }
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmDeviceAttr.
-            let attr = unsafe { &*(kva as *const KvmDeviceAttr) };
-            // crate::println!(
-            //     "[KVM] SET_DEVICE_ATTR: device={:#x} group={} attr={:#x}",
-            //     device_type,
-            //     attr.group,
-            //     attr.attr
-            // );
-            arch::set_device_attr(vm, device_type, attr)
-        }
-        KVM_GET_DEVICE_ATTR => {
-            if arg == 0 {
-                return Err(());
-            }
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmDeviceAttr.
-            let attr = unsafe { &*(kva as *const KvmDeviceAttr) };
-            arch::get_device_attr(vm, device_type, attr)
-        }
-        KVM_HAS_DEVICE_ATTR => {
-            if arg == 0 {
-                return Err(());
-            }
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmDeviceAttr.
-            let attr = unsafe { &*(kva as *const KvmDeviceAttr) };
-            arch::has_device_attr(vm, device_type, attr)
-        }
-        _ => Ok(None),
+/// Handle an ioctl on a device of a VM. `None` if `object` is no such device.
+pub fn handle_device_ioctl(object: &KernelObject, request: u32, arg: usize) -> Option<IoctlResult> {
+    let file = object.as_file()?;
+    let device = file.as_any().downcast_ref::<KvmCreatedDevice>()?;
+    Some(device.ioctl(request, arg))
+}
+
+impl KvmCreatedDevice {
+    fn ioctl(&self, request: u32, arg: usize) -> IoctlResult {
+        let handler = match request {
+            KVM_SET_DEVICE_ATTR => arch::set_device_attr,
+            KVM_GET_DEVICE_ATTR => arch::get_device_attr,
+            KVM_HAS_DEVICE_ATTR => arch::has_device_attr,
+            _ => return Ok(None),
+        };
+        handler(self, &read_user(arg)?).map(|()| Some(0))
     }
 }
 
 // ---------------------------------------------------------------------------
 // VCPU-level ioctl dispatcher
 // ---------------------------------------------------------------------------
-
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-
-static VM_EXIT_DEBUG_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[inline(always)]
 fn clean_run_page_to_poc(vaddr: usize) {
@@ -1063,85 +994,6 @@ fn refresh_run_page_from_poc(vaddr: usize) {
         vaddr,
         core::mem::size_of::<KvmRun>(),
     );
-}
-
-fn log_vm_exit(exit: &crate::hypervisor::VmExit) {
-    use crate::hypervisor::VmExit;
-
-    let count = VM_EXIT_DEBUG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    match exit {
-        VmExit::MmioRead {
-            epc,
-            addr,
-            size,
-            reg,
-        } => crate::println!(
-            "[KVM-RUN] exit#{} MMIO_READ epc={:#x} addr={:#x} size={} reg={}",
-            count,
-            epc,
-            addr,
-            size,
-            reg
-        ),
-        VmExit::MmioWrite {
-            epc,
-            addr,
-            size,
-            reg,
-            data,
-        } => crate::println!(
-            "[KVM-RUN] exit#{} MMIO_WRITE epc={:#x} addr={:#x} size={} reg={} data={:#x}",
-            count,
-            epc,
-            addr,
-            size,
-            reg,
-            data
-        ),
-        VmExit::FirmwareCall { epc } => {
-            crate::println!("[KVM-RUN] exit#{} FIRMWARE_CALL epc={:#x}", count, epc)
-        }
-        VmExit::VirtualInstruction {
-            epc,
-            inst,
-            inst_len,
-        } => crate::println!(
-            "[KVM-RUN] exit#{} VIRTUAL_INSTRUCTION epc={:#x} inst={:?} inst_len={:?}",
-            count,
-            epc,
-            inst,
-            inst_len
-        ),
-        VmExit::IllegalInstruction {
-            epc,
-            inst,
-            inst_len,
-        } => crate::println!(
-            "[KVM-RUN] exit#{} ILLEGAL_INSTRUCTION epc={:#x} inst={:?} inst_len={:?}",
-            count,
-            epc,
-            inst,
-            inst_len
-        ),
-        VmExit::Breakpoint { epc } => {
-            crate::println!("[KVM-RUN] exit#{} BREAKPOINT epc={:#x}", count, epc)
-        }
-        VmExit::Wfi => crate::println!("[KVM-RUN] exit#{} WFI", count),
-        VmExit::Hlt => crate::println!("[KVM-RUN] exit#{} HLT", count),
-        VmExit::Shutdown => crate::println!("[KVM-RUN] exit#{} SHUTDOWN", count),
-        VmExit::HostInterrupt => crate::println!("[KVM-RUN] exit#{} HOST_INTERRUPT", count),
-        VmExit::FailEntry {
-            hardware_entry_failure_reason,
-        } => crate::println!(
-            "[KVM-RUN] exit#{} FAIL_ENTRY reason={:#x}",
-            count,
-            hardware_entry_failure_reason
-        ),
-        VmExit::InternalError => crate::println!("[KVM-RUN] exit#{} INTERNAL_ERROR", count),
-        VmExit::Unknown(code) => {
-            crate::println!("[KVM-RUN] exit#{} UNKNOWN code={:#x}", count, code)
-        }
-    }
 }
 
 /// Whether the calling task has a signal or another event to act on.
@@ -1170,70 +1022,59 @@ fn write_interrupted_exit(vcpu: &dyn VcpuObject, arg: usize) -> Result<(), ()> {
     Ok(())
 }
 
+/// The size in bytes that the ID of a register carries.
+fn one_reg_size(id: u64) -> Result<usize, Errno> {
+    const KVM_REG_SIZE_SHIFT: u64 = 52;
+    let size = 1usize << ((id >> KVM_REG_SIZE_SHIFT) & 0xf);
+    if matches!(size, 4 | 8 | 16) {
+        Ok(size)
+    } else {
+        Err(EINVAL)
+    }
+}
+
 pub fn handle_vcpu_ioctl(
     request: u32,
     arg: usize,
     vcpu: &dyn VcpuObject,
     abi: &LinuxAbi,
     trapframe: &mut crate::arch::Trapframe,
-) -> Result<Option<usize>, ()> {
+) -> IoctlResult {
     match request {
         KVM_RUN => {
             crate::hypervisor::vcpu::mark_current_task_running_hv_vcpu();
 
-            if let Some(reg) = take_pending_mmio_read(vcpu) {
-                let result = if arg != 0 {
+            if let Some(exit) = take_pending_exit(vcpu) {
+                if arg != 0 {
                     let task = mytask().ok_or(())?;
                     let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
                     refresh_run_page_from_poc(kva);
                     // SAFETY: caller guarantees arg points to a valid KvmRun
-                    let kvm_run = unsafe { &*(kva as *const KvmRun) };
-                    if kvm_run.exit_reason == KVM_EXIT_MMIO {
-                        let mmio = unsafe { &kvm_run.exit_data.mmio };
-                        decode_mmio_read_data(mmio)
-                    } else {
-                        None
-                    }
-                } else {
-                    read_vcpu_run_mmio_data(vcpu)
-                };
-                if let Some((size, val)) = result {
-                    arch::complete_mmio_read(vcpu, reg, size, val);
+                    complete_exit(vcpu, exit, unsafe { &*(kva as *const KvmRun) });
+                } else if let Some(page) = get_vcpu_run_page(vcpu) {
+                    refresh_run_page_from_poc(page.vaddr);
+                    // SAFETY: the page is a KvmRun for as long as it exists, and
+                    // userspace may only store integers to it.
+                    complete_exit(vcpu, exit, unsafe { &*(page.vaddr as *const KvmRun) });
                 }
             }
 
-            // Complete an outstanding userspace MMIO read before honoring the
+            // An outstanding exit has been completed before honoring the
             // entry flag, as Linux does when userspace drains a pending exit.
             if run_immediate_exit(vcpu, arg)? {
-                return Ok(Some(crate::abi::linux::generic::errno::to_result(
-                    crate::abi::linux::generic::errno::EINTR,
-                )));
+                return Ok(Some(errno::to_result(errno::EINTR)));
             }
-            let mut sbi_count = 0u32;
             loop {
                 // Exits handled below re-enter the guest without passing
                 // through signal delivery, which only a return can reach.
                 if run_interrupted(abi) {
                     write_interrupted_exit(vcpu, arg)?;
-                    return Ok(Some(crate::abi::linux::generic::errno::to_result(
-                        crate::abi::linux::generic::errno::EINTR,
-                    )));
+                    return Ok(Some(errno::to_result(errno::EINTR)));
                 }
 
                 let exit = vcpu.run().map_err(|_| ())?;
-                // log_vm_exit(&exit);
 
                 if matches!(exit, crate::hypervisor::VmExit::Wfi) {
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        let count = VM_EXIT_DEBUG_COUNT.fetch_add(1, Ordering::Relaxed);
-                        if count < 16 {
-                            let pc = vcpu
-                                .get_reg(crate::arch::hv::reg_index::reg::PC)
-                                .unwrap_or(0);
-                            crate::println!("[KVM-RUN] WFI pc={:#x}", pc);
-                        }
-                    }
                     vcpu.wait_for_interrupt(trapframe);
                     continue;
                 }
@@ -1245,18 +1086,20 @@ pub fn handle_vcpu_ioctl(
 
                 if let crate::hypervisor::VmExit::FirmwareCall { .. } = &exit {
                     match arch::handle_firmware_call_in_kernel(vcpu) {
-                        arch::FirmwareCallResult::Handled => {
-                            sbi_count += 1;
+                        FirmwareCall::Done => continue,
+                        FirmwareCall::Suspend => {
+                            vcpu.wait_for_interrupt(trapframe);
                             continue;
                         }
-                        arch::FirmwareCallResult::SystemOff
-                        | arch::FirmwareCallResult::SystemReset
-                        | arch::FirmwareCallResult::ForwardToUserspace => {}
+                        FirmwareCall::SystemOff | FirmwareCall::SystemReset => {}
+                        FirmwareCall::Forward => {
+                            set_pending_exit(vcpu, PendingExit::FirmwareCall)?;
+                        }
                     }
                 }
 
-                if let crate::hypervisor::VmExit::MmioRead { reg, .. } = &exit {
-                    set_pending_mmio_read(vcpu, *reg)?;
+                if let crate::hypervisor::VmExit::MmioRead { reg, extend, .. } = exit {
+                    set_pending_exit(vcpu, PendingExit::MmioRead { reg, extend })?;
                 }
 
                 if let crate::hypervisor::VmExit::MmioWrite {
@@ -1283,14 +1126,7 @@ pub fn handle_vcpu_ioctl(
         }
 
         KVM_INTERRUPT => {
-            if arg == 0 {
-                return Err(());
-            }
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a u32 (kvm_interrupt.irq)
-            let irq = unsafe { *(kva as *const u32) };
-            if irq == KVM_INTERRUPT_SET {
+            if read_user::<u32>(arg)? == KVM_INTERRUPT_SET {
                 vcpu.inject_interrupt(InterruptType::External);
             } else {
                 vcpu.clear_interrupt(InterruptType::External);
@@ -1299,91 +1135,52 @@ pub fn handle_vcpu_ioctl(
         }
 
         KVM_GET_REGS => {
-            if arg == 0 {
-                return Err(());
-            }
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmRegs
-            let kvm_regs = unsafe { &mut *(kva as *mut KvmRegs) };
-            *kvm_regs = arch::read_regs_to_kvm(vcpu);
+            write_user(arg, &arch::read_regs_to_kvm(vcpu))?;
             Ok(Some(0))
         }
 
         KVM_SET_REGS => {
-            if arg == 0 {
-                return Err(());
-            }
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmRegs
-            let kvm_regs = unsafe { &*(kva as *const KvmRegs) };
-            arch::write_kvm_to_regs(vcpu, kvm_regs);
+            arch::write_kvm_to_regs(vcpu, &read_user(arg)?);
             Ok(Some(0))
         }
 
         KVM_GET_ONE_REG => {
-            if arg == 0 {
-                return Err(());
-            }
-
-            let task = mytask().ok_or(())?;
-            let one_reg_kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmOneReg
-            let one_reg = unsafe { *(one_reg_kva as *const arch::KvmOneReg) };
-            let value = arch::get_one_reg(vcpu, one_reg.id)?;
-            let value_kva = task
-                .vm_manager
-                .translate_to_kva(one_reg.addr as usize)
-                .ok_or(())?;
-            // SAFETY: caller guarantees one_reg.addr points to a valid u64
-            unsafe { *(value_kva as *mut u64) = value };
+            let request: arch::KvmOneReg = read_user(arg)?;
+            let size = one_reg_size(request.id)?;
+            let value = arch::get_one_reg(vcpu, request.id)?;
+            write_user_bytes(request.addr as usize, &value.to_le_bytes()[..size])?;
             Ok(Some(0))
         }
 
         KVM_SET_ONE_REG => {
-            if arg == 0 {
-                return Err(());
-            }
+            let request: arch::KvmOneReg = read_user(arg)?;
+            let size = one_reg_size(request.id)?;
+            let mut value = [0; 16];
+            read_user_bytes(request.addr as usize, &mut value[..size])?;
+            arch::set_one_reg(vcpu, request.id, u128::from_le_bytes(value))?;
+            Ok(Some(0))
+        }
 
-            let task = mytask().ok_or(())?;
-            let one_reg_kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmOneReg
-            let one_reg = unsafe { *(one_reg_kva as *const arch::KvmOneReg) };
-            let value_kva = task
-                .vm_manager
-                .translate_to_kva(one_reg.addr as usize)
-                .ok_or(())?;
-            // SAFETY: caller guarantees one_reg.addr points to a valid u64
-            let value = unsafe { *(value_kva as *const u64) };
-            arch::set_one_reg(vcpu, one_reg.id, value)?;
+        KVM_GET_REG_LIST => {
+            // A count, followed by room for as many IDs.
+            let ids = arch::register_ids(vcpu)?;
+            let room: u64 = read_user(arg)?;
+            write_user(arg, &(ids.len() as u64))?;
+            if room < ids.len() as u64 {
+                return Err(Errno(errno::E2BIG));
+            }
+            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_ne_bytes()).collect();
+            write_user_bytes(arg + 8, &bytes)?;
             Ok(Some(0))
         }
 
         KVM_GET_MP_STATE => {
-            if arg == 0 {
-                return Err(());
-            }
-
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmMpState
-            let mp_state = unsafe { &mut *(kva as *mut KvmMpState) };
-            *mp_state = KvmMpState {
-                mp_state: KVM_MP_STATE_RUNNABLE,
-            };
+            write_user(arg, &arch::mp_state(vcpu))?;
             Ok(Some(0))
         }
 
         KVM_SET_MP_STATE => {
-            if arg == 0 {
-                return Err(());
-            }
-
-            let task = mytask().ok_or(())?;
-            let kva = task.vm_manager.translate_to_kva(arg).ok_or(())?;
-            // SAFETY: caller guarantees arg points to a valid KvmMpState
-            let _mp_state = unsafe { &*(kva as *const KvmMpState) };
+            arch::set_mp_state(vcpu, read_user(arg)?)?;
             Ok(Some(0))
         }
 
@@ -1404,10 +1201,7 @@ fn write_vm_exit(kvm_run: &mut KvmRun, exit: &crate::hypervisor::VmExit, vcpu: &
 
     match exit {
         VmExit::MmioRead {
-            epc: _,
-            addr,
-            size,
-            reg: _,
+            epc: _, addr, size, ..
         } => {
             kvm_run.exit_reason = KVM_EXIT_MMIO;
             let mmio = unsafe { &mut kvm_run.exit_data.mmio };
@@ -1462,7 +1256,7 @@ fn write_vm_exit(kvm_run: &mut KvmRun, exit: &crate::hypervisor::VmExit, vcpu: &
             inst: _,
             inst_len: _,
         } => {
-            kvm_run.exit_reason = KVM_EXIT_RISCV_SBI;
+            kvm_run.exit_reason = KVM_EXIT_INTERNAL_ERROR;
         }
         VmExit::IllegalInstruction {
             epc: _,
@@ -1665,6 +1459,7 @@ mod irqfd_tests {
                 addr: 0x900_0000,
                 size: 4,
                 reg,
+                extend: MmioExtend::Zero,
             };
             let vcpu = ScriptedVcpu::new(reg as u32, exit, || {});
             register_vcpu_run_page(vcpu.as_ref(), &vm).unwrap();
@@ -1778,8 +1573,8 @@ mod irqfd_tests {
         #[cfg(target_arch = "aarch64")]
         {
             assert_eq!(irqfd_route(0).unwrap().interrupt, 32);
-            assert_eq!(irqfd_route(223).unwrap().interrupt, 255);
-            assert!(irqfd_route(224).is_err());
+            assert_eq!(irqfd_route(987).unwrap().interrupt, 1019);
+            assert!(irqfd_route(988).is_err());
             assert!(irqfd_route(u32::MAX).is_err());
         }
     }

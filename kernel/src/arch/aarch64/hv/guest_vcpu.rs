@@ -12,6 +12,8 @@ const PSR_MODE_EL1H: u64 = 0x5;
 const PSR_MODE_MASK: u64 = 0xf;
 /// PSTATE.{D, A, I, F}: debug exceptions, SErrors, IRQs and FIQs are masked.
 const PSR_DAIF: u64 = 0xf << 6;
+/// The RES1 bits of SCTLR_EL1, with everything else off.
+const SCTLR_RESET: u64 = 0x00c5_0078;
 /// PSTATE of a vCPU out of reset: EL1 on its own stack, with every exception
 /// masked until the guest has installed its vectors.
 const PSR_RESET: u64 = PSR_MODE_EL1H | PSR_DAIF;
@@ -46,7 +48,11 @@ impl GuestVcpu {
             iregs: [0; 31],
             pc: 0,
             spsr: PSR_RESET,
-            sysregs: GuestSystemRegs::default(),
+            sysregs: GuestSystemRegs {
+                sctlr_el1: SCTLR_RESET,
+                vmpidr_el2: super::vgic::mpidr(vcpu_id),
+                ..GuestSystemRegs::default()
+            },
             fpu: FpuContext::new(),
             fpu_used: false,
             vector_used: false,
@@ -55,6 +61,43 @@ impl GuestVcpu {
             vm_id,
             vcpu_id,
         }
+    }
+
+    /// Return to the state out of reset.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.vm_id, self.vcpu_id);
+    }
+
+    /// Have the guest take an exception to EL1 at its current instruction.
+    pub(super) fn take_exception(&mut self, trapframe: &mut Trapframe, esr: u64, far: Option<u64>) {
+        const NZCV: u64 = 0xf << 28;
+        const DIT: u64 = 1 << 24;
+        const PAN: u64 = 1 << 22;
+        const SSBS: u64 = 1 << 12;
+        const SCTLR_SPAN: u64 = 1 << 23;
+        const SCTLR_DSSBS: u64 = 1 << 44;
+
+        let old = trapframe.spsr;
+        let vector = match old & PSR_MODE_MASK {
+            PSR_MODE_EL1T => 0,
+            PSR_MODE_EL1H => 0x200,
+            _ => 0x400,
+        };
+        let mut new = PSR_RESET | old & (NZCV | DIT | PAN);
+        if self.sysregs.sctlr_el1 & SCTLR_SPAN == 0 {
+            new |= PAN;
+        }
+        if self.sysregs.sctlr_el1 & SCTLR_DSSBS != 0 {
+            new |= SSBS;
+        }
+        self.sysregs.elr_el1 = trapframe.elr;
+        self.sysregs.spsr_el1 = old;
+        self.sysregs.esr_el1 = esr;
+        if let Some(far) = far {
+            self.sysregs.far_el1 = far;
+        }
+        trapframe.elr = self.sysregs.vbar_el1.wrapping_add(vector);
+        trapframe.spsr = new;
     }
 
     pub fn store(&mut self, vcpu: &Vcpu) {
@@ -153,6 +196,19 @@ impl GuestVcpu {
             reg::CNTV_CVAL_EL0 => Ok(self.sysregs.cntv_cval_el0),
             reg::CNTVOFF_EL2 => Ok(self.sysregs.cntvoff_el2),
             reg::CNTKCTL_EL1 => Ok(self.sysregs.cntkctl_el1),
+            reg::SP_EL0 => Ok(self.sysregs.sp_el0),
+            reg::TPIDR_EL0 => Ok(self.sysregs.tpidr_el0),
+            reg::TPIDRRO_EL0 => Ok(self.sysregs.tpidrro_el0),
+            reg::TPIDR_EL1 => Ok(self.sysregs.tpidr_el1),
+            reg::PAR_EL1 => Ok(self.sysregs.par_el1),
+            reg::CSSELR_EL1 => Ok(self.sysregs.csselr_el1),
+            reg::MDSCR_EL1 => Ok(self.sysregs.mdscr_el1),
+            reg::FPCR => Ok(self.fpu.fpcr),
+            reg::FPSR => Ok(self.fpu.fpsr),
+            reg::V0..=reg::V31_HIGH => {
+                let half = index - reg::V0;
+                Ok(self.fpu.v[half / 2][half % 2])
+            }
             _ => Err("Invalid register index"),
         }
     }
@@ -244,6 +300,47 @@ impl GuestVcpu {
                 self.sysregs.cntvoff_el2 = value;
                 Ok(())
             }
+            reg::SP_EL0 => {
+                self.sysregs.sp_el0 = value;
+                Ok(())
+            }
+            reg::TPIDR_EL0 => {
+                self.sysregs.tpidr_el0 = value;
+                Ok(())
+            }
+            reg::TPIDRRO_EL0 => {
+                self.sysregs.tpidrro_el0 = value;
+                Ok(())
+            }
+            reg::TPIDR_EL1 => {
+                self.sysregs.tpidr_el1 = value;
+                Ok(())
+            }
+            reg::PAR_EL1 => {
+                self.sysregs.par_el1 = value;
+                Ok(())
+            }
+            reg::CSSELR_EL1 => {
+                self.sysregs.csselr_el1 = value;
+                Ok(())
+            }
+            reg::MDSCR_EL1 => {
+                self.sysregs.mdscr_el1 = value;
+                Ok(())
+            }
+            reg::FPCR => {
+                self.fpu.fpcr = value;
+                Ok(())
+            }
+            reg::FPSR => {
+                self.fpu.fpsr = value;
+                Ok(())
+            }
+            reg::V0..=reg::V31_HIGH => {
+                let half = index - reg::V0;
+                self.fpu.v[half / 2][half % 2] = value;
+                Ok(())
+            }
             reg::CNTKCTL_EL1 => {
                 self.sysregs.cntkctl_el1 = value;
                 Ok(())
@@ -285,5 +382,33 @@ mod tests {
     fn test_new_vcpu_masks_exceptions() {
         let vcpu = GuestVcpu::new(0, 0);
         assert_eq!(vcpu.get_reg(reg::PSTATE), Ok(0x3c5));
+    }
+
+    #[test_case]
+    fn exceptions_enter_the_vector_of_their_origin() {
+        let mut vcpu = GuestVcpu::new(0, 0);
+        vcpu.sysregs.vbar_el1 = 0x8000;
+        vcpu.sysregs.sctlr_el1 |= 1 << 23;
+        for (pstate, offset) in [(0x6000_0005, 0x200), (0x6000_0000, 0x400)] {
+            let mut trapframe = Trapframe::new();
+            trapframe.elr = 0x1234;
+            trapframe.spsr = pstate;
+            vcpu.take_exception(&mut trapframe, 1 << 25, None);
+            assert_eq!(trapframe.elr, 0x8000 + offset);
+            assert_eq!(trapframe.spsr, 0x6000_03c5);
+            assert_eq!(vcpu.get_reg(reg::ELR_EL1), Ok(0x1234));
+            assert_eq!(vcpu.get_reg(reg::SPSR_EL1), Ok(pstate));
+            assert_eq!(vcpu.get_reg(reg::ESR_EL1), Ok(1 << 25));
+        }
+    }
+
+    #[test_case]
+    fn vector_registers_are_accessed_by_halves() {
+        let mut vcpu = GuestVcpu::new(0, 17);
+        vcpu.set_reg(reg::V31_HIGH, 7).unwrap();
+        assert_eq!(vcpu.fpu.v[31], [0, 7]);
+        vcpu.reset();
+        assert_eq!(vcpu.get_reg(reg::V31_HIGH), Ok(0));
+        assert_eq!(vcpu.sysregs.vmpidr_el2, 0x8000_0101);
     }
 }

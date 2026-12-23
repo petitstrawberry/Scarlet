@@ -7,12 +7,12 @@
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::guest_vcpu::GuestVcpu;
 use super::monitor::{self, WorldContext};
 use super::sysreg::publish_guest_sysregs;
-use super::vgic::VgicState;
+use super::vgic::VgicCpu;
 use crate::arch::Trapframe;
 use crate::environment::{MAX_NUM_CPUS, PAGE_SIZE};
 use crate::sync::Once;
@@ -64,8 +64,9 @@ unsafe impl Sync for ContextSlot {}
 static CONTEXTS: [ContextSlot; MAX_NUM_CPUS] =
     [const { ContextSlot(UnsafeCell::new(unsafe { core::mem::zeroed() })) }; MAX_NUM_CPUS];
 
-/// List registers of the virtual GIC; 0 until a CPU enabled it.
-static LIST_REGISTERS: AtomicUsize = AtomicUsize::new(0);
+/// `ICH_VTR_EL2`, or `NO_VGIC` until a CPU enabled the virtual GIC.
+static VGIC_TYPE: AtomicU64 = AtomicU64::new(NO_VGIC);
+const NO_VGIC: u64 = u64::MAX;
 
 fn call(function: u64, args: [u64; 5]) -> u64 {
     let mut result = function;
@@ -91,16 +92,17 @@ fn call(function: u64, args: [u64; 5]) -> u64 {
 /// shares with guests. Call it on every CPU before the GIC driver starts.
 pub(crate) fn enable_gic() {
     let vtr = call(monitor::CALL_ENABLE_GIC, [0; 5]);
-    LIST_REGISTERS.store((vtr & 0x1f) as usize + 1, Ordering::Release);
+    VGIC_TYPE.store(vtr, Ordering::Release);
 }
 
 /// Whether guests can run: they need the GICv3 virtual interface.
 pub(crate) fn is_available() -> bool {
-    LIST_REGISTERS.load(Ordering::Acquire) != 0
+    VGIC_TYPE.load(Ordering::Acquire) != NO_VGIC
 }
 
-pub(super) fn list_registers() -> usize {
-    LIST_REGISTERS.load(Ordering::Acquire)
+/// `ICH_VTR_EL2`.
+pub(super) fn vgic_type() -> u64 {
+    VGIC_TYPE.load(Ordering::Acquire)
 }
 
 /// Turn on the EL2 MMU of this CPU, after which it can run guests.
@@ -171,24 +173,29 @@ pub(super) fn retire_guest() {
     set_vttbr(0);
 }
 
-/// Have the next entry on this CPU load the virtual GIC state.
-pub(super) fn load_vgic(state: &VgicState) {
+/// Have the next entry on this CPU load the virtual CPU interface.
+pub(super) fn load_vgic(interface: &VgicCpu) {
     // SAFETY: this CPU's own slot, outside a call to the monitor.
     let context = unsafe { &mut *context() };
-    context.ich_hcr = state.hcr;
-    context.ich_vmcr = state.vmcr;
-    context.ich_lr = state.lr_shadow;
-    context.num_lrs = state.num_lrs.min(state.lr_shadow.len()) as u64;
+    context.ich_hcr = interface.hcr;
+    context.ich_vmcr = interface.vmcr;
+    context.ich_lr = interface.lrs;
+    context.num_lrs = interface.num_lrs as u64;
+    context.ich_ap0r = interface.ap0r;
+    context.ich_ap1r = interface.ap1r;
+    context.num_aprs = interface.num_aprs as u64;
 }
 
-/// The virtual GIC state this CPU's last guest left.
-pub(super) fn store_vgic(state: &mut VgicState) {
+/// The virtual CPU interface as this CPU's last guest left it.
+pub(super) fn store_vgic(interface: &mut VgicCpu) {
     // SAFETY: this CPU's own slot, outside a call to the monitor.
     let context = unsafe { &*context() };
-    state.hcr = context.ich_hcr;
-    state.vmcr = context.ich_vmcr;
+    interface.hcr = context.ich_hcr;
+    interface.vmcr = context.ich_vmcr;
     let count = context.num_lrs as usize;
-    state.lr_shadow[..count].copy_from_slice(&context.ich_lr[..count]);
+    interface.lrs[..count].copy_from_slice(&context.ich_lr[..count]);
+    interface.ap0r = context.ich_ap0r;
+    interface.ap1r = context.ich_ap1r;
 }
 
 /// `HPFAR_EL2` and `FAR_EL2` of the last exit on this CPU.

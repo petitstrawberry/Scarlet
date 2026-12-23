@@ -3663,7 +3663,7 @@ fn ioctl_for_task(
             return match result {
                 Ok(Some(ret)) => ret,
                 Ok(None) => errno::to_result(errno::ENOTTY),
-                Err(_) => errno::to_result(errno::EINVAL),
+                Err(error) => errno::to_result(error.0),
             };
         }
         if let Some(vcpu) = kernel_object.as_hypervisor_vcpu() {
@@ -3673,7 +3673,16 @@ fn ioctl_for_task(
             return match result {
                 Ok(Some(ret)) => ret,
                 Ok(None) => errno::to_result(errno::ENOTTY),
-                Err(_) => errno::to_result(errno::EINVAL),
+                Err(error) => errno::to_result(error.0),
+            };
+        }
+        if let Some(result) =
+            crate::abi::linux::device::kvm::handle_device_ioctl(&kernel_object, request, arg)
+        {
+            return match result {
+                Ok(Some(ret)) => ret,
+                Ok(None) => errno::to_result(errno::ENOTTY),
+                Err(error) => errno::to_result(error.0),
             };
         }
     }
@@ -3775,7 +3784,7 @@ fn ioctl_for_task(
                         return match result {
                             Ok(Some(ret)) => ret,
                             Ok(None) => errno::to_result(errno::ENOTTY),
-                            Err(_) => errno::to_result(errno::EINVAL),
+                            Err(error) => errno::to_result(error.0),
                         };
                     }
                     caps = Some(dev.capabilities());

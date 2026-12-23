@@ -28,8 +28,22 @@ pub mod vm_ctl {
     pub const SET_FAST_PATH: u32 = 0x03;
 }
 
-pub mod fast_path_flags {
-    pub const TIMER: u32 = 0x01;
+/// Read a control record that the caller of a native operation points to.
+///
+/// # Safety
+///
+/// Every value of the bytes of `T` must be a `T`.
+pub(crate) unsafe fn read_record<T: Copy>(arg: usize) -> Result<T, &'static str> {
+    let task = crate::task::mytask().ok_or("No current task")?;
+    let mut record = core::mem::MaybeUninit::<T>::zeroed();
+    // SAFETY: the zeroed record is initialized and borrowed only here.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(record.as_mut_ptr().cast::<u8>(), size_of::<T>())
+    };
+    crate::library::std::usercopy::copy_from_user(&task, arg, bytes)
+        .map_err(|_| "Invalid control record")?;
+    // SAFETY: the caller guarantees that any bytes will do.
+    Ok(unsafe { record.assume_init() })
 }
 
 /// Scarlet-native memory region descriptor passed to `vm_ctl::SET_MEMORY_REGION`.

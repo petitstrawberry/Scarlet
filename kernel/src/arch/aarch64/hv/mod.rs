@@ -1,14 +1,16 @@
 pub mod guest_vcpu;
+mod id_regs;
 pub mod mmu;
 mod monitor;
 pub(crate) mod nvhe;
 pub mod pl011_mmio;
+pub(crate) mod psci;
 pub mod reg_index;
 pub mod switch;
 pub mod sysreg;
 pub mod trap;
-pub mod vgic;
-pub mod vgic_mmio;
+mod vgic;
+mod vgic_mmio;
 pub mod vm;
 
 use alloc::sync::Arc;
@@ -17,7 +19,7 @@ use core::arch::asm;
 pub use guest_vcpu::GuestVcpu;
 pub use switch::{arch_guest_trap_exit, arch_run_guest_loop, el2_guest_exit_vector};
 pub use trap::{arch_guest_trap_handler, clear_guest_mode, is_from_guest};
-pub use vm::Vm;
+pub use vm::{Vcpu, Vm};
 
 use crate::arch::get_kernel_trapvector_paddr;
 use crate::hypervisor::vm::VmId;
@@ -34,6 +36,9 @@ const VTCR_EL2_T0SZ_40BIT_IPA: u64 = 24;
 
 const CNTHCTL_EL2_EL1PCEN: u64 = 1 << 1;
 const CNTHCTL_EL2_EL1PCTEN: u64 = 1 << 0;
+/// Trap a guest's use of the breakpoints, watchpoints and performance monitors,
+/// which belong to the host.
+const MDCR_EL2_GUEST: u64 = (1 << 11) | (1 << 10) | (1 << 9) | (1 << 6) | (1 << 5);
 const CPTR_EL2_FPEN_EL1_EL0: u64 = 0b11 << 20;
 
 fn vtcr_el2_value() -> u64 {
@@ -117,7 +122,9 @@ pub fn init_hv_per_cpu(cpu_id: usize) {
             "msr cptr_el2, {cptr}",
             "msr vbar_el2, {vbar}",
             "msr vttbr_el2, xzr",
+            "msr mdcr_el2, {mdcr}",
             "isb",
+            mdcr = in(reg) MDCR_EL2_GUEST,
             vtcr = in(reg) vtcr_el2,
             cnthctl = in(reg) cnthctl_el2,
             cptr = in(reg) CPTR_EL2_FPEN_EL1_EL0,

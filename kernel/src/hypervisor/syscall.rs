@@ -3,7 +3,7 @@
 use core::sync::atomic::compiler_fence;
 
 use crate::arch::Trapframe;
-use crate::hypervisor::types::{VcpuExit, VmExit};
+use crate::hypervisor::types::{FirmwareCall, VcpuExit, VmExit};
 use crate::hypervisor::vm::{GLOBAL_VM_MANAGER, VmObject};
 use crate::object::KernelObject;
 use crate::object::handle::HandleMetadata;
@@ -152,10 +152,20 @@ pub fn sys_shv_vcpu_run(trapframe: &mut Trapframe) -> usize {
                 } else {
                     crate::sched::scheduler::schedule(trapframe);
                 }
-                if !task.event_queue.lock().is_empty() {
+                if !task.event_queue.lock().is_empty()
+                    || crate::hypervisor::vcpu::is_interrupted(&task)
+                {
                     break VmExit::HostInterrupt;
                 }
             }
+            Ok(exit @ VmExit::FirmwareCall { .. }) => match vcpu.handle_firmware_call() {
+                // An event for this task gets its turn after the next entry.
+                FirmwareCall::Done => {}
+                FirmwareCall::Suspend => vcpu.wait_for_interrupt(trapframe),
+                FirmwareCall::SystemOff | FirmwareCall::SystemReset | FirmwareCall::Forward => {
+                    break exit;
+                }
+            },
             Ok(exit) => break exit,
             Err(e) => {
                 crate::println!("[sys_shv_vcpu_run] vcpu.run() failed: {}", e);

@@ -3,22 +3,25 @@ extern crate alloc;
 use crate::sync::IrqSpinLock;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::csr;
 use super::guest_vcpu::GuestVcpu;
 use super::mmu::{
-    TranslationOwner, alloc_vmid, free_stage2, get_stage2_root, init_stage2,
-    load_guest_root_stage2, map_stage2_page_at_level, unmap_stage2_range, verify_hgatp_stage2,
+    TranslationOwner, alloc_vmid, fence_i, free_stage2, get_stage2_root, hfence_vvma_all,
+    init_stage2, load_guest_root_stage2, map_stage2_page_at_level, unmap_stage2_range,
+    verify_hgatp_stage2,
 };
 use super::reg_index::reg;
 use super::switch::arch_run_guest_loop;
 use super::trap::arch_guest_trap_handler;
-use crate::arch::{Arch, Trapframe, get_kernel_trapvector_paddr, set_next_mode, set_trapvector};
+use crate::arch::{
+    Arch, Mode, Trapframe, get_kernel_trapvector_paddr, set_next_mode, set_trapvector,
+};
 use crate::hypervisor::memory::{MemorySlot, MemorySlotFlags, MemorySlotManager};
-use crate::hypervisor::types::{InterruptType, VmExit};
-use crate::hypervisor::vcpu::{RunningCpu, VcpuId, VcpuObject};
-use crate::hypervisor::vm::{ScarletVmMemoryRegion, VmId, VmObject, vm_ctl};
+use crate::hypervisor::types::{FirmwareCall, InterruptType, VmExit};
+use crate::hypervisor::vcpu::{RunningCpu, VcpuId, VcpuObject, is_interrupted};
+use crate::hypervisor::vm::{ScarletVmMemoryRegion, VmId, VmObject, read_record, vm_ctl};
 use crate::object::capability::ControlOps;
 use crate::sync::Waker;
 use crate::task::mytask;
@@ -109,6 +112,22 @@ impl VirtualInterrupts {
     }
 }
 
+/// Where a hart starts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Boot {
+    pub pc: u64,
+    /// The value of a1.
+    pub opaque: u64,
+}
+
+/// Whether a hart may enter the guest. Others change this while it runs, which
+/// it notices before its next entry.
+struct Power {
+    on: bool,
+    /// Where to start at the next entry.
+    boot: Option<Boot>,
+}
+
 pub struct Riscv64VcpuObject {
     id: VcpuId,
     /// Keeps the VM alive as long as the vCPU; the VM refers back weakly.
@@ -117,6 +136,25 @@ pub struct Riscv64VcpuObject {
     irqs: VirtualInterrupts,
     wfi_waker: Waker,
     running_cpu: RunningCpu,
+    power: IrqSpinLock<Power>,
+    /// Another hart asks for FENCE.I and SFENCE.VMA before the next entry.
+    fence: AtomicBool,
+}
+
+/// Have harts see what the caller stored to their instruction memory and page
+/// tables. The caller must not be in a guest or hold a vCPU's state.
+pub(super) fn fence_harts(harts: &[Arc<Riscv64VcpuObject>]) {
+    for hart in harts {
+        hart.fence.store(true, Ordering::SeqCst);
+        hart.running_cpu.kick();
+    }
+    // One that is not in the guest cannot use an old translation before its next
+    // entry, which takes the request.
+    for hart in harts {
+        while hart.fence.load(Ordering::Acquire) && hart.running_cpu.is_running() {
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// Saves the FP and vector registers of the VMM thread before a guest's are
@@ -157,7 +195,78 @@ impl Riscv64VcpuObject {
             irqs: VirtualInterrupts::new(),
             wfi_waker: Waker::new_interruptible("riscv64-vcpu-wfi"),
             running_cpu: RunningCpu::new(),
+            power: IrqSpinLock::new(Power {
+                on: true,
+                boot: None,
+            }),
+            fence: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn vm(&self) -> &Arc<Riscv64VmObject> {
+        &self.vm
+    }
+
+    pub(crate) fn is_on(&self) -> bool {
+        self.power.lock().on
+    }
+
+    /// Start the hart. `false` if it runs already.
+    pub(crate) fn power_on(&self, boot: Boot) -> bool {
+        let mut power = self.power.lock();
+        if power.on {
+            return false;
+        }
+        *power = Power {
+            on: true,
+            boot: Some(boot),
+        };
+        drop(power);
+        self.notify_interrupt();
+        true
+    }
+
+    /// Let the hart continue where it is, or keep it out of the guest.
+    pub(crate) fn set_on(&self, on: bool) {
+        self.power.lock().on = on;
+        self.notify_interrupt();
+    }
+
+    /// Look at the power state before a guest entry. `false` if the hart is off.
+    fn apply_power(&self, guest: &mut GuestVcpu) -> bool {
+        let mut power = self.power.lock();
+        let on = power.on;
+        let boot = if on { power.boot.take() } else { None };
+        drop(power);
+        if let Some(Boot { pc, opaque }) = boot {
+            guest.reset();
+            guest.set_pc(pc);
+            guest.set_gpr(reg::A0, self.id.into());
+            guest.set_gpr(reg::A1, opaque);
+            self.irqs.clear(InterruptType::Software);
+            self.irqs.clear(InterruptType::Timer);
+        }
+        on
+    }
+
+    /// Whether the guest is in supervisor mode, as opposed to user mode.
+    pub(crate) fn is_supervisor(&self) -> bool {
+        self.state.lock().guest.get_mode() == Mode::GuestKernel
+    }
+
+    pub(crate) fn set_supervisor(&self, supervisor: bool) {
+        self.state.lock().guest.set_mode(if supervisor {
+            Mode::GuestKernel
+        } else {
+            Mode::GuestUser
+        });
+    }
+
+    /// The guest's time, and when its timer expires, if it does.
+    pub(crate) fn time(&self) -> (u64, Option<u64>) {
+        let next = self.state.lock().guest.sbi_timer_next_event();
+        let now = super::trap::guest_time_now(self.vm.time_delta());
+        (now, (next != u64::MAX).then_some(next))
     }
 
     pub fn vm_id(&self) -> VmId {
@@ -175,7 +284,7 @@ impl Riscv64VcpuObject {
 
     /// Raises the timer interrupt if the guest's timer has expired.
     fn poll_timer(&self, guest: &mut GuestVcpu) -> bool {
-        let expired = super::trap::take_expired_sbi_timer(guest);
+        let expired = super::trap::take_expired_sbi_timer(guest, self.vm.time_delta());
         if expired {
             self.irqs.raise(InterruptType::Timer);
         }
@@ -194,17 +303,34 @@ impl Riscv64VcpuObject {
         self.poll_timer(guest);
         let hvip = self.irqs.enter();
         csr::write_hvip(hvip);
+        csr::write_htimedelta(self.vm.time_delta());
+        if self.fence.swap(false, Ordering::AcqRel) {
+            fence_i();
+            hfence_vvma_all();
+        }
         self.setup_for_guest(task, guest);
+        guest.swap_shared_csrs();
         // SAFETY: arch_run_guest_loop switches to guest mode and back;
         // it restores host state before returning. guest_tf is a stack-
         // allocated Trapframe that survives the guest entry/exit cycle.
         unsafe { arch_run_guest_loop(guest_tf, guest, arch) };
+        guest.swap_shared_csrs();
         self.irqs.exit(hvip, csr::read_hvip());
         guest.save(guest_tf);
     }
 
-    /// Whether an interrupt is pending that completes the guest's WFI.
+    /// Whether the hart has a reason to leave
+    /// [`VcpuObject::wait_for_interrupt`].
+    fn is_awake(&self) -> bool {
+        self.power.lock().on && self.has_pending_wfi_interrupt()
+    }
+
+    /// Whether an interrupt is pending that completes the guest's WFI. A start
+    /// does as well.
     fn has_pending_wfi_interrupt(&self) -> bool {
+        if self.power.lock().boot.is_some() {
+            return true;
+        }
         let mut state = self.state.lock();
         self.poll_timer(&mut state.guest);
         self.irqs.sip() & state.guest.sie() != 0
@@ -245,6 +371,19 @@ impl VcpuObject for Riscv64VcpuObject {
         self.id
     }
 
+    fn as_arch(&self) -> Option<&Self> {
+        Some(self)
+    }
+
+    fn handle_firmware_call(&self) -> FirmwareCall {
+        if self.vm.has_kernel_firmware() {
+            // Only the consoles are left to the VMM.
+            super::sbi::handle(self, |extension| extension != super::sbi::extension::SUSP)
+        } else {
+            FirmwareCall::Forward
+        }
+    }
+
     fn inject_interrupt(&self, irq_type: InterruptType) {
         self.irqs.raise(irq_type);
         self.notify_interrupt();
@@ -259,29 +398,23 @@ impl VcpuObject for Riscv64VcpuObject {
     }
 
     fn wait_for_interrupt(&self, trapframe: &mut Trapframe) {
-        if self.has_pending_wfi_interrupt() {
+        if self.is_awake() {
             return;
         }
-
-        let timeout_ns = {
-            let state = self.state.lock();
-            super::trap::sbi_timer_timeout_ns(&state.guest)
-        };
-        if matches!(timeout_ns, Some(0)) {
-            self.poll_timer(&mut self.state.lock().guest);
-            return;
-        }
-
         let Some(task) = mytask() else {
             return;
         };
-        self.wfi_waker.wait_with_timeout_precision(
+        // A hart that is off has no timer either.
+        let timeout_ns = self.is_on().then(|| {
+            super::trap::sbi_timer_timeout_ns(&self.state.lock().guest, self.vm.time_delta())
+        });
+        self.wfi_waker.wait_with_timeout_precision_until(
             task.get_id(),
             trapframe,
-            timeout_ns,
+            timeout_ns.flatten(),
             crate::timer::TimerPrecision::Exact,
+            || self.is_awake(),
         );
-
         self.poll_timer(&mut self.state.lock().guest);
     }
 
@@ -320,17 +453,26 @@ impl VcpuObject for Riscv64VcpuObject {
         let arch = crate::arch::get_cpu();
         let task = mytask().ok_or("No current task")?;
 
+        self.running_cpu.enter(arch.get_cpuid());
+        if is_interrupted(&task) {
+            self.running_cpu.leave();
+            return Ok(VmExit::HostInterrupt);
+        }
+        if !self.apply_power(&mut vcpu.guest) {
+            self.running_cpu.leave();
+            return Ok(VmExit::Wfi);
+        }
+
         let mut guest_tf = Trapframe::new();
 
         save_host_user_fp(&task, arch.get_cpuid());
         vcpu.guest.load_fp();
-        self.running_cpu.enter(arch.get_cpuid());
         // Stays loaded across exits that are handled here: no other guest runs
         // on this hart before run() returns.
         vm.load_stage2(&mut vcpu.translations, arch.get_cpuid());
         loop {
             self.enter_guest(&task, &mut vcpu.guest, &mut guest_tf, arch);
-            let exit = arch_guest_trap_handler(&mut guest_tf, vm);
+            let exit = arch_guest_trap_handler(&mut guest_tf, vm, &mut vcpu.guest);
             vcpu.guest.save_trapframe(&guest_tf);
             if let Some(exit) = exit {
                 self.running_cpu.leave();
@@ -344,13 +486,13 @@ impl VcpuObject for Riscv64VcpuObject {
 }
 
 struct VmInternalState {
-    vcpus: Vec<(VcpuId, Weak<dyn VcpuObject>)>,
+    vcpus: Vec<(VcpuId, Weak<Riscv64VcpuObject>)>,
     memory_slots: MemorySlotManager,
     vmid: u16,
-    fast_path_flags: u32,
 }
 
 pub type Vm = Riscv64VmObject;
+pub type Vcpu = Riscv64VcpuObject;
 
 pub struct Riscv64VmObject {
     id: VmId,
@@ -359,7 +501,11 @@ pub struct Riscv64VmObject {
     /// a reference without locking.
     owner_mm: VirtualMemoryManager,
     state: IrqSpinLock<VmInternalState>,
+    /// How far the guest's clock is ahead of the host's.
+    time_delta: AtomicU64,
     irq_events: Arc<crate::hypervisor::irq::InterruptEvents>,
+    /// What a native VMM leaves to the kernel.
+    fast_path_flags: AtomicU32,
 }
 
 // No hart runs this VM: a vCPU holds it, and run() retires hgatp before it
@@ -382,12 +528,13 @@ impl Riscv64VmObject {
         Ok(Self {
             id,
             owner_mm,
+            time_delta: AtomicU64::new(0),
             irq_events: crate::hypervisor::irq::InterruptEvents::new(),
+            fast_path_flags: AtomicU32::new(0),
             state: IrqSpinLock::new(VmInternalState {
                 vcpus: Vec::new(),
                 memory_slots: MemorySlotManager::new(),
                 vmid,
-                fast_path_flags: 0,
             }),
         })
     }
@@ -490,14 +637,79 @@ impl Riscv64VmObject {
 
     pub fn vcpu_count(&self) -> usize {
         let state = self.state.lock();
-        let alive = |vcpu: &&(VcpuId, Weak<dyn VcpuObject>)| vcpu.1.strong_count() != 0;
+        let alive = |vcpu: &&(VcpuId, Weak<Riscv64VcpuObject>)| vcpu.1.strong_count() != 0;
         state.vcpus.iter().filter(alive).count()
     }
 
     pub fn get_vcpu(&self, vcpu_id: VcpuId) -> Option<Arc<dyn VcpuObject>> {
+        Some(self.find_vcpu(vcpu_id)?)
+    }
+
+    pub(crate) fn find_vcpu(&self, vcpu_id: VcpuId) -> Option<Arc<Riscv64VcpuObject>> {
         let state = self.state.lock();
         let (_, vcpu) = state.vcpus.iter().find(|(id, _)| *id == vcpu_id)?;
         vcpu.upgrade()
+    }
+
+    pub(crate) fn live_vcpus(&self) -> Vec<Arc<Riscv64VcpuObject>> {
+        let state = self.state.lock();
+        let vcpus = state.vcpus.iter();
+        vcpus.filter_map(|(_, vcpu)| vcpu.upgrade()).collect()
+    }
+
+    pub(crate) fn power_off_all(&self) {
+        self.live_vcpus().iter().for_each(|vcpu| vcpu.set_on(false));
+    }
+
+    pub(super) fn time_delta(&self) -> u64 {
+        self.time_delta.load(Ordering::Relaxed)
+    }
+
+    /// Set the guest's clock, which its harts share.
+    pub(crate) fn set_time(&self, time: u64) {
+        let delta = time.wrapping_sub(super::trap::guest_time_now(0));
+        self.time_delta.store(delta, Ordering::Relaxed);
+    }
+
+    pub(super) fn has_kernel_firmware(&self) -> bool {
+        self.fast_path_flags.load(Ordering::Relaxed) & FAST_PATH_FIRMWARE != 0
+    }
+
+    /// Set the external interrupt of a vCPU, the only one that a VMM drives.
+    /// `false` if there is no such vCPU.
+    pub(crate) fn set_irq_line(&self, vcpu: VcpuId, irq: u32, level: bool) -> bool {
+        self.find_vcpu(vcpu)
+            .inspect(|vcpu| vcpu.set_irq_line(irq, level))
+            .is_some()
+    }
+
+    /// Raise the external interrupt of a vCPU. `false` as above.
+    pub(crate) fn trigger_irq(&self, vcpu: VcpuId, irq: u32) -> bool {
+        self.find_vcpu(vcpu)
+            .inspect(|vcpu| vcpu.trigger_irq(irq))
+            .is_some()
+    }
+
+    pub(crate) fn add_vcpu(
+        self: &Arc<Self>,
+        vcpu_id: VcpuId,
+    ) -> Result<Arc<Riscv64VcpuObject>, &'static str> {
+        let vcpu = Riscv64VcpuObject::new(vcpu_id, self);
+        {
+            let mut state = self.state.lock();
+            state.vcpus.retain(|(_, vcpu)| vcpu.strong_count() != 0);
+            if state.vcpus.iter().any(|(id, _)| *id == vcpu_id) {
+                return Err("vCPU ID already exists");
+            }
+            let is_first = state.vcpus.is_empty();
+            state.vcpus.push((vcpu_id, Arc::downgrade(&vcpu)));
+            drop(state);
+            if self.has_kernel_firmware() && !is_first {
+                vcpu.set_on(false);
+            }
+        }
+        self.irq_events.replay_levels(vcpu_id);
+        Ok(vcpu)
     }
 
     fn set_memory_region_impl(
@@ -546,6 +758,8 @@ impl HostMappingObserver for Riscv64VmObject {
     }
 }
 
+use scarlet_abi::hypervisor::*;
+
 impl VmObject for Riscv64VmObject {
     fn irq_events(&self) -> &Arc<crate::hypervisor::irq::InterruptEvents> {
         &self.irq_events
@@ -559,17 +773,7 @@ impl VmObject for Riscv64VmObject {
     }
 
     fn create_vcpu(self: &Arc<Self>, vcpu_id: VcpuId) -> Result<Arc<dyn VcpuObject>, &'static str> {
-        let vcpu: Arc<dyn VcpuObject> = Riscv64VcpuObject::new(vcpu_id, self);
-        {
-            let mut state = self.state.lock();
-            state.vcpus.retain(|(_, vcpu)| vcpu.strong_count() != 0);
-            if state.vcpus.iter().any(|(id, _)| *id == vcpu_id) {
-                return Err("vCPU ID already exists");
-            }
-            state.vcpus.push((vcpu_id, Arc::downgrade(&vcpu)));
-        }
-        self.irq_events.replay_levels(vcpu_id);
-        Ok(vcpu)
+        Ok(self.add_vcpu(vcpu_id)?)
     }
 
     fn set_memory_region(
@@ -593,8 +797,7 @@ impl VmObject for Riscv64VmObject {
 impl ControlOps for Riscv64VmObject {
     fn control(&self, command: u32, arg: usize) -> Result<i32, &'static str> {
         match command {
-            scarlet_abi::hypervisor::VM_CREATE_IRQ_EVENT
-            | scarlet_abi::hypervisor::VM_REMOVE_IRQ_EVENT => {
+            VM_CREATE_IRQ_EVENT | VM_REMOVE_IRQ_EVENT => {
                 crate::hypervisor::irq::native_control(self.id, command, arg)
             }
             vm_ctl::SET_MEMORY_REGION => {
@@ -618,8 +821,18 @@ impl ControlOps for Riscv64VmObject {
                 Ok(0)
             }
             vm_ctl::GET_VCPU_COUNT => Ok(self.vcpu_count() as i32),
-            vm_ctl::SET_FAST_PATH => {
-                self.state.lock().fast_path_flags = arg as u32;
+            VM_SET_FAST_PATH => {
+                self.fast_path_flags.store(arg as u32, Ordering::Relaxed);
+                Ok(0)
+            }
+            VM_SET_IRQ_LINE => {
+                // SAFETY: the record consists of integers.
+                let line: VmIrqLine = unsafe { read_record(arg) }?;
+                if line.reserved != 0
+                    || !self.set_irq_line(line.vcpu, line.interrupt, line.level != 0)
+                {
+                    return Err("No such interrupt");
+                }
                 Ok(0)
             }
             _ => Err("Unsupported VM control command"),
@@ -628,17 +841,12 @@ impl ControlOps for Riscv64VmObject {
 
     fn supported_control_commands(&self) -> Vec<(u32, &'static str)> {
         alloc::vec![
-            (
-                scarlet_abi::hypervisor::VM_CREATE_IRQ_EVENT,
-                "Create virtual interrupt event"
-            ),
-            (
-                scarlet_abi::hypervisor::VM_REMOVE_IRQ_EVENT,
-                "Disconnect virtual interrupt event"
-            ),
+            (VM_CREATE_IRQ_EVENT, "Create virtual interrupt event"),
+            (VM_REMOVE_IRQ_EVENT, "Disconnect virtual interrupt event"),
             (vm_ctl::SET_MEMORY_REGION, "Set memory region"),
             (vm_ctl::GET_VCPU_COUNT, "Get vCPU count"),
-            (vm_ctl::SET_FAST_PATH, "Set fast path flags"),
+            (VM_SET_FAST_PATH, "Set fast path flags"),
+            (VM_SET_IRQ_LINE, "Set an interrupt line"),
         ]
     }
 }

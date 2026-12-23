@@ -125,7 +125,13 @@ fn hfence_gvma_all() {
 }
 
 /// Discards the VS-stage translations of the VMID in `hgatp` on this hart.
-fn hfence_vvma_all() {
+/// Have the current hart see what other harts stored to instruction memory.
+pub(super) fn fence_i() {
+    // SAFETY: this only orders instruction fetches after stores.
+    unsafe { core::arch::asm!("fence.i", options(nostack)) };
+}
+
+pub(super) fn hfence_vvma_all() {
     // SAFETY: the fence only discards cached translations.
     unsafe { asm!("hfence.vvma zero, zero", options(nostack)) };
 }
@@ -201,6 +207,8 @@ pub fn load_guest_root_stage2(
         hfence_gvma_all();
         // Guests may use an ASID differently on each vCPU.
         hfence_vvma_all();
+        // It may have run FENCE.I elsewhere.
+        fence_i();
     }
 }
 

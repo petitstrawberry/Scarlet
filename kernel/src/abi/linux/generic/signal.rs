@@ -1644,6 +1644,8 @@ fn resolve_task_by_linux_tid(current: &Task, tid: i32) -> Option<Arc<Task>> {
 ///
 /// * `target` - Task to make runnable again
 fn wake_target_for_signal(target: &Task) {
+    #[cfg(feature = "hypervisor")]
+    crate::sched::scheduler::interrupt_running_task(target);
     if matches!(target.get_state(), crate::task::TaskState::Blocked(_)) {
         target.set_state(crate::task::TaskState::Ready);
         unmark_blocked(target.get_id());
@@ -1827,6 +1829,8 @@ fn deliver_signal_to_remote_with_job(
             event.metadata.sender = Some(current.get_id() as u32);
             target.event_queue.lock().enqueue(event);
             crate::sched::scheduler::wake_task(target.get_id());
+            #[cfg(feature = "hypervisor")]
+            crate::sched::scheduler::interrupt_running_task(target);
         }
         SignalAction::Terminate | SignalAction::ForceTerminate => {
             let status = signal_death_status(signal);
