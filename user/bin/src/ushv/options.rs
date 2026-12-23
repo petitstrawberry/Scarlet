@@ -15,6 +15,9 @@ Options:
   -s, --smp <n>            Number of vCPUs (default: 1)
   -a, --append <text>      Add to the kernel command line
   -d, --disk <file>[,ro]   Add a virtio disk; may be repeated
+  -n, --net <link>[,mac=<address>]
+                           Add a virtio network device behind a TAP link of
+                           this name; may be repeated
       --console <kind>     Where the terminal is connected: uart (default) or
                            virtio
   -h, --help               Show this message
@@ -28,6 +31,36 @@ const MAX_VCPUS: u32 = 32;
 pub struct Disk {
     pub path: String,
     pub read_only: bool,
+}
+
+pub struct Net {
+    /// The TAP link.
+    pub link: String,
+    /// The guest's address, if it matters.
+    pub mac: Option<[u8; 6]>,
+}
+
+impl Net {
+    /// `None` if the address is not one that a device can have.
+    fn parse(value: &str) -> Option<Self> {
+        let Some((link, mac)) = value.split_once(",mac=") else {
+            return Some(Self {
+                link: value.into(),
+                mac: None,
+            });
+        };
+        let mut address = [0; 6];
+        let mut parts = mac.split(':');
+        for byte in &mut address {
+            let part = parts.next().filter(|part| part.len() == 2)?;
+            *byte = u8::from_str_radix(part, 16).ok()?;
+        }
+        let is_multicast = address[0] & 1 != 0;
+        (parts.next().is_none() && !is_multicast).then(|| Self {
+            link: link.into(),
+            mac: Some(address),
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +77,7 @@ pub struct Options {
     pub vcpus: u32,
     pub append: String,
     pub disks: Vec<Disk>,
+    pub nets: Vec<Net>,
     pub console: ConsoleKind,
 }
 
@@ -57,6 +91,7 @@ impl Options {
             vcpus: 1,
             append: String::new(),
             disks: Vec::new(),
+            nets: Vec::new(),
             console: ConsoleKind::Uart,
         };
         let mut arguments = arguments.iter();
@@ -97,6 +132,12 @@ impl Options {
                         path: path.unwrap_or(value).into(),
                         read_only: path.is_some(),
                     });
+                }
+                "-n" | "--net" => {
+                    let value = value()?;
+                    let net = Net::parse(value)
+                        .ok_or_else(|| format!("{} is no network device", value))?;
+                    options.nets.push(net);
                 }
                 "--console" => {
                     options.console = match value()?.as_str() {

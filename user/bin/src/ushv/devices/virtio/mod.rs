@@ -3,6 +3,7 @@
 
 pub mod block;
 pub mod console;
+pub mod net;
 mod queue;
 pub mod rng;
 
@@ -126,6 +127,10 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             irq,
             state: Mutex::new(State::new(D::QUEUES)),
         }
+    }
+
+    pub fn device(&self) -> &D {
+        &self.device
     }
 
     /// Handle the requests in a queue for which the device is ready.

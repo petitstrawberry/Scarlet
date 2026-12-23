@@ -60,12 +60,38 @@ ushv -s 2 -m 512 -i /path/to/initramfs.cpio -d /path/to/disk.img /path/to/Image
 
 # A read-only disk, more kernel parameters, and the terminal on virtio-console
 ushv -d /path/to/root.img,ro -a "root=/dev/vda" --console virtio /path/to/Image
+
+# A network device behind the TAP link tap0
+ushv -n tap0 -i /path/to/initramfs.cpio /path/to/Image
 ```
 
 The guest gets the terminal: `Ctrl-A x` ends the guest, and `Ctrl-A Ctrl-A`
 sends one `Ctrl-A`. `ushv -h` lists all options. A raw binary runs at
 `0x84000000` on RISC-V, as do the programs in `guest_tests/`. A guest that resets
 the system ends `ushv`, as one that shuts it down does.
+
+### Networking
+
+A guest's network device is one end of a TAP link; the other end is an ordinary
+interface of Scarlet. Without a persistent link of the given name, `ushv` creates
+one that goes away with it. To give a guest an address and, through NAT, the
+network behind `veth0`, prepare a link that stays:
+
+```bash
+netcfg --add-tap tap0
+netcfg --iface tap0 --ip 10.0.5.1/24
+netcfg --forwarding on
+netcfg --iface veth0 --masquerade 10.0.5.0/24
+```
+
+The guest then uses, for example, `10.0.5.2/24` with the gateway `10.0.5.1`.
+Nothing on the link hands out addresses. VMMs in a Linux userland attach to the
+same links through `/dev/net/tun`, such as QEMU with
+`-netdev tap,id=n,ifname=tap0,script=no,downscript=no`. QEMU's
+`-netdev user` needs no link at all. See
+[TAP links](../network/management.md#tap-links) for the interface.
+
+### Linux VMMs
 
 Linux ABI guests can also use Scarlet's `/dev/kvm` compatibility layer. That
 path maps KVM ioctls onto SHV and is intended for KVM-oriented VMMs such as
@@ -141,7 +167,7 @@ hypervisor = []
 
 Current implementation has the following limitations:
 
-- No network device in U-SHV
+- One queue pair for each network device in U-SHV, and no offloads towards the guest
 - No MSIs or GSI routing
 - No device passthrough
 - No IOMMU support

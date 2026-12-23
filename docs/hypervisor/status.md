@@ -73,7 +73,7 @@ The kernel handles these calls for KVM guests, and for native VMMs that set
 | VirtIO block | ✅ | `-d`, virtio-mmio |
 | VirtIO console | ✅ | `--console virtio` |
 | VirtIO entropy | ✅ | Always present |
-| VirtIO net | ❌ | Planned |
+| VirtIO net | ✅ | `-n`, behind a TAP link |
 
 ### Linux KVM Compatibility
 
@@ -91,7 +91,6 @@ The kernel handles these calls for KVM guests, and for native VMMs that set
 
 | Feature | Priority | Notes |
 |---------|----------|-------|
-| VirtIO net | Medium | For guest networking |
 | In-kernel AIA | Low | |
 | Device passthrough | Low | Requires IOMMU |
 | IOMMU | Low | |
@@ -169,14 +168,13 @@ It runs SMP guests with an emulated GICv3.
 | VirtIO block | ✅ | `-d`, virtio-mmio |
 | VirtIO console | ✅ | `--console virtio` |
 | VirtIO entropy | ✅ | Always present |
-| VirtIO net | ❌ | Planned |
+| VirtIO net | ✅ | `-n`, behind a TAP link |
 
 ### Missing / Rough Areas
 
 | Feature | Priority | Notes |
 |---------|----------|-------|
 | ITS and MSIs | Medium | |
-| VirtIO net | Medium | For guest networking |
 | Device passthrough | Low | Requires IOMMU |
 | Guest debug (GDB stub) | Low | |
 | Snapshot/restore | Low | |

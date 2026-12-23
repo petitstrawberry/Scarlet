@@ -6,8 +6,8 @@
 //! devices, and loads what it boots.
 //!
 //! The machine has a 16550 UART, and VIRTIO devices behind the MMIO transport:
-//! disks, an entropy source, and a console if asked for. A device tree describes
-//! it to the guest. See [`USAGE`] for the options, and [`image`] for the guests
+//! disks, network devices, an entropy source, and a console if asked for. A
+//! device tree describes it to the guest. See [`USAGE`] for the options, and [`image`] for the guests
 //! that it boots.
 
 #![no_std]

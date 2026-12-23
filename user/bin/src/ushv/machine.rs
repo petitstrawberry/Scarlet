@@ -11,7 +11,7 @@ use crate::arch;
 use crate::console::Console;
 use crate::device::MmioDevice;
 use crate::devices::uart::{self, Uart};
-use crate::devices::virtio::{self, VirtioDevice, VirtioMmio, block::Block, rng::Rng};
+use crate::devices::virtio::{self, VirtioDevice, VirtioMmio, block::Block, net::Net, rng::Rng};
 use crate::dtb::{self, Description};
 use crate::image::Source;
 use crate::memory::GuestMemory;
@@ -128,6 +128,10 @@ pub fn run(options: &Options) -> Result<i32, String> {
     for disk in &options.disks {
         slots.add(Block::open(&disk.path, disk.read_only)?)?;
     }
+    let mut nets = Vec::new();
+    for net in &options.nets {
+        nets.push(slots.add(Net::attach(&net.link, net.mac)?)?);
+    }
     if let Some(rng) = Rng::new() {
         slots.add(rng)?;
     }
@@ -188,12 +192,13 @@ pub fn run(options: &Options) -> Result<i32, String> {
         .ok_or("the device tree is too large")?;
 
     println!(
-        "[ushv] booting {} at {:#x}: {} vCPU(s), {} MiB, {} disk(s)",
+        "[ushv] booting {} at {:#x}: {} vCPU(s), {} MiB, {} disk(s), {} network device(s)",
         options.image,
         image.entry,
         options.vcpus,
         options.memory >> 20,
         options.disks.len(),
+        options.nets.len(),
     );
     arch::set_entry(&vcpus[0], image.entry, dtb).map_err(|()| "cannot start the first vCPU")?;
 
@@ -212,6 +217,10 @@ pub fn run(options: &Options) -> Result<i32, String> {
     match virtio_console {
         Some(device) => console.start_input(move || device.process(virtio::console::RECEIVE), quit),
         None => console.start_input(move || uart.receive(), quit),
+    }
+
+    for net in nets {
+        thread::spawn(move || virtio::net::receive(&net));
     }
 
     // The first vCPU has this thread, and each other one its own.
