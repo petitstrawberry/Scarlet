@@ -510,7 +510,7 @@ pub fn sys_futex(abi: &mut LinuxAbi, trapframe: &mut Trapframe) -> usize {
                     // lock. A queued Ctrl-C must prevent sleeping; one arriving
                     // after registration must see an interruptible waiter.
                     let events = task.event_queue.lock();
-                    if events.has_pending_process_control() || abi.has_pending_signals() {
+                    if task.must_leave_kernel(&events) || abi.has_pending_signals() {
                         Some(super::errno::EINTR)
                     } else {
                         task.set_state(crate::task::TaskState::Blocked(

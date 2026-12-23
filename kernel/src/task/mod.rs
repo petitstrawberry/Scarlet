@@ -3660,6 +3660,7 @@ impl Task {
     /// Suspend a sibling at a user-return boundary until the group exit owner
     /// retires it. A remote CPU may already have published its terminal state.
     pub(crate) fn park_for_group_exit(&self, trapframe: &mut Trapframe) -> ! {
+        self.group_exit.park(self.id);
         loop {
             let _ = self.state.compare_exchange(
                 TaskState::Running,
@@ -3705,6 +3706,7 @@ impl Task {
 
         if is_current {
             self.with_default_abi_mut(|abi, task| abi.on_process_exit(task));
+            self.group_exit.retire_others(self);
         }
 
         // The process is exiting, so shared file tables must be closed even
@@ -4209,8 +4211,16 @@ impl Task {
         }
     }
 
+    /// Whether the task has to return to its ABI, for a signal or because its
+    /// thread group ends.
     pub fn has_pending_process_control(&self) -> bool {
-        self.event_queue.lock().has_pending_process_control()
+        self.must_leave_kernel(&self.event_queue.lock())
+    }
+
+    /// [`Task::has_pending_process_control`] for a caller that holds the lock of
+    /// the event queue `events`, and with it keeps such a wake from getting lost.
+    pub(crate) fn must_leave_kernel(&self, events: &crate::ipc::event::TaskEventQueue) -> bool {
+        events.has_pending_process_control() || self.group_exit.is_retiring(self.id)
     }
 
     /// Process pending events if events are enabled
