@@ -641,7 +641,7 @@ impl Inner {
         map_at(base, end..end + PAGE, rw, None)?;
         map_at(base, end + STACK_OFFSET..end + MUTABLE_TAIL, rw, None)?;
         unsafe {
-            ptr::with_exposed_provenance_mut::<NativeTlsHeader>(tls).write(NativeTlsHeader::INITIAL)
+            ptr::with_exposed_provenance_mut::<NativeTlsHeader>(tls).write(NativeTlsHeader::at(tls))
         };
         if let Some(template) = &manifest.tls {
             let from = ptr::with_exposed_provenance::<u8>(base + template.template.start);
