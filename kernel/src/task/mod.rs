@@ -981,9 +981,12 @@ pub struct Task {
 
     // === IRQ spin lock fields (complex operations) ===
     /// VCPU state for context switching
-    #[cfg(all(feature = "hosted", not(target_os = "ios")))]
+    #[cfg(all(feature = "hosted", any(target_os = "linux", target_os = "macos")))]
     pub(crate) hosted_thread: crate::hosted::execution::TaskThread,
     pub vcpu: IrqSpinLock<Vcpu>,
+    /// The guest address space this task runs in at user level, if any.
+    #[cfg(guest_spaces)]
+    pub(crate) guest: crate::guest_space::TaskGuest,
     /// Kernel context for context switching
     pub kernel_context: KernelContextIrqSpinLock,
     /// Virtual memory manager (already thread-safe internally)
@@ -1273,12 +1276,14 @@ impl Task {
             deadline: IrqSpinLock::new(TaskDeadlineState::new()),
             fixed_priority: fixed_priority::FixedPriorityState::new(),
             // IRQ spin lock fields
-            #[cfg(all(feature = "hosted", not(target_os = "ios")))]
+            #[cfg(all(feature = "hosted", any(target_os = "linux", target_os = "macos")))]
             hosted_thread: Default::default(),
             vcpu: IrqSpinLock::new(Vcpu::new(match task_type {
                 TaskType::Kernel => crate::arch::Mode::Kernel,
                 TaskType::User => crate::arch::Mode::User,
             })),
+            #[cfg(guest_spaces)]
+            guest: Default::default(),
             kernel_context: KernelContextIrqSpinLock::new(KernelContext::new()),
             vm_manager,
             #[cfg(feature = "unikernel")]
@@ -4172,6 +4177,15 @@ impl Task {
     pub fn disable_events(&self) {
         let mut enabled = self.events_enabled.lock();
         *enabled = false;
+    }
+
+    /// The address space this task runs in at user level: its own, unless it is
+    /// in a guest space.
+    pub(crate) fn user_asid(&self) -> u16 {
+        #[cfg(guest_spaces)]
+        return crate::guest_space::active_asid(self);
+        #[cfg(not(guest_spaces))]
+        self.vm_manager.get_asid()
     }
 
     /// Check if events are enabled for this task

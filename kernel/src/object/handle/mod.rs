@@ -301,6 +301,8 @@ impl HandleTable {
             | KernelObject::VfsView(_) => HandleType::Regular,
             #[cfg(feature = "gpu")]
             KernelObject::Gpu(_) => HandleType::Regular,
+            #[cfg(guest_spaces)]
+            KernelObject::GuestSpace(_) => HandleType::Regular,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => HandleType::Regular,
             #[cfg(feature = "hypervisor")]
@@ -782,6 +784,8 @@ impl HandleTable {
                 gpu.as_selectable().is_some(),
                 gpu.as_control_ops().is_some(),
             )),
+            #[cfg(guest_spaces)]
+            KernelObject::GuestSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => None,
             #[cfg(feature = "hypervisor")]

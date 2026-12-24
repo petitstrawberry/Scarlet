@@ -294,6 +294,8 @@ pub mod earlyfb;
 pub mod environment;
 pub mod executor;
 pub mod fs;
+#[cfg(guest_spaces)]
+pub mod guest_space;
 #[cfg(feature = "hosted")]
 pub mod hosted;
 #[cfg(feature = "hypervisor")]

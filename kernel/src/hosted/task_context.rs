@@ -17,7 +17,7 @@ pub(crate) fn trapframe(task: &Task) -> &mut Trapframe {
 }
 
 pub(crate) fn configure_cpu(cpu: &mut Arch, task: &Task) {
-    cpu.set_next_address_space(task.vm_manager.get_asid());
+    cpu.set_next_address_space(task.user_asid());
 }
 
 // Guest registers are captured at the worker boundary. Kernel continuations

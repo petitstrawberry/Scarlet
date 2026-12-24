@@ -2135,7 +2135,7 @@ fn request_remote_reschedule(target_cpu: usize) {
 }
 
 /// Interrupt `target_cpu`, if it is another CPU, so that it leaves a guest.
-#[cfg(feature = "hypervisor")]
+#[cfg(any(feature = "hypervisor", guest_spaces))]
 pub fn kick_guest_cpu(target_cpu: usize) {
     request_remote_reschedule(target_cpu);
 }
@@ -6045,17 +6045,25 @@ pub fn process_pending_events_before_user_return(trapframe: &mut Trapframe) {
         current_task.park_for_group_exit(trapframe);
     }
 
-    match current_task.process_pending_events() {
-        Ok(EventProcessOutcome::NeedReschedule | EventProcessOutcome::Exited(_)) => {
-            schedule(trapframe);
-            return;
+    // An event acts on the task's own registers, not on those of a guest it
+    // runs: it comes with the end of that run.
+    #[cfg(guest_spaces)]
+    let deliver = !crate::guest_space::stays_in_guest(&current_task, trapframe);
+    #[cfg(not(guest_spaces))]
+    let deliver = true;
+    if deliver {
+        match current_task.process_pending_events() {
+            Ok(EventProcessOutcome::NeedReschedule | EventProcessOutcome::Exited(_)) => {
+                schedule(trapframe);
+                return;
+            }
+            Ok(
+                EventProcessOutcome::Continue
+                | EventProcessOutcome::Pending
+                | EventProcessOutcome::UserHandlerArmed,
+            ) => {}
+            Err(_) => {}
         }
-        Ok(
-            EventProcessOutcome::Continue
-            | EventProcessOutcome::Pending
-            | EventProcessOutcome::UserHandlerArmed,
-        ) => {}
-        Err(_) => {}
     }
 
     let placed = if let Some(reservation) = current_task.deadline_snapshot() {

@@ -265,6 +265,17 @@ pub fn arch_switch_to_user(trapframe: &mut Trapframe) -> ! {
     // fatal events must not be consumed until those kernel frames unwind.
     if !crate::arch::is_privileged_return_mode(trapframe.spsr) {
         crate::sched::scheduler::process_pending_events_before_user_return(trapframe);
+        // A request to stop a guest interrupts the CPU published here, which
+        // only the `eret` lets in: nothing may be missed until then.
+        #[cfg(guest_spaces)]
+        loop {
+            let interrupts = crate::arch::interrupt::save_and_disable_interrupts();
+            if crate::task::mytask().is_none_or(|task| crate::guest_space::publish_entry(&task)) {
+                break;
+            }
+            crate::arch::interrupt::restore_interrupts(interrupts);
+            crate::sched::scheduler::process_pending_events_before_user_return(trapframe);
+        }
     }
     let cpu_id = crate::arch::get_cpu().get_cpuid();
     crate::breadcrumb::drop(
@@ -388,6 +399,10 @@ pub extern "C" fn arch_user_trap_handler(trapframe: &mut Trapframe, trap_kind: u
 
 /// Dispatch a captured user trap on the current Task's kernel stack.
 pub(crate) fn dispatch_user_trap(trapframe: &mut Trapframe, trap_kind: usize) {
+    #[cfg(guest_spaces)]
+    if crate::guest_space::handle_trap(trapframe, trap_kind) {
+        return;
+    }
     if trap_kind == 1 || trap_kind == 2 {
         crate::breadcrumb::drop(
             crate::breadcrumb::USER_IRQ_DISPATCH,

@@ -12,6 +12,7 @@ pub mod environment;
 pub mod fs;
 pub mod gamepad;
 pub mod gpu_timestamp;
+pub mod guest_space;
 pub mod hidraw;
 pub mod hypervisor;
 pub mod native_scalar;
@@ -1280,6 +1281,13 @@ pub enum Syscall {
     ShvVmCreate = 1100,
     ShvVcpuCreate = 1101,
     ShvVcpuRun = 1102,
+
+    // Guest address spaces (see `guest_space`)
+    GuestSpaceCreate = 1110,
+    GuestSpaceMap = 1111,
+    GuestSpaceUnmap = 1112,
+    GuestSpaceRun = 1113,
+    GuestSpaceInterrupt = 1114,
 
     // Loadable module operations
     LsmLoad = 1200,

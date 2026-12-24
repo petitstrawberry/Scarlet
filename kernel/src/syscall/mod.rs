@@ -17,6 +17,7 @@
 //! - **600-699**: IPC operations (pipe, shared memory, message queues)
 //! - **700-799**: Memory mapping operations (memory_map, memory_unmap)
 //! - **900-999**: Socket operations (socket_create, bind, connect, accept, etc.)
+//! - **1110-1114**: Guest address spaces (create, map, unmap, run, interrupt)
 //!
 //! Legacy POSIX-like system calls (20-35) are maintained for backward compatibility
 //! and redirect to the appropriate capability-based implementations.
@@ -279,6 +280,35 @@ fn sys_shv_vcpu_run(tf: &mut Trapframe) -> usize {
     use crate::task::mytask;
     tf.increment_pc_next(&mytask().unwrap());
     usize::MAX
+}
+
+#[cfg(guest_spaces)]
+use crate::guest_space::{
+    sys_guest_space_create, sys_guest_space_interrupt, sys_guest_space_map, sys_guest_space_run,
+    sys_guest_space_unmap,
+};
+
+#[cfg(not(guest_spaces))]
+use self::guest_space_stubs::{
+    sys_guest_space_create, sys_guest_space_interrupt, sys_guest_space_map, sys_guest_space_run,
+    sys_guest_space_unmap,
+};
+
+/// Guest address spaces are not implemented for this architecture or image.
+#[cfg(not(guest_spaces))]
+mod guest_space_stubs {
+    use crate::{arch::Trapframe, task::mytask};
+
+    pub(super) fn unsupported(tf: &mut Trapframe) -> usize {
+        tf.increment_pc_next(&mytask().unwrap());
+        usize::MAX
+    }
+
+    pub(super) use self::unsupported as sys_guest_space_create;
+    pub(super) use self::unsupported as sys_guest_space_map;
+    pub(super) use self::unsupported as sys_guest_space_unmap;
+    pub(super) use self::unsupported as sys_guest_space_run;
+    pub(super) use self::unsupported as sys_guest_space_interrupt;
 }
 
 syscall_table! {
@@ -566,6 +596,13 @@ syscall_table! {
     ShvVmCreate = 1100 => sys_shv_vm_create,
     ShvVcpuCreate = 1101 => sys_shv_vcpu_create,
     ShvVcpuRun = 1102 => sys_shv_vcpu_run,
+
+    // === Guest Address Spaces ===
+    GuestSpaceCreate = 1110 => sys_guest_space_create,       // Empty address space for guest code
+    GuestSpaceMap = 1111 => sys_guest_space_map,             // Map shared memory into it
+    GuestSpaceUnmap = 1112 => sys_guest_space_unmap,         // Remove a range
+    GuestSpaceRun = 1113 => sys_guest_space_run,             // Run guest code until it traps
+    GuestSpaceInterrupt = 1114 => sys_guest_space_interrupt, // Stop one of its threads
 
     // === Loadable Module Operations ===
     LsmLoad = 1200 => sys_lsm_load,

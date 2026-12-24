@@ -37,7 +37,7 @@ pub(crate) fn configure_cpu(cpu: &mut Arch, task: &Task) {
     breadcrumb::drop_cpu(cpu_id, breadcrumb::SETSP_DONE, sp as u64);
     cpu.set_trap_handler(crate::arch::get_user_trap_handler());
     breadcrumb::drop_cpu(cpu_id, breadcrumb::SETTH_DONE, 0);
-    let asid = task.vm_manager.get_asid();
+    let asid = task.user_asid();
     breadcrumb::drop_cpu(cpu_id, breadcrumb::SETAS_ASID_DONE, asid as u64);
     cpu.set_next_address_space(asid);
 }
