@@ -18,7 +18,7 @@
     };
     # Projects that publish what the bundles install from them (`s.published`).
     sgfx = {
-      url = "github:petitstrawberry/sgfx/00942f1dadf01cb16c3d0f76db34680aa68bba1d";
+      url = "github:petitstrawberry/sgfx/5ae1a010bb91391b3fdf9edc1adcab61581d185a";
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
     scarlet-ui = {
