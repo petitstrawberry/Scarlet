@@ -1,34 +1,46 @@
 //! Native guest execution and trap dispatch for a scheduled Task.
 mod admission_cache;
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod boundary;
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod data_access;
 #[cfg(target_os = "macos")]
 pub(super) mod hvf;
 #[cfg(target_os = "ios")]
 pub(super) mod in_process;
+#[cfg(any(target_os = "macos", target_os = "scarlet"))]
+mod publication;
+#[cfg(target_os = "scarlet")]
+pub(super) mod scarlet;
 mod stop_profile;
 #[cfg(target_os = "ios")]
 pub(super) use in_process::InterruptTarget;
 
 use crate::vm::vmem::{VirtualMemoryMap, VirtualMemoryPermission as Perm};
-use crate::{arch::Trapframe, sched::scheduler, task::Task, vm::vmem::MappingOrigin};
+use crate::{
+    arch::Trapframe,
+    sched::scheduler,
+    task::Task,
+    vm::{manager::VirtualMemoryManager, vmem::MappingOrigin},
+};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     fmt,
     ops::Range,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
-use scarlet_hosted_runtime::worker_context::{GuestStop, Registers};
 #[cfg(not(target_os = "ios"))]
+use scarlet_hosted_runtime::run_gate::RunPermit;
+#[cfg(not(target_os = "scarlet"))]
+use scarlet_hosted_runtime::worker_context::{GuestStop, Registers};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use scarlet_hosted_runtime::{
-    run_gate::{MappingOutcome, RunGate, RunPermit, TaskId, WorkerId},
+    run_gate::{MappingOutcome, RunGate, TaskId, WorkerId},
     worker::{Worker, WorkerControl, WorkerProcess, WorkerThread, identity},
     worker_memory::Protection,
 };
 use std::sync::Mutex;
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{io, os::fd::AsFd};
 
 #[derive(Default)]
@@ -40,11 +52,14 @@ pub(crate) struct Image {
     guest_page_size: AtomicUsize,
     code: Mutex<Vec<(MappingOrigin, Range<usize>)>>,
     file_code: Mutex<BTreeMap<MappingOrigin, Arc<[Range<usize>]>>>,
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     session: Mutex<Option<Session>>,
     #[cfg(target_os = "macos")]
     /// Read to enter the guest, written to change the stage-1 tables.
     hvf: std::sync::RwLock<Option<hvf::Space>>,
+    #[cfg(target_os = "scarlet")]
+    /// Read to enter the guest, written to change its address space.
+    host_space: std::sync::RwLock<Option<scarlet::Space>>,
     #[cfg(target_os = "ios")]
     local: Mutex<Option<Arc<in_process::LocalImage>>>,
 }
@@ -63,7 +78,9 @@ struct Extent {
     pa: u64,
     len: usize,
     perms: usize,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     republish: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     parts: Vec<boundary::Part>,
 }
 
@@ -104,7 +121,7 @@ impl admission_cache::Snapshot for crate::vm::vmem::VirtualMemoryMap {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Session {
     interrupts: Arc<InterruptTarget>,
     worker: Worker,
@@ -118,11 +135,11 @@ struct Session {
 
 /// Follows the Scarlet Task across vCPU migration. Exec selects a new endpoint
 /// by image identity; dropping the Task closes its worker thread.
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Default, Debug)]
 pub(crate) struct TaskThread(Mutex<Option<(WorkerId, WorkerThread)>>);
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Running {
     permit: RunPermit,
     interrupts: Arc<InterruptTarget>,
@@ -132,6 +149,7 @@ struct Running {
 #[cfg(not(target_os = "ios"))]
 pub(super) enum InterruptTarget {
     /// A worker, valid for exactly one worker lifetime, even across an exec.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Worker {
         control: Arc<WorkerControl>,
         gate: Arc<RunGate>,
@@ -140,12 +158,16 @@ pub(super) enum InterruptTarget {
     /// The vCPU the permit names.
     #[cfg(target_os = "macos")]
     Hvf,
+    /// A host guest space, whose slots are this kernel's CPUs.
+    #[cfg(target_os = "scarlet")]
+    HostSpace(Arc<scarlet_hosted_runtime::scarlet::GuestSpace>),
 }
 
 #[cfg(not(target_os = "ios"))]
 impl InterruptTarget {
     pub(super) fn request(&self, permit: RunPermit) {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Worker {
                 control,
                 gate,
@@ -158,9 +180,12 @@ impl InterruptTarget {
             }
             #[cfg(target_os = "macos")]
             Self::Hvf => hvf::kick_permit(permit),
+            #[cfg(target_os = "scarlet")]
+            Self::HostSpace(space) => scarlet::kick(space, permit.vcpu),
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn worker(&self) -> (&Arc<RunGate>, &Arc<WorkerProcess>) {
         match self {
             Self::Worker { gate, process, .. } => (gate, process),
@@ -170,7 +195,7 @@ impl InterruptTarget {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Running {
     fn receive(
         self,
@@ -235,7 +260,7 @@ impl Image {
 
     /// The ranges changed after generation `since` up to `until`, or `None`
     /// when any of those changes is unknown or no longer recorded.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "scarlet"))]
     fn changes_between(&self, since: u64, until: u64) -> Option<Vec<(usize, usize)>> {
         let log = self.changes.lock();
         let first = log.entries.front()?.0;
@@ -268,7 +293,7 @@ impl Image {
         self.invalidate_publication();
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn append_instruction_ranges(
         &self,
         origin: MappingOrigin,
@@ -333,7 +358,12 @@ impl Image {
         if super::execution_backend() == super::ExecutionBackend::Hvf {
             return hvf::invalidate_code(self);
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "scarlet")]
+        {
+            let _ = (start, end_inclusive);
+            scarlet::invalidate_code(self);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(session) = self.session.lock().unwrap().as_mut() {
             let first = session
                 .installed
@@ -357,6 +387,9 @@ impl Image {
         if super::execution_backend() == super::ExecutionBackend::Hvf {
             return hvf::try_parked(self);
         }
+        #[cfg(target_os = "scarlet")]
+        return scarlet::try_parked(self);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.session.try_lock().is_ok_and(|session| {
             session
                 .as_ref()
@@ -377,7 +410,8 @@ impl Image {
         if super::execution_backend() == super::ExecutionBackend::Hvf {
             return false;
         }
-        true
+        // A guest space keeps the host's own page tables: the same holds.
+        !cfg!(target_os = "scarlet")
     }
 
     /// The caller owns the VM transaction, so new guest entries cannot race
@@ -388,8 +422,10 @@ impl Image {
         if super::execution_backend() == super::ExecutionBackend::Hvf {
             return hvf::quiesce(self);
         }
-        let mut session = self.session.lock().unwrap();
-        if let Some(session) = session.as_mut() {
+        #[cfg(target_os = "scarlet")]
+        scarlet::quiesce(self);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(session) = self.session.lock().unwrap().as_mut() {
             let gate = session.gate.clone();
             // The caller owns the mapping transaction. Once all permits have
             // stopped, another thread cannot enter while it changes the VM.
@@ -414,22 +450,36 @@ impl Image {
 
     /// Run the Task's guest code until it traps, through the instance's
     /// execution backend.
-    fn run(self: &Arc<Self>, task: &Task, tf: &mut Trapframe) -> std::io::Result<GuestRun> {
+    fn run(
+        self: &Arc<Self>,
+        vm: &VirtualMemoryManager,
+        task: &Task,
+        tf: &mut Trapframe,
+    ) -> std::io::Result<GuestRun> {
         match super::execution_backend() {
-            #[cfg(not(target_os = "ios"))]
-            super::ExecutionBackend::Workers => self.run_in_worker(task, tf),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            super::ExecutionBackend::Workers => self.run_in_worker(vm, task, tf),
             #[cfg(target_os = "macos")]
-            super::ExecutionBackend::Hvf => hvf::run(self, task, tf),
+            super::ExecutionBackend::Hvf => hvf::run(self, vm, task, tf),
+            #[cfg(target_os = "scarlet")]
+            super::ExecutionBackend::HostSpace => scarlet::run(self, vm, task, tf),
             #[cfg(target_os = "ios")]
-            super::ExecutionBackend::InProcess => self.run_in_process(task, tf),
+            super::ExecutionBackend::InProcess => {
+                let _ = vm;
+                self.run_in_process(task, tf)
+            }
         }
     }
 
-    #[cfg(not(target_os = "ios"))]
-    fn run_in_worker(self: &Arc<Self>, task: &Task, tf: &mut Trapframe) -> io::Result<GuestRun> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn run_in_worker(
+        self: &Arc<Self>,
+        vm: &VirtualMemoryManager,
+        task: &Task,
+        tf: &mut Trapframe,
+    ) -> io::Result<GuestRun> {
         let mut endpoint = task.hosted_thread.0.lock().unwrap().take();
         let running = {
-            let vm = &task.vm_manager;
             let _transaction = vm.mapping_transaction();
             let mut session = self.session.lock().unwrap();
             if session.is_none() {
@@ -456,7 +506,7 @@ impl Image {
             }
             let session = session.as_mut().unwrap();
             session
-                .admit(self, task, tf, &mut endpoint)
+                .admit(self, vm, task, tf, &mut endpoint)
                 .inspect_err(|_| session.retire())?
         };
         let permit = running.permit;
@@ -469,7 +519,7 @@ impl Image {
         store_stop(task, tf, &guest);
         if !guest.interrupted && tf.esr_el1 >> 26 == 0x24 {
             let address = data_access::data_address(tf.far_el1);
-            let tx = task.vm_manager.mapping_transaction();
+            let tx = vm.mapping_transaction();
             let boundary = self
                 .session
                 .lock()
@@ -489,7 +539,7 @@ impl Image {
                 } else {
                     Perm::Read
                 };
-                if task.vm_manager.search_memory_map(address).is_some_and(|m| {
+                if vm.search_memory_map(address).is_some_and(|m| {
                     Perm::User.contained_in(m.permissions) && required.contained_in(m.permissions)
                 }) {
                     match data_access::complete(
@@ -532,7 +582,7 @@ fn changed_extents<'a>(
     })
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Session {
     fn retire(&mut self) {
         self.worker
@@ -544,11 +594,11 @@ impl Session {
     fn admit(
         &mut self,
         image: &Image,
+        vm: &VirtualMemoryManager,
         task: &Task,
         tf: &Trapframe,
         endpoint: &mut Option<(WorkerId, WorkerThread)>,
     ) -> io::Result<Running> {
-        let vm = &task.vm_manager;
         let cpu = crate::arch::get_cpu().get_cpuid();
         let page = crate::vm::execution_page_size();
         let desired = &mut self.desired;
@@ -668,7 +718,7 @@ fn refresh_extents(
 /// that is known: `retired` gets the extents that went or changed and
 /// `fresh` those that came or changed. Returns false when only a full
 /// [`refresh_extents`] can.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "scarlet"))]
 fn refresh_changed_extents(
     admission: &mut admission_cache::Cache<crate::vm::vmem::VirtualMemoryMap, Extents>,
     image: &Image,
@@ -727,7 +777,9 @@ fn map_extents(image: &Image, m: &VirtualMemoryMap) -> Extents {
                 pa,
                 len,
                 perms,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 parts: Vec::new(),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 republish: false,
             },
         );
@@ -870,6 +922,7 @@ fn visit_resident_extents(m: &VirtualMemoryMap, mut visit: impl FnMut(usize, u64
     }
 }
 
+#[cfg(not(target_os = "scarlet"))]
 fn load_registers(task: &Task, tf: &Trapframe) -> Registers {
     let vcpu = task.vcpu.lock();
     Registers {
@@ -883,6 +936,7 @@ fn load_registers(task: &Task, tf: &Trapframe) -> Registers {
     }
 }
 
+#[cfg(not(target_os = "scarlet"))]
 fn store_stop(task: &Task, tf: &mut Trapframe, guest: &GuestStop) {
     let regs = guest.registers;
     tf.elr = regs.pc;
@@ -908,6 +962,7 @@ enum GuestRun {
 }
 
 impl GuestRun {
+    #[cfg(not(target_os = "scarlet"))]
     fn from_stop(stop: &GuestStop) -> Self {
         if stop.interrupted {
             Self::Resume
@@ -929,7 +984,12 @@ pub fn enter(tf: &mut Trapframe) -> ! {
                 let owner = id.and_then(scheduler::get_task_by_id).map(|task| (task.get_id(),task.running_cpu.load(Ordering::SeqCst),task.get_state()));
                 panic!("No owned user Task on vCPU {cpu}, current={id:?} owner={owner:?}, guest pc={:#x}",tf.elr)
             });
-            let result = task.vm_manager.hosted_image().run(&task, tf);
+            // The task's own address space, or the guest space it is in.
+            #[cfg(guest_spaces)]
+            let vm = crate::guest_space::active_vm(&task);
+            #[cfg(not(guest_spaces))]
+            let vm = task.vm_manager.clone();
+            let result = vm.hosted_image().run(&vm, &task, tf);
             match result {
                 Ok(GuestRun::Resume) => continue,
                 Ok(GuestRun::Trap) => {}

@@ -10,15 +10,15 @@
 //! returning to EL0 after an entry was removed or narrowed.
 
 use super::{
-    Extent, GuestRun, Image, InterruptTarget, admission_cache, changed_extents,
-    refresh_changed_extents, refresh_extents,
+    GuestRun, Image, InterruptTarget,
+    publication::{self, Changes, Publication},
 };
 use crate::{
     arch::Trapframe,
     mem::page::ContiguousPages,
     sched::scheduler,
     task::Task,
-    vm::vmem::{VirtualMemoryMap, VirtualMemoryPermission as Perm},
+    vm::{manager::VirtualMemoryManager, vmem::VirtualMemoryPermission as Perm},
 };
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -485,11 +485,8 @@ pub(in crate::hosted) struct Space {
     tables: Tables,
     /// The hardware ASID tagging this space's TLB entries.
     asid: u16,
-    /// What the table maps, by guest address.
-    installed: BTreeMap<usize, Extent>,
-    admission: admission_cache::Cache<VirtualMemoryMap, super::Extents>,
+    publication: Publication,
     gate: Arc<RunGate>,
-    resync_code: bool,
 }
 
 // The tables' pages are only touched under the owning Image's lock.
@@ -508,22 +505,12 @@ impl Space {
         Ok(Self {
             tables,
             asid: allocate_hw_asid()?,
-            installed: BTreeMap::new(),
-            admission: Default::default(),
+            publication: Publication::default(),
             gate: Arc::new(RunGate::new(WorkerId {
                 address_space: scarlet_asid as usize,
                 image_generation: NEXT.fetch_add(1, Ordering::Relaxed),
             })),
-            resync_code: false,
         })
-    }
-
-    /// Whether the tables already publish what the VM and its owners hold.
-    fn is_current(&self, image: &Image) -> bool {
-        !self.resync_code
-            && self.admission.generation()
-                == Some(image.publication_generation.load(Ordering::Acquire))
-            && self.admission.owners_current(super::map_version)
     }
 
     fn ttbr0(&self) -> u64 {
@@ -532,75 +519,25 @@ impl Space {
 
     /// Bring the stage-1 table up to date with the published extents. Other
     /// threads of this space are stopped first unless mappings are only added.
-    fn publish(&mut self, image: &Image, task: &Task) -> io::Result<()> {
-        let (mut retired, mut fresh) = (Vec::new(), Vec::new());
-        let (removed, added) = if refresh_changed_extents(
-            &mut self.admission,
-            image,
-            &task.vm_manager,
-            &mut retired,
-            &mut fresh,
-        ) {
-            // Only what changed: the extents that went and those that came,
-            // less any that did both (a VMA split keeps its pages).
-            let mut old: Vec<(usize, Extent)> = retired.into_iter().flatten().collect();
-            let mut new: Vec<(usize, Extent)> = fresh.into_iter().flatten().collect();
-            old.sort_by_key(|(address, _)| *address);
-            new.sort_by_key(|(address, _)| *address);
-            let removed: Vec<(usize, Extent)> = changed_extents(&old, &new).cloned().collect();
-            let added: Vec<(usize, Extent)> = changed_extents(&new, &old).cloned().collect();
-            (removed, added)
-        } else {
-            if !refresh_extents(&mut self.admission, image, &task.vm_manager) && !self.resync_code {
-                return Ok(());
-            }
-            let desired: Vec<(usize, Extent)> = self
-                .admission
-                .values()
-                .flat_map(|extents| {
-                    extents
-                        .iter()
-                        .map(|(&address, extent)| (address, extent.clone()))
-                })
-                .collect();
-            let installed: Vec<(usize, Extent)> = self
-                .installed
-                .iter()
-                .map(|(address, extent)| (*address, extent.clone()))
-                .collect();
-            let removed: Vec<(usize, Extent)> =
-                changed_extents(&installed, &desired).cloned().collect();
-            let added: Vec<(usize, Extent)> =
-                changed_extents(&desired, &installed).cloned().collect();
-            (removed, added)
-        };
-        if removed.is_empty() && added.is_empty() && !self.resync_code {
+    fn publish(&mut self, image: &Image, vm: &VirtualMemoryManager) -> io::Result<()> {
+        let Some(Changes { removed, added }) = self.publication.changes(image, vm) else {
             return Ok(());
-        }
+        };
         // Entries that go or change may be in other vCPUs' TLBs: stop them.
         // An entry that was invalid cannot be, so additions need no stop.
-        let parked = if removed.is_empty() && !self.resync_code {
+        let parked = if removed.is_empty() && !self.publication.resync_code {
             None
         } else {
-            let barrier = self
-                .gate
-                .close_for_mapping()
-                .map_err(|_| io::Error::other("Address space unavailable"))?;
-            for permit in barrier.issued_permits() {
-                kick_cpu(permit.vcpu);
-            }
-            Some(
-                barrier
-                    .wait()
-                    .map_err(|_| io::Error::other("Address space retired"))?,
-            )
+            Some(publication::park(&self.gate, |permit| {
+                kick_cpu(permit.vcpu)
+            })?)
         };
         for (address, extent) in &removed {
             for offset in (0..extent.len).step_by(PAGE) {
                 self.tables.clear((address + offset) as u64)?;
             }
-            if self.installed.get(address) == Some(extent) {
-                self.installed.remove(address);
+            if self.publication.installed.get(address) == Some(extent) {
+                self.publication.installed.remove(address);
             }
         }
         for (address, extent) in &added {
@@ -611,10 +548,10 @@ impl Space {
                     user_descriptor(ipa_of(pa)?, extent.perms),
                 )?;
             }
-            self.installed.insert(*address, extent.clone());
+            self.publication.installed.insert(*address, extent.clone());
         }
         // Code the host wrote must reach the guest's instruction fetch.
-        let resync = core::mem::take(&mut self.resync_code);
+        let resync = core::mem::take(&mut self.publication.resync_code);
         if resync
             || added
                 .iter()
@@ -668,20 +605,8 @@ pub(super) fn kick_permit(permit: scarlet_hosted_runtime::run_gate::RunPermit) {
 
 /// Stop every thread of `image`'s space before its mappings change.
 pub(super) fn quiesce(image: &Image) {
-    let space = image.hvf.read().unwrap();
-    let Some(space) = space.as_ref() else {
-        return;
-    };
-    if space.gate.try_parked() {
-        return;
-    }
-    if let Ok(barrier) = space.gate.close_for_mapping() {
-        for permit in barrier.issued_permits() {
-            kick_cpu(permit.vcpu);
-        }
-        if let Ok(parked) = barrier.wait() {
-            let _ = parked.finish_after_mapping_ack(MappingOutcome::Restored);
-        }
+    if let Some(space) = image.hvf.read().unwrap().as_ref() {
+        publication::quiesce(&space.gate, |permit| kick_cpu(permit.vcpu));
     }
 }
 
@@ -695,7 +620,7 @@ pub(super) fn try_parked(image: &Image) -> bool {
 /// Code in `image` changed in place: refresh the guest's instruction view.
 pub(super) fn invalidate_code(image: &Image) {
     if let Some(space) = image.hvf.write().unwrap().as_mut() {
-        space.resync_code = true;
+        space.publication.resync_code = true;
     }
 }
 
@@ -768,9 +693,13 @@ fn with_cpu<R>(f: impl FnOnce(&mut Cpu) -> io::Result<R>) -> io::Result<R> {
 }
 
 /// Run `task`'s guest code on this hosted CPU's vCPU until it traps.
-pub(super) fn run(image: &Arc<Image>, task: &Task, tf: &mut Trapframe) -> io::Result<GuestRun> {
+pub(super) fn run(
+    image: &Arc<Image>,
+    vm: &VirtualMemoryManager,
+    task: &Task,
+    tf: &mut Trapframe,
+) -> io::Result<GuestRun> {
     let (permit, gate, ttbr0, _irq) = {
-        let vm = &task.vm_manager;
         // Shared: entries of other threads proceed together; a change to the
         // mappings (exclusive) waits for them, and stops the running ones.
         let _transaction = vm.mapping_transaction_shared();
@@ -781,13 +710,13 @@ pub(super) fn run(image: &Arc<Image>, task: &Task, tf: &mut Trapframe) -> io::Re
             .read()
             .unwrap()
             .as_ref()
-            .is_some_and(|space| space.is_current(image));
+            .is_some_and(|space| space.publication.is_current(image));
         if !current {
             let mut space = image.hvf.write().unwrap();
             if space.is_none() {
                 *space = Some(Space::new(vm.get_asid())?);
             }
-            space.as_mut().unwrap().publish(image, task)?;
+            space.as_mut().unwrap().publish(image, vm)?;
         }
         let space = image.hvf.read().unwrap();
         let space = space.as_ref().unwrap();
@@ -796,6 +725,9 @@ pub(super) fn run(image: &Arc<Image>, task: &Task, tf: &mut Trapframe) -> io::Re
         // choosing the CPU until the guest has stopped and the permit is
         // returned, so the permit names the CPU (and vCPU) that runs it.
         let irq = crate::sync::irq_guard::IrqGuard::new();
+        if !crate::guest_space::publish_entry(task) {
+            return Ok(GuestRun::Resume);
+        }
         let cpu = crate::arch::get_cpu().get_cpuid();
         let id = task.get_id();
         let generation = scheduler::get_task_pool()

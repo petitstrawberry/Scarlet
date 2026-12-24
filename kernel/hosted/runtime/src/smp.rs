@@ -6,6 +6,9 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+/// What std gives a thread on most hosts; Scarlet's default is far smaller.
+const VCPU_STACK_SIZE: usize = 2 * 1024 * 1024;
+
 struct Secondary {
     command: mpsc::Sender<()>,
     status: mpsc::Receiver<Result<(), &'static str>>,
@@ -29,6 +32,7 @@ pub fn start_secondaries<B: 'static, P: 'static>(
             let (report, status) = mpsc::channel();
             let thread = thread::Builder::new()
                 .name(format!("scarlet-vcpu-{cpu}"))
+                .stack_size(VCPU_STACK_SIZE)
                 .spawn(move || {
                     let binding = bind(cpu);
                     if report
@@ -50,7 +54,9 @@ pub fn start_secondaries<B: 'static, P: 'static>(
                     {
                         return;
                     }
-                    if let Ok(prepared) = prepared && command.recv().is_ok() {
+                    if let Ok(prepared) = prepared
+                        && command.recv().is_ok()
+                    {
                         enter(prepared);
                     }
                 })
@@ -71,7 +77,10 @@ pub fn start_secondaries<B: 'static, P: 'static>(
     })();
 
     if let Err(error) = bound {
-        for Secondary { command, thread, .. } in secondaries {
+        for Secondary {
+            command, thread, ..
+        } in secondaries
+        {
             drop(command);
             // Join even if this was the thread that failed to bind or panicked.
             let _ = thread.join();

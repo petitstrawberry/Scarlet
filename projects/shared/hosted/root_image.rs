@@ -3,11 +3,17 @@
 //! These methods run on the host I/O side of the device transport. They also
 //! serve synchronous boot probes before the Scarlet scheduler is running.
 
+#[cfg(not(target_os = "scarlet"))]
+use std::os::unix::fs::FileExt;
 use std::{
     fs::{File, OpenOptions},
     io,
-    os::unix::fs::FileExt,
     path::Path,
+};
+#[cfg(target_os = "scarlet")]
+use std::{
+    io::{Read, Seek, SeekFrom, Write},
+    sync::Mutex,
 };
 
 pub const SECTOR_SIZE: usize = 512;
@@ -15,6 +21,10 @@ pub const SECTOR_SIZE: usize = 512;
 pub struct RootImage {
     file: File,
     size: usize,
+    /// Native files have one position and no positional I/O, so a transfer
+    /// holds the position for itself.
+    #[cfg(target_os = "scarlet")]
+    position: std::sync::Arc<Mutex<()>>,
 }
 
 impl RootImage {
@@ -40,7 +50,12 @@ impl RootImage {
                     "Root image must be a nonempty regular file with complete sectors",
                 )
             })?;
-        Ok(Self { file, size })
+        Ok(Self {
+            file,
+            size,
+            #[cfg(target_os = "scarlet")]
+            position: Default::default(),
+        })
     }
 
     /// Share the open file, for a boot-time pass that runs before the device starts.
@@ -48,6 +63,8 @@ impl RootImage {
         Ok(Self {
             file: self.file.try_clone()?,
             size: self.size,
+            #[cfg(target_os = "scarlet")]
+            position: self.position.clone(),
         })
     }
 
@@ -58,6 +75,9 @@ impl RootImage {
     /// Fill the entire sector range or return a host I/O error.
     pub fn read_sectors(&self, sector: usize, buffer: &mut [u8]) -> io::Result<()> {
         let offset = self.transfer_offset(sector, buffer.len())?;
+        #[cfg(target_os = "scarlet")]
+        return self.at(offset, |mut file| file.read_exact(buffer));
+        #[cfg(not(target_os = "scarlet"))]
         self.file.read_exact_at(buffer, offset)
     }
 
@@ -70,7 +90,17 @@ impl RootImage {
     /// Write without syncing. Callers order a later `sync` before relying on it.
     pub fn write_sectors_unsynced(&self, sector: usize, buffer: &[u8]) -> io::Result<()> {
         let offset = self.transfer_offset(sector, buffer.len())?;
+        #[cfg(target_os = "scarlet")]
+        return self.at(offset, |mut file| file.write_all(buffer));
+        #[cfg(not(target_os = "scarlet"))]
         self.file.write_all_at(buffer, offset)
+    }
+
+    #[cfg(target_os = "scarlet")]
+    fn at(&self, offset: u64, transfer: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
+        let _position = self.position.lock().unwrap();
+        (&self.file).seek(SeekFrom::Start(offset))?;
+        transfer(&self.file)
     }
 
     pub fn sync(&self) -> io::Result<()> {

@@ -7,6 +7,7 @@
 #[cfg(feature = "audio")]
 pub mod audio;
 pub mod block;
+#[cfg(target_vendor = "apple")]
 pub mod hostfs;
 pub mod job;
 pub mod link;

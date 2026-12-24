@@ -38,9 +38,12 @@ macro_rules! driver_initcall {
             target_vendor = "apple",
             unsafe(link_section = "__DATA,__sc_init_driver")
         )]
-        #[cfg_attr(target_os = "linux", unsafe(link_section = "sc_init_driver"))]
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
+            any(target_os = "linux", target_os = "scarlet"),
+            unsafe(link_section = "sc_init_driver")
+        )]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "scarlet", target_vendor = "apple")),
             unsafe(link_section = ".initcall.driver")
         )]
         #[used]

@@ -1,7 +1,7 @@
 //! Host VM operations used by executable publication.
 
 use std::ffi::c_void;
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{io, ptr};
 
 #[cfg(target_os = "macos")]
@@ -82,6 +82,7 @@ pub(super) fn limit_permissions(_: *mut c_void, _: usize, _: i32) -> io::Result<
 /// # Safety
 /// The range must belong to an accessible mapping.
 pub unsafe fn synchronize_instructions(start: *const c_void, len: usize) {
+    #[cfg(not(target_os = "scarlet"))]
     unsafe extern "C" {
         #[cfg(target_vendor = "apple")]
         fn sys_icache_invalidate(start: *const c_void, len: usize);
@@ -95,5 +96,9 @@ pub unsafe fn synchronize_instructions(start: *const c_void, len: usize) {
     #[cfg(target_os = "linux")]
     unsafe {
         __clear_cache(start, start.byte_add(len))
+    };
+    #[cfg(target_os = "scarlet")]
+    unsafe {
+        crate::scarlet::synchronize_instructions(start.addr(), len)
     };
 }

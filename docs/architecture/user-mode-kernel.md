@@ -141,6 +141,47 @@ arrives as the vCPU goes to sleep. Worker termination wakes outstanding waits
 and returns control to Scarlet's task teardown and exit handling.
 [Scheduler](scheduler.md) and [timekeeping](../timekeeping.md).
 
+## Scarlet as the host
+
+A Scarlet kernel also runs as a program on AArch64 Scarlet, and in that kernel
+as well, to any depth. It needs neither worker processes nor changed guest
+code: the host kernel has an object for it, the *guest address space*
+([ABI](../../user/lib/scarlet-abi/src/guest_space.rs),
+[implementation](../../kernel/src/guest_space.rs)).
+
+| System call | Effect |
+| --- | --- |
+| `GuestSpaceCreate` | A handle to an empty address space |
+| `GuestSpaceMap`, `GuestSpaceUnmap` | Put parts of shared memory objects into it, or take a range out |
+| `GuestSpaceRun` | The calling thread continues at EL0 in that address space, with the given registers, and returns when the guest traps or is stopped |
+| `GuestSpaceInterrupt` | Stop the run in a slot, or the next one that begins there |
+
+The hosted kernel's RAM is a set of shared memory objects. It keeps one guest
+address space for each of its own address spaces and maps the pages it has
+published there. Each vCPU is a thread, and `GuestSpaceRun` is its user entry:
+the guest's `SVC` ends the call with the hardware's syndrome and fault address,
+from which the regular trap dispatcher continues. The host resolves faults its
+mappings explain. Everything else goes to the hosted kernel. Mappings end where
+they were made to, even where their object goes on, so a guest reaches only
+what its kernel mapped.
+
+The host needs no virtualization extension for this, since the guest is
+ordinary EL0 code in another address space. A hosted kernel implements the same
+system calls with the address spaces its own host gives it. That is all nesting
+takes: a trap at any depth goes to the bare-metal kernel, which returns it to
+the kernel that runs the guest.
+
+Each system call a hosted kernel makes while it handles a trap is itself a trap
+one level below, so the cost of a trap multiplies with each level. The entry
+path therefore reads the time from the counter and wakes its interrupt thread
+only when that thread must act earlier than it would by itself. Round trips of
+`guest-space-test` under QEMU's TCG, whose traps are much slower than
+hardware's, took 0.12 ms on the bare-metal kernel, 0.9 ms one level up and
+5 to 7 ms two levels up.
+
+[The BSP](../../projects/aarch64-user-scarlet-minimum/README.md) has a block
+root and a console. It has no network, graphics, or sharing of host files.
+
 ## Devices
 
 **Storage and networking.** The host supplies block reads and writes, network

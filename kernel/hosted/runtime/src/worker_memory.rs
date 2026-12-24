@@ -519,6 +519,7 @@ impl Drop for Mapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsFd;
     use crate::ram::RamArena;
 
     #[test]
@@ -550,7 +551,7 @@ mod tests {
             Mapping::install(
                 IMAGE,
                 page,
-                code.backing,
+                code.backing.as_fd(),
                 code.offset,
                 Protection::ReadExecute(&[0..12, 16..24]),
             )
@@ -560,14 +561,14 @@ mod tests {
             Mapping::install(
                 IMAGE + page,
                 page,
-                data.backing,
+                data.backing.as_fd(),
                 data.offset,
                 Protection::ReadWrite,
             )
         }
         .unwrap();
         let collision = unsafe {
-            Mapping::install(IMAGE, page, data.backing, data.offset, Protection::ReadOnly)
+            Mapping::install(IMAGE, page, data.backing.as_fd(), data.offset, Protection::ReadOnly)
         };
         assert!(collision.is_err());
         unsafe {

@@ -4,6 +4,7 @@ use crate::{
     worker_memory::Protection,
 };
 use std::{
+    os::fd::AsFd,
     process::Command,
     sync::atomic::AtomicU64,
     time::{Duration, Instant},
@@ -37,7 +38,7 @@ fn repeated_crossings_preserve_faults_interrupts_and_republication() {
                 .copy_from_nonoverlapping(words.as_ptr(), words.len());
             maps.insert(
                 va,
-                Mapping::install(va, page, ram.backing, ram.offset, prot).unwrap(),
+                Mapping::install(va, page, ram.backing.as_fd(), ram.offset, prot).unwrap(),
             );
         }
     };

@@ -32,15 +32,17 @@ pub const IOREMAP_END: usize = 0xFFFF_C000_3FFF_FFFF; // 1 GiB
 /// Capacity of the kernel's direct-map virtual window (64 TiB).
 pub const KERNEL_DIRECT_MAP_SIZE: usize = IOREMAP_START - SCARLET_HHDM_BASE;
 
-#[cfg(not(feature = "hosted"))]
+// A kernel hosted by Scarlet gives its guests whole address spaces too, so
+// that the same layout fits at any depth.
+#[cfg(any(not(feature = "hosted"), target_os = "scarlet"))]
 pub const DEFAULT_USER_MMAP_BASE: usize = 0x1_0000_0000;
-#[cfg(not(feature = "hosted"))]
+#[cfg(any(not(feature = "hosted"), target_os = "scarlet"))]
 pub const USER_LOWER_CANONICAL_END: usize = 0x0000_8000_0000_0000;
 
 // Leave room for the worker Mach-O, dyld shared region, and host thread stacks.
-#[cfg(feature = "hosted")]
+#[cfg(all(feature = "hosted", not(target_os = "scarlet")))]
 pub const DEFAULT_USER_MMAP_BASE: usize = 0x7b_0000_0000;
-#[cfg(feature = "hosted")]
+#[cfg(all(feature = "hosted", not(target_os = "scarlet")))]
 pub const USER_LOWER_CANONICAL_END: usize = 0x80_0000_0000;
 // Darwin reserves the range below 0x70_0000_0000. On macOS its first 4 MiB
 // above hold the hosted runtime's trampolines for the main executable
@@ -48,5 +50,8 @@ pub const USER_LOWER_CANONICAL_END: usize = 0x80_0000_0000;
 // executables load after them.
 #[cfg(all(feature = "hosted", target_os = "macos"))]
 pub(crate) const HOSTED_PIE_BASE: u64 = 0x70_0040_0000;
-#[cfg(all(feature = "hosted", not(target_os = "macos")))]
+#[cfg(all(
+    feature = "hosted",
+    not(any(target_os = "macos", target_os = "scarlet"))
+))]
 pub(crate) const HOSTED_PIE_BASE: u64 = 0x70_0000_0000;

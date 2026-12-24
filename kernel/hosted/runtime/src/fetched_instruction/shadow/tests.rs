@@ -5,6 +5,7 @@ use crate::{
     worker_memory::{Mapping, Protection},
     worker_thread::{Interrupt, Thread},
 };
+use std::os::fd::AsFd;
 use std::{
     collections::BTreeMap,
     process::Command,
@@ -206,7 +207,7 @@ fn direct_shadow_entry_recovers_foreign_faults_and_interrupts() {
             Mapping::install(
                 base,
                 page,
-                source.backing,
+                source.backing.as_fd(),
                 source.offset,
                 Protection::ExecuteOnFetch(&fetch),
             )
@@ -217,7 +218,7 @@ fn direct_shadow_entry_recovers_foreign_faults_and_interrupts() {
             Mapping::install(
                 caller,
                 page,
-                text.backing,
+                text.backing.as_fd(),
                 text.offset,
                 Protection::ReadExecute(&[0..8]),
             )
@@ -225,7 +226,14 @@ fn direct_shadow_entry_recovers_foreign_faults_and_interrupts() {
         );
         mappings.insert(
             data,
-            Mapping::install(data, page, ram.backing, ram.offset, Protection::ReadWrite).unwrap(),
+            Mapping::install(
+                data,
+                page,
+                ram.backing.as_fd(),
+                ram.offset,
+                Protection::ReadWrite,
+            )
+            .unwrap(),
         );
     }
     let interrupt = Arc::new(Interrupt::default());
