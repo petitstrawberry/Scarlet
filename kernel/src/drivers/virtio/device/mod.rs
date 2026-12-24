@@ -1202,7 +1202,17 @@ fn probe_block(device: &VirtioMmioDevice<'_>) -> Result<(), &'static str> {
         base_addr,
         name
     );
-    let dev: Arc<dyn Device> = Arc::new(VirtioBlockDevice::new(base_addr));
+    let dev = Arc::new(VirtioBlockDevice::new(base_addr));
+    if let Some(irq_resource) = device.irq() {
+        match crate::interrupt::register_and_enable_platform_irq_device(
+            irq_resource,
+            dev.clone(),
+            crate::arch::get_cpu().get_cpuid() as u32,
+        ) {
+            Ok(interrupt_id) => dev.enable_interrupts(interrupt_id),
+            Err(_) => crate::println!("[Virtio] Block IRQ unavailable; polling for completions"),
+        }
+    }
     DeviceManager::get_manager().register_device_with_name(name, dev);
     Ok(())
 }

@@ -20,23 +20,30 @@
 //! 2. Data buffer (for read/write content)
 //! 3. Status byte (for operation result)
 //!
-//! Requests are processed through the VirtIO descriptor chain mechanism, with proper
-//! memory management using Box allocations to ensure data remains valid during transfers.
+//! The queue lock covers only submission and collection, never the time the
+//! device takes, so CPUs have requests in flight at the same time. The used ring
+//! is shared by all of them and completes in any order: whoever reads it, the
+//! interrupt handler or a polling submitter, hands each entry to the
+//! [`Transfer`] it belongs to. A transfer owns its DMA memory, and the queue
+//! keeps it until the device is done with it.
 
 use crate::sync::{IrqRwSpinLock, IrqSpinLock};
 use alloc::vec;
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{mem, ptr};
 
-use crate::defer;
+use crate::device::events::InterruptCapableDevice;
 use crate::device::{Device, DeviceType};
 use crate::drivers::virtio::features::{
     VIRTIO_F_ANY_LAYOUT, VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC,
 };
 use crate::environment::PAGE_SIZE;
+use crate::interrupt::{InterruptClaim, InterruptId, InterruptResult};
 use crate::mem::page::ContiguousPages;
 use crate::object::capability::{MemoryMappingOps, Selectable};
+use crate::sync::waker::Waker;
 use crate::vm::addr::virt_to_phys;
 use crate::{
     device::block::{
@@ -44,7 +51,7 @@ use crate::{
         request::{BlockIORequest, BlockIORequestType, BlockIOResult},
     },
     drivers::virtio::{
-        device::VirtioDevice,
+        device::{DeviceStatus, Register, VirtioDevice},
         pci::VirtioPciTransport,
         queue::{DescriptorFlag, VirtQueue},
     },
@@ -113,10 +120,180 @@ pub struct VirtioBlkReqHeader {
     pub sector: u64,
 }
 
+/// Descriptors in the queue. Each request takes [`DESCRIPTORS_PER_REQUEST`].
+const QUEUE_SIZE: usize = 128;
+const DESCRIPTORS_PER_REQUEST: usize = 3;
+
+/// How long a submitter sleeps before it looks at the queue by itself, in case
+/// an interrupt was lost.
+const COMPLETION_RECHECK_NS: u64 = 50_000_000;
+/// How long a submitter polls before it sleeps. Many requests complete sooner
+/// than a task can be switched out and woken again.
+const POLL_BEFORE_SLEEP_US: u64 = 50;
+/// Polls between two reads of the device status register, which is an exit to
+/// the hypervisor.
+const POLLS_PER_STATUS_CHECK: u32 = 1 << 16;
+
+/// Offset of the status byte in [`Transfer::control`], after the header.
+const STATUS_OFFSET: usize = mem::size_of::<VirtioBlkReqHeader>();
+
+/// One request and the memory the device accesses for it.
+struct Transfer {
+    /// The request header, then the status byte.
+    control: ContiguousPages,
+    data: ContiguousPages,
+    data_len: usize,
+    device_writes_data: bool,
+    done: AtomicBool,
+}
+
+impl Transfer {
+    fn new(request: &BlockIORequest) -> Result<Self, &'static str> {
+        let data_len = request.buffer.len();
+        let data = ContiguousPages::new(data_len.div_ceil(PAGE_SIZE))
+            .ok_or("Failed to allocate data buffer")?;
+        let control = ContiguousPages::new(1).ok_or("Failed to allocate request header")?;
+        let device_writes_data = matches!(request.request_type, BlockIORequestType::Read);
+        let header = VirtioBlkReqHeader {
+            type_: if device_writes_data {
+                VIRTIO_BLK_T_IN
+            } else {
+                VIRTIO_BLK_T_OUT
+            },
+            reserved: 0,
+            sector: request.sector as u64,
+        };
+        // SAFETY: both allocations are exclusively owned here and large enough:
+        // the page holds the header, and `data` was sized from the buffer.
+        unsafe {
+            ptr::write(control.as_ptr().cast::<VirtioBlkReqHeader>(), header);
+            if !device_writes_data {
+                ptr::copy_nonoverlapping(
+                    request.buffer.as_ptr(),
+                    data.as_ptr().cast::<u8>(),
+                    data_len,
+                );
+            }
+        }
+        Ok(Self {
+            control,
+            data,
+            data_len,
+            device_writes_data,
+            done: AtomicBool::new(false),
+        })
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    /// Take the result of a completed transfer into `request`.
+    fn finish(&self, request: &mut BlockIORequest) -> Result<(), &'static str> {
+        debug_assert!(self.is_done());
+        // SAFETY: the device wrote the status before it returned the transfer
+        // and does not access its memory again.
+        let status =
+            unsafe { ptr::read_volatile(self.control.as_ptr().cast::<u8>().add(STATUS_OFFSET)) };
+        match status {
+            VIRTIO_BLK_S_OK => {
+                if self.device_writes_data {
+                    // SAFETY: as above; `data` holds `data_len` bytes.
+                    let data = unsafe {
+                        core::slice::from_raw_parts(self.data.as_ptr().cast::<u8>(), self.data_len)
+                    };
+                    request.buffer.clear();
+                    request.buffer.extend_from_slice(data);
+                }
+                Ok(())
+            }
+            VIRTIO_BLK_S_IOERR => Err("I/O error"),
+            VIRTIO_BLK_S_UNSUPP => Err("Unsupported request"),
+            _ => Err("Unknown error"),
+        }
+    }
+}
+
+/// The virtqueue and the transfers the device holds.
+struct RequestQueue {
+    ring: VirtQueue<'static>,
+    /// Transfers by the first descriptor of their chain.
+    in_flight: Vec<Option<Arc<Transfer>>>,
+}
+
+impl RequestQueue {
+    fn new(size: usize) -> Self {
+        Self {
+            ring: VirtQueue::new(size),
+            in_flight: vec![None; size],
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.ring.free_descriptors.len() >= DESCRIPTORS_PER_REQUEST
+    }
+
+    /// Give a transfer to the device, which still has to be notified. Returns
+    /// `false` when the queue has no room for it.
+    fn submit(&mut self, transfer: &Arc<Transfer>) -> bool {
+        if !self.has_room() {
+            return false;
+        }
+        let ring = &mut self.ring;
+        let mut next = || ring.alloc_desc().expect("free descriptors were counted");
+        let (header, data, status) = (next(), next(), next());
+
+        let control = transfer.control.as_paddr();
+        ring.desc[header].addr = control;
+        ring.desc[header].len = STATUS_OFFSET as u32;
+        ring.desc[header].flags = DescriptorFlag::Next as u16;
+        ring.desc[header].next = data as u16;
+
+        ring.desc[data].addr = transfer.data.as_paddr();
+        ring.desc[data].len = transfer.data_len as u32;
+        ring.desc[data].flags = DescriptorFlag::Next as u16;
+        if transfer.device_writes_data {
+            DescriptorFlag::Write.set(&mut ring.desc[data].flags);
+        }
+        ring.desc[data].next = status as u16;
+
+        ring.desc[status].addr = control + STATUS_OFFSET as u64;
+        ring.desc[status].len = 1;
+        ring.desc[status].flags = DescriptorFlag::Write as u16;
+
+        self.in_flight[header] = Some(transfer.clone());
+        ring.push(header)
+            .expect("the descriptor came from this queue");
+        true
+    }
+
+    /// Complete every transfer the device has returned, whoever submitted it.
+    ///
+    /// Returns whether there was any; its submitter then has to be woken.
+    fn collect(&mut self) -> bool {
+        let mut any = false;
+        while let Some(head) = self.ring.pop() {
+            let Some(transfer) = self.in_flight.get_mut(head).and_then(Option::take) else {
+                crate::println!("[virtio-blk] Unexpected descriptor completion: {}", head);
+                continue;
+            };
+            self.ring.free_desc_chain(head);
+            transfer.done.store(true, Ordering::Release);
+            any = true;
+        }
+        any
+    }
+}
+
 pub struct VirtioBlockDevice {
     base_addr: usize,
     pci_transport: Option<VirtioPciTransport>,
-    virtqueues: IrqSpinLock<[VirtQueue<'static>; 1]>, // Only one queue for request/response
+    queue: IrqSpinLock<RequestQueue>,
+    /// Submitters waiting for a completion or for room in the queue.
+    completion: Arc<Waker>,
+    interrupt_id: IrqSpinLock<Option<InterruptId>>,
+    /// Whether completions raise an interrupt that is handled.
+    interrupts_enabled: AtomicBool,
     capacity: IrqRwSpinLock<u64>,
     sector_size: IrqRwSpinLock<u32>,
     features: IrqRwSpinLock<u64>,
@@ -146,12 +323,10 @@ impl VirtioBlockDevice {
         let mut device = Self {
             base_addr,
             pci_transport,
-            // Minimal but sufficient queue size based on real usage:
-            // - Average batch: 1.15 requests (85.2% are single requests)
-            // - Observed max: <5 requests per batch typically
-            // - Each request uses 3 descriptors (header + data + status)
-            // 32 descriptors = ~10 concurrent requests (5x typical usage)
-            virtqueues: IrqSpinLock::new([VirtQueue::new(32)]),
+            queue: IrqSpinLock::new(RequestQueue::new(QUEUE_SIZE)),
+            completion: Arc::new(Waker::new_uninterruptible("virtio-blk")),
+            interrupt_id: IrqSpinLock::new(None),
+            interrupts_enabled: AtomicBool::new(false),
             capacity: IrqRwSpinLock::new(0),
             sector_size: IrqRwSpinLock::new(512), // Default sector size
             features: IrqRwSpinLock::new(0),
@@ -192,502 +367,141 @@ impl VirtioBlockDevice {
         device
     }
 
-    fn process_request(&self, req: &mut BlockIORequest) -> Result<(), &'static str> {
-        crate::profile_scope!("virtio_blk::process_request");
-        // Allocate memory for request header, data, and status
-        let header = Box::new(VirtioBlkReqHeader {
-            type_: match req.request_type {
-                BlockIORequestType::Read => VIRTIO_BLK_T_IN,
-                BlockIORequestType::Write => VIRTIO_BLK_T_OUT,
-            },
-            reserved: 0,
-            sector: req.sector as u64,
-        });
-
-        // Allocate data buffer from PMM for DMA
-        let data_pages = (req.buffer.len() + PAGE_SIZE - 1) / PAGE_SIZE;
-        let data_alloc =
-            ContiguousPages::new(data_pages).ok_or("Failed to allocate data buffer")?;
-
-        let status = Box::new(0u8);
-
-        let header_ptr = Box::into_raw(header);
-        let data_ptr = data_alloc.as_ptr() as *mut u8;
-        let status_ptr = Box::into_raw(status);
-
-        defer! {
-            unsafe {
-                drop(Box::from_raw(header_ptr));
-                drop(Box::from_raw(status_ptr));
-            }
-        }
-
-        // Set up request header
-        unsafe {
-            // Copy data for write requests
-            if let BlockIORequestType::Write = req.request_type {
-                ptr::copy_nonoverlapping(
-                    req.buffer.as_ptr(),
-                    data_ptr as *mut u8,
-                    req.buffer.len(),
-                );
-            }
-        }
-
-        // Lock the virtqueues for processing
-        let mut virtqueues = self.virtqueues.lock();
-
-        // Allocate descriptors for the request
-        let header_desc = virtqueues[0]
-            .alloc_desc()
-            .ok_or("Failed to allocate descriptor")?;
-        let data_desc = match virtqueues[0].alloc_desc() {
-            Some(desc) => desc,
-            None => {
-                virtqueues[0].free_desc(header_desc);
-                return Err("Failed to allocate descriptor");
-            }
-        };
-        let status_desc = match virtqueues[0].alloc_desc() {
-            Some(desc) => desc,
-            None => {
-                virtqueues[0].free_desc(data_desc);
-                virtqueues[0].free_desc(header_desc);
-                return Err("Failed to allocate descriptor");
-            }
-        };
-
-        // Set up header descriptor
-        let header_phys = crate::vm::get_kernel_vm_manager()
-            .translate_to_phys(header_ptr as usize)
-            .ok_or("Failed to translate header vaddr")?;
-        virtqueues[0].desc[header_desc].addr = header_phys as u64;
-        virtqueues[0].desc[header_desc].len = mem::size_of::<VirtioBlkReqHeader>() as u32;
-        virtqueues[0].desc[header_desc].flags = DescriptorFlag::Next as u16;
-        virtqueues[0].desc[header_desc].next = data_desc as u16;
-
-        // Set up data descriptor
-        let data_phys = data_alloc.as_paddr();
-        virtqueues[0].desc[data_desc].addr = data_phys as u64;
-        virtqueues[0].desc[data_desc].len = req.buffer.len() as u32;
-
-        // Set flags based on request type
-        match req.request_type {
-            BlockIORequestType::Read => {
-                DescriptorFlag::Next.set(&mut virtqueues[0].desc[data_desc].flags);
-                DescriptorFlag::Write.set(&mut virtqueues[0].desc[data_desc].flags);
-            }
-            BlockIORequestType::Write => {
-                DescriptorFlag::Next.set(&mut virtqueues[0].desc[data_desc].flags);
-            }
-        }
-
-        virtqueues[0].desc[data_desc].next = status_desc as u16;
-
-        // Set up status descriptor
-        let status_phys = crate::vm::get_kernel_vm_manager()
-            .translate_to_phys(status_ptr as usize)
-            .ok_or("Failed to translate status vaddr")?;
-        virtqueues[0].desc[status_desc].addr = status_phys as u64;
-        virtqueues[0].desc[status_desc].len = 1;
-        virtqueues[0].desc[status_desc].flags |= DescriptorFlag::Write as u16;
-
-        // Submit the request to the queue
-        if let Err(e) = virtqueues[0].push(header_desc) {
-            // Free all descriptors if push fails
-            virtqueues[0].free_desc(status_desc);
-            virtqueues[0].free_desc(data_desc);
-            virtqueues[0].free_desc(header_desc);
-            return Err(e);
-        }
-
-        // Notify the device
-        self.notify(0);
-
-        // Wait for the response (polling)
-        while virtqueues[0].is_busy() {}
-
-        // Process completed request
-        let desc_idx = match virtqueues[0].pop() {
-            Some(idx) => idx,
-            None => {
-                // Free descriptors even if pop fails
-                virtqueues[0].free_desc(status_desc);
-                virtqueues[0].free_desc(data_desc);
-                virtqueues[0].free_desc(header_desc);
-                return Err("No response from device");
-            }
-        };
-
-        if desc_idx != header_desc {
-            // Free descriptors before returning error
-            virtqueues[0].free_desc(status_desc);
-            virtqueues[0].free_desc(data_desc);
-            virtqueues[0].free_desc(header_desc);
-            return Err("Invalid descriptor index");
-        }
-
-        // Check status
-        let status_val = unsafe { core::ptr::read_volatile(status_ptr) };
-        let result = match status_val {
-            VIRTIO_BLK_S_OK => {
-                // For read requests, copy data to the buffer
-                if let BlockIORequestType::Read = req.request_type {
-                    unsafe {
-                        req.buffer.clear();
-                        req.buffer.extend_from_slice(core::slice::from_raw_parts(
-                            data_ptr as *const u8,
-                            virtqueues[0].desc[data_desc].len as usize,
-                        ));
-                    }
-                }
-                Ok(())
-            }
-            VIRTIO_BLK_S_IOERR => Err("I/O error"),
-            VIRTIO_BLK_S_UNSUPP => Err("Unsupported request"),
-            _ => Err("Unknown error"),
-        };
-
-        // Free descriptors after processing (responsibility of driver)
-        virtqueues[0].free_desc(status_desc);
-        virtqueues[0].free_desc(data_desc);
-        virtqueues[0].free_desc(header_desc);
-
-        result
+    /// Let submitters sleep until the device interrupts.
+    ///
+    /// # Arguments
+    ///
+    /// * `interrupt_id` - The interrupt this device was registered for.
+    pub fn enable_interrupts(&self, interrupt_id: InterruptId) {
+        *self.interrupt_id.lock() = Some(interrupt_id);
+        self.interrupts_enabled.store(true, Ordering::Release);
     }
 
-    /// Process multiple requests in a true batch manner
-    /// All requests are submitted first, then we wait for all completions
+    /// Collect completed transfers and wake their submitters.
+    fn complete_transfers(&self) {
+        let any = self.queue.lock().collect();
+        if any {
+            self.completion.wake_all();
+        }
+    }
+
+    /// Whether the caller can sleep until an interrupt: it holds no spin lock
+    /// and there is a scheduler to switch to another task.
+    #[cfg(scheduler)]
+    fn can_sleep(&self) -> bool {
+        self.interrupts_enabled.load(Ordering::Acquire)
+            && crate::sync::preemptible()
+            && crate::sched::scheduler::scheduler_ready(crate::arch::get_cpu().get_cpuid())
+    }
+
+    #[cfg(not(scheduler))]
+    fn can_sleep(&self) -> bool {
+        false
+    }
+
+    /// Look for completions until `ready`, at most `polls` times or until
+    /// `deadline_us`. Returns whether it became ready.
+    fn poll_until(&self, ready: &impl Fn() -> bool, polls: u32, deadline_us: Option<u64>) -> bool {
+        for _ in 0..polls {
+            self.complete_transfers();
+            if ready() {
+                return true;
+            }
+            if deadline_us.is_some_and(|deadline| crate::time::current_time() >= deadline) {
+                return false;
+            }
+            // Leave the queue to other CPUs between two looks at it.
+            for _ in 0..32 {
+                core::hint::spin_loop();
+            }
+        }
+        false
+    }
+
+    /// Wait until `ready`, which may be reported early.
+    fn wait_for_progress(&self, ready: impl Fn() -> bool) -> Result<(), &'static str> {
+        let progressed = if self.can_sleep()
+            && let Some(task) = crate::task::mytask()
+        {
+            let deadline = crate::time::current_time() + POLL_BEFORE_SLEEP_US;
+            self.poll_until(&ready, u32::MAX, Some(deadline))
+                || self.completion.clone().wait_with_timeout_until_owned(
+                    task.get_id(),
+                    task.get_trapframe(),
+                    COMPLETION_RECHECK_NS,
+                    &ready,
+                )
+        } else {
+            self.poll_until(&ready, POLLS_PER_STATUS_CHECK, None)
+        };
+        if progressed || ready() {
+            return Ok(());
+        }
+        let status = self.read32_register(Register::Status);
+        if DeviceStatus::DeviceNeedReset.is_set(status) || DeviceStatus::Failed.is_set(status) {
+            crate::println!("[virtio-blk] Device failed, status={:#x}", status);
+            return Err("Block device failed");
+        }
+        Ok(())
+    }
+
+    /// Process several requests, which the device may work on together and
+    /// complete in any order.
     fn process_requests_batch(
         &self,
         requests: &mut [Box<BlockIORequest>],
     ) -> Vec<Result<(), &'static str>> {
         crate::profile_scope!("virtio_blk::process_requests_batch");
 
-        if requests.is_empty() {
-            return Vec::new();
-        }
-
-        // Safety check: Limit batch size to prevent virtqueue overflow
-        // Based on real usage: avg 1.15 requests/batch, 85.2% single requests
-        // Each request uses 3 descriptors, queue has 32 descriptors
-        // Conservative limit: 10 requests = 30 descriptors (2 descriptors reserved)
-        const MAX_BATCH_SIZE: usize = 10;
-
-        if requests.len() > MAX_BATCH_SIZE {
-            crate::println!(
-                "[virtio_blk] WARNING: Batch size {} exceeds safe limit {}, processing in chunks",
-                requests.len(),
-                MAX_BATCH_SIZE
-            );
-
-            // Process in chunks
-            let mut all_results = Vec::with_capacity(requests.len());
-            let chunks = requests.chunks_mut(MAX_BATCH_SIZE);
-
-            for chunk in chunks {
-                let mut chunk_results = self.process_requests_batch(chunk);
-                all_results.append(&mut chunk_results);
-            }
-
-            return all_results;
-        }
-
-        // Debug: Log batch size with read/write breakdown
-        let read_count = requests
+        let transfers: Vec<_> = requests
             .iter()
-            .filter(|r| matches!(r.request_type, BlockIORequestType::Read))
-            .count();
-        let write_count = requests
-            .iter()
-            .filter(|r| matches!(r.request_type, BlockIORequestType::Write))
-            .count();
+            .map(|request| Transfer::new(request).map(Arc::new))
+            .collect();
+        let mut unsubmitted = transfers.iter().flatten().peekable();
+        let mut failure = None;
 
-        #[cfg(test)]
-        {
-            // Add batch size tracking for debugging
-            static BATCH_SIZES: IrqSpinLock<alloc::vec::Vec<usize>> =
-                IrqSpinLock::new(alloc::vec::Vec::new());
-            static CALL_COUNT: IrqSpinLock<usize> = IrqSpinLock::new(0);
-            let mut sizes = BATCH_SIZES.lock();
-            let mut count = CALL_COUNT.lock();
-            sizes.push(requests.len());
-            *count += 1;
-
-            // Print statistics every 100 calls
-            if *count % 100 == 0 {
-                let total_requests: usize = sizes.iter().sum();
-                let avg_batch_size = total_requests as f64 / sizes.len() as f64;
-                let single_requests = sizes.iter().filter(|&&size| size == 1).count();
-                crate::println!(
-                    "[virtio_blk] Batch stats: {} calls, avg_batch={:.2}, single_req={}/{} ({:.1}%)",
-                    sizes.len(),
-                    avg_batch_size,
-                    single_requests,
-                    sizes.len(),
-                    (single_requests as f64 / sizes.len() as f64) * 100.0
-                );
-            }
-        }
-
-        let batch_size = requests.len();
-        let mut results = vec![Err("Not processed"); batch_size];
-        let mut request_data: Vec<(
-            usize,
-            usize,
-            usize,
-            usize,
-            *mut VirtioBlkReqHeader,
-            ContiguousPages,
-            ContiguousPages,
-        )> = Vec::new();
-
-        // Lock the virtqueues for the entire batch
-        let mut virtqueues = self.virtqueues.lock();
-
-        // First pass: Submit all requests
-        for (idx, req) in requests.iter_mut().enumerate() {
-            // Allocate memory for request header, data, and status
-            let header = Box::new(VirtioBlkReqHeader {
-                type_: match req.request_type {
-                    BlockIORequestType::Read => VIRTIO_BLK_T_IN,
-                    BlockIORequestType::Write => VIRTIO_BLK_T_OUT,
-                },
-                reserved: 0,
-                sector: req.sector as u64,
-            });
-
-            // Allocate data buffer from PMM for DMA
-            let data_pages = (req.buffer.len() + PAGE_SIZE - 1) / PAGE_SIZE;
-            let data_alloc = match ContiguousPages::new(data_pages) {
-                Some(alloc) => alloc,
-                None => {
-                    results[idx] = Err("Failed to allocate data buffer");
-                    continue;
-                }
-            };
-
-            // Allocate status buffer from PMM (1 page is plenty for a single byte)
-            let status_alloc = match ContiguousPages::new(1) {
-                Some(alloc) => alloc,
-                None => {
-                    results[idx] = Err("Failed to allocate status buffer");
-                    continue;
-                }
-            };
-
-            let header_ptr = Box::into_raw(header);
-            let data_ptr = data_alloc.as_ptr() as *mut u8;
-            let status_ptr = status_alloc.as_ptr() as *mut u8;
-
-            // Copy data for write requests
-            if let BlockIORequestType::Write = req.request_type {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(req.buffer.as_ptr(), data_ptr, req.buffer.len());
-                }
-            }
-
-            // Try to allocate descriptors
-            if let (Some(header_desc), Some(data_desc), Some(status_desc)) = (
-                virtqueues[0].alloc_desc(),
-                virtqueues[0].alloc_desc(),
-                virtqueues[0].alloc_desc(),
-            ) {
-                // Set up descriptors
-                let header_phys = match crate::vm::get_kernel_vm_manager()
-                    .translate_to_phys(header_ptr as usize)
+        while failure.is_none() {
+            let (submitted, collected) = {
+                let mut queue = self.queue.lock();
+                let collected = queue.collect();
+                let mut submitted = false;
+                while let Some(transfer) = unsubmitted.peek()
+                    && queue.submit(transfer)
                 {
-                    Some(phys) => phys,
-                    None => {
-                        virtqueues[0].free_desc(status_desc);
-                        virtqueues[0].free_desc(data_desc);
-                        virtqueues[0].free_desc(header_desc);
-                        results[idx] = Err("Failed to translate header vaddr");
-                        continue;
-                    }
-                };
-                virtqueues[0].desc[header_desc].addr = header_phys as u64;
-                virtqueues[0].desc[header_desc].len = mem::size_of::<VirtioBlkReqHeader>() as u32;
-                virtqueues[0].desc[header_desc].flags = DescriptorFlag::Next as u16;
-                virtqueues[0].desc[header_desc].next = data_desc as u16;
-
-                // Use physical address directly from ContiguousPages for DMA
-                let data_phys = data_alloc.as_paddr();
-                virtqueues[0].desc[data_desc].addr = data_phys as u64;
-                virtqueues[0].desc[data_desc].len = req.buffer.len() as u32;
-
-                match req.request_type {
-                    BlockIORequestType::Read => {
-                        DescriptorFlag::Next.set(&mut virtqueues[0].desc[data_desc].flags);
-                        DescriptorFlag::Write.set(&mut virtqueues[0].desc[data_desc].flags);
-                    }
-                    BlockIORequestType::Write => {
-                        DescriptorFlag::Next.set(&mut virtqueues[0].desc[data_desc].flags);
-                    }
+                    unsubmitted.next();
+                    submitted = true;
                 }
-
-                virtqueues[0].desc[data_desc].next = status_desc as u16;
-
-                // Use physical address directly from ContiguousPages for DMA
-                let status_phys = status_alloc.as_paddr();
-                virtqueues[0].desc[status_desc].addr = status_phys as u64;
-                virtqueues[0].desc[status_desc].len = 1;
-                virtqueues[0].desc[status_desc].flags |= DescriptorFlag::Write as u16;
-
-                // Submit the request
-                if virtqueues[0].push(header_desc).is_ok() {
-                    // Store ContiguousPagess to keep them alive until completion
-                    // The allocations will be dropped when removed from request_data
-                    request_data.push((
-                        idx,
-                        header_desc,
-                        data_desc,
-                        status_desc,
-                        header_ptr,
-                        data_alloc,
-                        status_alloc,
-                    ));
-                } else {
-                    // Clean up on push failure - descriptors freed, ContiguousPagess dropped automatically
-                    virtqueues[0].free_desc(status_desc);
-                    virtqueues[0].free_desc(data_desc);
-                    virtqueues[0].free_desc(header_desc);
-                    unsafe {
-                        drop(Box::from_raw(header_ptr));
-                    }
-                    results[idx] = Err("Failed to submit request");
-                }
-            } else {
-                // Descriptor allocation failure - should be very rare with 256 queue size
-                crate::println!(
-                    "[virtio_blk] ERROR: Failed to allocate descriptors for request {} (batch size: {})",
-                    idx,
-                    batch_size
-                );
-
-                // Clean up on descriptor allocation failure - ContiguousPagess dropped automatically
-                unsafe {
-                    drop(Box::from_raw(header_ptr));
-                }
-                results[idx] = Err("Virtqueue descriptor allocation failed - queue may be full");
+                (submitted, collected)
+            };
+            if submitted {
+                self.notify(0);
             }
-        }
-
-        // Notify the device once for all requests
-        if !request_data.is_empty() {
-            // crate::println!("[virtio-blk] Notifying queue 0 for {} requests", request_data.len());
-            self.notify(0);
-        }
-
-        // Second pass: Wait for all completions (true batch processing)
-        // Build a map from header_desc to index in request_data for O(1) lookup
-        use alloc::collections::BTreeMap;
-        let mut pending_requests: BTreeMap<usize, usize> = BTreeMap::new();
-        for (index, request) in request_data.iter().enumerate() {
-            let header_desc = request.1;
-            pending_requests.insert(header_desc, index);
-        }
-
-        // Track which indices have been processed for cleanup
-        let mut processed_indices = Vec::new();
-
-        // Process all completions until everything is done
-        while !pending_requests.is_empty() {
-            // Read status before polling to check if device entered a FAILED state
-            let status = self.read32_register(crate::drivers::virtio::device::Register::Status);
-
-            // Wait for something to complete, but also check for device failure.
-            while virtqueues[0].is_busy() {
-                let status = self.read32_register(crate::drivers::virtio::device::Register::Status);
-                if crate::drivers::virtio::device::DeviceStatus::DeviceNeedReset.is_set(status) {
-                    crate::println!(
-                        "[virtio-blk] ERROR: Device entered NEEDS_RESET state during poll. Aborting. Status=0x{:x}",
-                        status
-                    );
-                    break;
-                }
-                if crate::drivers::virtio::device::DeviceStatus::Failed.is_set(status) {
-                    crate::println!(
-                        "[virtio-blk] ERROR: Device entered FAILED state during poll. Aborting. Status=0x{:x}",
-                        status
-                    );
-                    break;
-                }
+            if collected {
+                self.completion.wake_all();
             }
 
-            // Process all completed requests in this round
-            while let Some(desc_idx) = virtqueues[0].pop() {
-                if let Some(data_index) = pending_requests.remove(&desc_idx) {
-                    let (
-                        req_idx,
-                        _header_desc,
-                        data_desc,
-                        status_desc,
-                        header_ptr,
-                        ref data_alloc,
-                        ref status_alloc,
-                    ): (
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        *mut VirtioBlkReqHeader,
-                        ContiguousPages,
-                        ContiguousPages,
-                    ) = request_data[data_index];
-                    let status_ptr = status_alloc.as_ptr() as *mut u8;
-                    let data_ptr = data_alloc.as_ptr() as *mut u8;
-
-                    // Check status
-                    let status_val = unsafe { core::ptr::read_volatile(status_ptr) };
-                    results[req_idx] = match status_val {
-                        VIRTIO_BLK_S_OK => {
-                            // For read requests, copy data back to the buffer
-                            if let BlockIORequestType::Read = requests[req_idx].request_type {
-                                unsafe {
-                                    requests[req_idx].buffer.clear();
-                                    requests[req_idx].buffer.extend_from_slice(
-                                        core::slice::from_raw_parts(
-                                            data_ptr as *const u8,
-                                            virtqueues[0].desc[data_desc].len as usize,
-                                        ),
-                                    );
-                                }
-                            }
-                            Ok(())
-                        }
-                        VIRTIO_BLK_S_IOERR => Err("I/O error"),
-                        VIRTIO_BLK_S_UNSUPP => Err("Unsupported request"),
-                        _ => Err("Unknown error"),
-                    };
-
-                    // Clean up descriptors for this completed request
-                    virtqueues[0].free_desc(status_desc);
-                    virtqueues[0].free_desc(data_desc);
-                    virtqueues[0].free_desc(desc_idx); // header_desc
-                    unsafe {
-                        drop(Box::from_raw(header_ptr));
-                    }
-                    // ContiguousPagess will be dropped when we remove from request_data
-                    processed_indices.push(data_index);
-                } else {
-                    // Unexpected descriptor - this shouldn't happen but handle gracefully
-                    crate::println!(
-                        "[virtio-blk] Warning: Unexpected descriptor completion: {}",
-                        desc_idx
-                    );
-                }
-            }
+            let waiting_for_room = unsubmitted.peek().is_some();
+            let Some(pending) = transfers.iter().flatten().find(|t| !t.is_done()) else {
+                break;
+            };
+            failure = self
+                .wait_for_progress(|| {
+                    pending.is_done() || (waiting_for_room && self.queue.lock().has_room())
+                })
+                .err();
         }
 
-        // Clean up request_data - remove processed entries to drop ContiguousPagess
-        // Sort in reverse order so we can remove without affecting other indices
-        processed_indices.sort_unstable_by(|a: &usize, b: &usize| b.cmp(a));
-        for index in processed_indices {
-            request_data.remove(index);
-        }
-
-        results
+        // After a failure the queue keeps the transfers the device did not
+        // return, since it may still access their memory.
+        transfers
+            .iter()
+            .zip(requests)
+            .map(|(transfer, request)| match transfer {
+                Ok(transfer) if transfer.is_done() => transfer.finish(request),
+                Ok(_) => Err(failure.unwrap_or("Block request not completed")),
+                Err(error) => Err(*error),
+            })
+            .collect()
     }
 }
 
@@ -697,8 +511,8 @@ impl Drop for VirtioBlockDevice {
         // example the event index. Reset must complete before the ring is freed.
         if self.reset().is_err() {
             crate::println!("[virtio-blk] reset failed; retaining device-owned DMA storage");
-            let queues = mem::replace(&mut *self.virtqueues.lock(), [VirtQueue::new(1)]);
-            mem::forget(queues);
+            let queue = mem::replace(&mut *self.queue.lock(), RequestQueue::new(1));
+            mem::forget(queue);
         }
     }
 }
@@ -753,6 +567,35 @@ impl Device for VirtioBlockDevice {
     }
 }
 
+impl InterruptCapableDevice for VirtioBlockDevice {
+    fn handle_interrupt(&self) -> InterruptResult<()> {
+        self.claim_interrupt().map(|_| ())
+    }
+
+    fn interrupt_id(&self) -> Option<InterruptId> {
+        *self.interrupt_id.lock()
+    }
+
+    fn claim_interrupt(&self) -> InterruptResult<InterruptClaim> {
+        let status = self.read32_register(Register::InterruptStatus);
+        if status == 0 {
+            // A completion between the read and the acknowledgement below is
+            // collected with the earlier one, but its interrupt still comes.
+            // Only a PCI line can be shared with another device.
+            return Ok(if self.pci_transport.is_some() {
+                InterruptClaim::NotMine
+            } else {
+                InterruptClaim::Handled
+            });
+        }
+        // Acknowledge first: a transfer completed after this raises the
+        // interrupt again.
+        self.write32_register(Register::InterruptAck, status & 0x03);
+        self.complete_transfers();
+        Ok(InterruptClaim::Handled)
+    }
+}
+
 impl Selectable for VirtioBlockDevice {
     fn wait_until_ready(
         &self,
@@ -783,8 +626,7 @@ impl VirtioDevice for VirtioBlockDevice {
             panic!("Invalid queue index for VirtIO block device: {}", queue_idx);
         }
 
-        let virtqueues = self.virtqueues.lock();
-        virtqueues[queue_idx].get_queue_size()
+        self.queue.lock().ring.get_queue_size()
     }
 
     fn get_supported_features(&self, device_features: u64) -> u64 {
@@ -794,11 +636,11 @@ impl VirtioDevice for VirtioBlockDevice {
                 | 1u64 << VIRTIO_BLK_F_SCSI
                 | 1u64 << VIRTIO_BLK_F_CONFIG_WCE
                 | 1u64 << VIRTIO_BLK_F_MQ
-                | 1u64 << VIRTIO_F_ANY_LAYOUT);
-
-        if !self.allow_ring_features() {
-            result &= !(1u64 << VIRTIO_RING_F_EVENT_IDX | 1u64 << VIRTIO_RING_F_INDIRECT_DESC);
-        }
+                | 1u64 << VIRTIO_F_ANY_LAYOUT
+                // The driver neither writes used_event, without which the
+                // device would stop interrupting, nor uses indirect tables.
+                | 1u64 << VIRTIO_RING_F_EVENT_IDX
+                | 1u64 << VIRTIO_RING_F_INDIRECT_DESC);
 
         if self.pci_transport().is_some() {
             result |=
@@ -813,8 +655,8 @@ impl VirtioDevice for VirtioBlockDevice {
             return None;
         }
 
-        let virtqueues = self.virtqueues.lock();
-        Some(virt_to_phys(virtqueues[queue_idx].get_raw_ptr() as usize) as u64)
+        let queue = self.queue.lock();
+        Some(virt_to_phys(queue.ring.get_raw_ptr() as usize) as u64)
     }
 
     fn get_queue_driver_addr(&self, queue_idx: usize) -> Option<u64> {
@@ -822,8 +664,8 @@ impl VirtioDevice for VirtioBlockDevice {
             return None;
         }
 
-        let virtqueues = self.virtqueues.lock();
-        Some(virt_to_phys(virtqueues[queue_idx].avail.flags as *const _ as usize) as u64)
+        let queue = self.queue.lock();
+        Some(virt_to_phys(queue.ring.avail.flags as *const _ as usize) as u64)
     }
 
     fn get_queue_device_addr(&self, queue_idx: usize) -> Option<u64> {
@@ -831,8 +673,8 @@ impl VirtioDevice for VirtioBlockDevice {
             return None;
         }
 
-        let virtqueues = self.virtqueues.lock();
-        Some(virt_to_phys(virtqueues[queue_idx].used.flags as *const _ as usize) as u64)
+        let queue = self.queue.lock();
+        Some(virt_to_phys(queue.ring.used.flags as *const _ as usize) as u64)
     }
 }
 
@@ -892,6 +734,80 @@ impl ControlOps for VirtioBlockDevice {
     // VirtIO block devices don't support control operations by default
     fn control(&self, _command: u32, _arg: usize) -> Result<i32, &'static str> {
         Err("Control operations not supported")
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn read_transfer() -> Arc<Transfer> {
+        Arc::new(
+            Transfer::new(&BlockIORequest {
+                request_type: BlockIORequestType::Read,
+                sector: 0,
+                sector_count: 1,
+                head: 0,
+                cylinder: 0,
+                buffer: vec![0; 512],
+            })
+            .unwrap(),
+        )
+    }
+
+    /// Return the chain at `head` as the device would, with `fill` as its data.
+    fn complete(queue: &mut RequestQueue, head: usize, fill: u8) {
+        let transfer = queue.in_flight[head].clone().unwrap();
+        // SAFETY: the test stands in for the device, which owns this memory.
+        unsafe {
+            ptr::write_bytes(transfer.data.as_ptr().cast::<u8>(), fill, transfer.data_len);
+        }
+        let index = *queue.ring.used.idx;
+        let slot = index as usize % queue.ring.get_queue_size();
+        queue.ring.used.ring[slot].id = head as u32;
+        *queue.ring.used.idx = index.wrapping_add(1);
+    }
+
+    fn head_of(queue: &RequestQueue, transfer: &Arc<Transfer>) -> usize {
+        queue
+            .in_flight
+            .iter()
+            .position(|t| t.as_ref().is_some_and(|t| Arc::ptr_eq(t, transfer)))
+            .unwrap()
+    }
+
+    #[test_case]
+    fn completions_reach_their_transfer_in_any_order() {
+        let mut queue = RequestQueue::new(8);
+        queue.ring.init();
+        let (first, second) = (read_transfer(), read_transfer());
+        assert!(queue.submit(&first) && queue.submit(&second));
+        assert!(!queue.submit(&read_transfer()), "8 descriptors hold two");
+
+        let (first_head, second_head) = (head_of(&queue, &first), head_of(&queue, &second));
+        complete(&mut queue, second_head, 2);
+        assert!(queue.collect());
+        assert!(second.is_done() && !first.is_done());
+        assert!(queue.has_room());
+
+        complete(&mut queue, first_head, 1);
+        assert!(queue.collect());
+        assert!(first.is_done());
+        assert!(!queue.collect());
+        assert_eq!(queue.ring.free_descriptors.len(), 8);
+
+        for (transfer, fill) in [(first, 1), (second, 2)] {
+            let mut request = BlockIORequest {
+                request_type: BlockIORequestType::Read,
+                sector: 0,
+                sector_count: 1,
+                head: 0,
+                cylinder: 0,
+                buffer: Vec::new(),
+            };
+            assert!(transfer.finish(&mut request).is_ok());
+            assert_eq!(request.buffer, vec![fill; 512]);
+        }
     }
 }
 
