@@ -201,9 +201,25 @@ core::arch::global_asm!(
     ".size __scarlet_event_return_trampoline, .-__scarlet_event_return_trampoline",
 );
 
+#[cfg(all(target_os = "scarlet", target_arch = "x86_64"))]
+core::arch::global_asm!(
+    ".section .text.scarlet_event_return,\"ax\",@progbits",
+    ".weak __scarlet_event_return_trampoline",
+    ".type __scarlet_event_return_trampoline,@function",
+    "__scarlet_event_return_trampoline:",
+    "    mov eax, 643",
+    "    syscall",
+    "    ud2",
+    ".size __scarlet_event_return_trampoline, .-__scarlet_event_return_trampoline",
+);
+
 #[cfg(all(
     target_os = "scarlet",
-    any(target_arch = "riscv64", target_arch = "aarch64")
+    any(
+        target_arch = "riscv64",
+        target_arch = "aarch64",
+        target_arch = "x86_64"
+    )
 ))]
 unsafe extern "C" {
     fn __scarlet_event_return_trampoline();
@@ -211,7 +227,11 @@ unsafe extern "C" {
 
 #[cfg(all(
     target_os = "scarlet",
-    any(target_arch = "riscv64", target_arch = "aarch64")
+    any(
+        target_arch = "riscv64",
+        target_arch = "aarch64",
+        target_arch = "x86_64"
+    )
 ))]
 fn event_return_trampoline() -> usize {
     __scarlet_event_return_trampoline as *const () as usize
@@ -219,7 +239,11 @@ fn event_return_trampoline() -> usize {
 
 #[cfg(not(all(
     target_os = "scarlet",
-    any(target_arch = "riscv64", target_arch = "aarch64")
+    any(
+        target_arch = "riscv64",
+        target_arch = "aarch64",
+        target_arch = "x86_64"
+    )
 )))]
 fn event_return_trampoline() -> usize {
     0

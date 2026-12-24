@@ -25,6 +25,9 @@ pub extern "C" fn _entry() {
             b main
     ",
     );
+
+    #[cfg(target_arch = "x86_64")]
+    naked_asm!("call main", "ud2");
 }
 
 #[panic_handler]
