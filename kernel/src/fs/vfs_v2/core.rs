@@ -804,6 +804,15 @@ impl MemoryMappingOps for VfsFileObject {
         self.inner.private_fault_requires_copy(access)
     }
 
+    fn fault_page_permissions(
+        &self,
+        access: &crate::object::capability::memory_mapping::AccessKind,
+        default_permissions: usize,
+    ) -> usize {
+        self.inner
+            .fault_page_permissions(access, default_permissions)
+    }
+
     fn supports_mmap(&self) -> bool {
         self.readable() && self.inner.supports_mmap()
     }

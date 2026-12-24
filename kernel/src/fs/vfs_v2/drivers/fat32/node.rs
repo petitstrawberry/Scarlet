@@ -5,14 +5,17 @@
 
 use crate::sync::{IrqRwSpinLock, IrqSpinLock, Mutex};
 use alloc::{
-    boxed::Box,
     collections::BTreeMap,
     string::String,
     sync::{Arc, Weak},
     vec,
     vec::Vec,
 };
-use core::{any::Any, fmt::Debug};
+use core::{
+    any::Any,
+    fmt::Debug,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use crate::fs::{
     FileMetadata, FileObject, FilePermission, FileSystemError, FileSystemErrorKind, FileType,
@@ -23,7 +26,8 @@ use crate::object::capability::{ControlOps, MemoryMappingOps, StreamError, Strea
 use crate::environment::PAGE_SIZE;
 use crate::fs::vfs_v2::cache::PageCacheCapable;
 use crate::fs::vfs_v2::core::{FileSystemOperations, VfsNode};
-use crate::mem::{page::ContiguousPages, page_cache::PageCacheManager};
+use crate::mem::page_cache::{PageCacheManager, PinnedPage};
+use crate::object::capability::file::lock_file_operation;
 use crate::vm::addr::phys_to_virt;
 
 /// FAT32 filesystem node
@@ -185,215 +189,254 @@ pub struct Fat32FileObject {
     parent_cluster: u32,
     /// File-level dirty flag to avoid unnecessary writeback
     dirty: IrqSpinLock<bool>,
-    /// Page-aligned backing for mmap operations (lazy initialized)
-    mmap_backing: IrqRwSpinLock<Option<ContiguousPages>>,
-    /// Byte length of the mmap backing (file size snapshot)
-    mmap_backing_len: IrqSpinLock<usize>,
     /// Active mmap ranges keyed by starting virtual address
     mmap_ranges: IrqRwSpinLock<BTreeMap<usize, MmapRange>>,
+    /// Every page that a fault put into a page table, by physical address. The
+    /// pins keep them until the file object goes, which no mapping outlives.
+    mapped_pages: IrqSpinLock<BTreeMap<u64, PinnedPage>>,
+    /// Serializes what changes the contents or writes them back.
+    io: Mutex<()>,
+    /// How many bytes the file has in its clusters; the rest of its size is
+    /// only cached. Held while the file moves to other clusters, and with them
+    /// to another cache id, which does not sleep.
+    stored: IrqSpinLock<usize>,
+    /// Counts these moves.
+    moves: AtomicUsize,
 }
 
 impl Fat32FileObject {
     pub fn new(node: Arc<Fat32Node>, parent_cluster: u32) -> Self {
+        let stored = node.metadata.read().size;
         Self {
             node,
             position: IrqRwSpinLock::new(0),
             parent_cluster,
             dirty: IrqSpinLock::new(false),
-            mmap_backing: IrqRwSpinLock::new(None),
-            mmap_backing_len: IrqSpinLock::new(0),
             mmap_ranges: IrqRwSpinLock::new(BTreeMap::new()),
+            mapped_pages: IrqSpinLock::new(BTreeMap::new()),
+            io: Mutex::new(()),
+            stored: IrqSpinLock::new(stored),
+            moves: AtomicUsize::new(0),
+        }
+    }
+
+    /// Pin a page of the file, loading it if it is not cached. A move only
+    /// changes the id of a pinned page, so what the caller does to it is done
+    /// to the file.
+    fn pin_page(&self, page_index: u64) -> Result<PinnedPage, &'static str> {
+        let fs = self
+            .node
+            .filesystem
+            .read()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .ok_or("filesystem gone")?;
+        let fat32_fs = fs
+            .as_any()
+            .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
+            .ok_or("bad fs type")?;
+        let page_start = page_index as usize * PAGE_SIZE;
+        loop {
+            let (moves, cache_id, cluster, stored) = {
+                let stored = self.stored.lock();
+                (
+                    self.moves.load(Ordering::Acquire),
+                    self.cache_id(),
+                    self.node.cluster(),
+                    *stored,
+                )
+            };
+            let has_not_moved = || self.moves.load(Ordering::Acquire) == moves;
+            let pinned = PageCacheManager::global().pin_or_load_if(
+                cache_id,
+                page_index,
+                |paddr| {
+                    let valid = stored.saturating_sub(page_start).min(PAGE_SIZE);
+                    if valid > 0 {
+                        fat32_fs
+                            .read_page_content(cluster, page_index, paddr)
+                            .map_err(|_| "fat32: read_page_content failed")?;
+                    }
+                    // The rest of the last cluster is not the file's.
+                    // SAFETY: paddr is a freshly-allocated page from the page cache.
+                    unsafe {
+                        core::ptr::write_bytes(
+                            (phys_to_virt(paddr) as *mut u8).add(valid),
+                            0,
+                            PAGE_SIZE - valid,
+                        );
+                    }
+                    Ok(())
+                },
+                has_not_moved,
+            );
+            match pinned {
+                Ok(Some(pinned)) => return Ok(pinned),
+                // The clusters may have been freed while they were read.
+                Err(error) if has_not_moved() => return Err(error),
+                _ => {}
+            }
         }
     }
 
     /// Write back current page-cache-backed content to disk if dirty.
     fn sync_to_disk(&self) -> Result<(), StreamError> {
+        // Even a clean file may be in the middle of another writeback.
+        let _io = lock_file_operation(&self.io)?;
+        // Clear the flag first: a fault can set it again during the writeback.
+        let was_dirty = core::mem::replace(&mut *self.dirty.lock(), false);
         let size = self.node.metadata.read().size;
-        if size > 0 {
-            let dirty = self.dirty.lock();
-            if !*dirty {
-                return Ok(());
-            }
+        if size > 0 && !was_dirty {
+            return Ok(());
         }
+        let result = self.write_back(size);
+        if result.is_err() && was_dirty {
+            *self.dirty.lock() = true;
+        }
+        result
+    }
+
+    /// The caller holds `io`.
+    fn write_back(&self, size: usize) -> Result<(), StreamError> {
+        let fs = self
+            .node
+            .filesystem
+            .read()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .ok_or(StreamError::Closed)?;
+        let fat32_fs = fs
+            .as_any()
+            .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
+            .ok_or(StreamError::NotSupported)?;
+        let current_cluster = self.node.cluster();
         if size == 0 {
-            let fs = self
-                .node
-                .filesystem
-                .read()
-                .as_ref()
-                .and_then(|w| w.upgrade())
-                .ok_or(StreamError::Closed)?;
-            let fat32_fs = fs
-                .as_any()
-                .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
-                .ok_or(StreamError::NotSupported)?;
-            let current_cluster = self.node.cluster();
             if current_cluster != 0 {
                 self.update_directory_entry(fat32_fs, current_cluster, 0)?;
             }
-            *self.dirty.lock() = false;
             return Ok(());
         }
 
-        let fs = self
-            .node
-            .filesystem
-            .read()
-            .as_ref()
-            .and_then(|weak| weak.upgrade())
-            .ok_or(StreamError::Closed)?;
-        let fat32_fs = fs
-            .as_any()
-            .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
-            .ok_or(StreamError::NotSupported)?;
+        let buffer = self.copy_contents(size, size)?;
+        self.replace_contents(fat32_fs, &buffer, None)
+    }
 
-        let mut buffer = Vec::with_capacity(size);
-        buffer.resize(size, 0);
-        let cache_id = self.cache_id();
-        let page_count = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-        for page_index in 0..(page_count as u64) {
-            let start = page_index as usize * PAGE_SIZE;
-            let len = core::cmp::min(PAGE_SIZE, size.saturating_sub(start));
-            if len == 0 {
-                break;
-            }
-            let pinned = if let Some(p) = PageCacheManager::global().try_pin(cache_id, page_index) {
-                p
-            } else {
-                PageCacheManager::global()
-                    .pin_or_load(cache_id, page_index, |paddr| {
-                        let current_cluster = self.node.cluster();
-                        if current_cluster == 0 {
-                            unsafe {
-                                core::ptr::write_bytes(
-                                    phys_to_virt(paddr) as *mut u8,
-                                    0,
-                                    PAGE_SIZE,
-                                );
-                            }
-                            return Ok(());
-                        }
-                        let data = fat32_fs
-                            .read_file_content(current_cluster, size)
-                            .map_err(|_| "io error")?;
-                        let start = page_index as usize * PAGE_SIZE;
-                        let len = core::cmp::min(PAGE_SIZE, data.len().saturating_sub(start));
-                        unsafe {
-                            let page_ptr = phys_to_virt(paddr) as *mut u8;
-                            core::ptr::write_bytes(page_ptr, 0, PAGE_SIZE);
-                            if len > 0 {
-                                core::ptr::copy_nonoverlapping(
-                                    data.as_ptr().add(start),
-                                    page_ptr,
-                                    len,
-                                );
-                            }
-                        }
-                        Ok(())
-                    })
-                    .map_err(|_| StreamError::IoError)?
-            };
-
+    /// Copy the first `len` bytes into a zeroed buffer of `size` bytes.
+    fn copy_contents(&self, len: usize, size: usize) -> Result<Vec<u8>, StreamError> {
+        let mut buffer = vec![0; size];
+        for (page_index, chunk) in buffer[..len].chunks_mut(PAGE_SIZE).enumerate() {
+            let pinned = self
+                .pin_page(page_index as u64)
+                .map_err(|_| StreamError::IoError)?;
+            // SAFETY: the pin keeps the whole page, and a chunk is no longer.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     phys_to_virt(pinned.paddr()) as *const u8,
-                    buffer.as_mut_ptr().add(start),
-                    len,
+                    chunk.as_mut_ptr(),
+                    chunk.len(),
                 );
             }
         }
+        Ok(buffer)
+    }
 
-        let current_cluster = self.node.cluster();
-        let old_cache_id = self.cache_id();
-        let new_cluster = if buffer.is_empty() {
-            0
-        } else {
-            fat32_fs
-                .write_file_content(current_cluster, &buffer)
-                .map_err(|_| StreamError::IoError)?
-        };
-
-        if new_cluster != current_cluster {
-            *self.node.cluster.write() = new_cluster;
+    /// Write `contents` to new clusters and make them the file's, or leave
+    /// the file as it is. The old ones are freed last: until then, loaders read them, and
+    /// no other file can get their number, and with it their cache id. The
+    /// caller holds `io`.
+    fn replace_contents(
+        &self,
+        fat32_fs: &crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem,
+        contents: &[u8],
+        valid: Option<usize>,
+    ) -> Result<(), StreamError> {
+        let old_cluster = self.node.cluster();
+        let cluster = fat32_fs
+            .write_file_content(contents)
+            .map_err(|_| StreamError::IoError)?;
+        if let Err(error) = self.update_directory_entry(fat32_fs, cluster, contents.len()) {
+            // After an I/O error the entry may refer to the new clusters. Only
+            // that of a removed file surely does not.
+            if matches!(&error, StreamError::FileSystemError(error)
+                if error.kind == FileSystemErrorKind::NotFound)
             {
-                let mut meta = self.node.metadata.write();
-                if new_cluster != 0 {
-                    meta.file_id = new_cluster as u64;
-                }
+                let _ = fat32_fs.free_cluster_chain(cluster);
             }
-        } else if current_cluster != 0 {
-            let mut meta = self.node.metadata.write();
-            if meta.file_id != current_cluster as u64 {
-                meta.file_id = current_cluster as u64;
-            }
+            return Err(error);
         }
-
-        self.update_directory_entry(fat32_fs, new_cluster, buffer.len())?;
-        PageCacheManager::global().invalidate(old_cache_id);
-
-        {
-            let mut metadata = self.node.metadata.write();
-            metadata.size = buffer.len();
+        self.move_to_cluster(fat32_fs, cluster, contents.len(), valid);
+        if let Err(error) = fat32_fs.free_cluster_chain(old_cluster) {
+            // The new contents are in place; this only leaks space.
+            crate::println!("[FAT32] Error: Failed to free old clusters: {:?}", error);
         }
-
-        *self.dirty.lock() = false;
         Ok(())
     }
 
-    fn ensure_mmap_backing(
+    /// Record that the file is the `size` bytes in the chain at `cluster`, 0
+    /// for an empty file. The cached pages, which mappings may show, stay the
+    /// file's, with zeros past `valid` if that is given.
+    fn move_to_cluster(
         &self,
-        file_size: usize,
-        required_size: usize,
-    ) -> Result<(), StreamError> {
-        if file_size == 0 || required_size == 0 {
-            return Err(StreamError::InvalidArgument);
+        fat32_fs: &crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem,
+        cluster: u32,
+        size: usize,
+        valid: Option<usize>,
+    ) {
+        // The old cluster will go to another file, which then has its number.
+        let file_id = if cluster == 0 {
+            fat32_fs.generate_file_id()
+        } else {
+            cluster as u64
+        };
+        let mut stored = self.stored.lock();
+        // From here on, loaders publish nothing under the old id.
+        self.moves.fetch_add(1, Ordering::Release);
+        let old_cache_id = self.cache_id();
+        if let Some(valid) = valid {
+            PageCacheManager::global().zero_cached_tail(old_cache_id, valid);
         }
-
-        let num_pages = (required_size + PAGE_SIZE - 1) / PAGE_SIZE;
-        let mut backing_guard = self.mmap_backing.write();
-        let needs_alloc = backing_guard
-            .as_ref()
-            .map(|buf| buf.len() < num_pages)
-            .unwrap_or(true);
-        if needs_alloc {
-            *backing_guard = Some(ContiguousPages::new(num_pages).ok_or(StreamError::IoError)?);
+        *self.node.cluster.write() = cluster;
+        {
+            let mut metadata = self.node.metadata.write();
+            metadata.file_id = file_id;
+            metadata.size = size;
         }
+        PageCacheManager::global().rename_object(old_cache_id, self.cache_id());
+        *stored = size;
+    }
 
-        let backing = backing_guard.as_mut().expect("mmap backing missing");
-        *self.mmap_backing_len.lock() = file_size;
-
-        let fs = self
-            .node
-            .filesystem
-            .read()
-            .as_ref()
-            .and_then(|weak| weak.upgrade())
-            .ok_or(StreamError::Closed)?;
-        let fat32_fs = fs
-            .as_any()
-            .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
-            .ok_or(StreamError::NotSupported)?;
-
-        let cache_id = self.cache_id();
-        let backing_ptr = backing.as_ptr() as *mut u8;
-        for page_index in 0..num_pages {
-            let pinned = PageCacheManager::global()
-                .pin_or_load(cache_id, page_index as u64, |paddr| {
-                    fat32_fs
-                        .read_page_content(self.node.cluster(), page_index as u64, paddr)
-                        .map_err(|_| "fat32: read_page_content failed")
-                })
-                .map_err(|_| StreamError::IoError)?;
+    /// Write to the cache at `offset`. A failure after some bytes gives a
+    /// short count. The caller holds `io`.
+    fn write_cached(&self, offset: usize, buffer: &[u8]) -> Result<usize, StreamError> {
+        let mut written = 0usize;
+        while written < buffer.len() {
+            let page_index = ((offset + written) / PAGE_SIZE) as u64;
+            let page_off = (offset + written) % PAGE_SIZE;
+            let chunk = core::cmp::min(buffer.len() - written, PAGE_SIZE - page_off);
+            let pinned = match self.pin_page(page_index) {
+                Ok(pinned) => pinned,
+                Err(_) if written > 0 => break,
+                Err(_) => return Err(StreamError::IoError),
+            };
+            // SAFETY: the pin keeps the whole page, and the chunk ends in it.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    phys_to_virt(pinned.paddr()) as *const u8,
-                    backing_ptr.add(page_index * PAGE_SIZE),
-                    PAGE_SIZE,
+                    buffer.as_ptr().add(written),
+                    (phys_to_virt(pinned.paddr()) as *mut u8).add(page_off),
+                    chunk,
                 );
             }
+            pinned.mark_dirty();
+            written += chunk;
         }
 
-        Ok(())
+        if written > 0 {
+            let mut metadata = self.node.metadata.write();
+            metadata.size = metadata.size.max(offset + written);
+            drop(metadata);
+            *self.dirty.lock() = true;
+        }
+        Ok(written)
     }
 
     /// Update the directory entry for this file
@@ -433,7 +476,10 @@ impl Fat32FileObject {
             }
             Err(e) => {
                 crate::println!("[FAT32] Error: Failed to update directory entry: {:?}", e);
-                Err(StreamError::IoError)
+                Err(match e.kind {
+                    FileSystemErrorKind::NotFound => e.into(),
+                    _ => StreamError::IoError,
+                })
             }
         }
     }
@@ -468,26 +514,8 @@ impl StreamOps for Fat32FileObject {
         while total_read < buffer.len() && pos < file_size {
             let page_index = (pos / PAGE_SIZE) as u64;
             let offset_in_page = pos % PAGE_SIZE;
-            let cache_id = self.cache_id();
-            let start_cluster = self.node.cluster();
-            let pinned = PageCacheManager::global()
-                .pin_or_load(cache_id, page_index, |paddr| {
-                    let fs = self
-                        .node
-                        .filesystem
-                        .read()
-                        .as_ref()
-                        .and_then(|w| w.upgrade())
-                        .ok_or("filesystem gone")
-                        .map_err(|_| "filesystem gone")?;
-                    let fat32_fs = fs
-                        .as_any()
-                        .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
-                        .ok_or("bad fs type")?;
-                    fat32_fs
-                        .read_page_content(start_cluster, page_index, paddr)
-                        .map_err(|_| "io error")
-                })
+            let pinned = self
+                .pin_page(page_index)
                 .map_err(|_| StreamError::IoError)?;
 
             unsafe {
@@ -513,62 +541,10 @@ impl StreamOps for Fat32FileObject {
     }
 
     fn write(&self, buffer: &[u8]) -> Result<usize, StreamError> {
-        let cache_id = self.cache_id();
-        let mut written = 0usize;
-        let mut pos = *self.position.read();
-        let start_cluster = self.node.cluster();
-
-        while written < buffer.len() {
-            let page_index = (pos / PAGE_SIZE) as u64;
-            let page_off = pos % PAGE_SIZE;
-            let remain_in_page = PAGE_SIZE - page_off;
-            let chunk = core::cmp::min(buffer.len() - written, remain_in_page);
-
-            let pinned = PageCacheManager::global()
-                .pin_or_load(cache_id, page_index, |paddr| {
-                    let fs = self
-                        .node
-                        .filesystem
-                        .read()
-                        .as_ref()
-                        .and_then(|w| w.upgrade())
-                        .ok_or("filesystem gone")?;
-                    let fat32_fs = fs
-                        .as_any()
-                        .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
-                        .ok_or("bad fs type")?;
-                    fat32_fs
-                        .read_page_content(start_cluster, page_index, paddr)
-                        .map_err(|_| "io error")
-                })
-                .map_err(|_| StreamError::IoError)?;
-
-            unsafe {
-                let dst = (phys_to_virt(pinned.paddr()) as *mut u8).add(page_off);
-                let src = buffer.as_ptr().add(written);
-                core::ptr::copy_nonoverlapping(src, dst, chunk);
-            }
-            pinned.mark_dirty();
-
-            written += chunk;
-            pos += chunk;
-        }
-
-        {
-            let mut position = self.position.write();
-            *position += written;
-        }
-
-        {
-            let mut meta = self.node.metadata.write();
-            let new_end = (*self.position.read()) as usize;
-            if new_end > meta.size {
-                meta.size = new_end;
-            }
-        }
-
-        *self.dirty.lock() = true;
-
+        let _io = lock_file_operation(&self.io)?;
+        let position = *self.position.read();
+        let written = self.write_cached(position, buffer)?;
+        *self.position.write() = position + written;
         Ok(written)
     }
 }
@@ -583,7 +559,7 @@ impl MemoryMappingOps for Fat32FileObject {
     fn get_mapping_info(
         &self,
         offset: usize,
-        length: usize,
+        _length: usize,
     ) -> Result<crate::object::capability::MemoryMappingInfo, &'static str> {
         if offset % PAGE_SIZE != 0 {
             return Err("Offset not page aligned");
@@ -594,46 +570,23 @@ impl MemoryMappingOps for Fat32FileObject {
             return Err("Offset beyond file size");
         }
 
-        let required_size = offset.saturating_add(length).max(file_size);
-        self.ensure_mmap_backing(file_size, required_size)
-            .map_err(|_| "Failed to prepare mmap backing")?;
-
-        let backing_guard = self.mmap_backing.read();
-        let backing = backing_guard.as_ref().ok_or("mmap backing missing")?;
-        let base = backing.as_ptr() as usize;
-        let paddr = crate::vm::addr::virt_to_phys(base + offset);
-        if paddr % PAGE_SIZE as u64 != 0 {
-            return Err("Backing address not aligned");
-        }
-
+        // Zero asks for demand paging: every page comes from the page cache.
         Ok(crate::object::capability::MemoryMappingInfo::new(
-            paddr, 0x3, true,
+            0, 0x3, true,
         ))
     }
 
-    fn get_mapping_info_with(
+    /// The first store to a page has to fault: that is what marks it dirty.
+    fn fault_page_permissions(
         &self,
-        offset: usize,
-        length: usize,
-        is_shared: bool,
-    ) -> Result<crate::object::capability::MemoryMappingInfo, &'static str> {
-        if is_shared {
-            if offset % PAGE_SIZE != 0 {
-                return Err("Offset not page aligned");
-            }
-
-            let file_size = self.node.metadata.read().size;
-            if file_size == 0 || offset >= file_size {
-                return Err("Offset beyond file size");
-            }
-
-            let _ = length;
-            return Ok(crate::object::capability::MemoryMappingInfo::new(
-                0, 0x3, true,
-            ));
+        access: &crate::object::capability::memory_mapping::AccessKind,
+        default_permissions: usize,
+    ) -> usize {
+        if access.op == crate::object::capability::memory_mapping::AccessOp::Store {
+            default_permissions
+        } else {
+            default_permissions & !(crate::vm::vmem::VirtualMemoryPermission::Write as usize)
         }
-
-        self.get_mapping_info(offset, length)
     }
 
     fn on_mapped(&self, vaddr: usize, _paddr: u64, length: usize, offset: usize) {
@@ -649,43 +602,10 @@ impl MemoryMappingOps for Fat32FileObject {
         self.mmap_ranges.write().insert(vaddr, range);
     }
 
-    fn on_unmapped(&self, vaddr: usize, _length: usize) {
-        self.mmap_ranges.write().remove(&vaddr);
-        let backing_guard = self.mmap_backing.read();
-        let backing = match backing_guard.as_ref() {
-            Some(buf) => buf,
-            None => {
-                let _ = self.sync_to_disk();
-                return;
-            }
-        };
-        let backing_len = *self.mmap_backing_len.lock();
-        if backing_len == 0 {
-            return;
-        }
-
-        let fs = match self
-            .node
-            .filesystem
-            .read()
-            .as_ref()
-            .and_then(|weak| weak.upgrade())
-        {
-            Some(fs) => fs,
-            None => return,
-        };
-        let fat32_fs = match fs
-            .as_any()
-            .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
-        {
-            Some(fs) => fs,
-            None => return,
-        };
-
-        let backing_ptr = backing.as_ptr() as *const u8;
-        let data = unsafe { core::slice::from_raw_parts(backing_ptr, backing_len) };
-        let _ = fat32_fs.write_file_content(self.node.cluster(), data);
-        PageCacheManager::global().invalidate(self.cache_id());
+    fn on_unmapped(&self, _vaddr: usize, _length: usize) {
+        // Keep the range, for what a partial unmap leaves of the mapping, and
+        // the cached pages, which other mappings may show.
+        let _ = self.sync_to_disk();
     }
 
     fn supports_mmap(&self) -> bool {
@@ -711,51 +631,24 @@ impl MemoryMappingOps for Fat32FileObject {
             return Err(crate::object::capability::memory_mapping::ResolveFaultError::Invalid);
         }
 
-        let file_size = self.node.metadata.read().size;
         let file_offset = range
             .offset
             .saturating_add(access.vaddr.saturating_sub(range.vaddr_start));
 
         let page_index = (file_offset / PAGE_SIZE) as u64;
 
-        let pinned = if file_size == 0 || file_offset >= file_size {
-            PageCacheManager::global()
-                .pin_or_load(self.cache_id(), page_index, |paddr| {
-                    // SAFETY: paddr is a freshly-allocated page from the page cache.
-                    unsafe {
-                        core::ptr::write_bytes(phys_to_virt(paddr) as *mut u8, 0, PAGE_SIZE);
-                    }
-                    Ok(())
-                })
-                .map_err(|_| {
-                    crate::object::capability::memory_mapping::ResolveFaultError::Invalid
-                })?
-        } else {
-            let fs = self
-                .node
-                .filesystem
-                .read()
-                .as_ref()
-                .and_then(|weak| weak.upgrade())
-                .ok_or(crate::object::capability::memory_mapping::ResolveFaultError::Invalid)?;
-            let fat32_fs = fs
-                .as_any()
-                .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
-                .ok_or(crate::object::capability::memory_mapping::ResolveFaultError::Invalid)?;
+        // Past the end this loads zeros. No lock is held: a fault may come where
+        // sleeping is not possible.
+        let pinned = self
+            .pin_page(page_index)
+            .map_err(|_| crate::object::capability::memory_mapping::ResolveFaultError::Invalid)?;
 
-            let pinned = PageCacheManager::global()
-                .pin_or_load(self.cache_id(), page_index, |paddr| {
-                    fat32_fs
-                        .read_page_content(self.node.cluster(), page_index, paddr)
-                        .map_err(|_| "fat32: read_page_content failed")
-                })
-                .map_err(|_| {
-                    crate::object::capability::memory_mapping::ResolveFaultError::Invalid
-                })?;
-
+        // Zero what stores through a mapping left past the end of the file. A
+        // writer at work may have extended it already, so then leave that.
+        if let Some(_io) = self.io.try_lock() {
+            let file_size = self.node.metadata.read().size;
             let page_start = (file_offset / PAGE_SIZE) * PAGE_SIZE;
-            let page_end = page_start + PAGE_SIZE;
-            if page_end > file_size {
+            if page_start < file_size && page_start + PAGE_SIZE > file_size {
                 let zero_start = file_size - page_start;
                 // SAFETY: paddr is a valid page-cache page; zero_start < PAGE_SIZE.
                 unsafe {
@@ -766,8 +659,7 @@ impl MemoryMappingOps for Fat32FileObject {
                     );
                 }
             }
-            pinned
-        };
+        }
 
         if matches!(
             access.op,
@@ -777,9 +669,12 @@ impl MemoryMappingOps for Fat32FileObject {
             *self.dirty.lock() = true;
         }
 
+        let paddr_page_base = pinned.paddr();
+        let already_kept = self.mapped_pages.lock().insert(paddr_page_base, pinned);
+        drop(already_kept);
         Ok(
             crate::object::capability::memory_mapping::ResolveFaultResult {
-                paddr_page_base: pinned.paddr(),
+                paddr_page_base,
                 is_tail: false,
             },
         )
@@ -795,29 +690,13 @@ impl FileObject for Fat32FileObject {
         }
 
         let mut total_read = 0usize;
-        let cache_id = self.cache_id();
         while total_read < buffer.len() && off + total_read < file_size {
             let absolute = off + total_read;
             let page_index = (absolute / PAGE_SIZE) as u64;
             let offset_in_page = absolute % PAGE_SIZE;
 
-            let pinned = PageCacheManager::global()
-                .pin_or_load(cache_id, page_index, |paddr| {
-                    let fs = self
-                        .node
-                        .filesystem
-                        .read()
-                        .as_ref()
-                        .and_then(|w| w.upgrade())
-                        .ok_or("filesystem gone")?;
-                    let fat32_fs = fs
-                        .as_any()
-                        .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
-                        .ok_or("bad fs type")?;
-                    fat32_fs
-                        .read_page_content(self.node.cluster(), page_index, paddr)
-                        .map_err(|_| "io error")
-                })
+            let pinned = self
+                .pin_page(page_index)
                 .map_err(|_| StreamError::IoError)?;
 
             unsafe {
@@ -842,55 +721,8 @@ impl FileObject for Fat32FileObject {
             return Ok(0);
         }
         let off = usize::try_from(offset).map_err(|_| StreamError::InvalidArgument)?;
-        let mut written = 0usize;
-        let cache_id = self.cache_id();
-
-        while written < buffer.len() {
-            let absolute = off + written;
-            let page_index = (absolute / PAGE_SIZE) as u64;
-            let page_off = absolute % PAGE_SIZE;
-            let remain_in_page = PAGE_SIZE - page_off;
-            let chunk = core::cmp::min(buffer.len() - written, remain_in_page);
-
-            let pinned = PageCacheManager::global()
-                .pin_or_load(cache_id, page_index, |paddr| {
-                    let fs = self
-                        .node
-                        .filesystem
-                        .read()
-                        .as_ref()
-                        .and_then(|w| w.upgrade())
-                        .ok_or("filesystem gone")?;
-                    let fat32_fs = fs
-                        .as_any()
-                        .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
-                        .ok_or("bad fs type")?;
-                    fat32_fs
-                        .read_page_content(self.node.cluster(), page_index, paddr)
-                        .map_err(|_| "io error")
-                })
-                .map_err(|_| StreamError::IoError)?;
-
-            unsafe {
-                let dst = (phys_to_virt(pinned.paddr()) as *mut u8).add(page_off);
-                let src = buffer.as_ptr().add(written);
-                core::ptr::copy_nonoverlapping(src, dst, chunk);
-            }
-            pinned.mark_dirty();
-            written += chunk;
-        }
-
-        let new_end = off + written;
-        {
-            let mut meta = self.node.metadata.write();
-            if new_end > meta.size {
-                meta.size = new_end;
-            }
-        }
-
-        *self.dirty.lock() = true;
-
-        Ok(written)
+        let _io = lock_file_operation(&self.io)?;
+        self.write_cached(off, buffer)
     }
 
     fn truncate(&self, size: u64) -> Result<(), StreamError> {
@@ -902,6 +734,7 @@ impl FileObject for Fat32FileObject {
         }
 
         let new_size = usize::try_from(size).map_err(|_| StreamError::InvalidArgument)?;
+        let _io = lock_file_operation(&self.io)?;
         let old_size = self.node.metadata.read().size;
         if new_size == old_size {
             return Ok(());
@@ -919,66 +752,18 @@ impl FileObject for Fat32FileObject {
             .downcast_ref::<crate::fs::vfs_v2::drivers::fat32::Fat32FileSystem>()
             .ok_or(StreamError::NotSupported)?;
 
-        let mut buffer = Vec::with_capacity(new_size);
-        buffer.resize(new_size, 0);
-        let copy_len = core::cmp::min(old_size, new_size);
-        if copy_len > 0 {
-            let cache_id = self.cache_id();
-            let page_count = (copy_len + PAGE_SIZE - 1) / PAGE_SIZE;
-            for page_index in 0..(page_count as u64) {
-                let start = page_index as usize * PAGE_SIZE;
-                let len = core::cmp::min(PAGE_SIZE, copy_len.saturating_sub(start));
-                if len == 0 {
-                    break;
-                }
-                let pinned = PageCacheManager::global()
-                    .pin_or_load(cache_id, page_index, |paddr| {
-                        fat32_fs
-                            .read_page_content(self.node.cluster(), page_index, paddr)
-                            .map_err(|_| "io error")
-                    })
-                    .map_err(|_| StreamError::IoError)?;
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        phys_to_virt(pinned.paddr()) as *const u8,
-                        buffer.as_mut_ptr().add(start),
-                        len,
-                    );
-                }
-            }
-        }
-
-        let current_cluster = self.node.cluster();
-        let old_cache_id = self.cache_id();
         // Empty replacement content must release the old chain too. Otherwise
         // every O_TRUNC update leaks the entire previous file on the volume.
-        let new_cluster = fat32_fs
-            .write_file_content(current_cluster, &buffer)
-            .map_err(|_| StreamError::IoError)?;
-
-        if new_cluster != current_cluster {
-            *self.node.cluster.write() = new_cluster;
-            {
-                let mut meta = self.node.metadata.write();
-                if new_cluster != 0 {
-                    meta.file_id = new_cluster as u64;
-                }
-            }
-            self.update_directory_entry(fat32_fs, new_cluster, buffer.len())?;
-            PageCacheManager::global().invalidate(old_cache_id);
-        } else if current_cluster != 0 {
-            let mut meta = self.node.metadata.write();
-            if meta.file_id != current_cluster as u64 {
-                meta.file_id = current_cluster as u64;
-                PageCacheManager::global().invalidate(old_cache_id);
-            }
+        let copy_len = core::cmp::min(old_size, new_size);
+        // As in sync_to_disk: a fault can set the flag again meanwhile.
+        let was_dirty = core::mem::replace(&mut *self.dirty.lock(), false);
+        let result = self
+            .copy_contents(copy_len, new_size)
+            .and_then(|contents| self.replace_contents(fat32_fs, &contents, Some(copy_len)));
+        if result.is_err() && was_dirty {
+            *self.dirty.lock() = true;
         }
-
-        {
-            let mut metadata = self.node.metadata.write();
-            metadata.size = buffer.len();
-        }
-        *self.dirty.lock() = false;
+        result?;
 
         let mut position = self.position.write();
         if *position > size as usize {

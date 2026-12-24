@@ -119,7 +119,8 @@ impl Fat32FileSystem {
             bytes_per_sector,
             root: IrqRwSpinLock::new(Arc::clone(&root)),
             name: "fat32".to_string(),
-            next_file_id: IrqSpinLock::new(2), // Start from 2, root is 1
+            // Beyond any cluster number, which is the id of a file that has one.
+            next_file_id: IrqSpinLock::new(1 << 28),
             fat_cache: IrqSpinLock::new(BTreeMap::new()),
             fat_io: Mutex::new(()),
             next_free_cluster: Mutex::new(2),
@@ -809,24 +810,18 @@ impl Fat32FileSystem {
         Ok(())
     }
 
-    /// Write file content to disk and return the starting cluster
-    pub fn write_file_content(
-        &self,
-        current_cluster: u32,
-        content: &[u8],
-    ) -> Result<u32, FileSystemError> {
+    /// Write file content to new clusters and return the first one, 0 for no
+    /// content. The caller frees the clusters that the file had, once nothing
+    /// refers to them any more.
+    pub fn write_file_content(&self, content: &[u8]) -> Result<u32, FileSystemError> {
         // Debug output for large file operations
         // #[cfg(test)]
         // {
         //     use crate::println;
-        //     println!("[FAT32] write_file_content: cluster={}, content_len={}", current_cluster, content.len());
+        //     println!("[FAT32] write_file_content: content_len={}", content.len());
         // }
 
-        // If content is empty, free the cluster chain
         if content.is_empty() {
-            if current_cluster != 0 {
-                self.free_cluster_chain(current_cluster)?;
-            }
             return Ok(0);
         }
 
@@ -932,9 +927,6 @@ impl Fat32FileSystem {
         //     println!("[FAT32] write_file_content completed, start_cluster={}", clusters.first().copied().unwrap_or(0));
         // }
 
-        if current_cluster != 0 {
-            self.free_cluster_chain(current_cluster)?;
-        }
         Ok(clusters.first().copied().unwrap_or(0))
     }
 
@@ -2649,11 +2641,12 @@ impl FileSystemOperations for Fat32FileSystem {
             }
             dir_node
         } else {
-            let file_node = Fat32Node::new_file(
-                found_entry.name(),
-                found_entry.cluster() as u64,
-                found_entry.cluster(),
-            );
+            // Empty files have no cluster to be told apart by.
+            let file_id = match found_entry.cluster() {
+                0 => self.generate_file_id(),
+                cluster => cluster as u64,
+            };
+            let file_node = Fat32Node::new_file(found_entry.name(), file_id, found_entry.cluster());
             // Update file size
             {
                 let mut metadata = file_node.metadata.write();
@@ -3055,6 +3048,13 @@ impl FileSystemOperations for Fat32FileSystem {
 
         // Look up the source entry
         let src_node = self.lookup(old_parent, old_name)?;
+
+        // Names differing only in case are one entry, not a destination to remove
+        if fat32_old_parent.cluster() == fat32_new_parent.cluster()
+            && old_name.to_uppercase() == new_name.to_uppercase()
+        {
+            return Ok(());
+        }
         let src_fat32 = src_node
             .as_any()
             .downcast_ref::<Fat32Node>()

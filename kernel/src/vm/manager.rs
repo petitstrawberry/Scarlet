@@ -2305,8 +2305,14 @@ impl VirtualMemoryManager {
                         res.paddr_page_base as u64,
                         0,
                     );
-                    perms = owner.fault_page_permissions(&access, perms)
-                        & memory_map.maximum_permissions;
+                    // An owner restricts the page it shares, not a copy that
+                    // belongs to this mapping alone.
+                    let copies =
+                        !memory_map.is_shared && owner.private_fault_requires_copy(&access);
+                    if !copies {
+                        perms = owner.fault_page_permissions(&access, perms);
+                    }
+                    perms &= memory_map.maximum_permissions;
                     if res.is_tail {
                         perms &= !0x1;
                         perms &= !0x2;
@@ -2318,7 +2324,7 @@ impl VirtualMemoryManager {
                     // COW: most private owner-based mappings allocate a private
                     // page on any resolved fault. Fork COW owners allow reads to
                     // share a read-only page and request a copy only on stores.
-                    if !memory_map.is_shared && owner.private_fault_requires_copy(&access) {
+                    if copies {
                         crate::breadcrumb::drop(
                             crate::breadcrumb::COW_COPY_REQUIRED,
                             page_vaddr as u64,

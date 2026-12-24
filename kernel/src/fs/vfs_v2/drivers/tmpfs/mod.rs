@@ -32,7 +32,7 @@ use crate::{
         FileSystemError, FileSystemErrorKind, FileType, SocketFileInfo, get_fs_driver_manager,
         vfs_v2::cache::PageCacheCapable,
     },
-    mem::{page::ContiguousPages, page_cache::PageCacheManager},
+    mem::page_cache::PageCacheManager,
     object::capability::MemoryMappingOps,
     vm::addr::phys_to_virt,
 };
@@ -1239,12 +1239,12 @@ pub struct TmpFileObject {
     /// Optional socket reference for socket files
     #[cfg(feature = "network")]
     socket_ref: Option<Arc<dyn crate::network::SocketObject>>,
-    /// Page-aligned backing for private mmap operations
-    mmap_backing: IrqRwSpinLock<Option<ContiguousPages>>,
-    /// Byte length of the mmap backing (file size snapshot)
-    mmap_backing_len: IrqSpinLock<usize>,
     /// Active mmap ranges keyed by starting virtual address
     mmap_ranges: IrqRwSpinLock<BTreeMap<usize, MmapRange>>,
+    /// Mappings made of this file: each keeps its page cache from reclaim,
+    /// which cannot see the page tables, until the file object goes, which no
+    /// mapping outlives.
+    mappings: core::sync::atomic::AtomicUsize,
 }
 
 impl TmpFileObject {
@@ -1256,9 +1256,8 @@ impl TmpFileObject {
             device_guard: None,
             #[cfg(feature = "network")]
             socket_ref: None,
-            mmap_backing: IrqRwSpinLock::new(None),
-            mmap_backing_len: IrqSpinLock::new(0),
             mmap_ranges: IrqRwSpinLock::new(BTreeMap::new()),
+            mappings: core::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1270,9 +1269,8 @@ impl TmpFileObject {
             device_guard: None,
             #[cfg(feature = "network")]
             socket_ref: None,
-            mmap_backing: IrqRwSpinLock::new(None),
-            mmap_backing_len: IrqSpinLock::new(0),
             mmap_ranges: IrqRwSpinLock::new(BTreeMap::new()),
+            mappings: core::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1285,9 +1283,8 @@ impl TmpFileObject {
             device_guard: Some(device),
             #[cfg(feature = "network")]
             socket_ref: None,
-            mmap_backing: IrqRwSpinLock::new(None),
-            mmap_backing_len: IrqSpinLock::new(0),
             mmap_ranges: IrqRwSpinLock::new(BTreeMap::new()),
+            mappings: core::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -1301,9 +1298,8 @@ impl TmpFileObject {
                 position: IrqRwSpinLock::new(0),
                 device_guard: None,
                 socket_ref: Some(socket),
-                mmap_backing: IrqRwSpinLock::new(None),
-                mmap_backing_len: IrqSpinLock::new(0),
                 mmap_ranges: IrqRwSpinLock::new(BTreeMap::new()),
+                mappings: core::sync::atomic::AtomicUsize::new(0),
             },
             None => {
                 // Socket not found in NetworkManager. This can happen in legitimate
@@ -1316,9 +1312,8 @@ impl TmpFileObject {
                     position: IrqRwSpinLock::new(0),
                     device_guard: None,
                     socket_ref: None,
-                    mmap_backing: IrqRwSpinLock::new(None),
-                    mmap_backing_len: IrqSpinLock::new(0),
                     mmap_ranges: IrqRwSpinLock::new(BTreeMap::new()),
+                    mappings: core::sync::atomic::AtomicUsize::new(0),
                 }
             }
         }
@@ -1328,51 +1323,6 @@ impl TmpFileObject {
     #[cfg(not(feature = "network"))]
     pub fn new_socket(node: Arc<TmpNode>, _info: SocketFileInfo) -> Self {
         Self::new_regular(node)
-    }
-
-    fn ensure_mmap_backing(
-        &self,
-        file_size: usize,
-        required_size: usize,
-    ) -> Result<(), StreamError> {
-        if file_size == 0 || required_size == 0 {
-            return Err(StreamError::InvalidArgument);
-        }
-
-        let num_pages = (required_size + PAGE_SIZE - 1) / PAGE_SIZE;
-        let mut backing_guard = self.mmap_backing.write();
-        let needs_alloc = backing_guard
-            .as_ref()
-            .map(|buf| buf.len() < num_pages)
-            .unwrap_or(true);
-        if needs_alloc {
-            *backing_guard = Some(ContiguousPages::new(num_pages).ok_or(StreamError::IoError)?);
-        }
-
-        let backing = backing_guard.as_mut().expect("mmap backing missing");
-        *self.mmap_backing_len.lock() = file_size;
-
-        let cache_id = self.cache_id();
-        let backing_ptr = backing.as_ptr() as *mut u8;
-        for page_index in 0..num_pages {
-            let pinned = PageCacheManager::global()
-                .pin_or_load(cache_id, page_index as u64, |paddr| {
-                    unsafe {
-                        core::ptr::write_bytes(phys_to_virt(paddr) as *mut u8, 0, PAGE_SIZE);
-                    }
-                    Ok(())
-                })
-                .map_err(|_| StreamError::IoError)?;
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    phys_to_virt(pinned.paddr()) as *const u8,
-                    backing_ptr.add(page_index * PAGE_SIZE),
-                    PAGE_SIZE,
-                );
-            }
-        }
-
-        Ok(())
     }
 
     fn tmpfs(&self) -> Result<Arc<dyn FileSystemOperations>, FileSystemError> {
@@ -1828,7 +1778,7 @@ impl MemoryMappingOps for TmpFileObject {
     fn get_mapping_info(
         &self,
         offset: usize,
-        length: usize,
+        _length: usize,
     ) -> Result<crate::object::capability::MemoryMappingInfo, &'static str> {
         if offset % PAGE_SIZE != 0 {
             return Err("Offset not page aligned");
@@ -1842,20 +1792,9 @@ impl MemoryMappingOps for TmpFileObject {
             return Err("Offset beyond file size");
         }
 
-        let required_size = offset.saturating_add(length).max(file_size);
-        self.ensure_mmap_backing(file_size, required_size)
-            .map_err(|_| "Failed to prepare mmap backing")?;
-
-        let backing_guard = self.mmap_backing.read();
-        let backing = backing_guard.as_ref().ok_or("mmap backing missing")?;
-        let base = backing.as_ptr() as usize;
-        let paddr = crate::vm::addr::virt_to_phys(base + offset);
-        if paddr % PAGE_SIZE as u64 != 0 {
-            return Err("Backing address not aligned");
-        }
-
+        // Zero asks for demand paging: every page comes from the page cache.
         Ok(crate::object::capability::MemoryMappingInfo::new(
-            paddr, 0x3, false,
+            0, 0x3, false,
         ))
     }
 
@@ -1865,23 +1804,22 @@ impl MemoryMappingOps for TmpFileObject {
         length: usize,
         is_shared: bool,
     ) -> Result<crate::object::capability::MemoryMappingInfo, &'static str> {
-        if is_shared {
-            if offset % PAGE_SIZE != 0 {
-                return Err("Offset not page aligned");
-            }
+        let mut info = self.get_mapping_info(offset, length)?;
+        info.is_shared = is_shared;
+        Ok(info)
+    }
 
-            let file_size = self.node.metadata.read().size;
-            if file_size == 0 || offset >= file_size {
-                return Err("Offset beyond file size");
-            }
-
-            let _ = length;
-            return Ok(crate::object::capability::MemoryMappingInfo::new(
-                0, 0x3, true,
-            ));
+    /// The first store to a page has to fault: that is what marks it dirty.
+    fn fault_page_permissions(
+        &self,
+        access: &crate::object::capability::memory_mapping::AccessKind,
+        default_permissions: usize,
+    ) -> usize {
+        if access.op == crate::object::capability::memory_mapping::AccessOp::Store {
+            default_permissions
+        } else {
+            default_permissions & !(crate::vm::vmem::VirtualMemoryPermission::Write as usize)
         }
-
-        self.get_mapping_info(offset, length)
     }
 
     fn on_mapped(&self, vaddr: usize, _paddr: u64, length: usize, offset: usize) {
@@ -1894,10 +1832,14 @@ impl MemoryMappingOps for TmpFileObject {
             vaddr_end,
             offset,
         };
+        // Lock first: a fault can find the range as soon as it is there.
+        PageCacheManager::global().set_object_locked(self.cache_id(), true);
+        self.mappings
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.mmap_ranges.write().insert(vaddr, range);
     }
 
-    fn on_unmapped(&self, vaddr: usize, _length: usize) {
+    fn on_unmapped(&self, _vaddr: usize, _length: usize) {
         // Preserve the original mapping offset across partial unmaps. The
         // remaining VMA still uses its initial vm_start for fault resolution.
     }
@@ -1925,7 +1867,6 @@ impl MemoryMappingOps for TmpFileObject {
             return Err(crate::object::capability::memory_mapping::ResolveFaultError::Invalid);
         }
 
-        let file_size = self.node.metadata.read().size;
         let file_offset = range
             .offset
             .saturating_add(access.vaddr.saturating_sub(range.vaddr_start));
@@ -1942,10 +1883,12 @@ impl MemoryMappingOps for TmpFileObject {
             })
             .map_err(|_| crate::object::capability::memory_mapping::ResolveFaultError::Invalid)?;
 
-        if file_offset < file_size {
+        // Zero what stores through a mapping left past the end of the file. A
+        // writer at work may have extended it already, so then leave that.
+        if let Some(_data) = self.node.data_lock.try_lock() {
+            let file_size = self.node.metadata.read().size;
             let page_start = (file_offset / PAGE_SIZE) * PAGE_SIZE;
-            let page_end = page_start + PAGE_SIZE;
-            if page_end > file_size {
+            if page_start < file_size && page_start + PAGE_SIZE > file_size {
                 let zero_start = file_size - page_start;
                 // SAFETY: paddr is a valid page-cache page; zero_start < PAGE_SIZE.
                 unsafe {
@@ -1971,6 +1914,14 @@ impl MemoryMappingOps for TmpFileObject {
                 is_tail: false,
             },
         )
+    }
+}
+
+impl Drop for TmpFileObject {
+    fn drop(&mut self) {
+        for _ in 0..*self.mappings.get_mut() {
+            PageCacheManager::global().set_object_locked(self.cache_id(), false);
+        }
     }
 }
 
@@ -2318,5 +2269,7 @@ fn register_driver() {
 
 driver_initcall!(register_driver);
 
+#[cfg(test)]
+mod mapping_tests;
 #[cfg(test)]
 mod tests;

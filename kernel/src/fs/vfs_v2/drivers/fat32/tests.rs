@@ -273,11 +273,10 @@ fn test_fat32_mockdevice_file_content_io() {
 
     // Test small file (single cluster)
     let small_data = b"This is a small test file content.";
-    let start_cluster = 10;
 
     // Write file content
     let actual_cluster = fat32_fs
-        .write_file_content(start_cluster, small_data)
+        .write_file_content(small_data)
         .expect("Failed to write file content");
 
     // Read back file content
@@ -297,11 +296,9 @@ fn test_fat32_mockdevice_file_content_io() {
         );
     }
 
-    let large_start_cluster = 20;
-
     // Write large file content
     let actual_large_cluster = fat32_fs
-        .write_file_content(large_start_cluster, &large_data)
+        .write_file_content(&large_data)
         .expect("Failed to write large file content");
 
     // Read back large file content
@@ -322,10 +319,9 @@ fn test_fat32_mockdevice_partial_read() {
 
     // Write some test data with a specific pattern to detect read boundaries
     let test_data = b"This is a longer test file that we will read partially to test partial read functionality.";
-    let start_cluster = 15;
 
     let actual_cluster = fat32_fs
-        .write_file_content(start_cluster, test_data)
+        .write_file_content(test_data)
         .expect("Failed to write file content");
 
     // Test partial reads of different sizes
@@ -2658,4 +2654,199 @@ fn test_fat32_rename_missing_source() {
     );
 
     println!("[Test] ✓ FAT32 rename missing source passed");
+}
+
+/// A write to the disk moves a FAT32 file to other clusters, by which the page
+/// cache knows it. The pages that a mapping shows have to move along.
+#[test_case]
+fn sync_and_truncate_keep_the_pages_of_a_mapping() {
+    use crate::environment::PAGE_SIZE;
+    use crate::fs::vfs_v2::cache::PageCacheCapable;
+    use crate::mem::page_cache::PageCacheManager;
+    use crate::object::capability::memory_mapping::{AccessKind, AccessOp};
+    use crate::vm::addr::phys_to_virt;
+
+    let fs = Fat32FileSystem::new(Arc::new(create_test_fat32_device())).unwrap();
+    let node = fs
+        .create(
+            &fs.root_node(),
+            &String::from("mapped.bin"),
+            FileType::RegularFile,
+            0o644,
+        )
+        .unwrap();
+    let file = fs.open(&node, 0).unwrap();
+    let object = file.as_any().downcast_ref::<Fat32FileObject>().unwrap();
+    let cached = |index| PageCacheManager::global().resident_range(object.cache_id(), index, 1)[0];
+    file.write_at(0, &vec![b'a'; 2 * PAGE_SIZE]).unwrap();
+
+    let address = 0x40_0000;
+    file.on_mapped(address, 0, 2 * PAGE_SIZE, 0);
+    let page = file
+        .resolve_fault(
+            &AccessKind {
+                op: AccessOp::Store,
+                vaddr: address,
+                size: None,
+            },
+            0,
+            address,
+        )
+        .unwrap()
+        .paddr_page_base;
+    assert_eq!(cached(0), Some(page));
+    file.sync().unwrap();
+    assert_eq!(cached(0), Some(page));
+    // The mapping's page still is the file's.
+    // SAFETY: the page cache owns the page, as just checked.
+    unsafe { *(phys_to_virt(page) as *mut u8) = b'm' };
+    let mut byte = [0];
+    file.read_at(0, &mut byte).unwrap();
+    assert_eq!(&byte, b"m");
+
+    file.truncate(10).unwrap();
+    assert_eq!(cached(0), Some(page));
+    file.truncate(2 * PAGE_SIZE as u64).unwrap();
+    assert_eq!(cached(0), Some(page));
+    let mut bytes = vec![1; 2 * PAGE_SIZE];
+    assert_eq!(file.read_at(0, &mut bytes).unwrap(), bytes.len());
+    assert_eq!(&bytes[..10], b"maaaaaaaaa");
+    assert!(bytes[10..].iter().all(|byte| *byte == 0));
+
+    // A guest's fault resolves pages with preemption disabled.
+    {
+        let _preempt = crate::sync::PreemptGuard::new();
+        let again = file
+            .resolve_fault(
+                &AccessKind {
+                    op: AccessOp::Load,
+                    vaddr: address,
+                    size: None,
+                },
+                0,
+                address,
+            )
+            .unwrap();
+        assert_eq!(again.paddr_page_base, page);
+    }
+
+    // Removing a file drops its cache, but not the mapped page.
+    PageCacheManager::global().invalidate(object.cache_id());
+    assert_eq!(cached(0), None);
+    let reused: Vec<_> = (0..64)
+        .filter_map(|_| crate::mem::page::ContiguousPages::new(1))
+        .collect();
+    assert!(reused.iter().all(|other| other.as_paddr() != page));
+    file.on_unmapped(address, 2 * PAGE_SIZE);
+}
+
+/// Without a cluster of their own, empty files must not share cached pages.
+#[test_case]
+fn files_found_empty_do_not_share_their_contents() {
+    let fs = Fat32FileSystem::new(Arc::new(create_test_fat32_device())).unwrap();
+    let names = [String::from("a.txt"), String::from("b.txt")];
+    let files = names.each_ref().map(|name| {
+        fs.create(&fs.root_node(), name, FileType::RegularFile, 0o644)
+            .unwrap();
+        fs.open(&fs.lookup(&fs.root_node(), name).unwrap(), 0)
+            .unwrap()
+    });
+    files[0].write_at(0, b"first").unwrap();
+    files[1].write_at(0, b"other").unwrap();
+    for file in &files {
+        file.sync().unwrap();
+    }
+    drop(files);
+    for (name, expected) in names.iter().zip([b"first", b"other"]) {
+        let file = fs
+            .open(&fs.lookup(&fs.root_node(), name).unwrap(), 0)
+            .unwrap();
+        let mut bytes = [0; 5];
+        assert_eq!(file.read_at(0, &mut bytes).unwrap(), 5);
+        assert_eq!(&bytes, expected);
+    }
+}
+
+/// Every sync and truncate moves the file; none may lose what was written.
+#[test_case]
+fn contents_survive_moves_between_writes_and_reopening() {
+    use crate::environment::PAGE_SIZE;
+
+    let fs = Fat32FileSystem::new(Arc::new(create_test_fat32_device())).unwrap();
+    let name = String::from("moves.bin");
+    let node = fs
+        .create(&fs.root_node(), &name, FileType::RegularFile, 0o644)
+        .unwrap();
+    let file = fs.open(&node, 0).unwrap();
+    for round in 0..4u8 {
+        file.write_at(round as u64 * PAGE_SIZE as u64, &vec![round + 1; PAGE_SIZE])
+            .unwrap();
+        file.sync().unwrap();
+    }
+    file.truncate(3 * PAGE_SIZE as u64 + 5).unwrap();
+    file.write_at(3 * PAGE_SIZE as u64 + 9, b"x").unwrap();
+    drop(file);
+    let file = fs
+        .open(&fs.lookup(&fs.root_node(), &name).unwrap(), 0)
+        .unwrap();
+    let mut bytes = vec![0; 4 * PAGE_SIZE];
+    assert_eq!(file.read_at(0, &mut bytes).unwrap(), 3 * PAGE_SIZE + 10);
+    for round in 0..3 {
+        assert!(
+            bytes[round * PAGE_SIZE..(round + 1) * PAGE_SIZE]
+                .iter()
+                .all(|byte| *byte == round as u8 + 1)
+        );
+    }
+    assert_eq!(
+        &bytes[3 * PAGE_SIZE..][..10],
+        b"\x04\x04\x04\x04\x04\0\0\0\0x"
+    );
+}
+
+/// The rest of the last cluster can hold anything. Growing the file must not
+/// make that part of it.
+#[test_case]
+fn growing_a_file_does_not_expose_the_rest_of_its_cluster() {
+    use crate::fs::vfs_v2::cache::CacheId;
+    use crate::mem::page_cache::PageCacheManager;
+
+    let fs = Fat32FileSystem::new(Arc::new(create_test_fat32_device())).unwrap();
+    let name = String::from("slack.bin");
+    let node = fs
+        .create(&fs.root_node(), &name, FileType::RegularFile, 0o644)
+        .unwrap();
+    let file = fs.open(&node, 0).unwrap();
+    file.write_at(0, b"head").unwrap();
+    file.sync().unwrap();
+    drop(file);
+
+    let node = fs.lookup(&fs.root_node(), &name).unwrap();
+    let cluster = node.as_any().downcast_ref::<Fat32Node>().unwrap().cluster();
+    let mut contents = fs.read_cluster_data(cluster).unwrap();
+    contents[4..].fill(0xa5);
+    fs.write_cluster_data(cluster, &contents).unwrap();
+    PageCacheManager::global()
+        .invalidate(CacheId::new((fs.fs_id().get() << 32) | u64::from(cluster)));
+
+    let file = fs.open(&node, 0).unwrap();
+    file.write_at(9000, b"x").unwrap();
+    file.sync().unwrap();
+    let mut bytes = vec![0xff; 9001];
+    assert_eq!(file.read_at(0, &mut bytes).unwrap(), 9001);
+    assert_eq!(&bytes[..4], b"head");
+    assert!(bytes[4..9000].iter().all(|byte| *byte == 0));
+    assert_eq!(bytes[9000], b'x');
+}
+
+/// Both names find the same entry, so there is nothing to replace.
+#[test_case]
+fn renaming_an_empty_file_to_another_case_keeps_it() {
+    let fs = Fat32FileSystem::new(Arc::new(create_test_fat32_device())).unwrap();
+    let root = fs.root_node();
+    let (lower, upper) = (String::from("a.txt"), String::from("A.txt"));
+    fs.create(&root, &lower, FileType::RegularFile, 0o644)
+        .unwrap();
+    fs.rename(&root, &lower, &root, &upper).unwrap();
+    assert!(fs.lookup(&root, &upper).is_ok());
 }

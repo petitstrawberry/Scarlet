@@ -34,8 +34,9 @@
 
 use crate::sync::{IrqRwSpinLock, IrqSpinLock};
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::Bound;
+use core::ops::{Bound, Deref};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::fs::vfs_v2::cache::CacheId;
@@ -50,8 +51,9 @@ pub type PhysicalAddress = u64;
 const RECLAIM_BATCH_PAGES: usize = 64;
 const RECLAIM_SCAN_BUDGET: usize = 256;
 
-/// Entry in the page cache representing a single cached page
-pub struct PageCacheEntry {
+/// A cached page. Its memory is freed with the last reference: a page that
+/// leaves the cache stays for the guards and mappings that still use it.
+struct CachedPage {
     /// Page allocation from PMM (owns the memory)
     allocation: ContiguousPages,
     /// Pin count - number of active short-term accesses
@@ -59,6 +61,11 @@ pub struct PageCacheEntry {
     pin_count: AtomicUsize,
     /// Dirty flag - true if page has been modified and needs writeback
     is_dirty: AtomicUsize, // Using AtomicUsize as AtomicBool
+}
+
+/// Entry in the page cache representing a single cached page
+struct PageCacheEntry {
+    page: Arc<CachedPage>,
     /// The owning node has disappeared; reclaim after its final external pin.
     retired: bool,
 }
@@ -67,16 +74,38 @@ impl PageCacheEntry {
     /// Create a new page cache entry
     fn new(allocation: ContiguousPages) -> Self {
         Self {
-            allocation,
-            pin_count: AtomicUsize::new(0),
-            is_dirty: AtomicUsize::new(0),
+            page: Arc::new(CachedPage {
+                allocation,
+                pin_count: AtomicUsize::new(0),
+                is_dirty: AtomicUsize::new(0),
+            }),
             retired: false,
         }
     }
 
+    /// Pin the page and return the guard for it.
+    fn pin_guard(&self, id: CacheId, index: PageIndex) -> PinnedPage {
+        self.pin();
+        PinnedPage {
+            id,
+            index,
+            page: self.page.clone(),
+        }
+    }
+}
+
+impl Deref for PageCacheEntry {
+    type Target = CachedPage;
+
+    fn deref(&self) -> &CachedPage {
+        &self.page
+    }
+}
+
+impl CachedPage {
     /// Get the physical address
     #[inline]
-    pub fn paddr(&self) -> PhysicalAddress {
+    fn paddr(&self) -> PhysicalAddress {
         self.allocation.as_paddr()
     }
 
@@ -86,16 +115,17 @@ impl PageCacheEntry {
         self.pin_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Decrement pin count
+    /// Decrement pin count. What was done to the page under the pin, marking it
+    /// dirty included, is visible to whoever then finds it unpinned.
     #[inline]
     fn unpin(&self) {
-        self.pin_count.fetch_sub(1, Ordering::Relaxed);
+        self.pin_count.fetch_sub(1, Ordering::Release);
     }
 
     /// Get current pin count
     #[inline]
     fn pin_count(&self) -> usize {
-        self.pin_count.load(Ordering::Relaxed)
+        self.pin_count.load(Ordering::Acquire)
     }
 
     /// Mark page as dirty
@@ -111,6 +141,15 @@ impl PageCacheEntry {
     }
 }
 
+/// Mappings of an object, whose page tables the cache cannot see.
+#[derive(Default)]
+struct ObjectLock {
+    /// While this is not zero, no page of the object may be freed.
+    count: usize,
+    /// Pages that left the cache since, and that a mapping may still show.
+    detached: Vec<Arc<CachedPage>>,
+}
+
 /// Global page cache manager
 ///
 /// Manages all cached pages for filesystem operations. Uses (CacheId, PageIndex)
@@ -120,9 +159,8 @@ pub struct PageCacheManager {
     entries: IrqRwSpinLock<BTreeMap<(CacheId, PageIndex), PageCacheEntry>>,
     /// Live metadata shared by all handles to page-cache-backed files.
     object_metadata: IrqRwSpinLock<BTreeMap<CacheId, CachedObjectMetadata>>,
-    /// Object-level lock counts for eviction prevention
-    /// Maps CacheId to lock count (>0 means object is unevictable)
-    object_locks: IrqRwSpinLock<BTreeMap<CacheId, usize>>,
+    /// Object-level locks: the pages of an object in this map are not freed.
+    object_locks: IrqRwSpinLock<BTreeMap<CacheId, ObjectLock>>,
     /// Last entry examined by clean-page reclamation.
     reclaim_cursor: IrqSpinLock<Option<(CacheId, PageIndex)>>,
 }
@@ -173,12 +211,51 @@ impl PageCacheManager {
     where
         F: FnOnce(PhysicalAddress) -> Result<(), &'static str>,
     {
+        let guard = self.pin_or_load(id, index, loader)?;
+        // The pin stays, for the caller to release by key.
+        guard.page.pin();
+        Ok(guard.paddr())
+    }
+
+    /// Get or load a page and return an RAII guard that unpins on drop.
+    pub fn pin_or_load<F>(
+        &self,
+        id: CacheId,
+        index: PageIndex,
+        loader: F,
+    ) -> Result<PinnedPage, &'static str>
+    where
+        F: FnOnce(PhysicalAddress) -> Result<(), &'static str>,
+    {
+        self.pin_or_load_if(id, index, loader, || true)?
+            .ok_or("Cache object is not current")
+    }
+
+    /// As [`Self::pin_or_load`], but take or publish a page only while
+    /// `is_current` holds. It is asked under the entries lock. An object that
+    /// is about to change its id with [`Self::rename_object`] has to make it
+    /// false first: then no late loader leaves a page under the old id.
+    pub fn pin_or_load_if<F>(
+        &self,
+        id: CacheId,
+        index: PageIndex,
+        loader: F,
+        is_current: impl Fn() -> bool,
+    ) -> Result<Option<PinnedPage>, &'static str>
+    where
+        F: FnOnce(PhysicalAddress) -> Result<(), &'static str>,
+    {
         let key = (id, index);
 
         // Fast path: page already cached (read lock)
-        if let Some(entry) = self.entries.read().get(&key) {
-            entry.pin();
-            return Ok(entry.paddr());
+        {
+            let entries = self.entries.read();
+            if !is_current() {
+                return Ok(None);
+            }
+            if let Some(entry) = entries.get(&key) {
+                return Ok(Some(entry.pin_guard(id, index)));
+            }
         }
 
         // Slow path: allocate new page from PMM and load content (may race; acceptable)
@@ -191,18 +268,20 @@ impl PageCacheManager {
 
         // Acquire write lock and insert if still missing
         let mut map = self.entries.write();
+        if !is_current() {
+            return Ok(None);
+        }
         if let Some(existing) = map.get(&key) {
             // Someone else inserted meanwhile; reuse it and drop our allocation
-            existing.pin();
-            return Ok(existing.paddr());
+            return Ok(Some(existing.pin_guard(id, index)));
         }
 
         // Create cache entry with pin_count = 1 and insert
         let entry = PageCacheEntry::new(allocation);
-        entry.pin();
+        let guard = entry.pin_guard(id, index);
         map.insert(key, entry);
 
-        Ok(paddr)
+        Ok(Some(guard))
     }
 
     /// Try to get a pinned page without triggering I/O
@@ -260,8 +339,8 @@ impl PageCacheManager {
         let mut targets = Vec::new();
         for offset in 0..count {
             let index = first + offset as u64;
-            if let Some(paddr) = self.try_get_pinned(id, index) {
-                pages.push(Some(PinnedPage { id, index, paddr }));
+            if let Some(page) = self.try_pin(id, index) {
+                pages.push(Some(page));
             } else {
                 let allocation = ContiguousPages::new(1).ok_or("Page cache allocation failed")?;
                 targets.push((index, allocation.as_paddr()));
@@ -273,15 +352,11 @@ impl PageCacheManager {
         if !targets.is_empty() {
             loader(&targets)?;
             for (offset, index, allocation) in pending {
-                let paddr = {
-                    let mut map = self.entries.write();
-                    let entry = map
-                        .entry((id, index))
-                        .or_insert_with(|| PageCacheEntry::new(allocation));
-                    entry.pin();
-                    entry.paddr()
-                };
-                pages[offset] = Some(PinnedPage { id, index, paddr });
+                let mut map = self.entries.write();
+                let entry = map
+                    .entry((id, index))
+                    .or_insert_with(|| PageCacheEntry::new(allocation));
+                pages[offset] = Some(entry.pin_guard(id, index));
             }
         }
         Ok(pages
@@ -295,16 +370,23 @@ impl PageCacheManager {
     /// Decrements the pin count. When pin_count reaches 0, the page
     /// becomes eligible for eviction (if not locked).
     pub fn unpin(&self, id: CacheId, index: PageIndex) {
-        let should_reclaim = self.entries.read().get(&(id, index)).is_some_and(|entry| {
+        if let Some(entry) = self.entries.read().get(&(id, index)) {
             entry.unpin();
-            entry.retired && entry.pin_count() == 0
-        });
-        if should_reclaim {
+        }
+        self.drop_retired(id, index);
+    }
+
+    /// Remove a page of a destroyed node after its final unpin.
+    fn drop_retired(&self, id: CacheId, index: PageIndex) {
+        let unused = |entry: &PageCacheEntry| entry.retired && entry.pin_count() == 0;
+        if self
+            .entries
+            .read()
+            .get(&(id, index))
+            .is_some_and(|entry| unused(entry))
+        {
             let mut entries = self.entries.write();
-            if entries
-                .get(&(id, index))
-                .is_some_and(|entry| entry.retired && entry.pin_count() == 0)
-            {
+            if entries.get(&(id, index)).is_some_and(|entry| unused(entry)) {
                 entries.remove(&(id, index));
             }
         }
@@ -400,20 +482,25 @@ impl PageCacheManager {
         metadata.changed_time = Some(changed_time);
     }
 
-    /// Set object-level lock (prevents eviction of all pages for this object)
+    /// Set object-level lock (keeps every page of this object from being freed)
     ///
-    /// Used during mmap to keep all mapped pages resident.
+    /// Used during mmap to keep all mapped pages resident: page tables refer to
+    /// them without a pin. Lock before the mapping resolves its first page, and
+    /// unlock when no page table can hold one any more.
     /// Phase 0: Simple implementation - lock entire object during mmap.
     pub fn set_object_locked(&self, id: CacheId, locked: bool) {
         // Exclusive acquisition waits for reclaim's object-locks read guard,
         // then publishes the mapping exclusion before the caller pins pages.
         let mut locks = self.object_locks.write();
         if locked {
-            *locks.entry(id).or_insert(0) += 1;
-        } else if let Some(count) = locks.get_mut(&id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                locks.remove(&id);
+            locks.entry(id).or_default().count += 1;
+        } else if let Some(lock) = locks.get_mut(&id) {
+            lock.count = lock.count.saturating_sub(1);
+            if lock.count == 0 {
+                let unlocked = locks.remove(&id);
+                // Return detached pages to the PMM without the lock.
+                drop(locks);
+                drop(unlocked);
             }
         }
     }
@@ -423,7 +510,7 @@ impl PageCacheManager {
         self.object_locks
             .read()
             .get(&id)
-            .map_or(false, |&count| count > 0)
+            .is_some_and(|lock| lock.count > 0)
     }
 
     /// Flush dirty pages for a specific cache object
@@ -438,25 +525,31 @@ impl PageCacheManager {
     where
         F: FnMut(PageIndex, PhysicalAddress) -> Result<(), &'static str>,
     {
-        // Collect targets under read lock to minimize lock contention
-        let mut targets: alloc::vec::Vec<(PageIndex, PhysicalAddress)> = alloc::vec::Vec::new();
-        {
-            let map = self.entries.read();
-            for (&(_, page_index), entry) in map.range((id, 0)..=(id, PageIndex::MAX)) {
-                if entry.is_dirty() && entry.pin_count() == 0 {
-                    targets.push((page_index, entry.paddr()));
-                }
-            }
-        }
-
-        // Perform writes without holding the map lock; then clear dirty flags
-        for (page_index, paddr) in targets.into_iter() {
-            writer(page_index, paddr)?;
-            if let Some(entry) = self.entries.read().get(&(id, page_index)) {
-                entry.is_dirty.store(0, Ordering::SeqCst);
+        let pages = self.take_dirty_unpinned(id);
+        for (done, page) in pages.iter().enumerate() {
+            if let Err(error) = writer(page.index(), page.paddr()) {
+                pages[done..].iter().for_each(PinnedPage::mark_dirty);
+                return Err(error);
             }
         }
         Ok(())
+    }
+
+    /// Pin the unpinned dirty pages of an object and clear their dirty flags.
+    /// Clearing comes before the writeback copies a page, so that a store
+    /// which marks it during the writeback is not forgotten. The pin keeps the
+    /// page meanwhile. The caller marks again what it could not write.
+    fn take_dirty_unpinned(&self, id: CacheId) -> Vec<PinnedPage> {
+        self.entries
+            .read()
+            .range((id, 0)..=(id, PageIndex::MAX))
+            .filter(|(_, entry)| entry.is_dirty() && entry.pin_count() == 0)
+            .map(|(&(_, index), entry)| {
+                let page = entry.pin_guard(id, index);
+                entry.is_dirty.store(0, Ordering::SeqCst);
+                page
+            })
+            .collect()
     }
 
     /// Flush all currently unpinned dirty pages for one object in a single
@@ -470,27 +563,19 @@ impl PageCacheManager {
     where
         F: FnOnce(&[(PageIndex, PhysicalAddress)]) -> Result<(), &'static str>,
     {
-        let targets = {
-            let map = self.entries.read();
-            map.range((id, 0)..=(id, PageIndex::MAX))
-                .filter_map(|(&(_, page_index), entry)| {
-                    (entry.is_dirty() && entry.pin_count() == 0)
-                        .then_some((page_index, entry.paddr()))
-                })
-                .collect::<alloc::vec::Vec<_>>()
-        };
-
-        if targets.is_empty() {
+        let pages = self.take_dirty_unpinned(id);
+        if pages.is_empty() {
             return Ok(());
         }
-        writer(&targets)?;
-        let map = self.entries.read();
-        for (page_index, _) in targets {
-            if let Some(entry) = map.get(&(id, page_index)) {
-                entry.is_dirty.store(0, Ordering::SeqCst);
-            }
+        let targets: Vec<_> = pages
+            .iter()
+            .map(|page| (page.index(), page.paddr()))
+            .collect();
+        let result = writer(&targets);
+        if result.is_err() {
+            pages.iter().for_each(PinnedPage::mark_dirty);
         }
-        Ok(())
+        result
     }
 
     /// Return whether an object still owns any dirty cache page.
@@ -519,10 +604,11 @@ impl PageCacheManager {
     /// cursor. The cursor is acquired after both maps and is used only here, so
     /// it cannot form a cycle. An mmap lock acquisition takes `object_locks`
     /// exclusively, so it either completes before this scan and excludes the
-    /// object, or waits until eviction leaves the entries map. Pin, dirty,
-    /// retire, and reload operations take an `entries` read/write guard, which
-    /// the exclusive eviction guard excludes. Evicted allocations are dropped
-    /// only after all three guards are released.
+    /// object, or waits until eviction leaves the entries map. Pin, retire, and
+    /// reload operations take an `entries` read/write guard, which the
+    /// exclusive eviction guard excludes. A page is marked dirty under a pin,
+    /// whose release publishes the mark. Evicted allocations are dropped only
+    /// after all three guards are released.
     pub fn reclaim_clean_pages(&self, max_pages: usize) -> usize {
         let limit = max_pages.min(RECLAIM_BATCH_PAGES);
         if limit == 0 {
@@ -557,8 +643,10 @@ impl PageCacheManager {
                         let entry: &PageCacheEntry = $entry;
                         scanned += 1;
                         *cursor = Some(key);
-                        let mapped = object_locks.get(&key.0).is_some_and(|&count| count > 0);
-                        if !entry.retired && !entry.is_dirty() && entry.pin_count() == 0 && !mapped
+                        let mapped = object_locks.get(&key.0).is_some_and(|lock| lock.count > 0);
+                        // The pin count first: a guard may mark its page dirty
+                        // and go without the entries lock, but no new pin comes.
+                        if !entry.retired && entry.pin_count() == 0 && !entry.is_dirty() && !mapped
                         {
                             keys[candidates] = Some(key);
                             candidates += 1;
@@ -626,6 +714,8 @@ impl PageCacheManager {
                 for (&(_, index), entry) in entries.range((id, first)..(id, end_page)) {
                     if entry.is_dirty() {
                         entry.pin();
+                        // As in `take_dirty_unpinned`, before the copy.
+                        entry.is_dirty.store(0, Ordering::SeqCst);
                         targets.push((index, entry.paddr()));
                         if targets.len() == BATCH_PAGES {
                             break;
@@ -642,8 +732,8 @@ impl PageCacheManager {
                 let entries = self.entries.read();
                 for &(index, _) in &targets {
                     if let Some(entry) = entries.get(&(id, index)) {
-                        if result.is_ok() {
-                            entry.is_dirty.store(0, Ordering::SeqCst);
+                        if result.is_err() {
+                            entry.mark_dirty();
                         }
                         entry.unpin();
                     }
@@ -655,26 +745,13 @@ impl PageCacheManager {
         Ok(())
     }
 
-    /// Get or load a page and return an RAII guard that unpins on drop.
-    #[inline]
-    pub fn pin_or_load<F>(
-        &self,
-        id: CacheId,
-        index: PageIndex,
-        loader: F,
-    ) -> Result<PinnedPage, &'static str>
-    where
-        F: FnOnce(PhysicalAddress) -> Result<(), &'static str>,
-    {
-        let paddr = self.get_or_create_pinned(id, index, loader)?;
-        Ok(PinnedPage { id, index, paddr })
-    }
-
     /// Try to pin an already cached page and return an RAII guard.
     #[inline]
     pub fn try_pin(&self, id: CacheId, index: PageIndex) -> Option<PinnedPage> {
-        self.try_get_pinned(id, index)
-            .map(|paddr| PinnedPage { id, index, paddr })
+        self.entries
+            .read()
+            .get(&(id, index))
+            .map(|entry| entry.pin_guard(id, index))
     }
 
     /// Zero cached bytes removed by a truncate without allocating sparse holes.
@@ -725,43 +802,83 @@ impl PageCacheManager {
     ///
     /// This is used when a file is removed (unlink) so that subsequent
     /// lookups / recreations do not observe stale cached content that
-    /// belonged to the old incarnation of the file.
+    /// belonged to the old incarnation of the file. The memory of a page that
+    /// is pinned, or that a mapping may show, is freed only after that use.
     pub fn invalidate(&self, id: CacheId) {
         // Collect keys first under read lock to minimize time with write lock
-        let mut to_remove: alloc::vec::Vec<(CacheId, PageIndex)> = alloc::vec::Vec::new();
-        {
-            let map = self.entries.read();
-            for (&key, _) in map.range((id, 0)..=(id, PageIndex::MAX)) {
-                to_remove.push(key);
+        let keys: Vec<(CacheId, PageIndex)> = self
+            .entries
+            .read()
+            .range((id, 0)..=(id, PageIndex::MAX))
+            .map(|(&key, _)| key)
+            .collect();
+        if !keys.is_empty() {
+            let mut removed = Vec::with_capacity(keys.len());
+            {
+                let mut locks = self.object_locks.write();
+                let mut entries = self.entries.write();
+                removed.extend(keys.iter().filter_map(|key| entries.remove(key)));
+                if let Some(lock) = locks.get_mut(&id) {
+                    lock.detached
+                        .extend(removed.iter().map(|entry| entry.page.clone()));
+                }
             }
-        }
-        if !to_remove.is_empty() {
-            let mut map = self.entries.write();
-            for key in to_remove.into_iter() {
-                map.remove(&key);
-            }
+            // Return the unused pages to the PMM without the locks.
+            drop(removed);
         }
         self.object_metadata.write().remove(&id);
+    }
+
+    /// Give an object's pages another id, by which its file is known after its
+    /// contents were written to another place: the pages now are clean. What
+    /// the cache has under the new id is of a file that had the place before.
+    ///
+    /// Object locks do not move along. Users of the pages have to hold pins.
+    pub fn rename_object(&self, old: CacheId, new: CacheId) {
+        if old == new {
+            return;
+        }
+        self.invalidate(new);
+        {
+            let mut entries = self.entries.write();
+            let mut next = 0;
+            while let Some((&(_, index), _)) =
+                entries.range((old, next)..=(old, PageIndex::MAX)).next()
+            {
+                let entry = entries.remove(&(old, index)).expect("entry just found");
+                entry.is_dirty.store(0, Ordering::SeqCst);
+                entries.insert((new, index), entry);
+                let Some(following) = index.checked_add(1) else {
+                    break;
+                };
+                next = following;
+            }
+        }
+        let mut metadata = self.object_metadata.write();
+        if let Some(moved) = metadata.remove(&old) {
+            metadata.insert(new, moved);
+        }
     }
 }
 
 /// RAII guard for a pinned page.
 ///
 /// Unpins the page on Drop. Provides helpers to access the page and mark it dirty.
+/// The page stays valid for the guard's life, even if it leaves the cache.
 pub struct PinnedPage {
     id: CacheId,
     index: PageIndex,
-    paddr: PhysicalAddress,
+    page: Arc<CachedPage>,
 }
 
 impl PinnedPage {
     /// Physical address of the pinned page
     #[inline]
     pub fn paddr(&self) -> PhysicalAddress {
-        self.paddr
+        self.page.paddr()
     }
 
-    /// Cache identifier
+    /// Cache identifier under which the page was pinned
     #[inline]
     pub fn id(&self) -> CacheId {
         self.id
@@ -776,13 +893,14 @@ impl PinnedPage {
     /// Mark this page dirty
     #[inline]
     pub fn mark_dirty(&self) {
-        PageCacheManager::global().mark_dirty(self.id, self.index);
+        self.page.mark_dirty();
     }
 }
 
 impl Drop for PinnedPage {
     fn drop(&mut self) {
-        PageCacheManager::global().unpin(self.id, self.index);
+        self.page.unpin();
+        PageCacheManager::global().drop_retired(self.id, self.index);
     }
 }
 
@@ -801,6 +919,7 @@ pub static GLOBAL_PAGE_CACHE: PageCacheManager = PageCacheManager::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::AtomicBool;
 
     #[test_case]
     fn object_flush_and_invalidate_preserve_neighboring_cached_files() {
@@ -832,6 +951,10 @@ mod tests {
                 );
                 Err("injected write error")
             }),
+            Err("injected write error")
+        );
+        assert_eq!(
+            cache.flush(target, |_, _| Err("injected write error")),
             Err("injected write error")
         );
         let mut written = Vec::new();
@@ -893,6 +1016,61 @@ mod tests {
         assert!(!cache.has_dirty_pages(id));
         assert_eq!(cache.entries.read().get(&(id, 7)).unwrap().pin_count(), 1);
         cache.unpin(id, 7);
+    }
+
+    #[test_case]
+    fn a_page_marked_during_its_writeback_stays_dirty() {
+        let cache = PageCacheManager::new();
+        let id = CacheId::new(1);
+        let load = || {
+            cache.get_or_create_pinned(id, 3, |_| Ok(())).unwrap();
+            cache.mark_dirty(id, 3);
+        };
+        load();
+        cache
+            .flush_dirty_range(id, 8, |_| {
+                cache.mark_dirty(id, 3);
+                Ok(())
+            })
+            .unwrap();
+        assert!(cache.has_dirty_pages(id));
+        cache.unpin(id, 3);
+        cache
+            .flush_batch(id, |_| {
+                assert_eq!(cache.reclaim_clean_pages(8), 0);
+                cache.mark_dirty(id, 3);
+                Ok(())
+            })
+            .unwrap();
+        assert!(cache.has_dirty_pages(id));
+        cache.flush_batch(id, |_| Ok(())).unwrap();
+        assert!(!cache.has_dirty_pages(id));
+        assert_eq!(cache.entries.read().get(&(id, 3)).unwrap().pin_count(), 0);
+    }
+
+    #[test_case]
+    fn a_load_that_a_rename_overtakes_is_not_published() {
+        let cache = PageCacheManager::new();
+        let (old, new) = (CacheId::new(1), CacheId::new(2));
+        let current = AtomicBool::new(true);
+        let is_current = || current.load(Ordering::Acquire);
+        let loaded = cache
+            .pin_or_load_if(
+                old,
+                0,
+                |_| {
+                    current.store(false, Ordering::Release);
+                    cache.rename_object(old, new);
+                    Ok(())
+                },
+                is_current,
+            )
+            .unwrap();
+        assert!(loaded.is_none());
+        assert!(cache.entries.read().is_empty());
+        cache.pin_or_load(old, 0, |_| Ok(())).unwrap();
+        let cached = cache.pin_or_load_if(old, 0, |_| Ok(()), is_current);
+        assert!(cached.unwrap().is_none());
     }
 
     #[test_case]
@@ -963,6 +1141,65 @@ mod tests {
         assert_eq!(cache.cached_object_size(id), Some(100));
         assert_eq!(cache.cached_object_modified_time(id), None);
         assert_eq!(cache.cached_object_changed_time(id), Some(124));
+    }
+
+    #[test_case]
+    fn invalidated_pages_live_until_their_last_pin_and_object_lock_go() {
+        let cache = PageCacheManager::new();
+        let id = CacheId::new(1);
+        cache.set_object_locked(id, true);
+        cache.set_object_locked(id, true);
+        drop(cache.pin_or_load(id, 0, |_| Ok(())).unwrap());
+        let mapped = Arc::downgrade(&cache.entries.read().get(&(id, 0)).unwrap().page);
+        cache.invalidate(id);
+        assert_eq!(cache.resident_range(id, 0, 1), [None]);
+        cache.set_object_locked(id, false);
+        assert!(mapped.upgrade().is_some());
+        cache.set_object_locked(id, false);
+        assert!(mapped.upgrade().is_none());
+
+        let old = cache.pin_or_load(id, 0, |_| Ok(())).unwrap();
+        let page = Arc::downgrade(&old.page);
+        cache.invalidate(id);
+        // The guard speaks for its own page, not for the one now at its key.
+        let new = cache.pin_or_load(id, 0, |_| Ok(())).unwrap();
+        assert_ne!(old.paddr(), new.paddr());
+        old.mark_dirty();
+        assert!(!cache.has_dirty_pages(id));
+        drop(old);
+        assert!(page.upgrade().is_none());
+        assert_eq!(cache.entries.read().get(&(id, 0)).unwrap().pin_count(), 1);
+    }
+
+    #[test_case]
+    fn renamed_object_keeps_its_pages_and_drops_those_in_its_way() {
+        let cache = PageCacheManager::new();
+        let (old, new, next) = (CacheId::new(1), CacheId::new(2), CacheId::new(3));
+        let mapped = cache.pin_or_load(old, 1, |_| Ok(())).unwrap();
+        mapped.mark_dirty();
+        let last = cache.pin_or_load(old, PageIndex::MAX, |_| Ok(())).unwrap();
+        cache.record_object_size(old, 10);
+        drop(cache.pin_or_load(new, 1, |_| Ok(())).unwrap());
+        drop(cache.pin_or_load(new, 2, |_| Ok(())).unwrap());
+        let other = cache.pin_or_load(next, 1, |_| Ok(())).unwrap();
+
+        cache.rename_object(old, new);
+        assert_eq!(cache.resident_range(old, 0, 3), [None; 3]);
+        assert_eq!(
+            cache.resident_range(new, 0, 3),
+            [None, Some(mapped.paddr()), None]
+        );
+        let entries = cache.entries.read();
+        let moved = entries.get(&(new, PageIndex::MAX)).unwrap();
+        assert_eq!((moved.paddr(), moved.pin_count()), (last.paddr(), 1));
+        drop(entries);
+        assert!(!cache.has_dirty_pages(new));
+        assert_eq!(cache.cached_object_size(old), None);
+        assert_eq!(cache.cached_object_size(new), Some(10));
+        assert_eq!(cache.resident_range(next, 1, 1), [Some(other.paddr())]);
+
+        cache.rename_object(new, new);
+        assert_eq!(cache.resident_range(new, 1, 1), [Some(mapped.paddr())]);
     }
 
     #[test_case]

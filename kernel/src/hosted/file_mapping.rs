@@ -46,7 +46,12 @@ pub(crate) fn prepare(
         }));
         return Ok(());
     }
-    if !request.private_demand || mapping.owner.is_some() || mapping.info.is_some() {
+    let private = match mapping.info {
+        None => request.private_demand,
+        // Naming no sharing mode is private as well. Zero: no initial backing.
+        Some(info) => !request.is_shared && info.paddr == 0,
+    };
+    if !private || mapping.owner.is_some() {
         return Ok(());
     }
     if !file

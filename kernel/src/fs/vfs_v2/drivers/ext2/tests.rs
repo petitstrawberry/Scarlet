@@ -2641,6 +2641,9 @@ mod unlink_tests;
 #[path = "truncate_tests.rs"]
 mod truncate_tests;
 
+#[path = "mapping_tests.rs"]
+mod mapping_tests;
+
 #[path = "xattr_tests.rs"]
 mod xattr_tests;
 
