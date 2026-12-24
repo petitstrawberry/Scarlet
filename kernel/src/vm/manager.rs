@@ -75,7 +75,9 @@ const WRITE_SITE_RETAG: u64 = 0x5254;
 const WRITE_SITE_RELOCATE: u64 = 0x524c;
 const WRITE_SITE_PROTECT: u64 = 0x5052;
 const DEBUG_VM_MAPPING_EXTEND_LOGGING: bool = false;
-use crate::environment::{DEFAULT_USER_MMAP_BASE, USER_LOWER_CANONICAL_END};
+use crate::environment::{
+    DEFAULT_USER_MMAP_BASE, USER_LOWER_CANONICAL_END, USER_SPACE_IS_LOWER_HALF,
+};
 
 fn checked_align_up(value: usize, alignment: usize) -> Option<usize> {
     if !alignment.is_power_of_two() {
@@ -97,6 +99,21 @@ fn reserved_for_host(start: usize, end: usize) -> bool {
 #[cfg(not(all(feature = "hosted", target_os = "macos")))]
 fn reserved_for_host(_: usize, _: usize) -> bool {
     false
+}
+
+/// Check where a mapping may be: one that user code can reach has to be in
+/// the user's part of the address space.
+fn check_mapping_location(area: MemoryArea, permissions: usize) -> Result<(), &'static str> {
+    if reserved_for_host(area.start, area.end) {
+        return Err("Memory mapping overlaps a range reserved for the host");
+    }
+    if USER_SPACE_IS_LOWER_HALF
+        && VirtualMemoryPermission::User.contained_in(permissions)
+        && (area.end < area.start || area.end >= USER_LOWER_CANONICAL_END)
+    {
+        return Err("User mapping lies outside the user address range");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -944,9 +961,7 @@ impl VirtualMemoryManager {
         maps: &mut BTreeMap<usize, VirtualMemoryMap>,
         map: VirtualMemoryMap,
     ) -> Result<(), &'static str> {
-        if reserved_for_host(map.vmarea.start, map.vmarea.end) {
-            return Err("Memory mapping overlaps a range reserved for the host");
-        }
+        check_mapping_location(map.vmarea, map.permissions)?;
         if let Some((_, prev_map)) = maps.range(..map.vmarea.start).next_back() {
             if prev_map.vmarea.end > map.vmarea.start {
                 return Err("Memory mapping overlaps with a preceding map");
@@ -2984,7 +2999,10 @@ impl VirtualMemoryManager {
                     Some((_, next_map)) => new_end >= next_map.vmarea.start,
                     None => false,
                 };
-                if overlaps_next {
+                if overlaps_next
+                    || check_mapping_location(MemoryArea::new(vm_start, new_end), map_permissions)
+                        .is_err()
+                {
                     continue;
                 }
 
@@ -3703,9 +3721,7 @@ impl VirtualMemoryManager {
             return Err("pmarea is not aligned to PAGE_SIZE");
         }
         Self::validate_mapping_direct_map_alias(&map)?;
-        if reserved_for_host(map.vmarea.start, map.vmarea.end) {
-            return Err("Memory mapping overlaps a range reserved for the host");
-        }
+        check_mapping_location(map.vmarea, map.permissions)?;
 
         let new_start = map.vmarea.start;
         let new_end = map.vmarea.end;
@@ -5187,16 +5203,62 @@ mod tests {
     }
 
     #[test_case]
+    fn user_mappings_stay_in_the_user_address_range() {
+        use crate::environment::{USER_LOWER_CANONICAL_END, USER_SPACE_IS_LOWER_HALF};
+        use crate::vm::vmem::VirtualMemoryPermission;
+
+        const READ: usize = VirtualMemoryPermission::Read as usize;
+        const USER: usize = VirtualMemoryPermission::User as usize;
+        let map = |start: usize, pages: usize, permissions: usize| VirtualMemoryMap {
+            vmarea: MemoryArea::new(start, start + (pages * PAGE_SIZE - 1)),
+            pmarea: crate::vm::vmem::PhysicalMemoryArea { start: 0, end: 0 },
+            vm_start: start,
+            mapping_origin: crate::vm::vmem::MappingOrigin::new(),
+            maximum_permissions: usize::MAX,
+            permissions,
+            is_shared: false,
+            memory_attribute: crate::vm::vmem::MemoryAttribute::Normal,
+            owner: None,
+        };
+        if !USER_SPACE_IS_LOWER_HALF {
+            return;
+        }
+        let last = USER_LOWER_CANONICAL_END - PAGE_SIZE;
+        let kernel = test_kernel_page();
+
+        let manager = VirtualMemoryManager::new();
+        // One that reaches out, one right behind, and one in the kernel. A
+        // mapping without any access permission is still the user's.
+        for (start, pages, access) in [(last, 2, READ), (last + PAGE_SIZE, 1, READ), (kernel, 1, 0)]
+        {
+            let bad = map(start, pages, USER | access);
+            assert!(manager.add_memory_map(bad.clone()).is_err());
+            assert!(manager.add_memory_map_fixed(bad).is_err());
+        }
+        manager.add_memory_map(map(last, 1, USER | READ)).unwrap();
+        manager
+            .add_memory_map_fixed(map(last, 1, USER | READ))
+            .unwrap();
+        // The kernel's own mappings are not limited.
+        manager.add_memory_map(map(kernel, 1, READ)).unwrap();
+    }
+
+    fn test_kernel_page() -> usize {
+        test_kernel_page as *const () as usize & !(PAGE_SIZE - 1)
+    }
+
+    #[test_case]
     fn test_lazy_mapping_and_unmapping() {
         let manager = VirtualMemoryManager::new();
-        let (dm_phys_start, _) = get_current_direct_map_phys_range();
+        // A page of RAM. Not the first page: address 0 means no backing.
+        let page_start = get_current_direct_map_phys_range().0.max(PAGE_SIZE as u64);
         let vma = MemoryArea {
             start: 0x1000,
             end: 0x1fff,
         };
         let pma = crate::vm::vmem::PhysicalMemoryArea {
-            start: dm_phys_start,
-            end: dm_phys_start + 0xfff,
+            start: page_start,
+            end: page_start + 0xfff,
         };
         let map = VirtualMemoryMap {
             vmarea: vma,

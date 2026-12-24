@@ -342,6 +342,11 @@ compile_error!("The Android ABI requires the abi-linux feature");
 compile_error!(
     "The hosted kernel selects its own execution platform and cannot run as a bare-metal unikernel"
 );
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "unikernel", feature = "hypervisor", feature = "hosted")
+))]
+compile_error!("The x86-64 port has no unikernel, hypervisor or hosted kernel yet");
 use crate::mem::address::{PhysAddr, VirtAddr};
 use crate::vm::direct_map::DirectMapWindow;
 use alloc::string::ToString;
@@ -1189,6 +1194,21 @@ fn enter_first_task(next_task_id: Option<usize>) -> ! {
 }
 
 fn probe_bare_metal_pci() {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(ecam) = crate::arch::acpi::info().and_then(|info| info.pci) {
+        // The address is that of bus 0, also where the segment starts later.
+        let size = (ecam.end_bus as usize + 1) << 20;
+        println!(
+            "[PCI] ECAM discovered from ACPI paddr={:#x} size={:#x}",
+            ecam.address, size
+        );
+        let pci_bus = PciBus::new(ecam.address, size);
+        if let Err(error) = pci_bus.scan_and_register() {
+            println!("[Scarlet Kernel] PCI scan skipped: {}", error);
+        }
+        DeviceManager::get_manager().probe_pci_devices();
+        return;
+    }
     if let Some(fdt) = FdtManager::get_manager().get_fdt() {
         if let Some((ecam_base, ecam_size)) = find_pci_ecam(fdt) {
             println!(

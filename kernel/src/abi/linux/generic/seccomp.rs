@@ -17,6 +17,10 @@ const DOMAIN: &str = "linux-riscv64";
 pub const AUDIT_ARCH: u32 = 0xc00000b7;
 #[cfg(target_arch = "riscv64")]
 pub const AUDIT_ARCH: u32 = 0xc00000f3;
+#[cfg(target_arch = "x86_64")]
+const DOMAIN: &str = "linux-x86_64";
+#[cfg(target_arch = "x86_64")]
+pub const AUDIT_ARCH: u32 = 0xc000003e;
 // The generic adapter is also compiled by RV32 kernel tests.
 #[cfg(target_arch = "riscv32")]
 const DOMAIN: &str = "linux-riscv32";
@@ -310,7 +314,9 @@ pub fn sys_seccomp(_: &mut LinuxAbi, frame: &mut Trapframe) -> usize {
 pub fn handle_denial(abi: &mut LinuxAbi, denial: Denial, frame: &mut Trapframe) -> usize {
     let task = mytask().unwrap();
     let number = frame.get_syscall_number();
-    let address = frame.get_current_pc() as usize + 4;
+    // The address after the system call instruction.
+    let length = if cfg!(target_arch = "x86_64") { 2 } else { 4 };
+    let address = frame.get_current_pc() as usize + length;
     frame.increment_pc_next(&task);
     match denial {
         Denial::Return(value) => {

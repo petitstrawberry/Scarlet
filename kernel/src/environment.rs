@@ -14,6 +14,10 @@ mod arch;
 #[path = "environment/riscv.rs"]
 mod arch;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "environment/x86_64.rs"]
+mod arch;
+
 #[cfg(target_pointer_width = "64")]
 #[path = "environment/layout64.rs"]
 mod layout;
@@ -24,6 +28,11 @@ pub use layout::*;
 
 pub use arch::*;
 pub use common::*;
+
+/// Whether everything user code can reach lies below
+/// `USER_LOWER_CANONICAL_END`. It does not on RISC-V 64, where the user stack
+/// is at the top of the address space.
+pub const USER_SPACE_IS_LOWER_HALF: bool = USER_STACK_END <= USER_LOWER_CANONICAL_END;
 
 // Derived constants (depend on arch-specific end addresses)
 pub const KERNEL_VM_STACK_START: usize = KERNEL_VM_STACK_END - KERNEL_VM_STACK_SIZE + 1;

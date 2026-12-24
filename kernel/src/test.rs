@@ -43,6 +43,8 @@ pub(crate) fn syscall_frame(task: &crate::task::Task) -> crate::arch::Trapframe 
     let instruction = 0x0000_0073u32; // ECALL
     #[cfg(target_arch = "aarch64")]
     let instruction = 0xd400_0001u32; // SVC #0
+    #[cfg(target_arch = "x86_64")]
+    let instruction = 0x050f_050fu32; // SYSCALL, twice
     // Each syscall advances the saved PC. Populate a full page for fixtures
     // that invoke several handlers using the same frame.
     let mut code = [0u8; PAGE_SIZE];

@@ -56,6 +56,7 @@ const VIRTIO_PCI_CAP_LENGTH: usize = 0x0c;
 const VIRTIO_PCI_NOTIFY_CAP_MULTIPLIER: usize = 0x10;
 
 const VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID: u16 = 0x1000;
+const VIRTIO_PCI_MODERN_NET_DEVICE_ID: u16 = 0x1041;
 const VIRTIO_PCI_TRANSITIONAL_BLOCK_DEVICE_ID: u16 = 0x1001;
 const VIRTIO_PCI_MODERN_BLOCK_DEVICE_ID: u16 = 0x1042;
 const VIRTIO_PCI_TRANSITIONAL_GPU_DEVICE_ID: u16 = 0x1010;
@@ -392,7 +393,7 @@ fn probe_virtio_pci(device: &PciDeviceInfo) -> Result<(), &'static str> {
 
     match device.device_id() {
         #[cfg(feature = "network")]
-        VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID => {
+        VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID | VIRTIO_PCI_MODERN_NET_DEVICE_ID => {
             let name = next_net_device_name();
             let dev = Arc::new(VirtioNetDevice::new_pci(transport));
             dev.register_interface(&name);
@@ -414,7 +415,7 @@ fn probe_virtio_pci(device: &PciDeviceInfo) -> Result<(), &'static str> {
             Ok(())
         }
         #[cfg(not(feature = "network"))]
-        VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID => {
+        VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID | VIRTIO_PCI_MODERN_NET_DEVICE_ID => {
             Err("virtio network device requires the network feature")
         }
         VIRTIO_PCI_TRANSITIONAL_BLOCK_DEVICE_ID | VIRTIO_PCI_MODERN_BLOCK_DEVICE_ID => {
@@ -494,10 +495,10 @@ pub(crate) fn register_driver() {
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_MODERN_VIDEO_DECODER_DEVICE_ID),
     ];
     #[cfg(feature = "network")]
-    id_table.insert(
-        0,
+    id_table.extend([
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID),
-    );
+        PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_MODERN_NET_DEVICE_ID),
+    ]);
     let driver = PciDeviceDriver::new("virtio-pci", id_table, probe_virtio_pci, remove_virtio_pci);
     DeviceManager::get_manager().register_driver(Box::new(driver), DriverPriority::Standard);
 }

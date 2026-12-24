@@ -34,8 +34,12 @@ pub const KERNEL_DIRECT_MAP_SIZE: usize = IOREMAP_START - SCARLET_HHDM_BASE;
 
 #[cfg(not(feature = "hosted"))]
 pub const DEFAULT_USER_MMAP_BASE: usize = 0x1_0000_0000;
-#[cfg(not(feature = "hosted"))]
+#[cfg(all(not(feature = "hosted"), not(target_arch = "x86_64")))]
 pub const USER_LOWER_CANONICAL_END: usize = 0x0000_8000_0000_0000;
+// Without the last page: after an instruction that ends there, RIP is not
+// canonical, and returning to such an address faults in kernel mode.
+#[cfg(all(not(feature = "hosted"), target_arch = "x86_64"))]
+pub const USER_LOWER_CANONICAL_END: usize = 0x0000_7fff_ffff_f000;
 
 // Leave room for the worker Mach-O, dyld shared region, and host thread stacks.
 #[cfg(feature = "hosted")]

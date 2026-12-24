@@ -560,6 +560,10 @@ dependencies = ["test-kernel-riscv64"]
 description = "Run tests (AArch64)"
 dependencies = ["test-kernel-aarch64"]
 
+[tasks.test-x86_64]
+description = "Run tests (x86-64)"
+dependencies = ["test-kernel-x86_64"]
+
 [tasks.test-kernel-riscv32]
 description = "Run RV32IMA kernel tests through the Linux-compatible entry"
 cwd = "kernel"
@@ -580,6 +584,15 @@ cwd = "kernel"
 env = { "CARGO_TARGET_AARCH64_UNKNOWN_NONE_ELF_RUNNER" = "tools/test_aarch64.sh" }
 command = "cargo"
 args = ["test", "--target", "targets/aarch64-unknown-none-elf.json"]
+
+# The default features without the hypervisor and the user vector state, which
+# x86-64 does not have yet.
+[tasks.test-kernel-x86_64]
+description = "Run kernel tests (x86-64)"
+cwd = "kernel"
+env = { "CARGO_TARGET_X86_64_UNKNOWN_NONE_ELF_RUNNER" = "tools/test_x86_64.sh" }
+command = "cargo"
+args = ["test", "--target", "targets/x86_64-unknown-none-elf.json", "--no-default-features", "--features", "network,bluetooth,wireless,gpu,usb,graphics,user-fpu,limine,abi-linux,abi-android,abi-xv6"]
 
 [tasks.run-riscv32]
 description = "Run the RV32 desktop (release)"

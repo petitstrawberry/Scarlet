@@ -226,7 +226,11 @@ fn native_wide_scalars_preserve_signed_offsets_and_full_results() {
         assert_eq!(tf.get_arg(0), 42);
         assert_eq!(tf.get_arg(1 + U64_WORDS), 2);
         let result = u64_result(&mut tf, value);
+        // User code receives the first word as the return value and further
+        // ones in the following argument registers.
         tf.set_return_value(result);
+        let first = tf.get_return_value();
+        tf.set_arg(0, first);
         assert_eq!(u64_arg(&tf, 0), value);
     }
 }

@@ -15,7 +15,7 @@ use crate::vm::phys_to_virt;
 use crate::vm::vmem::PhysicalMemoryArea;
 
 const MAX_ORDER: usize = 22;
-const MAX_REGIONS: usize = 16;
+const MAX_REGIONS: usize = 64;
 
 #[derive(Clone, Copy)]
 struct AlignedAllocation {
@@ -546,24 +546,7 @@ struct PmmInner {
 impl PmmInner {
     const fn new() -> Self {
         Self {
-            regions: [
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-                BuddyRegion::new(),
-            ],
+            regions: [const { BuddyRegion::new() }; MAX_REGIONS],
         }
     }
 

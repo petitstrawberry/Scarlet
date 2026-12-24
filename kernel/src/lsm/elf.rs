@@ -9,6 +9,7 @@ pub const ELFDATA2MSB: u8 = 2;
 
 pub const ET_REL: u16 = 1;
 
+pub const EM_X86_64: u16 = 62;
 pub const EM_AARCH64: u16 = 183;
 pub const EM_RISCV: u16 = 243;
 

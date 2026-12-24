@@ -1226,7 +1226,8 @@ pub fn sys_event_return(trapframe: &mut Trapframe) -> usize {
     };
 
     match crate::abi::scarlet::ScarletAbi::event_return(trapframe, &task) {
-        Ok(()) => trapframe.get_arg(0),
+        // The dispatcher stores this as the result: keep the restored register.
+        Ok(()) => trapframe.get_return_value(),
         Err(_) => usize::MAX,
     }
 }

@@ -395,6 +395,13 @@ pub fn init_fdt(addr: usize) {
     }
 }
 
+/// Record that this machine boots without a device tree.
+///
+/// [`FdtManager::get_manager`] then works, and its manager has no tree.
+pub fn mark_fdt_absent() {
+    MANAGER_INITIALIZED.call_once(|| {});
+}
+
 /// Relocates the FDT to safe memory.
 ///
 /// This function allocates memory for the FDT and relocates it to that address.

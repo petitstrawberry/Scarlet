@@ -3769,14 +3769,26 @@ impl DeviceManager {
     ///
     /// # Note
     ///
-    /// This is currently a stub implementation. ACPI device discovery will be implemented
-    /// when x86 support is added.
-    fn populate_devices_from_acpi(&self, _priorities: Option<&[DriverPriority]>) {
-        println!("ACPI device discovery not yet implemented");
-        // TODO: Implement ACPI device discovery
-        // - Parse ACPI tables (DSDT, etc.)
-        // - Create PlatformDeviceInfo from ACPI device objects
-        // - Probe devices with matching drivers
+    /// The kernel has no AML interpreter, so these are only the devices that
+    /// the static tables describe or that every machine of the architecture
+    /// has. PCI devices are found on their bus.
+    fn populate_devices_from_acpi(&self, priorities: Option<&[DriverPriority]>) {
+        #[cfg(target_arch = "x86_64")]
+        let devices: Vec<_> = crate::arch::acpi::platform_devices()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        #[cfg(not(target_arch = "x86_64"))]
+        let devices: Vec<Arc<PlatformDeviceInfo>> = Vec::new();
+
+        for &priority in priorities.unwrap_or(DriverPriority::all()) {
+            let mut idx = 0;
+            for device in &devices {
+                self.try_match_and_probe_device(priority, &mut idx, device.clone());
+            }
+            self.retry_deferred_devices(priority);
+        }
+        self.retry_deferred_devices(DriverPriority::Late);
     }
 
     /// Populate devices using drivers of specific priority levels

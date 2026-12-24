@@ -58,6 +58,11 @@ impl PciIntxInterruptSource {
         }
 
         device.routed_irq().or_else(|| {
+            // On a PC, the register names an input of the 8259 controllers,
+            // which is not the interrupt that the I/O APIC receives.
+            if cfg!(target_arch = "x86_64") {
+                return None;
+            }
             let line = device.interrupt_line();
             (line != 0 && line != 0xff).then_some(line as InterruptId)
         })

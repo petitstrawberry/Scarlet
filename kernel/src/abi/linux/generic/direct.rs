@@ -176,7 +176,8 @@ impl FileObject for DirectConsoleFile {
 
 /// Start of the application's program break: a quarter of the lower address
 /// range, clear of both the kernel image and the mmap area.
-pub(super) const BRK_BASE: usize = crate::environment::USER_LOWER_CANONICAL_END / 4;
+pub(super) const BRK_BASE: usize =
+    crate::environment::USER_LOWER_CANONICAL_END / 4 & !(crate::environment::PAGE_SIZE - 1);
 
 /// Give an unregistered application task its Linux ABI state and standard
 /// descriptors.

@@ -370,6 +370,8 @@ impl ElfHeader {
         let machine = 243;
         #[cfg(target_arch = "aarch64")]
         let machine = 183;
+        #[cfg(target_arch = "x86_64")]
+        let machine = 62;
         if self.ei_class != class || self.e_machine != machine || self.ei_data != ELFDATA2LSB {
             return Err(elf_error(
                 "ELF class, machine or byte order does not match the execution architecture",

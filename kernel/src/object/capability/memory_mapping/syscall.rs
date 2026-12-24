@@ -320,7 +320,9 @@ fn handle_anonymous_mapping(
         return usize::MAX;
     } else if !is_map_fixed {
         // Non-fixed: treat vaddr as a hint; pick a fresh area if it overlaps.
-        let vaddr_end = vaddr + aligned_length - 1;
+        let Some(vaddr_end) = vaddr.checked_add(aligned_length - 1) else {
+            return usize::MAX;
+        };
         let has_overlap = task.vm_manager.with_memmaps(|mm| {
             mm.values()
                 .any(|map| !(vaddr_end < map.vmarea.start || vaddr > map.vmarea.end))
@@ -357,7 +359,10 @@ fn handle_anonymous_mapping(
         super::private_overlay::private_anonymous()
     };
 
-    let vmarea = MemoryArea::new(final_vaddr, final_vaddr + aligned_length - 1);
+    let Some(end) = final_vaddr.checked_add(aligned_length - 1) else {
+        return usize::MAX;
+    };
+    let vmarea = MemoryArea::new(final_vaddr, end);
     let vm_map = VirtualMemoryMap {
         pmarea: crate::vm::vmem::PhysicalMemoryArea { start: 0, end: 0 },
         vmarea,
@@ -477,7 +482,13 @@ pub fn sys_memory_unmap(trapframe: &mut Trapframe) -> usize {
     trapframe.increment_pc_next(&task);
 
     // Input validation
-    if length == 0 || vaddr % PAGE_SIZE != 0 {
+    if length == 0
+        || vaddr % PAGE_SIZE != 0
+        || crate::environment::USER_SPACE_IS_LOWER_HALF
+            && vaddr
+                .checked_add(length)
+                .is_none_or(|end| end > crate::environment::USER_LOWER_CANONICAL_END)
+    {
         return usize::MAX;
     }
 

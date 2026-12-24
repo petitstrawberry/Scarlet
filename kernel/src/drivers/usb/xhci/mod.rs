@@ -8083,24 +8083,19 @@ fn probe_xhci(device: &PciDeviceInfo) -> Result<(), &'static str> {
 
     println!("[xHCI] MMIO mapped at {:#x}", mmio_vaddr);
 
-    let routed_irq = device.routed_irq();
-    let interrupt_line = routed_irq.unwrap_or_else(|| device.interrupt_line() as InterruptId);
     let interrupt_pin = device.interrupt_pin();
     println!(
         "[xHCI] IRQ routing: config_line={} pin={} routed_irq={:?}",
         device.interrupt_line(),
         interrupt_pin,
-        routed_irq
+        device.routed_irq()
     );
-    let interrupt_id = if interrupt_line != 0 && interrupt_line != 0xff && interrupt_pin != 0 {
-        println!(
-            "[xHCI] Registered IRQ {} (pin {})",
-            interrupt_line, interrupt_pin
-        );
-        interrupt_line
-    } else {
-        return Err("xHCI requires usable PCI interrupt routing");
-    };
+    let interrupt_id = PciIntxInterruptSource::interrupt_id_for_device(device)
+        .ok_or("xHCI requires usable PCI interrupt routing")?;
+    println!(
+        "[xHCI] Registered IRQ {} (pin {})",
+        interrupt_id, interrupt_pin
+    );
 
     let controller = initialize_xhci_controller(mmio_vaddr, DmaContext::direct(), None)?;
 
