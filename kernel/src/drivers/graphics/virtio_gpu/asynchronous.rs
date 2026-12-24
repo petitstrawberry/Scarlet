@@ -347,7 +347,10 @@ pub(super) fn wake_worker() {
     WORKER_WAKER.wake_one();
 }
 
-pub(super) fn register(core: &Arc<CoreLock<VirtioGpuDeviceCore>>) -> bool {
+pub(super) fn register(
+    core: &Arc<CoreLock<VirtioGpuDeviceCore>>,
+    interrupt_state: &InterruptState,
+) -> bool {
     let weak = Arc::downgrade(core);
     {
         let mut devices = DEVICES.call_once(|| IrqSpinLock::new(Vec::new())).lock();
@@ -370,8 +373,9 @@ pub(super) fn register(core: &Arc<CoreLock<VirtioGpuDeviceCore>>) -> bool {
         task.init();
         crate::sched::scheduler::add_task(task, crate::arch::get_cpu().get_cpuid());
     }
-    core.lock()
-        .interrupt_state
+    // Every presentation passes here, some under an IRQ guard where a busy core
+    // lock can only be spun on. The flag is atomic and needs no core lock.
+    interrupt_state
         .deferred_enabled
         .store(true, Ordering::Release);
     true
@@ -389,20 +393,26 @@ fn process_device(core: &Arc<CoreLock<VirtioGpuDeviceCore>>) -> bool {
         return true;
     }
     for _ in 0..ASYNC_CAPACITY {
-        let (retired, presentations, active, interrupt, completion_count, caught_up) = {
+        let interrupt = &control.interrupt_state;
+        let completion_count = interrupt.completions.lock().len();
+        if completion_count != 0 {
+            control.virtqueues.lock().control.suppress_notifications();
+            // Only the owner of a deferred delivery may clear ISR state.
+            // Timed polling must not consume a not-yet-claimed interrupt.
+            //
+            // The register access can trap to a host that is busy rendering
+            // and take tens of milliseconds, so no lock is held across it.
+            // It precedes the reap below: a reply that arrives after the
+            // acknowledgment is either reaped or reported by the rearm. If the
+            // core is busy, the delivery stays queued and is retried.
+            interrupt.acknowledge();
+        }
+        let (retired, presentations, active, caught_up) = {
             let Some(mut guard) = core.try_lock() else {
                 return true;
             };
             let core = &mut *guard;
-            let interrupt = Arc::clone(&core.interrupt_state);
-            let completion_count = interrupt.completions.lock().len();
             let mut queues = control.virtqueues.lock();
-            if completion_count != 0 {
-                queues.control.suppress_notifications();
-                // Only the owner of a deferred delivery may clear ISR state.
-                // Timed polling must not consume a not-yet-claimed interrupt.
-                interrupt.acknowledge();
-            }
             let retired = core
                 .async_submissions
                 .poll_one(&mut queues.control, crate::timer::get_time_ns());
@@ -428,8 +438,6 @@ fn process_device(core: &Arc<CoreLock<VirtioGpuDeviceCore>>) -> bool {
                         let queues = core.virtqueues.lock();
                         queues.control.check().is_ok() && queues.control.has_pending()
                     },
-                interrupt,
-                completion_count,
                 caught_up,
             )
         };

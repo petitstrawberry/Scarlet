@@ -229,23 +229,25 @@ impl Operations {
         )?;
         let result = (|| {
             loop {
+                // Do not allow forced exit between publication and kick.
+                let publication = crate::sync::IrqGuard::new();
                 // Same order as async admission: operation gate, then ring.
                 let progress = {
                     let mut operations = self.pending.lock();
                     let mut queues = control.virtqueues.lock();
-                    let progress = self.advance_locked(
+                    self.advance_locked(
                         &mut operations,
                         &identity,
                         &mut queues.control,
                         crate::timer::get_time_ns(),
-                    )?;
-                    if matches!(progress, Progress::Published) {
-                        // Do not allow forced exit between publication and kick.
-                        control.notify(0);
-                        super::asynchronous::wake_worker();
-                    }
-                    progress
+                    )?
                 };
+                if matches!(progress, Progress::Published) {
+                    // The doorbell can block on the host; hold no lock here.
+                    control.notify(0);
+                    super::asynchronous::wake_worker();
+                }
+                drop(publication);
                 match progress {
                     Progress::Published => break,
                     Progress::Wait(barrier) => {
