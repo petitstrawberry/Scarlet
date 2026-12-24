@@ -67,6 +67,10 @@ fixture additionally requires `SCARLET_LOADER_RUST_DSO_OK` before its final
 success marker. See [the Rust fixture documentation](rust-dso/README.md) for the
 isolated target configuration and the C ABI boundary being tested.
 
+`build-fixtures.py` also accepts `--arch x86_64`. The helpers that build the
+kernel and start QEMU do not: put the fixtures' `/lib` and `/init` into the image
+of the [x86-64 project](../../projects/x86_64-limine-minimal/README.md) instead.
+
 The kernel command line is `console=ttyAMA0 init=/init` on AArch64 and
 `console=ttyS0 init=/init` on RISC-V64. The script uses a single TCG CPU, a
 headless virtio GPU, 2 GiB of memory on AArch64 or 4 GiB on RISC-V64 (matching

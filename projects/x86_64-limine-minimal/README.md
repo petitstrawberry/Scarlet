@@ -28,9 +28,18 @@ a boot image and starts QEMU. Press Ctrl-A, then X to leave QEMU.
 
 ## Limits
 
-- Only the `no_std` programs of `user/bin` are included. `/bin/stemd`, `ls` and
-  the other programs that use Rust's `std` need an x86-64 target in the Scarlet
-  Rust toolchain.
+- `cargo make run-x86_64` includes only the `no_std` programs of `user/bin`.
+  `/bin/stemd`, `ls` and the other programs that use Rust's `std` need a Rust
+  toolchain with the `x86_64-unknown-scarlet` target, which the Nix development
+  shell does not have yet. With one active, build them and start QEMU with:
+
+  ```sh
+  cargo make build-userbin-std-release-x86_64
+  cargo scarlet run --project projects/x86_64-limine-minimal --release
+  ```
+
+  With them, `SCARLET_QEMU_CMDLINE='console=ttyS0 init.exec=/bin/stemd'` starts
+  the services and a login prompt instead of a shell.
 - PCI devices use the interrupt pins of QEMU's Q35 machine, from a table in the
   kernel. On other machines PCI devices get no interrupts.
 - See [what x86-64 lacks](../../docs/architecture/multi-architecture.md#what-x86-64-lacks)

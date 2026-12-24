@@ -109,8 +109,12 @@ interrupt controllers and PCI configuration space, and does not run AML.
 
 ## What x86-64 lacks
 
-- Programs that use Rust's `std`: the Scarlet Rust toolchain has no x86-64
-  target, so only the `no_std` programs in `user/bin` build.
+- A published Rust toolchain with the `x86_64-unknown-scarlet` target. The
+  target exists in the Rust fork's sources, and programs that use `std` run when
+  built with it, but the toolchain that `flake.lock` names builds only the
+  `no_std` programs in `user/bin`.
+- An entropy source, so `sshd` refuses to start. The virtio-rng driver has no
+  PCI transport.
 - ELF thread-local storage in native programs. `exec` refuses such a program.
 - The Linux ABI for x86-64 programs. The ABI modules build, but none of them
   recognizes an x86-64 binary.
