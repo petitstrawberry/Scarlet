@@ -1,7 +1,8 @@
 # Native TLS header and C errno
 
 Scarlet's native CRT, Rust std, loader, and libc share a per-thread mapping at
-the architectural thread pointer: `TPIDR_EL0` on AArch64 and `tp` on RV64.
+the architectural thread pointer: `TPIDR_EL0` on AArch64, `tp` on RV64 and the
+FS base on x86-64.
 The [layout definition](../../user/lib/scarlet-abi/src/tls.rs) and
 [C errno accessor](https://github.com/petitstrawberry/scarlet-sdk/blob/e393a33e576ca0d4be8cbb947748a4975405a91f/scarlet-libc/src/errno.rs) implement this
 contract. See the [libc integration guide](https://github.com/petitstrawberry/scarlet-sdk/blob/e393a33e576ca0d4be8cbb947748a4975405a91f/scarlet-libc/README.md)
@@ -9,12 +10,12 @@ for the supported C surface and build workflow.
 
 The header and cleanup area are the native runtime ABI. On AArch64, the
 space between them also holds a main executable's static ELF TLS block. This
-does not supply dynamic TLS modules, TLS relocations, or RV64 ELF TLS.
+does not supply dynamic TLS modules, TLS relocations, or RV64 or x86-64 ELF TLS.
 
 ## Layout
 
-`NativeTlsHeader` has C layout and starts at the thread pointer. On both
-supported 64-bit targets it occupies 16 bytes:
+`NativeTlsHeader` has C layout and starts at the thread pointer. On AArch64 and
+RV64 it occupies 16 bytes:
 
 | Offset | Type | Field | Initial value |
 | --- | --- | --- | --- |
@@ -27,9 +28,23 @@ The corresponding 32-bit layout would occupy 12 bytes; this does not establish
 32-bit libc support. Namespace nodes and their ownership remain private to
 the matching Rust std implementation.
 
+x86-64 puts a pointer to the header itself first, so the header occupies 24
+bytes:
+
+| Offset | Type | Field | Initial value |
+| --- | --- | --- | --- |
+| 0 | `usize` | `self_pointer` | address of the header |
+| 8 | `usize` | `namespace_head` | 0 |
+| 16 | `u32` | `magic` | `0x53435401` |
+| 20 | `i32` | `errno` | 0 |
+
+User code cannot read the FS base, because the kernel does not enable
+`RDFSBASE`. It reads the pointer with `mov rax, fs:0` instead, which is also
+what the x86-64 psABI expects there.
+
 The existing thread-exit cleanup area starts at
 `1024 * sizeof(usize)`, and the mapping size is that offset plus 4096 bytes.
-On AArch64 and RV64 these are 8192 and 12288 bytes respectively. Adding the
+On the 64-bit targets these are 8192 and 12288 bytes respectively. Adding the
 header does not move the cleanup area or change the mapping size. Code using
 the mapping must preserve the header and cleanup metadata.
 
@@ -67,6 +82,12 @@ mapping is published through `SetTls`, keeping the live architectural pointer
 and the kernel's saved TLS state consistent. A kernel `GetTls` result alone
 is not a substitute for reading the live pointer when older code may have
 written that pointer directly.
+
+On x86-64 there is no live pointer to read before the first `SetTls`: the FS
+base is then zero, and loading `fs:0` faults. There `GetTls` tells the two cases
+apart, which is sound because user code cannot change the FS base except through
+the kernel. Each copy of Rust std asks once: after it has seen a mapping, every
+thread has one, and it reads `fs:0` from then on.
 
 For a spawned thread, the creator initializes an independent mapping before
 calling native clone with `SET_TLS`. The child must have a valid header before

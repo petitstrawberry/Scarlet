@@ -55,8 +55,9 @@ pub unsafe extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
 /// Get the current thread's TLS (Thread Local Storage) pointer.
 ///
 /// The pointer is the base of FS, which user code cannot read directly: the
-/// kernel does not enable RDFSBASE, and there is no pointer to itself at
-/// offset 0 of a Scarlet Native TLS block.
+/// kernel does not enable RDFSBASE. A native TLS header has a pointer to itself
+/// at offset 0, but reading it faults while the pointer is not set, and the
+/// TLS blocks of the `no_std` library have no such header.
 ///
 /// # Returns
 /// The current TLS base pointer, or 0 if not set

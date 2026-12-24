@@ -9,7 +9,7 @@ import subprocess
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=("aarch64", "riscv64"), default="aarch64")
+    parser.add_argument("--arch", choices=("aarch64", "riscv64", "x86_64"), default="aarch64")
     parser.add_argument("--hash-style", choices=("both", "gnu", "sysv"), default="both")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--clang", default=os.environ.get("TARGET_CC", "clang"))
@@ -24,7 +24,7 @@ def main():
     libraries = staging / "lib"
     objects.mkdir(parents=True, exist_ok=True)
     libraries.mkdir(parents=True, exist_ok=True)
-    target = "aarch64-unknown-none-elf" if args.arch == "aarch64" else "riscv64-unknown-none-elf"
+    target = f"{args.arch}-unknown-none-elf"
     for name in ("dependency", "answer", "plugin", "main"):
         command = [args.clang, f"--target={target}", "-fPIC", "-ffreestanding", "-fno-stack-protector", "-fno-builtin", "-fno-asynchronous-unwind-tables", "-O1"]
         if args.rust_library:

@@ -91,10 +91,10 @@ fn inspect_contents(path: &Path) -> Result<AppInfo, String> {
         path: path.to_path_buf(),
         name: entry.name,
         id: entry.app_id,
-        target: if machine == 183 {
-            "aarch64-unknown-scarlet"
-        } else {
-            "riscv64gc-unknown-scarlet"
+        target: match machine {
+            183 => "aarch64-unknown-scarlet",
+            62 => "x86_64-unknown-scarlet",
+            _ => "riscv64gc-unknown-scarlet",
         }
         .into(),
         files: tree.files,

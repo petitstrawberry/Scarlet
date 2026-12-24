@@ -3,7 +3,7 @@
 //! This crate never dereferences process addresses. The platform implements file
 //! search, zero-filled mappings, memory access and page protection. All object
 //! metadata and relocations are validated before memory is written. Only native
-//! little-endian AArch64 and RV64 RELA objects are supported; TLS, symbol versions,
+//! little-endian AArch64, RV64 and x86-64 RELA objects are supported; TLS, symbol versions,
 //! IFUNC, RELR, executable stacks and text relocations fail explicitly.
 #![no_std]
 
@@ -30,6 +30,28 @@ const MAX_OBJECTS: usize = 256;
 pub enum Machine {
     Aarch64,
     Riscv64,
+    X86_64,
+}
+
+impl Machine {
+    /// Whether a relocation adds the load bias to its addend, without a symbol.
+    const fn is_relative(self, kind: u32) -> bool {
+        match self {
+            Self::Aarch64 => kind == 1027,
+            Self::Riscv64 => kind == 3,
+            Self::X86_64 => kind == 8,
+        }
+    }
+
+    /// Whether a relocation stores the symbol address alone, as the psABI
+    /// defines RISC-V's JUMP_SLOT and x86-64's GLOB_DAT and JUMP_SLOT.
+    const fn ignores_addend(self, kind: u32) -> bool {
+        match self {
+            Self::Aarch64 => false,
+            Self::Riscv64 => kind == 5,
+            Self::X86_64 => matches!(kind, 6 | 7),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -489,18 +511,14 @@ impl<P: Platform> LoaderContext<P> {
             if relocation.kind == 0 {
                 continue;
             }
-            let relative = match self.machine {
-                Machine::Aarch64 => relocation.kind == 1027,
-                Machine::Riscv64 => relocation.kind == 3,
-            };
-            let base = if relative {
+            let base = if self.machine.is_relative(relocation.kind) {
                 object.bias
             } else {
                 self.resolve_symbol(object, relocation.symbol)?
             };
             // ELF64 relocation arithmetic is modulo 2^64, including negative
             // addends. Range validation applies to writes, not encoded values.
-            let value = if self.machine == Machine::Riscv64 && relocation.kind == 5 {
+            let value = if self.machine.ignores_addend(relocation.kind) {
                 base as u64
             } else {
                 (base as u64).wrapping_add(relocation.addend as u64)

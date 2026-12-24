@@ -17,6 +17,7 @@ import sys
 TARGETS = {
     "aarch64-unknown-scarlet": (183, {"R_AARCH64_RELATIVE", "R_AARCH64_ABS64", "R_AARCH64_GLOB_DAT", "R_AARCH64_JUMP_SLOT"}),
     "riscv64gc-unknown-scarlet": (243, {"R_RISCV_RELATIVE", "R_RISCV_64", "R_RISCV_JUMP_SLOT"}),
+    "x86_64-unknown-scarlet": (62, {"R_X86_64_RELATIVE", "R_X86_64_64", "R_X86_64_GLOB_DAT", "R_X86_64_JUMP_SLOT"}),
 }
 REQUIRED = {"dlopen", "dlsym", "dlerror"}
 ALLOWED = REQUIRED | {"dlclose"}

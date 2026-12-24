@@ -119,6 +119,7 @@ impl Parsed {
         let expected = match machine {
             Machine::Aarch64 => 183,
             Machine::Riscv64 => 243,
+            Machine::X86_64 => 62,
         };
         if u16_at(bytes, 18)? != expected {
             return Err(Error::Unsupported("ELF machine does not match process"));
@@ -563,13 +564,11 @@ impl Parsed {
                 let kind = info as u32;
                 let symbol = (info >> 32) as usize;
                 let addend = u64_at(bytes, row + 16)? as i64;
-                let relative = match machine {
-                    Machine::Aarch64 => kind == 1027,
-                    Machine::Riscv64 => kind == 3,
-                };
+                let relative = machine.is_relative(kind);
                 let valid = match machine {
                     Machine::Aarch64 => [0, 257, 1025, 1026, 1027].contains(&kind),
                     Machine::Riscv64 => [0, 2, 3, 5].contains(&kind),
+                    Machine::X86_64 => [0, 1, 6, 7, 8].contains(&kind),
                 };
                 if !valid {
                     return Err(Error::Unsupported(

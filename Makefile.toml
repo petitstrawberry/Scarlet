@@ -632,6 +632,15 @@ cwd = "user/bin"
 command = "cargo"
 args = ["make", "build-release-x86_64"]
 
+# Needs a Rust toolchain with the x86_64-unknown-scarlet target. The console
+# programs come first, as their build empties the directory both write to.
+[tasks.build-userbin-std-release-x86_64]
+description = "Build Rust std user programs for x86-64 in release mode"
+cwd = "user/std-bin"
+command = "cargo"
+args = ["make", "build-release-x86_64"]
+dependencies = ["build-userbin-release-x86_64"]
+
 [tasks.build-kernel-release-x86_64]
 description = "Build the kernel in release mode (x86-64) with post-link ksym injection"
 command = "cargo"

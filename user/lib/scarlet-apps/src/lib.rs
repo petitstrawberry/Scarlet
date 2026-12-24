@@ -522,12 +522,13 @@ fn parse_app(root: &str, filename: &str, content: String) -> Result<DesktopEntry
     let compatible = match target {
         Some("aarch64-unknown-scarlet") => cfg!(target_arch = "aarch64"),
         Some("riscv64gc-unknown-scarlet") => cfg!(target_arch = "riscv64"),
+        Some("x86_64-unknown-scarlet") => cfg!(target_arch = "x86_64"),
         _ => false,
     };
     #[cfg(not(target_os = "scarlet"))]
     let compatible = matches!(
         target,
-        Some("aarch64-unknown-scarlet" | "riscv64gc-unknown-scarlet")
+        Some("aarch64-unknown-scarlet" | "riscv64gc-unknown-scarlet" | "x86_64-unknown-scarlet")
     );
     if !compatible {
         return Err("Incompatible native app target");
@@ -573,10 +574,10 @@ fn parse_app(root: &str, filename: &str, content: String) -> Result<DesktopEntry
         if &header[..8] != b"\x7fELF\x02\x01\x01\x53"
             || !matches!(u16::from_le_bytes([header[16], header[17]]), 2 | 3)
             || machine
-                != if target == "aarch64-unknown-scarlet" {
-                    183
-                } else {
-                    243
+                != match target.as_str() {
+                    "aarch64-unknown-scarlet" => 183,
+                    "x86_64-unknown-scarlet" => 62,
+                    _ => 243,
                 }
         {
             return Err("Incompatible native app executable");

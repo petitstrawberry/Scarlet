@@ -1,5 +1,5 @@
 //! Validate actual cross-linked images on the host without executing target code.
-//! cargo run --example check -- <fixture-staging-directory> <aarch64|riscv64>
+//! cargo run --example check -- <fixture-staging-directory> <aarch64|riscv64|x86_64>
 use scarlet_loader_core::{Error, File, LoaderContext, Machine, Permissions, Platform};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -89,7 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let machine = match args.next().as_deref() {
         Some("aarch64") => Machine::Aarch64,
         Some("riscv64") => Machine::Riscv64,
-        _ => return Err("expected aarch64 or riscv64".into()),
+        Some("x86_64") => Machine::X86_64,
+        _ => return Err("expected aarch64, riscv64 or x86_64".into()),
     };
     let mut loader = LoaderContext::new(
         Host {
