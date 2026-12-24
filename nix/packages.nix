@@ -62,6 +62,7 @@ let
   limineLoader = {
     aarch64 = "BOOTAA64.EFI";
     riscv64 = "BOOTRISCV64.EFI";
+    x86_64 = "BOOTX64.EFI";
   };
 
   kernel =
@@ -405,6 +406,9 @@ let
     );
 in
 rec {
+  # The loader that the x86-64 kernel test runner puts into its boot image.
+  limine-efi-x86_64 = limine.efi limineLoader.x86_64;
+
   scarlet-kernel-aarch64-limine-full = kernel {
     project = "aarch64-limine-full";
     target = "aarch64-unknown-none-elf";
