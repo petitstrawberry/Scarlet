@@ -445,7 +445,8 @@ pub fn clean_invalidate_dcache_to_poc_range(start_vaddr: usize, len: usize) {
 }
 
 /// Make written code visible to instruction fetch. The caches are coherent,
-/// and each CPU executes a serializing IRETQ before it runs user code.
+/// and each CPU loads the page table before it runs user code, which is a
+/// serializing instruction.
 pub fn sync_icache_for_execution(_start_vaddr: usize, _len: usize) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }

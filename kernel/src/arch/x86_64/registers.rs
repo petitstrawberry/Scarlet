@@ -128,6 +128,7 @@ pub const RFLAGS_DF: usize = 1 << 10;
 pub const RFLAGS_OF: usize = 1 << 11;
 pub const RFLAGS_IOPL: usize = 3 << 12;
 pub const RFLAGS_NT: usize = 1 << 14;
+pub const RFLAGS_RF: usize = 1 << 16;
 pub const RFLAGS_AC: usize = 1 << 18;
 
 /// Flags user code may choose. Everything else in a user frame is the kernel's.

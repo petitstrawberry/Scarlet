@@ -138,7 +138,7 @@ pub fn arch_switch_to_user(trapframe: &mut Trapframe) -> ! {
         }
     }
 
-    // From here to the IRETQ nothing may sleep, schedule or take a lock.
+    // From here to the return nothing may sleep, schedule or take a lock.
     crate::arch::interrupt::disable_interrupts();
     crate::arch::configure_user_entry(
         trapframe,
