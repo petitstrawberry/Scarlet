@@ -3,16 +3,19 @@ extern crate alloc;
 use crate::sync::IrqSpinLock;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::csr;
 use super::guest_vcpu::GuestVcpu;
 use super::mmu::{
-    TranslationOwner, alloc_vmid, fence_i, free_stage2, get_stage2_root, hfence_vvma_all,
-    init_stage2, load_guest_root_stage2, map_stage2_page_at_level, unmap_stage2_range,
+    OWN_TABLE, TranslationOwner, alloc_vmid, fence_all_harts, fence_i, free_stage2,
+    get_stage2_root, init_stage2, look_up_stage2, map_stage2_page_at_level, unmap_stage2_range,
     verify_hgatp_stage2,
 };
+use super::nested::{self, HartConfig};
 use super::reg_index::reg;
+use super::shadow::{self, Access, NestedPage, Shadows, Translation};
 use super::switch::arch_run_guest_loop;
 use super::trap::arch_guest_trap_handler;
 use crate::arch::{
@@ -181,6 +184,8 @@ fn restore_host_user_fp(_task: &crate::task::Task) {
 struct VcpuInternalState {
     guest: GuestVcpu,
     translations: TranslationOwner,
+    /// What the hart has, while the vCPU runs.
+    config: Option<HartConfig>,
 }
 
 impl Riscv64VcpuObject {
@@ -191,6 +196,7 @@ impl Riscv64VcpuObject {
             state: IrqSpinLock::new(VcpuInternalState {
                 guest: GuestVcpu::new(vm.id(), id),
                 translations: TranslationOwner::new(),
+                config: None,
             }),
             irqs: VirtualInterrupts::new(),
             wfi_waker: Waker::new_interruptible("riscv64-vcpu-wfi"),
@@ -240,6 +246,7 @@ impl Riscv64VcpuObject {
         drop(power);
         if let Some(Boot { pc, opaque }) = boot {
             guest.reset();
+            self.vm.fence_own_shadows(self.id, None, None);
             guest.set_pc(pc);
             guest.set_gpr(reg::A0, self.id.into());
             guest.set_gpr(reg::A1, opaque);
@@ -292,31 +299,64 @@ impl Riscv64VcpuObject {
     }
 
     /// Runs the guest until its next exit, with its pending interrupts in this
-    /// hart's `hvip`, and saves its state.
+    /// hart's `hvip`, and saves its state. `Err` is the exit to make instead.
     fn enter_guest(
         &self,
         task: &crate::task::Task,
-        guest: &mut GuestVcpu,
+        state: &mut VcpuInternalState,
         guest_tf: &mut Trapframe,
         arch: &Arch,
-    ) {
+    ) -> Result<(), VmExit> {
+        let VcpuInternalState {
+            guest,
+            translations,
+            config,
+        } = state;
         self.poll_timer(guest);
-        let hvip = self.irqs.enter();
-        csr::write_hvip(hvip);
-        csr::write_htimedelta(self.vm.time_delta());
+        nested::deliver_interrupt(&self.vm, guest, self.irqs.sip());
+        let hgatp = guest.nested.active_hgatp();
+        self.vm.load_translations(self.id, hgatp, translations)?;
         if self.fence.swap(false, Ordering::AcqRel) {
             fence_i();
-            hfence_vvma_all();
+            translations.discard_guest_translations();
         }
+        let is_virt = guest.nested.virt;
+        let hvip = guest
+            .nested
+            .hvip_for_entry(if is_virt { 0 } else { self.irqs.enter() });
+        csr::write_hvip(hvip);
+        let new_config = guest.nested.hart_config(self.vm.time_delta());
+        new_config.load(config.replace(new_config));
         self.setup_for_guest(task, guest);
         guest.swap_shared_csrs();
+        let disabled_units = guest.nested.disabled_units();
+        let disabled_units = csr::clear_sstatus(disabled_units) & disabled_units;
         // SAFETY: arch_run_guest_loop switches to guest mode and back;
         // it restores host state before returning. guest_tf is a stack-
         // allocated Trapframe that survives the guest entry/exit cycle.
         unsafe { arch_run_guest_loop(guest_tf, guest, arch) };
+        csr::set_sstatus(disabled_units);
         guest.swap_shared_csrs();
-        self.irqs.exit(hvip, csr::read_hvip());
+        let left = csr::read_hvip();
+        if is_virt {
+            guest.nested.save_guest_hvip(left);
+        } else {
+            self.irqs.exit(hvip, left);
+            guest.nested.save_own_hvip(left);
+        }
         guest.save(guest_tf);
+        Ok(())
+    }
+
+    /// Whether the guest can be a hypervisor.
+    pub(crate) fn has_hypervisor_extension(&self) -> bool {
+        self.state.lock().guest.nested.enabled
+    }
+
+    /// Let the guest be a hypervisor or not. The VMM decides it before the guest
+    /// runs.
+    pub(crate) fn set_hypervisor_extension(&self, enabled: bool) {
+        self.state.lock().guest.set_hypervisor_extension(enabled);
     }
 
     /// Whether the hart has a reason to leave
@@ -333,7 +373,7 @@ impl Riscv64VcpuObject {
         }
         let mut state = self.state.lock();
         self.poll_timer(&mut state.guest);
-        self.irqs.sip() & state.guest.sie() != 0
+        state.guest.is_woken_by(self.irqs.sip())
     }
 
     /// Have the vCPU notice an interrupt that was just recorded, whether it
@@ -345,8 +385,10 @@ impl Riscv64VcpuObject {
 
     /// Puts the hart back into the state in which the current task is inside a
     /// system call that returns to user mode.
-    fn prepare_normal_task(&self, task: &crate::task::Task) {
+    fn prepare_normal_task(&self, task: &crate::task::Task, state: &mut VcpuInternalState) {
         csr::write_hgatp(0);
+        // Other guests expect what every guest has at first.
+        HartConfig::plain(self.vm.time_delta()).load(state.config.take());
         // A pending interrupt that the guest enabled would end every WFI of the
         // host on this hart.
         csr::write_hvip(0);
@@ -363,6 +405,7 @@ impl Drop for Riscv64VcpuObject {
     fn drop(&mut self) {
         #[cfg(feature = "abi-linux")]
         crate::abi::linux::device::kvm::free_vcpu_run_page(self);
+        self.vm.state.lock().shadows.forget(self.id);
     }
 }
 
@@ -467,18 +510,28 @@ impl VcpuObject for Riscv64VcpuObject {
 
         save_host_user_fp(&task, arch.get_cpuid());
         vcpu.guest.load_fp();
-        // Stays loaded across exits that are handled here: no other guest runs
-        // on this hart before run() returns.
-        vm.load_stage2(&mut vcpu.translations, arch.get_cpuid());
+        // What this loads stays loaded across exits that are handled here: no
+        // other guest runs on this hart before run() returns.
+        vcpu.translations.enter(arch.get_cpuid());
         loop {
-            self.enter_guest(&task, &mut vcpu.guest, &mut guest_tf, arch);
-            let exit = arch_guest_trap_handler(&mut guest_tf, vm, &mut vcpu.guest);
-            vcpu.guest.save_trapframe(&guest_tf);
+            let exit = match self.enter_guest(&task, &mut vcpu, &mut guest_tf, arch) {
+                Ok(()) => {
+                    let VcpuInternalState {
+                        guest,
+                        translations,
+                        ..
+                    } = &mut *vcpu;
+                    let exit = arch_guest_trap_handler(&mut guest_tf, vm, guest, translations);
+                    guest.save_trapframe(&guest_tf);
+                    exit
+                }
+                Err(exit) => Some(exit),
+            };
             if let Some(exit) = exit {
                 self.running_cpu.leave();
                 vcpu.guest.save_fp();
                 restore_host_user_fp(&task);
-                self.prepare_normal_task(&task);
+                self.prepare_normal_task(&task, &mut vcpu);
                 return Ok(exit);
             }
         }
@@ -489,6 +542,62 @@ struct VmInternalState {
     vcpus: Vec<(VcpuId, Weak<Riscv64VcpuObject>)>,
     memory_slots: MemorySlotManager,
     vmid: u16,
+    /// The tables for guests of the guest.
+    shadows: Shadows,
+}
+
+/// Returns what reads an entry of the guest's tables at an address that the guest
+/// has in its own table, `root`. The VM's lock must be held while it is in use.
+fn guest_entry_reader(
+    root: &super::mmu::Stage2PageTable,
+) -> impl Fn(u64) -> Option<u64> + Clone + '_ {
+    // Entries that are read one after the other are mostly in one page.
+    let last = Cell::new(None);
+    move |gpa| {
+        let page = match last.get() {
+            Some((of, page)) if of == gpa >> 12 => page,
+            _ => {
+                let (page, _) = look_up_stage2(root, gpa)?;
+                last.set(Some((gpa >> 12, page)));
+                page
+            }
+        };
+        let entry = crate::vm::addr::phys_to_virt(page) + (gpa as usize & 0xff8);
+        // SAFETY: the page stays the guest's while the lock is held.
+        Some(unsafe { core::ptr::read_volatile(entry as *const u64) })
+    }
+}
+
+impl VmInternalState {
+    /// Map more pages near `address` in the shadow of `hgatp`, as far as the guest
+    /// has them at hand. A hypervisor drops all translations each time that its
+    /// guest changes the hart, and a fault for each page would take long.
+    fn map_neighbors(&mut self, vcpu: VcpuId, hgatp: u64, address: u64, translation: &Translation) {
+        let Some(root) = get_stage2_root(self.vmid) else {
+            return;
+        };
+        // SAFETY: same as map_stage2_page; the lock is held.
+        let root = unsafe { &*root };
+        let pages = translation.neighbors(address, guest_entry_reader(root));
+        let pages = pages.filter_map(|(address, translation)| {
+            let (page, writable) = look_up_stage2(root, translation.address)?;
+            Some((address, translation, page, writable))
+        });
+        self.shadows.map_ahead(vcpu, hgatp, pages);
+    }
+
+    /// Take pages of the guest, given by address and size, away from it and its
+    /// guests. `root` is the guest's table.
+    fn unmap(&mut self, root: &mut super::mmu::Stage2PageTable, ranges: &[(u64, u64)]) {
+        let mut is_changed = false;
+        for &(gpa, size) in ranges {
+            is_changed |= unmap_stage2_range(root, gpa, size);
+            is_changed |= self.shadows.memory_changed(gpa, size);
+        }
+        if is_changed {
+            fence_all_harts();
+        }
+    }
 }
 
 pub type Vm = Riscv64VmObject;
@@ -501,6 +610,9 @@ pub struct Riscv64VmObject {
     /// a reference without locking.
     owner_mm: VirtualMemoryManager,
     state: IrqSpinLock<VmInternalState>,
+    /// Counts the fences that one vCPU asked for on others. A page found before one
+    /// may not be put into a shadow after it.
+    shadow_fences: AtomicU64,
     /// How far the guest's clock is ahead of the host's.
     time_delta: AtomicU64,
     irq_events: Arc<crate::hypervisor::irq::InterruptEvents>,
@@ -528,6 +640,7 @@ impl Riscv64VmObject {
         Ok(Self {
             id,
             owner_mm,
+            shadow_fences: AtomicU64::new(0),
             time_delta: AtomicU64::new(0),
             irq_events: crate::hypervisor::irq::InterruptEvents::new(),
             fast_path_flags: AtomicU32::new(0),
@@ -535,6 +648,7 @@ impl Riscv64VmObject {
                 vcpus: Vec::new(),
                 memory_slots: MemorySlotManager::new(),
                 vmid,
+                shadows: Shadows::new(),
             }),
         })
     }
@@ -617,12 +731,152 @@ impl Riscv64VmObject {
         map_stage2_page_at_level(root, gpa, page.paddr, page.writable, state.vmid, 0)
     }
 
-    fn load_stage2(&self, owner: &mut TranslationOwner, hart: usize) {
-        let state = self.state.lock();
-        if let Some(root) = get_stage2_root(state.vmid) {
-            // SAFETY: same as map_stage2_page — root is a valid stage2 page table pointer.
-            let root = unsafe { &*root };
-            load_guest_root_stage2(root, state.vmid, owner, hart);
+    /// Load the table for the guest into the current hart, or the shadow for the
+    /// one that it has in its `hgatp`. `Err` is the exit to make if that fails.
+    pub(super) fn load_translations(
+        &self,
+        vcpu: VcpuId,
+        hgatp: Option<u64>,
+        owner: &mut TranslationOwner,
+    ) -> Result<(), VmExit> {
+        if hgatp.is_none() && owner.has_loaded(OWN_TABLE) {
+            return Ok(());
+        }
+        let mut state = self.state.lock();
+        if let Some(hgatp) = hgatp {
+            return state
+                .shadows
+                .load(vcpu, hgatp, owner)
+                .map_err(|_| VmExit::InternalError);
+        }
+        let root = get_stage2_root(state.vmid).ok_or(VmExit::InternalError)?;
+        // SAFETY: same as map_stage2_page — root is a valid stage2 page table pointer.
+        owner.load(unsafe { &*root }, state.vmid, OWN_TABLE);
+        Ok(())
+    }
+
+    /// Have the page of `gpa` in the guest's own table, if there is memory that
+    /// allows the access, and call `f` with the host page and whether it is
+    /// writable. The VM's lock is held meanwhile, so the page stays.
+    ///
+    /// `Ok(None)` if there is no such memory. `Err` is the exit to make before
+    /// trying again.
+    fn with_page<R>(
+        &self,
+        gpa: u64,
+        write: bool,
+        f: impl FnOnce(&mut VmInternalState, u64, bool) -> R,
+    ) -> Result<Option<R>, VmExit> {
+        // The page may go away before it is found in the table.
+        const ATTEMPTS: usize = 4;
+        for _ in 0..ATTEMPTS {
+            let mut state = self.state.lock();
+            let root = get_stage2_root(state.vmid).ok_or(VmExit::InternalError)?;
+            // SAFETY: same as map_stage2_page; the lock is held.
+            if let Some((page, writable)) = look_up_stage2(unsafe { &*root }, gpa)
+                && (writable || !write)
+            {
+                return Ok(Some(f(&mut state, page, writable)));
+            }
+            drop(state);
+            let Some((slot, generation)) = self.memory_slot_for_mapping(gpa) else {
+                return Ok(None);
+            };
+            if write && slot.flags.readonly {
+                return Ok(None);
+            }
+            let page = self.resolve_slot_page(&slot, gpa, write, generation)?;
+            self.map_stage2_page(gpa, page, generation)
+                .map_err(|_| VmExit::InternalError)?;
+        }
+        Err(VmExit::HostInterrupt)
+    }
+
+    /// Call `f` with the page of `gpa`, which it must not access beyond its end.
+    /// Returns what `with_page` does.
+    pub(super) fn with_guest_page<R>(
+        &self,
+        gpa: u64,
+        write: bool,
+        f: impl FnOnce(*mut u8) -> R,
+    ) -> Result<Option<R>, VmExit> {
+        self.with_page(gpa, write, |_, page, _| {
+            f(crate::vm::addr::phys_to_virt(page) as *mut u8)
+        })
+    }
+
+    /// Map a page into the shadow of `hgatp`, for an access of the guest's guest to
+    /// `address`. The current hart runs `vcpu`.
+    pub(super) fn resolve_nested_page(
+        &self,
+        vcpu: VcpuId,
+        hgatp: u64,
+        address: u64,
+        access: Access,
+    ) -> NestedPage {
+        let fences = self.shadow_fences.load(Ordering::Acquire);
+        let read_entry = |gpa: u64| {
+            let offset = gpa as usize & 0xff8;
+            // SAFETY: the offset is within the page, and aligned.
+            let read =
+                |page: *mut u8| unsafe { core::ptr::read_volatile(page.add(offset).cast::<u64>()) };
+            match self.with_guest_page(gpa, false, read) {
+                Ok(entry) => entry.ok_or(NestedPage::Unreachable),
+                Err(exit) => Err(NestedPage::Exit(exit)),
+            }
+        };
+        let translation = match shadow::translate(hgatp, address, read_entry) {
+            Ok(Some(translation)) if translation.allows(access) => translation,
+            Ok(_) => return NestedPage::Denied,
+            Err(page) => return page,
+        };
+        let write = access == Access::Write;
+        let mapped = self.with_page(translation.address, write, |state, page, writable| {
+            if self.shadow_fences.load(Ordering::Acquire) != fences {
+                // The guest faults again.
+                return Ok::<_, &'static str>(());
+            }
+            state
+                .shadows
+                .map(vcpu, hgatp, address, &translation, page, writable)?;
+            state.map_neighbors(vcpu, hgatp, address, &translation);
+            Ok(())
+        });
+        match mapped {
+            Ok(Some(Ok(()))) => NestedPage::Mapped,
+            Ok(Some(Err(_))) => NestedPage::Exit(VmExit::InternalError),
+            Ok(None) => NestedPage::Device(translation.address),
+            Err(exit) => NestedPage::Exit(exit),
+        }
+    }
+
+    /// Do an HFENCE.GVMA for `vcpu`, which the current hart runs.
+    pub(super) fn fence_own_shadows(
+        &self,
+        vcpu: VcpuId,
+        vmid: Option<u64>,
+        range: Option<(u64, u64)>,
+    ) {
+        let mut state = self.state.lock();
+        let Some(root) = get_stage2_root(state.vmid) else {
+            return;
+        };
+        // SAFETY: same as map_stage2_page; the lock is held.
+        let read = guest_entry_reader(unsafe { &*root });
+        state.shadows.fence_own(vcpu, vmid, range, read);
+    }
+
+    /// Do an HFENCE.GVMA for `[start, end)` on `harts`.
+    pub(super) fn fence_shadows(
+        &self,
+        harts: &[Arc<Riscv64VcpuObject>],
+        vmid: Option<u64>,
+        range: (u64, u64),
+    ) {
+        let vcpus: Vec<VcpuId> = harts.iter().map(|hart| hart.id).collect();
+        self.shadow_fences.fetch_add(1, Ordering::AcqRel);
+        if self.state.lock().shadows.clear(&vcpus, vmid, range) {
+            fence_all_harts();
         }
     }
 
@@ -734,7 +988,8 @@ impl Riscv64VmObject {
             && let Some(root) = get_stage2_root(state.vmid)
         {
             // SAFETY: same as map_stage2_page; the lock is held.
-            unmap_stage2_range(unsafe { &mut *root }, old.guest_phys_addr, old.memory_size);
+            let root = unsafe { &mut *root };
+            state.unmap(root, &[(old.guest_phys_addr, old.memory_size)]);
         }
         Ok(())
     }
@@ -751,10 +1006,8 @@ impl HostMappingObserver for Riscv64VmObject {
         let Some(root) = get_stage2_root(state.vmid) else {
             return;
         };
-        for (gpa, size) in ranges {
-            // SAFETY: same as map_stage2_page; the lock is held.
-            unmap_stage2_range(unsafe { &mut *root }, gpa, size);
-        }
+        // SAFETY: same as map_stage2_page; the lock is held.
+        state.unmap(unsafe { &mut *root }, &ranges);
     }
 }
 

@@ -4,6 +4,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use super::nacl;
 use super::reg_index::reg;
 use super::vm::{Boot, Vcpu};
 use crate::hypervisor::types::{FirmwareCall, InterruptType};
@@ -30,7 +31,9 @@ const SBI_2_0: u64 = 2 << 24;
 pub(crate) enum SbiError {
     NotSupported = -2,
     InvalidParameter = -3,
+    InvalidAddress = -5,
     AlreadyAvailable = -6,
+    NoSharedMemory = -9,
 }
 
 /// What a call leads to.
@@ -87,6 +90,7 @@ fn call(
     if extension != extension::BASE && !is_enabled(extension) {
         return Outcome::Return(Err(SbiError::NotSupported));
     }
+    let is_hypervisor = vcpu.has_hypervisor_extension();
     match extension {
         extension::BASE => Outcome::Return(match function {
             0 => Ok(SBI_2_0),
@@ -94,7 +98,14 @@ fn call(
             1 | 2 | 4..=6 => Ok(0),
             3 => {
                 let queried = arguments[0];
-                Ok((queried == extension::BASE || is_enabled(queried)).into())
+                let is_available = match queried {
+                    extension::BASE => true,
+                    // The guest gets here only for this question: `trap` handles
+                    // the calls.
+                    nacl::NACL => vcpu.has_hypervisor_extension(),
+                    _ => is_enabled(queried),
+                };
+                Ok(is_available.into())
             }
             _ => Err(SbiError::NotSupported),
         }),
@@ -108,11 +119,25 @@ fn call(
             }
             0
         })),
-        // FENCE.I and SFENCE.VMA, for some or all addresses. The rest is for
-        // guests that are hypervisors.
-        extension::RFENCE if function <= 2 => {
+        // FENCE.I and SFENCE.VMA, for some or all addresses, and HFENCE.VVMA.
+        extension::RFENCE if function <= 2 || is_hypervisor && matches!(function, 5 | 6) => {
             Outcome::Return(harts(vcpu, arguments).map(|harts| {
                 super::vm::fence_harts(&harts);
+                0
+            }))
+        }
+        // HFENCE.GVMA, with and without a VMID.
+        extension::RFENCE if is_hypervisor && matches!(function, 3 | 4) => {
+            let argument = |index| vcpu.get_reg(index).unwrap_or(0);
+            let [start, size, vmid] = [reg::A2, reg::A3, reg::A4].map(argument);
+            let range = if size == u64::MAX || start == 0 && size == 0 {
+                (0, u64::MAX)
+            } else {
+                (start, start.saturating_add(size))
+            };
+            Outcome::Return(harts(vcpu, arguments).map(|harts| {
+                let vmid = (function == 3).then_some(vmid);
+                vcpu.vm().fence_shadows(&harts, vmid, range);
                 0
             }))
         }

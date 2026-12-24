@@ -176,7 +176,7 @@ Current implementation has the following limitations:
 - No MSIs or GSI routing
 - No device passthrough
 - No IOMMU support
-- No nested virtualization
+- Nested virtualization only on RISC-V
 - No live migration
 
 See [Implementation Status](status.md) for details.

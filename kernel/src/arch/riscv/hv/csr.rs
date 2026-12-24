@@ -2,7 +2,7 @@
 
 use core::arch::asm;
 
-use crate::arch::hv::csr;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 macro_rules! csr_read {
     ($name:ident, $csr:literal) => {
@@ -115,6 +115,42 @@ csr_write!(write_senvcfg, "0x10a");
 csr_read!(read_scause, "scause");
 csr_read!(read_stval, "stval");
 csr_read!(read_sepc, "sepc");
+
+/// Set bits of `sstatus`.
+pub(super) fn set_sstatus(bits: u64) {
+    // SAFETY: the callers restore bits that `clear_sstatus` cleared.
+    unsafe { asm!("csrs sstatus, {0}", in(reg) bits, options(nostack)) };
+}
+
+/// Clear bits of `sstatus`. Returns its old value.
+pub(super) fn clear_sstatus(bits: u64) -> u64 {
+    let old: u64;
+    // SAFETY: the callers clear only the state of the FP and vector units, which
+    // no one uses until it is restored.
+    unsafe { asm!("csrrc {0}, sstatus, {1}", out(reg) old, in(reg) bits, options(nostack)) };
+    old
+}
+
+/// The modes that `satp` may have, one bit each.
+static SATP_MODES: AtomicU64 = AtomicU64::new(0);
+
+/// Find the modes of `satp` that the hart has, by trying them in `vsatp`. No
+/// guest may be loaded.
+pub(super) fn find_satp_modes() {
+    let mut modes = 0;
+    for mode in [0u64, 8, 9, 10] {
+        write_vsatp(mode << 60);
+        if read_vsatp() >> 60 == mode {
+            modes |= 1 << mode;
+        }
+    }
+    SATP_MODES.store(modes, Ordering::Relaxed);
+}
+
+/// Whether a write of `mode` to `satp` has an effect.
+pub(super) fn has_satp_mode(mode: u64) -> bool {
+    SATP_MODES.load(Ordering::Relaxed) >> mode & 1 != 0
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]

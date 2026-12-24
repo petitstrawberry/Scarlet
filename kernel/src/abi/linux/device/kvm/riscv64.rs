@@ -126,6 +126,7 @@ const KVM_RISCV_ISA_EXT_A: usize = 0;
 const KVM_RISCV_ISA_EXT_C: usize = 1;
 const KVM_RISCV_ISA_EXT_D: usize = 2;
 const KVM_RISCV_ISA_EXT_F: usize = 3;
+const KVM_RISCV_ISA_EXT_H: usize = 4;
 const KVM_RISCV_ISA_EXT_I: usize = 5;
 const KVM_RISCV_ISA_EXT_M: usize = 6;
 
@@ -139,7 +140,8 @@ const KVM_RISCV_SBI_EXT_DBCN: usize = 9;
 const KVM_RISCV_SBI_EXT_SUSP: usize = 11;
 
 /// RV64 with A, C, D, F, I and M, supervisor and user mode, as in `misa`.
-const DEFAULT_ISA: u64 = 0x14112d;
+const DEFAULT_ISA: u64 = 0x14112d | ISA_H;
+const ISA_H: u64 = 1 << 7;
 const DEFAULT_SATP_MODE: u64 = 8;
 
 #[derive(Clone, Copy)]
@@ -204,12 +206,14 @@ fn get_vcpu_states() -> &'static IrqRwSpinLock<Vec<KvmRiscvVcpuStateEntry>> {
     KVM_RISCV_VCPU_STATES.call_once(|| IrqRwSpinLock::new(Vec::new()))
 }
 
-/// The ISA extensions that every guest has.
+/// The ISA extensions that guests have. Only the hypervisor extension can really
+/// be taken away.
 const SUPPORTED_ISA: [u64; 2] = [
     1 << KVM_RISCV_ISA_EXT_A
         | 1 << KVM_RISCV_ISA_EXT_C
         | 1 << KVM_RISCV_ISA_EXT_D
         | 1 << KVM_RISCV_ISA_EXT_F
+        | 1 << KVM_RISCV_ISA_EXT_H
         | 1 << KVM_RISCV_ISA_EXT_I
         | 1 << KVM_RISCV_ISA_EXT_M,
     0,
@@ -447,6 +451,19 @@ pub fn get_one_reg(vcpu: &dyn VcpuObject, id: u64) -> Result<u128, Errno> {
     Ok(value.into())
 }
 
+/// Give the guest the hypervisor extension, or take it away, as the VMM set the
+/// two registers that tell of it.
+fn apply_hypervisor_extension(vcpu: &dyn VcpuObject) -> Result<(), Errno> {
+    let enabled = with_vcpu_state(vcpu, |state| {
+        state.config.isa & ISA_H != 0 && get_bitmap_bit(&state.isa_ext, KVM_RISCV_ISA_EXT_H) != 0
+    });
+    let hart = arch_vcpu(vcpu)?;
+    if hart.has_hypervisor_extension() != enabled {
+        hart.set_hypervisor_extension(enabled);
+    }
+    Ok(())
+}
+
 pub fn set_one_reg(vcpu: &dyn VcpuObject, id: u64, value: u128) -> Result<(), Errno> {
     let reg_type = one_reg_type(id)?;
     let value = value as u64;
@@ -466,7 +483,8 @@ pub fn set_one_reg(vcpu: &dyn VcpuObject, id: u64, value: u128) -> Result<(), Er
             }
             *field = value;
             Ok(())
-        }),
+        })
+        .and_then(|()| apply_hypervisor_extension(vcpu)),
         (KVM_REG_RISCV_CORE, _) if kvm_reg_offset(id) == KVM_REG_RISCV_CORE_MODE => {
             if !matches!(value, KVM_RISCV_MODE_U | KVM_RISCV_MODE_S) {
                 return Err(EINVAL);
@@ -512,7 +530,8 @@ pub fn set_one_reg(vcpu: &dyn VcpuObject, id: u64, value: u128) -> Result<(), Er
                 _ => return Err(ENOENT),
             }
             Ok(())
-        }),
+        })
+        .and_then(|()| apply_hypervisor_extension(vcpu)),
         (KVM_REG_RISCV_SBI_EXT, subtype) => with_vcpu_state(vcpu, |state| {
             match subtype {
                 KVM_REG_RISCV_SBI_SINGLE if get_u64_bit(SUPPORTED_SBI, index) != 0 => {
@@ -764,6 +783,23 @@ mod tests {
             let value = value.unwrap_or_else(|error| panic!("get {:#x}: {:?}", id, error));
             assert_eq!(set_one_reg(vcpu.as_ref(), id, value), Ok(()), "{:#x}", id);
         }
+        free_vcpu_state(vcpu.as_ref());
+    }
+
+    #[test_case]
+    fn a_vmm_can_take_the_hypervisor_extension_away() {
+        let vcpu = vcpu();
+        let hart = vcpu.as_arch().unwrap();
+        let id = |reg_type, index| KVM_REG_RISCV | KVM_REG_SIZE_U64 | reg_type | index;
+        let extension = id(KVM_REG_RISCV_ISA_EXT, KVM_RISCV_ISA_EXT_H as u64);
+        let isa = id(KVM_REG_RISCV_CONFIG, KVM_REG_RISCV_CONFIG_ISA);
+        assert!(hart.has_hypervisor_extension());
+        set_one_reg(vcpu.as_ref(), extension, 0).unwrap();
+        assert!(!hart.has_hypervisor_extension());
+        set_one_reg(vcpu.as_ref(), extension, 1).unwrap();
+        assert!(hart.has_hypervisor_extension());
+        set_one_reg(vcpu.as_ref(), isa, (DEFAULT_ISA & !ISA_H).into()).unwrap();
+        assert!(!hart.has_hypervisor_extension());
         free_vcpu_state(vcpu.as_ref());
     }
 
