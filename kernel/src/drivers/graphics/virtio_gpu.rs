@@ -827,8 +827,9 @@ impl VirtioGpuControl {
     fn gpu_backend_info(&self) -> GpuBackendInfo {
         let negotiated_features = *self.negotiated_features.read();
         // Preserve the original 12-byte prefix. Optional words expose the host
-        // anisotropy limit (IEEE f32 bits), then kernel transfer capabilities.
-        let mut opaque_info = [0u8; 20];
+        // anisotropy limit (IEEE f32 bits), kernel transfer capabilities, then the
+        // host's v1 feature bits as they are on the wire.
+        let mut opaque_info = [0u8; 24];
         opaque_info[..8].copy_from_slice(&negotiated_features.to_le_bytes());
         let acceleration_usable = self.acceleration_usable();
         let dialect_count = if acceleration_usable {
@@ -838,11 +839,12 @@ impl VirtioGpuControl {
         };
         opaque_info[8..12].copy_from_slice(&dialect_count.to_le_bytes());
         if acceleration_usable {
-            let (anisotropy, float_color) = self.virgl_color_metadata(dialect_count);
+            let (anisotropy, float_color, features) = self.virgl_color_metadata(dialect_count);
             opaque_info[12..16].copy_from_slice(&anisotropy.to_le_bytes());
             // Flag 0: D32 transfers. Flag 1: RGBA16F/RGBA32F sampled render targets.
             opaque_info[16..20]
                 .copy_from_slice(&(1u32 | (u32::from(float_color) << 1)).to_le_bytes());
+            opaque_info[20..24].copy_from_slice(&features.to_le_bytes());
         }
 
         let state = if *self.transport_ready.read() {
@@ -880,7 +882,7 @@ impl VirtioGpuControl {
         )
     }
 
-    fn virgl_color_metadata(&self, count: u32) -> (u32, bool) {
+    fn virgl_color_metadata(&self, count: u32) -> (u32, bool, u32) {
         // Stable wire offset in virgl_caps_v2, not a native Rust/C layout.
         // Only transport opaque host metadata; filtering policy stays in userspace.
         const END: usize = 764;
@@ -913,10 +915,12 @@ impl VirtioGpuControl {
                 let float_color = [31, 94]
                     .into_iter()
                     .all(|f| supported(4, f) && supported(68, f));
-                return (anisotropy, float_color);
+                // virgl_caps_v1.bset follows max_version and four format masks.
+                let features = u32::from_le_bytes(caps[260..264].try_into().unwrap());
+                return (anisotropy, float_color, features);
             }
         }
-        (0, false)
+        (0, false, 0)
     }
 
     fn get_backend_dialect_info(

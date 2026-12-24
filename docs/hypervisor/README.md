@@ -107,6 +107,11 @@ qemu-system-riscv64 -machine virt -cpu host -accel kvm -smp 2 -m 256 \
     -nographic -kernel Image -initrd initramfs.cpio.gz -append "console=ttyS0"
 ```
 
+With `-device virtio-gpu-gl-pci -display gtk,gl=on`, the guest's GL can reach
+Scarlet's GPU: start QEMU with `scarlet-qemu-gl` from the Linux graphics runtime,
+which runs virglrenderer on Mesa Zink and the SGFX Vulkan driver. Guests get
+GL 2.1.
+
 ### Programmatic Usage
 
 ```rust
