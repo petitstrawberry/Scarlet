@@ -1,6 +1,7 @@
 //! Guest MMU management for RISC-V H-extension
 
-use super::csr::{write_hgatp, write_vsatp};
+use super::csr::{read_hgatp, vmid_bits, write_hgatp, write_vsatp};
+use super::nacl_client;
 use crate::environment::MAX_NUM_CPUS;
 use crate::sync::{IrqRwSpinLock, Once};
 use alloc::vec::Vec;
@@ -16,8 +17,8 @@ use crate::vm::addr::{phys_to_virt, virt_to_phys};
 const PAGE_SIZE: usize = 4096;
 const STAGE2_ROOT_SIZE: usize = 16384;
 const STAGE2_PPN_MASK: u64 = 0x0fff_ffff_ffff;
-const HGATP_VMID_SHIFT: u32 = 44;
-const HGATP_VMID_MASK: u64 = 0x3fff;
+pub(super) const HGATP_VMID_SHIFT: u32 = 44;
+pub(super) const HGATP_VMID_MASK: u64 = 0x3fff;
 pub const STAGE2_MAX_PAGE_LEVEL: usize = 3;
 
 static STAGE2_ROOTS: Once<IrqRwSpinLock<HashMap<u16, usize>>> = Once::new();
@@ -145,8 +146,13 @@ fn allocate_stage2_table(vmid: u16) -> *mut PageTable {
     ptr
 }
 
-/// Discards the G-stage translations of all VMs on this hart.
+/// Discards the G-stage translations of all VMs on this hart, before it enters a
+/// guest again.
 pub(super) fn hfence_gvma_all() {
+    if let Some(shared) = nacl_client::current() {
+        shared.fence_guest_memory();
+        return;
+    }
     // SAFETY: the fence only discards cached translations.
     unsafe { asm!("hfence.gvma zero, zero", options(nostack)) };
 }
@@ -157,18 +163,15 @@ pub(super) fn fence_i() {
     unsafe { core::arch::asm!("fence.i", options(nostack)) };
 }
 
-/// Discards the VS-stage translations of the VMID in `hgatp` on this hart.
+/// Discards the VS-stage translations of the VMID in `hgatp` on this hart, before
+/// it enters a guest again.
 fn hfence_vvma_all() {
+    if let Some(shared) = nacl_client::current() {
+        shared.fence_guest();
+        return;
+    }
     // SAFETY: the fence only discards cached translations.
     unsafe { asm!("hfence.vvma zero, zero", options(nostack)) };
-}
-
-pub fn read_hgatp() -> u64 {
-    let val: u64;
-    unsafe {
-        asm!("csrr {0}, hgatp", out(reg) val);
-    }
-    val
 }
 
 pub fn verify_hgatp_stage2(expected_pagetable: &Stage2PageTable, vmid: u16) {
@@ -290,12 +293,12 @@ impl TranslationOwner {
     /// be the table's.
     pub(super) fn load(&mut self, pagetable: &Stage2PageTable, vmid: u16, serial: u64) {
         let ppn = virt_to_phys(pagetable as *const _ as usize) >> 12;
-        let vmid = vmid as u64 & HGATP_VMID_MASK;
+        // Reading hgatp to see what became of the VMID may be an exit to a host.
+        let vmid = vmid as u64 & vmid_bits();
         // The hart may translate ahead with any combination of the two that it
         // sees. The guest entry loads vsatp.
         write_vsatp(0);
         write_hgatp((9u64 << 60) | (vmid << HGATP_VMID_SHIFT) | (ppn as u64));
-        let vmid = (read_hgatp() >> HGATP_VMID_SHIFT) & HGATP_VMID_MASK;
         match self.remember(vmid, serial) {
             Stale::Nothing => {}
             Stale::Guest => hfence_vvma_all(),

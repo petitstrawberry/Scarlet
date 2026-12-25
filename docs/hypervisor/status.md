@@ -84,6 +84,12 @@ filled on demand (`shadow.rs`).
 | NACL `SYNC_CSR`, `SYNC_HFENCE`, `SYNC_SRET`, `AUTOSWAP_CSR` | ✅ | Linux KVM uses them on its own |
 | Turning the H extension off | ✅ | `KVM_REG_RISCV_ISA_EXT`; NACL goes with it |
 
+SHV uses NACL itself when its host has all four features, as in Scarlet on Scarlet
+(`nacl_client.rs`). What it writes to CSRs, and its fences, then wait in shared
+memory for the one `SYNC_SRET` that enters its guest. Only `hvip`, when it changed
+and the vCPU leaves to the VMM, and accesses to guest memory with HLV need a call of
+their own.
+
 Limits:
 
 - Shadow tables map 4 KiB pages, whatever the sizes in the other two tables.

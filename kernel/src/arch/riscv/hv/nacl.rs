@@ -12,6 +12,7 @@ use super::nested::number;
 use super::sbi::SbiError;
 use super::vm::Riscv64VmObject;
 use crate::arch::Trapframe;
+use crate::hypervisor::types::VmExit;
 
 /// Extension ID.
 pub const NACL: u64 = 0x4E41_434C;
@@ -19,22 +20,22 @@ pub const NACL: u64 = 0x4E41_434C;
 /// The first page is for the features, and an array of CSRs follows.
 const PAGE: u64 = 4096;
 const CSRS: usize = 1024;
-const CSRS_PER_PAGE: usize = 512;
-const PAGES: u64 = 1 + (CSRS / CSRS_PER_PAGE) as u64;
+pub(super) const CSRS_PER_PAGE: usize = 512;
+pub(super) const PAGES: u64 = 1 + (CSRS / CSRS_PER_PAGE) as u64;
 
 // In the first page, in words.
-const REGISTERS: usize = 0;
-const AUTOSWAP_FLAGS: usize = 0x200 / 8;
-const AUTOSWAP_HSTATUS: usize = AUTOSWAP_FLAGS + 1;
-const FENCES: usize = 0x800 / 8;
-const DIRTY: usize = 0xf80 / 8;
+pub(super) const REGISTERS: usize = 0;
+pub(super) const AUTOSWAP_FLAGS: usize = 0x200 / 8;
+pub(super) const AUTOSWAP_HSTATUS: usize = AUTOSWAP_FLAGS + 1;
+pub(super) const FENCES: usize = 0x800 / 8;
+pub(super) const DIRTY: usize = 0xf80 / 8;
 
-const FENCE_WORDS: usize = 4;
-const MAX_FENCES: usize = (DIRTY - FENCES) / FENCE_WORDS;
-const DIRTY_WORDS: usize = CSRS / 64;
+pub(super) const FENCE_WORDS: usize = 4;
+pub(super) const MAX_FENCES: usize = (DIRTY - FENCES) / FENCE_WORDS;
+pub(super) const DIRTY_WORDS: usize = CSRS / 64;
 
-const FLAG_HSTATUS: u64 = 1 << 0;
-const FENCE_PENDING: u64 = 1 << 63;
+pub(super) const FLAG_HSTATUS: u64 = 1 << 0;
+pub(super) const FENCE_PENDING: u64 = 1 << 63;
 
 const ALL: u64 = u64::MAX;
 
@@ -57,7 +58,7 @@ impl SharedPage {
 }
 
 /// The place of a CSR in the array.
-fn csr_index(csr: u32) -> usize {
+pub(super) fn csr_index(csr: u32) -> usize {
     ((csr & 0xc00) >> 2 | csr & 0xff) as usize
 }
 
@@ -136,13 +137,24 @@ fn swap_hstatus(guest: &mut GuestVcpu, shared: &SharedPage) {
     }
 }
 
-/// Handle a call of the extension. The trapframe's PC is past the ECALL.
+/// Handle a call of the extension. The trapframe's PC is past the ECALL. Returns
+/// the exit to make before the guest tries again.
 pub(super) fn handle_call(
     vm: &Riscv64VmObject,
     guest: &mut GuestVcpu,
     translations: &mut TranslationOwner,
     trapframe: &mut Trapframe,
-) {
+) -> Option<VmExit> {
+    // The host may have taken the memory away. It has to be there before anything
+    // is taken out of it.
+    if let Some(base) = guest.nested.shared_memory {
+        for page in 0..PAGES {
+            if let Err(exit) = vm.with_guest_page(base + page * PAGE, true, |_| ()) {
+                trapframe.set_pc(trapframe.get_current_pc().wrapping_sub(4));
+                return Some(exit);
+            }
+        }
+    }
     let argument = |index: usize| trapframe.regs.reg[index] as u64;
     let (function, arguments) = (argument(16), [argument(10), argument(11), argument(12)]);
     let result = match function {
@@ -152,7 +164,7 @@ pub(super) fn handle_call(
         2 => sync_csrs(vm, guest, arguments[0]),
         3 => sync_fences(vm, guest, translations, arguments[0]),
         4 => match enter_guest(vm, guest, translations, trapframe) {
-            Ok(()) => return,
+            Ok(()) => return None,
             Err(error) => Err(error),
         },
         _ => Err(SbiError::NotSupported),
@@ -163,6 +175,7 @@ pub(super) fn handle_call(
     };
     trapframe.regs.reg[10] = error as usize;
     trapframe.regs.reg[11] = value as usize;
+    None
 }
 
 fn share_memory(

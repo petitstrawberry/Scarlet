@@ -13,7 +13,7 @@ use super::reg_index::reg;
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct GuestVcpu {
-    iregs: IntRegisters,
+    pub(super) iregs: IntRegisters,
     pub(super) csrs: GuestCsrState,
     pc: u64,
     fpu: FpuContext,

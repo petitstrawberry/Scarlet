@@ -13,10 +13,11 @@ use super::mmu::{
     get_stage2_root, init_stage2, look_up_stage2, map_stage2_page_at_level, unmap_stage2_range,
     verify_hgatp_stage2,
 };
+use super::nacl_client;
 use super::nested::{self, HartConfig};
 use super::reg_index::reg;
 use super::shadow::{self, Access, NestedPage, Shadows, Translation};
-use super::switch::arch_run_guest_loop;
+use super::switch::run_guest;
 use super::trap::arch_guest_trap_handler;
 use crate::arch::{
     Arch, Mode, Trapframe, get_kernel_trapvector_paddr, set_next_mode, set_trapvector,
@@ -331,10 +332,10 @@ impl Riscv64VcpuObject {
         guest.swap_shared_csrs();
         let disabled_units = guest.nested.disabled_units();
         let disabled_units = csr::clear_sstatus(disabled_units) & disabled_units;
-        // SAFETY: arch_run_guest_loop switches to guest mode and back;
+        // SAFETY: run_guest switches to guest mode and back;
         // it restores host state before returning. guest_tf is a stack-
         // allocated Trapframe that survives the guest entry/exit cycle.
-        unsafe { arch_run_guest_loop(guest_tf, guest, arch) };
+        unsafe { run_guest(guest_tf, guest, arch) };
         csr::set_sstatus(disabled_units);
         guest.swap_shared_csrs();
         let left = csr::read_hvip();
@@ -392,6 +393,7 @@ impl Riscv64VcpuObject {
         // A pending interrupt that the guest enabled would end every WFI of the
         // host on this hart.
         csr::write_hvip(0);
+        nacl_client::sync_interrupts();
         let mut task_vcpu = task.vcpu.lock();
         task_vcpu.set_mode(crate::arch::Mode::User);
         set_next_mode(task_vcpu.get_mode());

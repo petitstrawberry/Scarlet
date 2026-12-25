@@ -8,7 +8,7 @@ use crate::arch::hv::guest_vcpu::GuestVcpu;
 use crate::arch::hv::mmu::TranslationOwner;
 use crate::arch::hv::reg_index::reg;
 use crate::arch::hv::vm::Riscv64VmObject;
-use crate::arch::hv::{nacl, nested};
+use crate::arch::hv::{nacl, nacl_client, nested};
 use crate::hypervisor::types::{MmioExtend, VmExit};
 
 pub(super) const INST_WFI: u32 = 0x1050_0073;
@@ -180,6 +180,18 @@ fn load_extension(store: bool, unsigned: bool) -> MmioExtend {
 /// `None` if the guest cannot fetch it. It just did, so its mapping has changed
 /// since. The guest then has to try again, to get the fault itself.
 pub(super) fn read_guest_instruction(pc: u64) -> Option<u32> {
+    with_guest_state(|| fetch_guest_instruction(pc))
+}
+
+/// Run `f`, which uses `guest_access`.
+pub(super) fn with_guest_state<R>(f: impl FnOnce() -> R) -> R {
+    match nacl_client::current() {
+        Some(shared) => shared.with_guest_state(f),
+        None => f(),
+    }
+}
+
+fn fetch_guest_instruction(pc: u64) -> Option<u32> {
     let low = read_guest_halfword(pc)?;
     if low & 0x3 != 0x3 {
         return Some(u32::from(low));
@@ -245,8 +257,8 @@ macro_rules! guest_access {
             Err($crate::arch::hv::trap::AccessTrap {
                 cause: csr::read_scause(),
                 value: csr::read_stval(),
-                guest_address: csr::read_htval(),
-                instruction: csr::read_htinst(),
+                guest_address: csr::read_hart_htval(),
+                instruction: csr::read_hart_htinst(),
             })
         }
     }};
@@ -401,8 +413,7 @@ fn arch_guest_trap_handler_inner(
             let epc = csr::read_sepc();
             trapframe.set_pc(epc.wrapping_add(4));
             if guest.nested.enabled && trapframe.regs.reg[reg::A7] as u64 == nacl::NACL {
-                nacl::handle_call(vm, guest, translations, trapframe);
-                return None;
+                return nacl::handle_call(vm, guest, translations, trapframe);
             }
             Some(VmExit::FirmwareCall { epc })
         }
@@ -457,25 +468,11 @@ pub fn arch_guest_trap_handler(
 pub const HSTATUS_SPV: u64 = 1 << 7;
 
 pub fn is_from_guest() -> bool {
-    let hstatus: u64;
-    // SAFETY: reading a RISC-V CSR (hstatus) has no side effects.
-    unsafe {
-        asm!("csrr {0}, hstatus", out(reg) hstatus);
-    }
-    (hstatus & HSTATUS_SPV) != 0
+    csr::read_hstatus() & HSTATUS_SPV != 0
 }
 
 pub fn clear_guest_mode() {
-    let hstatus: u64;
-    // SAFETY: reading then writing hstatus.SPv to 0 is a valid privilege
-    // mode transition operation in HS-mode.
-    unsafe {
-        asm!("csrr {0}, hstatus", out(reg) hstatus);
-    }
-    let hstatus = hstatus & !HSTATUS_SPV;
-    unsafe {
-        asm!("csrw hstatus, {0}", in(reg) hstatus);
-    }
+    csr::set_guest_mode(false);
 }
 
 #[cfg(test)]

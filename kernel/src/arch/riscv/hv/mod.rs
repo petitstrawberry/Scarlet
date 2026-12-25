@@ -4,6 +4,7 @@ pub mod csr;
 pub mod guest_vcpu;
 pub mod mmu;
 pub(crate) mod nacl;
+mod nacl_client;
 mod nested;
 pub mod reg_index;
 pub(crate) mod sbi;
@@ -87,6 +88,7 @@ pub fn init_hv_per_cpu(cpu_id: usize) {
 
     // VS-mode CSRs
     csr::find_satp_modes();
+    csr::find_vmid_bits();
     write_vsatp(0);
     write_vsscratch(0);
     write_vsip(0);
@@ -94,4 +96,7 @@ pub fn init_hv_per_cpu(cpu_id: usize) {
     write_vstval(0);
     write_vstvec(0);
     write_vsepc(0);
+
+    // From here on, the CSRs may be in memory.
+    nacl_client::init(cpu_id);
 }

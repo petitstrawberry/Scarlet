@@ -845,7 +845,7 @@ fn access_guest_memory(
     csr::write_hstatus(hstatus & !HSTATUS_SPVP | guest.nested.hstatus & HSTATUS_SPVP);
     let mut result = Some(VmExit::HostInterrupt);
     for _ in 0..ATTEMPTS {
-        let fault = match access.kind.perform(address, value) {
+        let fault = match trap::with_guest_state(|| access.kind.perform(address, value)) {
             Ok(loaded) => {
                 if !access.kind.is_store() {
                     set_register(trapframe, access.data, loaded);
