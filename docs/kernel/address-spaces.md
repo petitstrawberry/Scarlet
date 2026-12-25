@@ -39,7 +39,8 @@ defines the structures and constants, and the
 An `AddressSpaceMapping` names a shared memory object, a range in it, an address
 and permissions. Address, length and offset are page-aligned, and the
 permissions cannot exceed those of the object. A hosted kernel refuses a mapping
-that is both writable and executable. One call takes up to 1024 mappings. If it fails, any of them can be in place.
+that is both writable and executable. One call takes up to 1024 mappings.
+If it fails, any of them can be in place.
 
 - An address space lives as long as a handle to it exists or a thread is inside.
 - A mapping keeps its memory alive, also after the handle to it is closed.
