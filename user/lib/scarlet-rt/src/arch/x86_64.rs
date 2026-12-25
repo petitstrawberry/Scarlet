@@ -2,23 +2,33 @@ use core::arch::naked_asm;
 
 use crate::{env, exit};
 
-/// Scarlet Native x86-64 entry trampoline.
-///
-/// The loader enters with argc in RDI, argv in RSI and the stack pointer
-/// aligned to 16 bytes. The call gives `_start` the alignment that a function
-/// expects.
+/// Scarlet Native x86-64 entry point of programs linked with the repository's
+/// linker script, which places `.init` first.
 #[unsafe(link_section = ".init")]
 #[unsafe(export_name = "_entry")]
 #[unsafe(naked)]
 pub extern "C" fn _entry() {
-    naked_asm!("xor ebp, ebp", "call _start", "ud2");
+    naked_asm!("jmp _start");
+}
+
+/// Scarlet Native x86-64 process entry point.
+///
+/// The `x86_64-unknown-scarlet` target links programs with this entry, without
+/// `_entry`. The loader enters with argc in RDI, argv in RSI and the stack
+/// pointer aligned to 16 bytes. The call gives `start` the alignment that a
+/// function expects.
+#[unsafe(link_section = ".init")]
+#[unsafe(export_name = "_start")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
+    naked_asm!("xor ebp, ebp", "call {start}", "ud2", start = sym start);
 }
 
 unsafe extern "Rust" {
     fn main() -> i32;
 }
 
-/// Scarlet Native x86-64 process entry point.
+/// Start the program.
 ///
 /// # Arguments
 ///
@@ -29,9 +39,7 @@ unsafe extern "Rust" {
 ///
 /// The loader must provide `argc` and `argv` according to the Scarlet Native
 /// process-start ABI.
-#[unsafe(link_section = ".init")]
-#[unsafe(export_name = "_start")]
-pub unsafe extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
+unsafe extern "C" fn start(argc: usize, argv: *const *const u8) -> ! {
     // envp starts right after argv[], which has argc + 1 entries with its null.
     let envp = if argv.is_null() {
         core::ptr::null()
@@ -41,7 +49,7 @@ pub unsafe extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         unsafe { argv.add(argc + 1) }
     };
 
-    // SAFETY: `_start` is only entered by the Scarlet ABI loader, which sets up
+    // SAFETY: `start` is only entered by the Scarlet ABI loader, which sets up
     // argc/argv/envp before transferring control.
     unsafe {
         env::init_env(argc, argv, envp);
