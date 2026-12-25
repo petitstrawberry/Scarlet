@@ -4,7 +4,7 @@ This page describes Scarlet's implemented layout, reviewed on 2026-09-06.
 It is not a table of every address an ISA could support. The source of truth
 is [environment](../../kernel/src/environment.rs), the
 [address helpers](../../kernel/src/vm/addr.rs), and the selected BSP linker
-script. Both current ports use 4 KiB pages.
+script. All current ports use 4 KiB pages.
 
 ## Common kernel regions
 
@@ -84,8 +84,10 @@ lower half” on both architectures. Its existing stack policy differs:
 | `USER_STACK_END` (exclusive) | `0xffff_ffff_ffff_f000` | `0x0000_7fff_ffff_0000` |
 
 RISC-V retains a high-VA user-stack convention below the trampoline. AArch64
-places the user stack below its lower-range `VMMAX`, while kernel stack and
-trampoline infrastructure remain in the upper range. Page-table selection and
+and x86-64 place the user stack below their lower-range `VMMAX`, while kernel stack and
+trampoline infrastructure remain in the upper range. x86-64 also leaves the
+last page of the lower half unused, so its `USER_STACK_END` is
+`0x0000_7fff_fffe_f000`. Page-table selection and
 permissions, not the phrase “higher half” alone, determine accessibility.
 
 [environment/riscv64.rs](../../kernel/src/environment/riscv64.rs) and

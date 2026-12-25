@@ -650,6 +650,8 @@ impl TransparentExecutor {
         // spawned child must never change the caller's return address space.
         if crate::task::mytask().is_some_and(|current| core::ptr::eq(&*current, task)) {
             crate::arch::get_cpu().set_next_address_space(task.vm_manager.get_asid());
+            // Likewise for the floating-point registers of the old program.
+            crate::arch::task_context::restore_user_fpu(task);
         }
         drop(commit_guard);
         drop(mappings);

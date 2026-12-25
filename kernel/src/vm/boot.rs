@@ -190,6 +190,21 @@ fn boot_map_page(
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+fn boot_map_page(
+    root: *mut ArchPageTable,
+    vaddr: usize,
+    paddr: u64,
+    permissions: usize,
+    memory_attribute: MemoryAttribute,
+) {
+    // SAFETY: the caller owns the hierarchy under construction, which no other
+    // CPU uses yet.
+    unsafe { &mut *root }.boot_map_page(vaddr, paddr, permissions, memory_attribute, || {
+        alloc_boot_pagetable().0
+    });
+}
+
 fn boot_map_range(
     root: *mut ArchPageTable,
     varea: MemoryArea,

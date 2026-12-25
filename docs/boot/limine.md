@@ -1,6 +1,7 @@
 # Limine boot
 
-The reference projects boot through UEFI and Limine on AArch64 and RISC-V 64.
+The reference projects boot through UEFI and Limine on AArch64, RISC-V 64
+and x86-64.
 `cargo-scarlet` composes the declared images; the matching
 `cargo-scarlet-plugin-limine` packages the UEFI loader, kernel, configuration,
 and boot inputs. The project runner owns QEMU and firmware configuration.
@@ -17,6 +18,12 @@ All paths below are relative to the selected project's `.scarlet/images/`.
 | [AArch64 full](../../projects/aarch64-limine-full/scarlet.toml) | `esp-aarch64-full.img`, a `limine-uefi` FAT image | `gpt` disk `limine-aarch64-full.img` combines the boot payload and `rootfs-aarch64-full.ext2` |
 | [RISC-V full](../../projects/riscv64-limine-full/scarlet.toml) | `esp-riscv64-full.img`, a `limine-uefi` FAT image | `gpt` disk `limine-riscv64-full.img` combines the boot payload and `rootfs-riscv64-full.ext2` |
 | [AArch64 microvm](../../projects/aarch64-limine-microvm/scarlet.toml) | `limine-aarch64-microvm.img`, a `limine-uefi` FAT image | Separate `rootfs-aarch64-microvm.ext2` |
+
+[x86_64-limine-minimal](../../projects/x86_64-limine-minimal/README.md)
+declares no images: the `limine-uefi` plugin does not support x86-64. Its runner
+makes the FAT image with
+[create-limine-image-x86_64.sh](../../kernel/tools/create-limine-image-x86_64.sh).
+The rest of this page describes the other projects unless it says otherwise.
 
 There are no separate tracked `*-limine-desktop` projects. Full images select
 their desktop content through bundles. A FAT boot payload and a final GPT
@@ -38,9 +45,11 @@ The microvm project replaces `/init` with
 1. UEFI firmware loads the architecture's Limine EFI executable.
 2. Limine reads its configuration and loads the kernel ELF and boot modules.
 3. The BSP enters Scarlet's architecture-specific adapter:
-   [AArch64](../../kernel/src/arch/aarch64/boot/limine.rs) or
-   [RISC-V](../../kernel/src/arch/riscv64/boot/limine.rs).
-4. That adapter reads Limine responses and the device tree, then constructs
+   [AArch64](../../kernel/src/arch/aarch64/boot/limine.rs),
+   [RISC-V](../../kernel/src/arch/riscv64/boot/limine.rs) or
+   [x86-64](../../kernel/src/arch/x86_64/boot/limine.rs).
+4. That adapter reads Limine responses and the device tree (on x86-64, the ACPI
+   tables), then constructs
    Scarlet's [BootInfo](../../kernel/src/lib.rs). Limine does **not** pass
    this Rust structure directly. The handoff includes usable memory regions,
    kernel and initramfs locations, CPU count, and the secondary-CPU release hook.
@@ -48,7 +57,7 @@ The microvm project replaces `/init` with
    bootloader addressing to the kernel's sparse HHDM and heap layout before
    completing device and task initialization.
 
-Both current adapters require the device-tree handoff. A Limine response or
+The AArch64 and RISC-V adapters require the device-tree handoff. A Limine response or
 an HHDM offset is not permission to access every physical address. The
 [memory map](../architecture/memory-map.md) describes mapped-region membership
 and boot-time versus runtime address helpers.

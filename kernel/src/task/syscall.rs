@@ -1076,15 +1076,9 @@ fn wait_child(trapframe: &mut Trapframe, format: StatusFormat) -> usize {
                             == crate::sync::waker::WaitResult::Interrupted
                         {
                             if is_thread_join {
-                                // Event return retries this wait with the
-                                // original argument 0. AArch64 ELR points after
-                                // SVC; RISC-V EPC still points at ECALL here.
-                                // Nothing was reaped by the interrupted wait.
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    trapframe.elr -= 4;
-                                }
-                                return pid as usize;
+                                // Event return retries this wait. Nothing was
+                                // reaped by the interrupted one.
+                                return trapframe.restart_syscall(pid as usize);
                             }
                             trapframe.increment_pc_next(&task);
                             return usize::MAX;

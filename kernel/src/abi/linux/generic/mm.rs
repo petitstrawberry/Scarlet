@@ -51,7 +51,7 @@ pub(crate) fn page_size() -> usize {
 // the low address range it subsequently probes in 64 KiB steps.
 pub(crate) const LINUX_MMAP_BASE: usize = {
     use crate::environment::{DEFAULT_USER_MMAP_BASE, USER_LOWER_CANONICAL_END};
-    let midpoint = USER_LOWER_CANONICAL_END / 2;
+    let midpoint = USER_LOWER_CANONICAL_END / 2 & !(PAGE_SIZE - 1);
     // A hosted address space reserves the lower part of the window for Darwin.
     if midpoint < DEFAULT_USER_MMAP_BASE {
         DEFAULT_USER_MMAP_BASE

@@ -14,6 +14,12 @@ use crate::vm::addr::boot_virt_to_phys;
 use crate::vm::direct_map::{DirectMapRegion, DirectMapRegions};
 use crate::vm::vmem::{MemoryAttribute, PhysicalMemoryArea};
 
+/// CPUs with APIC IDs beyond 8 bits can only be reached in x2APIC mode.
+#[cfg(target_arch = "x86_64")]
+const MP_FLAGS: u64 = limine::mp::MP_FLAG_X2APIC;
+#[cfg(not(target_arch = "x86_64"))]
+const MP_FLAGS: u64 = 0;
+
 #[unsafe(link_section = ".limine_requests_start")]
 #[used]
 static LIMINE_REQUESTS_START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
@@ -56,7 +62,7 @@ pub static MODULE_REQUEST: ModulesRequest = ModulesRequest::new();
 
 #[unsafe(link_section = ".limine_requests")]
 #[used]
-pub static MP_REQUEST: MpRequest = MpRequest::new(0);
+pub static MP_REQUEST: MpRequest = MpRequest::new(MP_FLAGS);
 
 #[unsafe(link_section = ".limine_requests_end")]
 #[used]

@@ -252,6 +252,11 @@ fn flush_icache_all(mapped_ranges: &[(usize, usize)]) {
     }
 }
 
+/// Instruction fetch is coherent with stores, and nothing has executed from
+/// these new mappings.
+#[cfg(target_arch = "x86_64")]
+fn flush_icache_all(_mapped_ranges: &[(usize, usize)]) {}
+
 fn section_base_for(section_bases: &[(usize, usize)], section_index: usize) -> Option<usize> {
     section_bases
         .iter()

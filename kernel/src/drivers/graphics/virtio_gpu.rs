@@ -3444,7 +3444,12 @@ mod tests {
     }
 
     /// Physical address of the VirtIO GPU device on QEMU RISC-V virt.
+    #[cfg(not(target_arch = "x86_64"))]
     const VIRTIO_GPU_PADDR: u64 = 0x10002000;
+    /// That address is RAM on a PC. The tests which run there do not need a
+    /// device, so this is an unassigned one below the I/O APIC.
+    #[cfg(target_arch = "x86_64")]
+    const VIRTIO_GPU_PADDR: u64 = 0xf000_0000;
 
     /// Map the VirtIO GPU MMIO region for use in tests.
     /// Returns the virtual address to pass to `VirtioGpuDevice::new`.

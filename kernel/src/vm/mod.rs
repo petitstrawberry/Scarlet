@@ -556,9 +556,14 @@ pub fn user_kernel_vm_init(task: &Task) {
     task.data_size.store(kernel_area.end + 1, Ordering::SeqCst);
 
     /* Stack page */
-    task.allocate_stack_pages(KERNEL_VM_STACK_START, KERNEL_VM_STACK_SIZE / PAGE_SIZE)
-        .map_err(|e| panic!("Failed to allocate kernel stack pages: {}", e))
-        .unwrap();
+    task.allocate_pages(
+        KERNEL_VM_STACK_START,
+        KERNEL_VM_STACK_SIZE / PAGE_SIZE,
+        VirtualMemoryPermission::Read as usize | VirtualMemoryPermission::Write as usize,
+    )
+    .unwrap_or_else(|e| panic!("Failed to allocate kernel stack pages: {}", e));
+    task.stack_size
+        .fetch_add(KERNEL_VM_STACK_SIZE, Ordering::SeqCst);
 
     crate::arch::vm::setup_trampoline_for_user(&task.vm_manager);
 

@@ -12,8 +12,8 @@ Scarlet's native dynamic linker consists of three components:
 Native binaries published with the former `/system/bin/scarlet-ld` interpreter
 must be rebuilt for the new path.
 
-The loader is an initial implementation for 64-bit little-endian AArch64 and
-RISC-V ELF. It is not a Linux compatibility layer. Ordinary native applications
+The loader is an initial implementation for 64-bit little-endian AArch64,
+RISC-V and x86-64 ELF. It is not a Linux compatibility layer. Ordinary native applications
 continue to use their existing static runtime. Rust shared objects must be
 built using a matching compiler and dependency set; the loader does not make
 Rust's ABI stable.
@@ -23,7 +23,7 @@ Rust's ABI stable.
 The kernel maps the executable and interpreter. On interpreter entry, the stack
 is 16-byte aligned and contains `argc`, the terminated `argv` array, terminated
 `envp`, and auxiliary-vector pairs ending at `AT_NULL`. AArch64 `x0/x1` and
-RISC-V `a0/a1` also contain `argc/argv`. `AT_PHDR`, `AT_PHENT` and `AT_PHNUM`
+RISC-V `a0/a1` and x86-64 `rdi/rsi` also contain `argc/argv`. `AT_PHDR`, `AT_PHENT` and `AT_PHNUM`
 describe the main executable; `AT_ENTRY` is its relocated entry; `AT_BASE` is
 the interpreter load bias. Native dynamic executables receive `AT_EXECFD`,
 a native file handle for the actual executable, independent of caller-controlled
@@ -49,7 +49,7 @@ page installation performs the architecture's instruction-cache synchronization.
 The loader resolves `DT_NEEDED` dependencies eagerly, handles SysV and GNU
 symbol hashes, and applies RELA relocations. AArch64 supports `ABS64`,
 `GLOB_DAT`, `JUMP_SLOT` and `RELATIVE`; RISC-V64 supports `64`, `JUMP_SLOT` and
-`RELATIVE`. Unresolved weak references become zero. Relocations are applied
+`RELATIVE`; x86-64 supports `64`, `GLOB_DAT`, `JUMP_SLOT` and `RELATIVE`. Unresolved weak references become zero. Relocations are applied
 before final segment permissions and GNU RELRO protection. Dependency
 constructors run before their consumers. The executable's own startup remains
 responsible for its main initialization array.

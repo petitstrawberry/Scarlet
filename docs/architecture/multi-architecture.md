@@ -1,6 +1,6 @@
 # Multi-architecture development
 
-Scarlet implements RISC-V 64 and AArch64 kernel ports. Its ABI layer translates
+Scarlet implements RISC-V 64, AArch64 and x86-64 kernel ports. Its ABI layer translates
 operating-system interfaces over shared kernel objects; it does **not** translate
 CPU instructions. A Linux or Scarlet executable must match the machine's
 architecture. Linux ABI support is partial; see the
@@ -20,6 +20,7 @@ target. The tracked reference projects are:
 | [aarch64-limine-full](../../projects/aarch64-limine-full/scarlet.toml) | `aarch64-unknown-none-elf.json` | AArch64 QEMU full system; hypervisor explicitly disabled |
 | [aarch64-limine-microvm](../../projects/aarch64-limine-microvm/scarlet.toml) | `aarch64-unknown-none-elf.json` | AArch64 microvm configuration with hypervisor and `microvm-init` |
 | [aarch64-linuxboot-full](../../projects/aarch64-linuxboot-full/scarlet.toml) | its own, without LSE | AArch64 QEMU full system booted as a Linux Image, with the hypervisor, also on CPUs without VHE |
+| [x86_64-limine-minimal](../../projects/x86_64-limine-minimal/README.md) | `x86_64-unknown-none-elf.json` | x86-64 QEMU Q35 with a console only |
 
 Unikernel projects, which link one application with the kernel, are in
 [uni-scarlet](https://github.com/petitstrawberry/uni-scarlet).
@@ -62,10 +63,10 @@ targets. See the [userspace development map](../userspace/README.md).
 
 [kernel/src/arch/mod.rs](../../kernel/src/arch/mod.rs) selects and re-exports
 the active implementation. Common kernel code calls `crate::arch::*`; new
-architecture-specific logic belongs under `arch/riscv64/` or `arch/aarch64/`,
-not in scattered `#[cfg(target_arch)]` branches in common subsystems.
+architecture-specific logic belongs under `arch/riscv64/`, `arch/aarch64/`
+or `arch/x86_64/`, not in scattered `#[cfg(target_arch)]` branches in common subsystems.
 
-Both ports provide corresponding public entry points. The implementation is
+The ports provide corresponding public entry points. The implementation is
 organized around `boot/`, `context.rs`, `switch.rs`, `vcpu/`, `trap/`,
 `vm/`, `interrupt/`, `timer.rs`, `lsm/`, and optional `hv/`.
 There is not one trait whose implementation alone completes a port. Check both
@@ -75,7 +76,9 @@ There is not one trait whose implementation alone completes a port. Check both
 The current RISC-V MMU implementation uses
 [Sv48](../../kernel/src/arch/riscv64/vm/mmu/sv48.rs); AArch64 uses
 [armv8_4k](../../kernel/src/arch/aarch64/vm/mmu/armv8_4k.rs).
-Both use the kernel's 4 KiB page size. CPU architecture capabilities are not
+x86-64 uses four-level
+[page tables](../../kernel/src/arch/x86_64/vm/mmu.rs).
+All use the kernel's 4 KiB page size. CPU architecture capabilities are not
 automatically implemented kernel features. In particular, AArch64 hypervisor
 operation requires an entry at EL2, with VHE under Limine; do not infer it from AArch64
 userspace support alone.
@@ -96,10 +99,24 @@ The active full-project linker scripts are
 `kernel/lds/` and `kernel/tools/` also contain kernel test/legacy boot
 support; they are not the project image entry points.
 
-Both current Limine adapters consume a device tree while constructing
+The AArch64 and RISC-V Limine adapters consume a device tree while constructing
 `BootInfo`. The AArch64 QEMU runner materializes a QEMU `virt` DTB for the
 boot image. See [Limine boot](../boot/limine.md) for the actual image layouts
 and [memory map](memory-map.md) for address and stack policy.
+
+The x86-64 port has no device tree. It reads the ACPI tables for its CPUs,
+interrupt controllers and PCI configuration space, and does not run AML.
+
+## What x86-64 lacks
+
+- An entropy source, so `sshd` refuses to start. The virtio-rng driver has no
+  PCI transport.
+- ELF thread-local storage in native programs. `exec` refuses such a program.
+- The Linux ABI for x86-64 programs. The ABI modules build, but none of them
+  recognizes an x86-64 binary.
+- The `unikernel` and `hypervisor` features, user vector state beyond SSE2, and MSI.
+- PCI interrupt pins on machines other than QEMU's Q35. They are described in
+  AML, so the kernel holds a table for that machine only.
 
 ## Linux artifacts
 
@@ -120,9 +137,10 @@ binary does not establish that Scarlet implements every syscall it needs.
 the corresponding project through QEMU. `run-debug-*` selects debug builds;
 `debug-riscv64` / `debug-aarch64` enable the runner's GDB mode.
 
-Kernel tests use `cargo make test-riscv64` and `cargo make test-aarch64`.
-These invoke [test.sh](../../kernel/tools/test.sh) or
-[test_aarch64.sh](../../kernel/tools/test_aarch64.sh) under QEMU; they are not
+Kernel tests use `cargo make test-riscv64`, `test-aarch64` and `test-x86_64`.
+These invoke [test.sh](../../kernel/tools/test.sh),
+[test_aarch64.sh](../../kernel/tools/test_aarch64.sh) or
+[test_x86_64.sh](../../kernel/tools/test_x86_64.sh) under QEMU; they are not
 host unit tests or full desktop validation.
 
 A new port needs arch entry points, target configuration, memory/trap/context

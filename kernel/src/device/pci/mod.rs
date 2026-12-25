@@ -51,6 +51,8 @@ pub mod config;
 pub mod device;
 pub mod driver;
 pub mod intx;
+#[cfg(target_arch = "x86_64")]
+mod q35;
 pub mod scan;
 
 extern crate alloc;

@@ -35,7 +35,7 @@ COPY nix ./nix
 RUN nix develop .#default --command true
 
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
-ENV SCARLET_RUST_TARGET_TRIPLES="riscv64gc-unknown-scarlet aarch64-unknown-scarlet"
+ENV SCARLET_RUST_TARGET_TRIPLES="riscv64gc-unknown-scarlet aarch64-unknown-scarlet x86_64-unknown-scarlet"
 
 ENTRYPOINT ["nix", "develop", ".#default", "--command"]
 CMD ["bash"]

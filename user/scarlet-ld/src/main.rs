@@ -2,9 +2,13 @@
 
 #[cfg(not(all(
     target_os = "scarlet",
-    any(target_arch = "aarch64", target_arch = "riscv64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86_64"
+    )
 )))]
-compile_error!("scarlet-ld requires an AArch64 or RISC-V64 Scarlet Native std toolchain");
+compile_error!("scarlet-ld requires a 64-bit Scarlet Native std toolchain");
 
 #[used]
 #[unsafe(no_mangle)]
@@ -56,6 +60,27 @@ core::arch::global_asm!(
     "addi a1, sp, 8",
     "li ra, 0",
     "jr t0",
+    ".size __scarlet_ld_enter, .-__scarlet_ld_enter",
+);
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .text._scarlet_ld_start,\"ax\",@progbits",
+    ".global _scarlet_ld_start",
+    ".type _scarlet_ld_start,@function",
+    "_scarlet_ld_start:",
+    "mov [rip + __scarlet_ld_initial_stack], rsp",
+    "jmp _start",
+    ".size _scarlet_ld_start, .-_scarlet_ld_start",
+    ".global __scarlet_ld_enter",
+    ".type __scarlet_ld_enter,@function",
+    "__scarlet_ld_enter:",
+    "mov rax, rdi",
+    "mov rsp, rsi",
+    "mov rdi, [rsp]",
+    "lea rsi, [rsp + 8]",
+    "xor ebp, ebp",
+    "jmp rax",
     ".size __scarlet_ld_enter, .-__scarlet_ld_enter",
 );
 

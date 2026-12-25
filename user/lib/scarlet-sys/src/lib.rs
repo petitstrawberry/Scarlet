@@ -50,6 +50,9 @@ mod arch;
 #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 #[path = "arch/riscv.rs"]
 mod arch;
+#[cfg(target_arch = "x86_64")]
+#[path = "arch/x86_64.rs"]
+mod arch;
 
 pub use scarlet_abi::native_scalar;
 

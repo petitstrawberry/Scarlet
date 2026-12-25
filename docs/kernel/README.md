@@ -6,7 +6,8 @@ that every ABI, driver, or hardware configuration is complete.
 
 Scarlet's kernel is the `scarlet` **library crate** in
 [kernel/Cargo.toml](../../kernel/Cargo.toml). It is `no_std`; the project BSP
-provides the executable and boot entry. AArch64 and RISC-V 64 are implemented.
+provides the executable and boot entry. AArch64, RISC-V 64 and
+x86-64 are implemented.
 ABI compatibility translates operating-system interfaces over shared kernel
 objects, not CPU instructions between architectures.
 
@@ -156,8 +157,8 @@ binary compatibility with arbitrary kernel/toolchain revisions.
 
 ## Tests and further reading
 
-Kernel tests use `#[test_case]` and run in QEMU through `cargo make test-riscv64`
-and `cargo make test-aarch64`. They are not host unit tests. Kernel Rustdoc
+Kernel tests use `#[test_case]` and run in QEMU through `cargo make test-riscv64`,
+`test-aarch64` and `test-x86_64`. They are not host unit tests. Kernel Rustdoc
 currently has doctests disabled in its Cargo manifest; a rendered API page is
 not evidence that its examples ran.
 

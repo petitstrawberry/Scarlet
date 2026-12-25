@@ -581,6 +581,14 @@ impl Trapframe {
         self.elr = pc;
     }
 
+    /// Make the return to user mode repeat the system call. Returns what the
+    /// handler must return for that: ELR points after SVC, and the result will
+    /// overwrite argument 0.
+    pub fn restart_syscall(&mut self, argument0: usize) -> usize {
+        self.elr -= 4;
+        argument0
+    }
+
     /// Increment the program counter (epc) to the next instruction
     /// This is typically used after handling a trap or syscall to continue execution.
     ///

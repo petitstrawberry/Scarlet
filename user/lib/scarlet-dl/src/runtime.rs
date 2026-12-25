@@ -82,6 +82,8 @@ pub unsafe fn initialize(initial_stack: usize) -> Result<usize, Error> {
     let machine = Machine::Aarch64;
     #[cfg(target_arch = "riscv64")]
     let machine = Machine::Riscv64;
+    #[cfg(target_arch = "x86_64")]
+    let machine = Machine::X86_64;
     // SAFETY: These ranges describe the kernel-mapped, not-yet-running main.
     let platform = unsafe {
         NativePlatform::new(

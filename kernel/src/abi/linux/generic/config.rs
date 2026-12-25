@@ -27,7 +27,10 @@ const TEXT: &[u8] = configuration!("CONFIG_ARM64=y\nCONFIG_64BIT=y\n");
 const TEXT: &[u8] = configuration!("CONFIG_RISCV=y\nCONFIG_64BIT=y\n");
 #[cfg(target_arch = "riscv32")]
 const TEXT: &[u8] = configuration!("CONFIG_RISCV=y\nCONFIG_32BIT=y\n");
+#[cfg(target_arch = "x86_64")]
+const TEXT: &[u8] = configuration!("CONFIG_X86_64=y\nCONFIG_64BIT=y\n");
 #[cfg(not(any(
+    target_arch = "x86_64",
     target_arch = "aarch64",
     target_arch = "riscv64",
     target_arch = "riscv32"

@@ -7,7 +7,7 @@ Runtime kernel module loader for Scarlet OS. Loads `.lsm` (relocatable ELF) file
 - `.lsm` = ELF64 relocatable object (`ET_REL`), self-implemented parser (no external crates)
 - Modules are `#![no_std]` Rust crates depending on `scarlet` kernel crate
 - Dependency resolution in userspace (`lsm-load`), kernel only validates and registers
-- Supported architectures: RISC-V 64, AArch64
+- Supported architectures: RISC-V 64, AArch64, x86-64
 
 ## Quick Start
 

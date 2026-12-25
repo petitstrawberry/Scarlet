@@ -27,3 +27,15 @@ script = 'cargo build --target aarch64-unknown-scarlet --out-dir ../bin/dist/aar
 [tasks.build-release-aarch64]
 description = "Build Rust std user programs for AArch64 in release mode"
 script = 'cargo build --release --target aarch64-unknown-scarlet --out-dir ../bin/dist/aarch64'
+
+# The interpreter that the programs name goes with them, as no image builder
+# adds it for x86-64 yet.
+[tasks.build-release-x86_64]
+description = "Build Rust std user programs and scarlet-ld for x86-64 in release mode"
+script_runner = "@shell"
+script = '''
+set -e
+cargo build --release --target x86_64-unknown-scarlet --out-dir ../bin/dist/x86_64
+cargo build --release --manifest-path ../scarlet-ld/Cargo.toml \
+    --target x86_64-unknown-scarlet --out-dir ../bin/dist/x86_64
+'''

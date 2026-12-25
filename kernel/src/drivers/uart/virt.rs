@@ -22,9 +22,17 @@ use crate::{
     object::capability::{ControlOps, MemoryMappingOps, Selectable},
 };
 
+/// Where the registers are.
+#[derive(Clone, Copy)]
+enum Registers {
+    Mmio(usize),
+    #[cfg(target_arch = "x86_64")]
+    Port(u16),
+}
+
 pub struct Uart {
     // inner: Arc<IrqSpinLock<UartInner>>,
-    base: usize,
+    registers: Registers,
     interrupt_id: IrqRwSpinLock<Option<InterruptId>>,
     rx_buffer: IrqSpinLock<VecDeque<u8>>,
     event_emitter: IrqSpinLock<DeviceEventEmitter>,
@@ -88,8 +96,12 @@ pub fn init_static_ns16550(base_addr: usize) {
 
 impl Uart {
     pub fn new(base: usize) -> Self {
+        Self::with_registers(Registers::Mmio(base))
+    }
+
+    fn with_registers(registers: Registers) -> Self {
         Uart {
-            base,
+            registers,
             interrupt_id: IrqRwSpinLock::new(None),
             rx_buffer: IrqSpinLock::new(VecDeque::new()),
             event_emitter: IrqSpinLock::new(DeviceEventEmitter::new()),
@@ -127,13 +139,23 @@ impl Uart {
     }
 
     fn reg_write(&self, offset: usize, value: u8) {
-        let addr = self.base + offset;
-        unsafe { crate::arch::mmio::write8(addr, value) }
+        match self.registers {
+            Registers::Mmio(base) => unsafe { crate::arch::mmio::write8(base + offset, value) },
+            // SAFETY: the probe got these ports as the resource of this device.
+            #[cfg(target_arch = "x86_64")]
+            Registers::Port(base) => unsafe {
+                crate::arch::port::outb(base + offset as u16, value)
+            },
+        }
     }
 
     fn reg_read(&self, offset: usize) -> u8 {
-        let addr = self.base + offset;
-        unsafe { crate::arch::mmio::read8(addr) }
+        match self.registers {
+            Registers::Mmio(base) => unsafe { crate::arch::mmio::read8(base + offset) },
+            // SAFETY: as in `reg_write`.
+            #[cfg(target_arch = "x86_64")]
+            Registers::Port(base) => unsafe { crate::arch::port::inb(base + offset as u16) },
+        }
     }
 
     fn write_byte_internal(&self, c: u8) {
@@ -359,6 +381,17 @@ pub(crate) fn register_uart() {
 fn uart_probe(device_info: &PlatformDeviceInfo) -> Result<(), &'static str> {
     crate::println!("Probing UART device: {}", device_info.name());
 
+    #[cfg(target_arch = "x86_64")]
+    if let Some(ports) = device_info
+        .get_resources()
+        .iter()
+        .find(|r| r.res_type == PlatformDeviceResourceType::IO)
+    {
+        let base = u16::try_from(ports.start).map_err(|_| "UART port out of range")?;
+        // The early console has set up the line, and stays the emergency one.
+        return register_device(device_info, Uart::with_registers(Registers::Port(base)));
+    }
+
     // Get memory resource (base address)
     let memory_resource = device_info
         .get_resources()
@@ -378,10 +411,24 @@ fn uart_probe(device_info: &PlatformDeviceInfo) -> Result<(), &'static str> {
     crate::println!("UART base address (virt): {:#x}", base_addr);
 
     // Create UART instance
-    let uart = Arc::new(Uart::new(base_addr));
+    let uart = Uart::new(base_addr);
 
     // Initialize UART
     uart.init();
+    register_device(device_info, uart)?;
+
+    // Publish the UART base address for the emergency console and register it.
+    EMERGENCY_UART_BASE.store(base_addr, AtomicOrdering::Release);
+    crate::log::register_emergency_putc(emergency_putc);
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::earlycon::register_runtime_ns16550(paddr, base_addr);
+
+    Ok(())
+}
+
+/// Connect the interrupt of an initialized UART and publish the device.
+fn register_device(device_info: &PlatformDeviceInfo, uart: Uart) -> Result<(), &'static str> {
+    let uart = Arc::new(uart);
 
     // Get interrupt resource if available
     if let Some(irq_resource) = device_info
@@ -412,13 +459,6 @@ fn uart_probe(device_info: &PlatformDeviceInfo) -> Result<(), &'static str> {
     // Register the UART device with the device manager
     let device_id = DeviceManager::get_manager().register_device(uart);
     crate::println!("UART device registered with ID: {}", device_id);
-
-    // Publish the UART base address for the emergency console and register it.
-    EMERGENCY_UART_BASE.store(base_addr, AtomicOrdering::Release);
-    crate::log::register_emergency_putc(emergency_putc);
-    #[cfg(target_arch = "aarch64")]
-    crate::arch::earlycon::register_runtime_ns16550(paddr, base_addr);
-
     Ok(())
 }
 

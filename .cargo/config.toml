@@ -3,3 +3,8 @@
 # by the getrandom crate itself.
 [target.'cfg(target_os = "scarlet")']
 rustflags = ["--cfg", "getrandom_backend=\"custom\""]
+
+# ring's x86-64 C code includes <immintrin.h>. Clang's copy then wants the C
+# library's <stdlib.h> for _mm_malloc, which neither has here.
+[env]
+CFLAGS_x86_64_unknown_scarlet = "-D__MM_MALLOC_H"

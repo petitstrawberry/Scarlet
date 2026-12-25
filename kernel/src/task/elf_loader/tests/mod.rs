@@ -147,6 +147,8 @@ fn native_fixture(payload: &[u8], mem_size: u64) -> alloc::vec::Vec<u8> {
     let machine = 243;
     #[cfg(target_arch = "aarch64")]
     let machine = 183;
+    #[cfg(target_arch = "x86_64")]
+    let machine = 62;
     fixture(
         if usize::BITS == 32 {
             ELFCLASS32

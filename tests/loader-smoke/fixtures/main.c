@@ -17,6 +17,10 @@ static word native_call(word number, word value) {
     register word a7 __asm__("a7") = number;
     __asm__ volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
     return a0;
+#elif defined(__x86_64__)
+    word result;
+    __asm__ volatile("syscall" : "=a"(result) : "a"(number), "D"(value) : "rcx", "r11", "memory");
+    return result;
 #else
 #error unsupported smoke architecture
 #endif
@@ -30,6 +34,10 @@ __attribute__((noreturn)) static void fail(const char *reason) {
     for (;;) native_call(21, 0);
 }
 int executable_value(void) { return 7; }
+#if defined(__x86_64__)
+/* The kernel aligns the stack to 16 bytes; a called C function expects it 8 off. */
+__attribute__((force_align_arg_pointer))
+#endif
 __attribute__((noreturn)) void _start(word argc, char **argv) {
     if (!argc || !argv || !argv[0] || argv[argc]) fail("startup arguments");
     if (answer() != 42) fail("startup dependency/constructors/weak relocation");

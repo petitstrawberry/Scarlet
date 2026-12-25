@@ -10,7 +10,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/4fc8f51c28700bcdf99d3e6a9df8efe7345ccef7";
+    scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/2e7661dd631ff2bad8226f58624d3c85b698569a";
     scarlet-sdk = {
       url = "github:petitstrawberry/scarlet-sdk/ee880da911c53bf572dadeadbe2becd1bc1700d7";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -342,7 +342,7 @@
               "--enable-virglrenderer"
               "--enable-vhost-user"
               "--disable-vhost-net"
-              "--target-list=aarch64-softmmu,riscv64-softmmu,riscv32-softmmu"
+              "--target-list=aarch64-softmmu,riscv64-softmmu,riscv32-softmmu,x86_64-softmmu"
             ];
             buildInputs = (_prevAttrs.buildInputs or [ ]) ++ [
               pkgs.libepoxy
@@ -369,14 +369,6 @@
               cp -R subprojects/packagefiles/berkeley-testfloat-3/. subprojects/berkeley-testfloat-3/
               rm -f subprojects/berkeley-testfloat-3.wrap
             '';
-            # nixpkgs creates qemu-kvm for the host architecture, but this
-            # build intentionally omits x86_64-softmmu. Remove the resulting
-            # dangling compatibility link on x86_64 Linux.
-            postInstall = (_prevAttrs.postInstall or "") + ''
-              if [ ! -e "$out/bin/qemu-system-${pkgs.stdenv.hostPlatform.qemuArch}" ]; then
-                rm -f "$out/bin/qemu-kvm"
-              fi
-            '';
           });
 
           devPackages = [
@@ -388,7 +380,7 @@
             cargo-scarlet
             cargo-scarlet-plugin-limine
 
-            # QEMU (system emulation for riscv32, riscv64 and aarch64)
+            # QEMU (system emulation for riscv32, riscv64, aarch64 and x86_64)
             qemu
 
             # Cross-compilation toolchains
@@ -480,6 +472,12 @@
             SCARLET_EFI_CODE_ARM64 = "${ovmf-aarch64-pflash}/FV/QEMU_EFI.fd";
             SCARLET_EFI_VARS_ARM64 = "${ovmf-aarch64-pflash}/FV/QEMU_VARS.fd";
 
+            # QEMU's bundled OVMF. Its i386 and x86_64 builds share one
+            # variable store template.
+            SCARLET_EFI_CODE_X86_64 = "${qemu}/share/qemu/edk2-x86_64-code.fd";
+            SCARLET_EFI_VARS_X86_64 = "${qemu}/share/qemu/edk2-i386-vars.fd";
+            SCARLET_LIMINE_EFI_X86_64 = "${scarletNix.limine-efi-x86_64}";
+
             # Default cross C builds to plain Clang, without the native Nix
             # wrapper's host libc headers. cc-rs prefers CC_<target> over
             # TARGET_CC, so applications can still choose their compiler in
@@ -508,7 +506,7 @@
             RUST_BOOTSTRAP_CONFIG = "${rustBootstrapConfig}";
             FONTCONFIG_FILE = "${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}";
             SCARLET_RUST_HOST_TRIPLE = rustHostTriple;
-            SCARLET_RUST_TARGET_TRIPLES = "riscv32gc-unknown-scarlet riscv64gc-unknown-scarlet aarch64-unknown-scarlet";
+            SCARLET_RUST_TARGET_TRIPLES = "riscv32gc-unknown-scarlet riscv64gc-unknown-scarlet aarch64-unknown-scarlet x86_64-unknown-scarlet";
             SCARLET_CACHED_RUST_TOOLCHAIN = "${rustToolchain}";
             SCARLET_RUST_TOOLCHAIN = "${rustToolchain}";
           } // pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin {
@@ -619,6 +617,9 @@
                 "SCARLET_EFI_VARS_ARM64_EL2=${devEnv.SCARLET_EFI_VARS_ARM64_EL2}"
                 "SCARLET_EFI_CODE_ARM64=${devEnv.SCARLET_EFI_CODE_ARM64}"
                 "SCARLET_EFI_VARS_ARM64=${devEnv.SCARLET_EFI_VARS_ARM64}"
+                "SCARLET_EFI_CODE_X86_64=${devEnv.SCARLET_EFI_CODE_X86_64}"
+                "SCARLET_EFI_VARS_X86_64=${devEnv.SCARLET_EFI_VARS_X86_64}"
+                "SCARLET_LIMINE_EFI_X86_64=${devEnv.SCARLET_LIMINE_EFI_X86_64}"
               ];
             };
           };

@@ -118,7 +118,7 @@ fn arch_defaults_from_fdt() -> (bool, bool) {
             all_have("v").unwrap_or(false),
         )
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         (true, false)
     }

@@ -138,11 +138,12 @@ cargo make clippy-riscv64
 # Kernel tests
 cargo make test-aarch64
 cargo make test-riscv64
+cargo make test-x86_64
 ```
 
 The root test tasks run the kernel tests under QEMU and require the same Nix
-shell environment as normal runs. CI currently expects both `test-aarch64` and
-`test-riscv64` to pass. To run an individual kernel test:
+shell environment as normal runs. CI currently expects `test-aarch64`,
+`test-riscv64` and `test-x86_64` to pass. To run an individual kernel test:
 
 ```sh
 cd kernel

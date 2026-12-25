@@ -589,17 +589,17 @@
         "rust-overlay": "rust-overlay_2"
       },
       "locked": {
-        "lastModified": 1796128118,
-        "narHash": "sha256-ZaxNEPdA/pjVgatvYmqViFbJG1VGpCtgXQ3ieMmCyio=",
+        "lastModified": 1798187505,
+        "narHash": "sha256-6kdlisMTNOSYW1b0Y8BwcBVCVQ7h6AkE1zQLqmLXvQY=",
         "owner": "petitstrawberry",
         "repo": "scarlet-rust-nix",
-        "rev": "4fc8f51c28700bcdf99d3e6a9df8efe7345ccef7",
+        "rev": "2e7661dd631ff2bad8226f58624d3c85b698569a",
         "type": "github"
       },
       "original": {
         "owner": "petitstrawberry",
         "repo": "scarlet-rust-nix",
-        "rev": "4fc8f51c28700bcdf99d3e6a9df8efe7345ccef7",
+        "rev": "2e7661dd631ff2bad8226f58624d3c85b698569a",
         "type": "github"
       }
     },

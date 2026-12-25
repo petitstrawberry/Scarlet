@@ -169,6 +169,16 @@ fn ext2_maximum_size_cannot_overflow_the_sector_count() {
     assert!(fs.max_file_size() > 2040 * GIB);
 }
 
+/// tools/test_x86_64.sh attaches the ext2 image as the third PCI disk.
+#[cfg(target_arch = "x86_64")]
+fn open_test_image() -> Arc<Ext2FileSystem> {
+    let device = DeviceManager::get_manager()
+        .get_device_by_name("vblk2")
+        .unwrap();
+    Ext2FileSystem::new(device.into_block_device().unwrap()).unwrap()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 fn open_test_image() -> Arc<Ext2FileSystem> {
     Ext2FileSystem::new(Arc::new(VirtioBlockDevice::new(map_ext2_blk()))).unwrap()
 }

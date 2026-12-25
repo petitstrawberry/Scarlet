@@ -18,6 +18,8 @@ const VIEWER_PATH: &str = "/usr/bin/zathura";
 const LINUX_ABI: &str = "linux-riscv64";
 #[cfg(target_arch = "aarch64")]
 const LINUX_ABI: &str = "linux-aarch64";
+#[cfg(target_arch = "x86_64")]
+const LINUX_ABI: &str = "linux-x86_64";
 
 fn prepare_runtime_dirs() {
     let _ = fs::create_directory("/tmp/pdfview-zathura-config");

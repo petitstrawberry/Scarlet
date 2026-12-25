@@ -639,6 +639,13 @@ impl Trapframe {
         self.epc = usize::try_from(pc).expect("PC exceeds XLEN");
     }
 
+    /// Make the return to user mode repeat the system call. Returns what the
+    /// handler must return for that: `epc` still points at ECALL, but the
+    /// result will overwrite argument 0.
+    pub fn restart_syscall(&mut self, argument0: usize) -> usize {
+        argument0
+    }
+
     /// Increment the program counter (epc) to the next instruction
     /// This is typically used after handling a trap or syscall to continue execution.
     ///

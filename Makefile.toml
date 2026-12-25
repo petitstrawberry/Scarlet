@@ -9,11 +9,11 @@ skip_core_tasks = true
 
 [tasks.fmt]
 description = "Format all code"
-dependencies = ["fmt-kernel", "fmt-project-riscv32", "fmt-project-riscv64", "fmt-project-aarch64", "fmt-project-aarch64-microvm", "fmt-userlib", "fmt-userbin", "fmt-video-player", "fmt-userbin-std", "fmt-drivers", "fmt-modules", "fmt-abi"]
+dependencies = ["fmt-kernel", "fmt-project-riscv32", "fmt-project-riscv64", "fmt-project-aarch64", "fmt-project-aarch64-microvm", "fmt-project-x86_64", "fmt-userlib", "fmt-userbin", "fmt-video-player", "fmt-userbin-std", "fmt-drivers", "fmt-modules", "fmt-abi"]
 
 [tasks.fmt-check]
 description = "Check formatting (no changes)"
-dependencies = ["fmt-kernel-check", "fmt-project-riscv32-check", "fmt-project-riscv64-check", "fmt-project-aarch64-check", "fmt-project-aarch64-microvm-check", "fmt-userlib-check", "fmt-userbin-check", "fmt-video-player-check", "fmt-userbin-std-check", "fmt-drivers-check", "fmt-modules-check", "fmt-abi-check"]
+dependencies = ["fmt-kernel-check", "fmt-project-riscv32-check", "fmt-project-riscv64-check", "fmt-project-aarch64-check", "fmt-project-aarch64-microvm-check", "fmt-project-x86_64-check", "fmt-userlib-check", "fmt-userbin-check", "fmt-video-player-check", "fmt-userbin-std-check", "fmt-drivers-check", "fmt-modules-check", "fmt-abi-check"]
 
 [tasks.fmt-abi]
 command = "cargo"
@@ -107,6 +107,12 @@ args = ["fmt", "--", "--check"]
 [tasks.fmt-project-aarch64-microvm-check]
 description = "Check AArch64 microvm project formatting"
 cwd = "projects/aarch64-limine-microvm/bsp"
+command = "cargo"
+args = ["fmt", "--", "--check"]
+
+[tasks.fmt-project-x86_64-check]
+description = "Check x86-64 project formatting"
+cwd = "projects/x86_64-limine-minimal/bsp"
 command = "cargo"
 args = ["fmt", "--", "--check"]
 
@@ -225,6 +231,12 @@ args = ["fmt"]
 [tasks.fmt-project-aarch64-microvm]
 description = "Format AArch64 microvm project code"
 cwd = "projects/aarch64-limine-microvm/bsp"
+command = "cargo"
+args = ["fmt"]
+
+[tasks.fmt-project-x86_64]
+description = "Format x86-64 project code"
+cwd = "projects/x86_64-limine-minimal/bsp"
 command = "cargo"
 args = ["fmt"]
 
@@ -560,6 +572,10 @@ dependencies = ["test-kernel-riscv64"]
 description = "Run tests (AArch64)"
 dependencies = ["test-kernel-aarch64"]
 
+[tasks.test-x86_64]
+description = "Run tests (x86-64)"
+dependencies = ["test-kernel-x86_64"]
+
 [tasks.test-kernel-riscv32]
 description = "Run RV32IMA kernel tests through the Linux-compatible entry"
 cwd = "kernel"
@@ -581,6 +597,15 @@ env = { "CARGO_TARGET_AARCH64_UNKNOWN_NONE_ELF_RUNNER" = "tools/test_aarch64.sh"
 command = "cargo"
 args = ["test", "--target", "targets/aarch64-unknown-none-elf.json"]
 
+# The default features without the hypervisor and the user vector state, which
+# x86-64 does not have yet.
+[tasks.test-kernel-x86_64]
+description = "Run kernel tests (x86-64)"
+cwd = "kernel"
+env = { "CARGO_TARGET_X86_64_UNKNOWN_NONE_ELF_RUNNER" = "tools/test_x86_64.sh" }
+command = "cargo"
+args = ["test", "--target", "targets/x86_64-unknown-none-elf.json", "--no-default-features", "--features", "network,bluetooth,wireless,gpu,usb,graphics,user-fpu,limine,abi-linux,abi-android,abi-xv6"]
+
 [tasks.run-riscv32]
 description = "Run the RV32 desktop (release)"
 command = "cargo"
@@ -600,6 +625,38 @@ args = ["scarlet", "run", "--project", "projects/riscv32-sbi-desktop", "--", "--
 description = "Run the kernel in release mode (RISC-V)"
 command = "cargo"
 args = ["scarlet", "run", "--project", "projects/riscv64-limine-full", "--release"]
+
+[tasks.build-userbin-release-x86_64]
+description = "Build the console user programs for x86-64 in release mode"
+cwd = "user/bin"
+command = "cargo"
+args = ["make", "build-release-x86_64"]
+
+# The console programs come first, as their build empties the directory both
+# write to.
+[tasks.build-userbin-std-release-x86_64]
+description = "Build Rust std user programs for x86-64 in release mode"
+cwd = "user/std-bin"
+command = "cargo"
+args = ["make", "build-release-x86_64"]
+dependencies = ["build-userbin-release-x86_64"]
+
+[tasks.build-kernel-release-x86_64]
+description = "Build the kernel in release mode (x86-64) with post-link ksym injection"
+command = "cargo"
+args = ["scarlet", "build", "--project", "projects/x86_64-limine-minimal", "--release"]
+
+[tasks.run-x86_64]
+description = "Run the x86-64 console system (release)"
+command = "cargo"
+args = ["scarlet", "run", "--project", "projects/x86_64-limine-minimal", "--release"]
+dependencies = ["build-userbin-std-release-x86_64"]
+
+[tasks.debug-x86_64]
+description = "Start the x86-64 console system paused with a GDB server"
+command = "cargo"
+args = ["scarlet", "run", "--project", "projects/x86_64-limine-minimal", "--", "--debug"]
+dependencies = ["build-userbin-std-release-x86_64"]
 
 [tasks.run-aarch64]
 description = "Run the Nix-built AArch64 full kernel with a root filesystem disk (default ./rootfs-aarch64-full.qcow2)"

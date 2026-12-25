@@ -909,7 +909,9 @@ impl InterruptManager {
 
             if handled {
                 self.clear_unhandled_external_interrupt_count(interrupt_id);
-            } else {
+            } else if pending.mapping.flow != controllers::IrqFlow::Edge {
+                // An edge can arrive while the handler still serves the
+                // previous one, and leave nothing to claim for its own.
                 let count = self.record_unhandled_external_interrupt(interrupt_id);
                 if count == 1 || count.is_power_of_two() {
                     crate::println!(

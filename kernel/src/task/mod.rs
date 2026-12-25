@@ -4918,7 +4918,7 @@ mod tests {
 
         let parent = super::new_user_task("ClearChildTidCow".to_string(), 1);
         parent.init();
-        let address = 0xa700_0000;
+        let address = 0x2700_0000;
         parent.allocate_data_pages(address, 1).unwrap();
         copy_to_user(&parent, address, b"class!").unwrap();
         parent.set_linux_clear_child_tid(Some(address));

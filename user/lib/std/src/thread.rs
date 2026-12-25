@@ -438,6 +438,11 @@ where
         None
     };
 
+    // The thread enters the trampoline without a call, but on x86-64 a function
+    // expects the stack as a call leaves it, below a return address.
+    #[cfg(target_arch = "x86_64")]
+    let stack_top = stack_top - size_of::<usize>();
+
     // Use a typed trampoline that knows about F.
     // Clone with: flags, stack, trampoline function, start packet, TLS pointer.
     // SAFETY: The child receives its own stack/TLS and a Send + 'static closure packet; ownership transfers to the typed trampoline only on success.

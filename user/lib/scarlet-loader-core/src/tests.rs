@@ -66,10 +66,10 @@ impl Fixture {
         put16(
             &mut bytes,
             18,
-            if self.machine == Machine::Aarch64 {
-                183
-            } else {
-                243
+            match self.machine {
+                Machine::Aarch64 => 183,
+                Machine::Riscv64 => 243,
+                Machine::X86_64 => 62,
             },
         );
         put32(&mut bytes, 20, 1);
@@ -135,10 +135,10 @@ impl Fixture {
             relocations.push((
                 0x1300,
                 0,
-                if self.machine == Machine::Aarch64 {
-                    1027
-                } else {
-                    3
+                match self.machine {
+                    Machine::Aarch64 => 1027,
+                    Machine::Riscv64 => 3,
+                    Machine::X86_64 => 8,
                 },
                 0x210,
             ));
@@ -406,6 +406,43 @@ fn riscv_jump_slot_ignores_rela_addend() {
     loader.add_symbol("host", 0xabcd);
     loader.load("main").unwrap();
     assert_eq!(loader.platform_mut().word(0x101200), 0xabcd);
+}
+#[test]
+fn x86_64_relocations_follow_the_psabi() {
+    let fixture = Fixture {
+        machine: Machine::X86_64,
+        symbols: vec![Definition::import("host")],
+        relocations: vec![
+            (0x1200, 1, 1, 5),
+            (0x1208, 1, 6, 99),
+            (0x1210, 1, 7, 99),
+            (0x1218, 0, 8, 0x40),
+        ],
+        ..Fixture::default()
+    };
+    let mut loader = LoaderContext::new(Fake::with(&[("main", fixture.bytes())]), Machine::X86_64);
+    loader.add_symbol("host", 0xabcd);
+    loader.load("main").unwrap();
+    let words: Vec<u64> = (0..4)
+        .map(|i| loader.platform_mut().word(0x101200 + i * 8))
+        .collect();
+    assert_eq!(words, [0xabcd + 5, 0xabcd, 0xabcd, 0x100040]);
+}
+#[test]
+fn x86_64_rejects_instruction_copy_tls_and_ifunc_relocations() {
+    // PC32, COPY, DTPMOD64, TPOFF64 and IRELATIVE.
+    for kind in [2, 5, 16, 18, 37] {
+        let fixture = Fixture {
+            machine: Machine::X86_64,
+            symbols: vec![Definition::import("host")],
+            relocations: vec![(0x1200, 1, kind, 0)],
+            ..Fixture::default()
+        };
+        let mut loader =
+            LoaderContext::new(Fake::with(&[("main", fixture.bytes())]), Machine::X86_64);
+        loader.add_symbol("host", 0xabcd);
+        assert!(matches!(loader.load("main"), Err(Error::Unsupported(_))));
+    }
 }
 #[test]
 fn protected_and_hidden_symbols_bind_locally() {

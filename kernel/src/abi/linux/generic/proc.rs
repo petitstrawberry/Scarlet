@@ -1271,12 +1271,15 @@ impl UtsName {
         uts.version[..version.len()].copy_from_slice(version);
 
         let machine = if cfg!(target_arch = "riscv64") {
-            b"riscv64"
+            "riscv64"
         } else if cfg!(target_arch = "aarch64") {
-            b"aarch64"
+            "aarch64"
+        } else if cfg!(target_arch = "x86_64") {
+            "x86_64"
         } else {
-            b"unknown"
-        };
+            "unknown"
+        }
+        .as_bytes();
         uts.machine[..machine.len()].copy_from_slice(machine);
 
         // Domain name

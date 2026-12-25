@@ -291,3 +291,20 @@ else
     exit 1
 fi
 '''
+
+[tasks.build-release-x86_64]
+description = "Build the console programs for x86-64 with OSABI=83 (release mode)"
+script_runner = "@shell"
+script = '''
+set -e
+dist=dist/x86_64
+rm -rf "$dist"
+mkdir -p "$dist"
+cargo build --release --no-default-features \
+    --target ../targets/x86_64-unknown-scarlet-elf.json --out-dir "$dist"
+for program in "$dist"/*; do
+    if [ -x "$program" ]; then
+        python3 ./set_osabi.py "$program" "$OSABI_VALUE"
+    fi
+done
+'''

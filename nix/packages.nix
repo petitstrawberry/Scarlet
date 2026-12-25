@@ -62,6 +62,7 @@ let
   limineLoader = {
     aarch64 = "BOOTAA64.EFI";
     riscv64 = "BOOTRISCV64.EFI";
+    x86_64 = "BOOTX64.EFI";
   };
 
   # The devices of the hosted BSPs, with every crate they name by path: Cargo
@@ -417,6 +418,9 @@ let
     );
 in
 rec {
+  # The loader that the x86-64 kernel test runner puts into its boot image.
+  limine-efi-x86_64 = limine.efi limineLoader.x86_64;
+
   scarlet-kernel-aarch64-limine-full = kernel {
     project = "aarch64-limine-full";
     target = "aarch64-unknown-none-elf";
@@ -425,7 +429,7 @@ rec {
 
   # The bundles as plain layer lists, for other projects' lib.mkImages images
   # (the flake's `bundles` output). Architectures evaluate only when used.
-  bundles = lib.genAttrs [ "aarch64" "riscv64" ] (arch: (layout arch { }).bundles);
+  bundles = lib.genAttrs [ "aarch64" "riscv64" "x86_64" ] (arch: (layout arch { }).bundles);
 
   scarlet-kernel-riscv32-sbi-desktop = kernel {
     project = "riscv32-sbi-desktop";
@@ -446,6 +450,7 @@ rec {
   # for building them together.
   scarlet-userspace-aarch64 = pkgs.linkFarm "scarlet-userspace-aarch64" (layout "aarch64" { }).built.crates;
   scarlet-userspace-riscv32 = pkgs.linkFarm "scarlet-userspace-riscv32" (layout "riscv32" { }).built.crates;
+  scarlet-userspace-x86_64 = pkgs.linkFarm "scarlet-userspace-x86_64" (layout "x86_64" { }).built.crates;
 
   scarlet-ios-fixtures = ios.fixtures;
   # The iOS projects' images, and what their apps package from them.

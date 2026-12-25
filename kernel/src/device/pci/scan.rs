@@ -314,6 +314,10 @@ impl<'a> PciScanner<'a> {
         if interrupt_pin == 0 {
             return None;
         }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(irq) = super::q35::interrupt_for(&self.config, addr, interrupt_pin) {
+            return Some(irq);
+        }
 
         let fdt = crate::device::fdt::FdtManager::get_manager().get_fdt()?;
         let pci_node = Self::find_pci_host_node(self.bus, fdt)?;
