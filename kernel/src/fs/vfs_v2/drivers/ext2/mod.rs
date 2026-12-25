@@ -33,7 +33,11 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{any::Any, mem};
+use core::{
+    any::Any,
+    mem,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use hashbrown::HashMap;
 
 use crate::{
@@ -333,6 +337,8 @@ pub struct Ext2FileSystem {
     before_inode_table_write: IrqSpinLock<Option<fn(&Ext2FileSystem, u64)>>,
     /// Global lock to serialize block allocation operations
     allocation_lock: Mutex<()>,
+    /// Whether the on-disk superblock already has the `large_file` feature.
+    large_file_enabled: AtomicBool,
 }
 
 /// Pins a node or open description (dup shares the same object). Drop performs
@@ -609,6 +615,11 @@ impl BlockLruCache {
     }
 }
 
+/// Read one entry of a pointer table.
+fn table_pointer(table: &[u8], index: usize) -> u32 {
+    u32::from_le_bytes(table[index * 4..index * 4 + 4].try_into().unwrap())
+}
+
 impl Ext2FileSystem {
     /// Create a new ext2 filesystem from a block device
     pub fn new(block_device: Arc<dyn BlockDevice>) -> Result<Arc<Self>, FileSystemError> {
@@ -651,6 +662,8 @@ impl Ext2FileSystem {
         }
 
         let block_size = superblock.get_block_size();
+        let large_file =
+            u32::from_le(superblock.feature_ro_compat) & EXT2_FEATURE_RO_COMPAT_LARGE_FILE != 0;
         let root_inode = EXT2_ROOT_INO;
 
         // Create root node
@@ -683,6 +696,7 @@ impl Ext2FileSystem {
             #[cfg(test)]
             before_inode_table_write: IrqSpinLock::new(None),
             allocation_lock: Mutex::new(()),
+            large_file_enabled: AtomicBool::new(large_file),
         });
 
         // Set filesystem reference in root node
@@ -2005,6 +2019,29 @@ impl Ext2FileSystem {
     /// ext2 keeps the compatible EXT_ATTR feature bit set once an external EA
     /// block has ever been allocated. This runs under the allocation lock.
     fn ensure_xattr_feature(&self) -> Result<(), FileSystemError> {
+        self.enable_superblock_feature(92, EXT2_FEATURE_COMPAT_EXT_ATTR)
+    }
+
+    /// Set the `large_file` feature before publishing a regular file size that
+    /// needs it. The caller must not hold the allocation lock.
+    fn ensure_large_file_feature(&self, size: u64) -> Result<(), FileSystemError> {
+        if size <= EXT2_MAX_NON_LARGE_SIZE || self.large_file_enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.with_allocation_lock(|| {
+            self.enable_superblock_feature(100, EXT2_FEATURE_RO_COMPAT_LARGE_FILE)
+        })?;
+        self.large_file_enabled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Set a bit in the superblock feature word at `offset`. The allocation
+    /// lock serializes this with the free counts in the same sector pair.
+    fn enable_superblock_feature(
+        &self,
+        offset: usize,
+        feature: u32,
+    ) -> Result<(), FileSystemError> {
         let request = Box::new(crate::device::block::request::BlockIORequest {
             request_type: crate::device::block::request::BlockIORequestType::Read,
             sector: 2,
@@ -2020,21 +2057,20 @@ impl Ext2FileSystem {
             .ok_or_else(|| {
                 FileSystemError::new(
                     FileSystemErrorKind::IoError,
-                    "Failed to read superblock for ext2 xattr feature update",
+                    "Failed to read superblock for ext2 feature update",
                 )
             })?;
-        if superblock_data.len() < 96 {
-            return Err(FileSystemError::new(
+        let field = superblock_data.get_mut(offset..offset + 4).ok_or_else(|| {
+            FileSystemError::new(
                 FileSystemErrorKind::InvalidData,
-                "Short ext2 superblock while enabling xattrs",
-            ));
-        }
-        let feature_compat = u32::from_le_bytes(superblock_data[92..96].try_into().unwrap());
-        if feature_compat & EXT2_FEATURE_COMPAT_EXT_ATTR != 0 {
+                "Short ext2 superblock while enabling a feature",
+            )
+        })?;
+        let features = u32::from_le_bytes((&*field).try_into().unwrap());
+        if features & feature != 0 {
             return Ok(());
         }
-        superblock_data[92..96]
-            .copy_from_slice(&(feature_compat | EXT2_FEATURE_COMPAT_EXT_ATTR).to_le_bytes());
+        field.copy_from_slice(&(features | feature).to_le_bytes());
         let request = Box::new(crate::device::block::request::BlockIORequest {
             request_type: crate::device::block::request::BlockIORequestType::Write,
             sector: 2,
@@ -2048,7 +2084,7 @@ impl Ext2FileSystem {
             Some(result) if result.result.is_ok() => Ok(()),
             _ => Err(FileSystemError::new(
                 FileSystemErrorKind::IoError,
-                "Failed to enable ext2 xattr feature bit",
+                "Failed to enable ext2 feature bit",
             )),
         }
     }
@@ -2183,7 +2219,7 @@ impl Ext2FileSystem {
         profile_scope!("ext2::read_directory_entries");
 
         let mut entries = Vec::new();
-        let num_blocks = (inode.size as u64 + self.block_size as u64 - 1) / self.block_size as u64;
+        let num_blocks = inode.get_size().div_ceil(u64::from(self.block_size));
 
         if num_blocks == 0 {
             return Ok(entries);
@@ -2238,6 +2274,62 @@ impl Ext2FileSystem {
         Ok(entries)
     }
 
+    /// Largest regular file: bounded by the pointer tree and by the 32-bit
+    /// count of 512-byte sectors, which also covers pointer tables and one
+    /// extended-attribute block. A dense file of this size cannot overflow it.
+    fn max_file_size(&self) -> u64 {
+        let pointers = u64::from(self.block_size / 4);
+        let tree = 12 + pointers + pointers.pow(2) + pointers.pow(3);
+        let allocatable = u64::from(u32::MAX) / u64::from(self.block_size / 512);
+        let metadata = allocatable.div_ceil(pointers) + allocatable.div_ceil(pointers.pow(2)) + 4;
+        tree.min(allocatable - metadata) * u64::from(self.block_size)
+    }
+
+    /// Locate a logical block in the pointer tree: the `i_block` slot, the
+    /// number of pointer tables below it, and the block's index under it.
+    fn block_path(&self, logical_block: u64) -> Result<(usize, u32, u64), FileSystemError> {
+        if logical_block < 12 {
+            return Ok((logical_block as usize, 0, 0));
+        }
+        let pointers = u64::from(self.block_size / 4);
+        let mut relative = logical_block - 12;
+        for depth in 1..=3 {
+            let span = pointers.pow(depth);
+            if relative < span {
+                return Ok((11 + depth as usize, depth, relative));
+            }
+            relative -= span;
+        }
+        Err(FileSystemError::new(
+            FileSystemErrorKind::ValueOverflow,
+            "ext2 logical block exceeds pointer tree",
+        ))
+    }
+
+    /// Follow the pointers towards a logical block until `levels` tables
+    /// remain: zero yields the data block, one its last pointer table. Zero is
+    /// returned for a hole.
+    fn resolve_inode_pointer(
+        &self,
+        inode: &Ext2Inode,
+        logical_block: u64,
+        levels: u32,
+    ) -> Result<u64, FileSystemError> {
+        let pointers = u64::from(self.block_size / 4);
+        let (slot, depth, mut relative) = self.block_path(logical_block)?;
+        let mut block = u64::from(u32::from_le(inode.block[slot]));
+        for level in (levels..depth).rev() {
+            if block == 0 {
+                return Ok(0);
+            }
+            let span = pointers.pow(level);
+            let data = self.read_block_cached(block)?;
+            block = u64::from(table_pointer(&data, (relative / span) as usize));
+            relative %= span;
+        }
+        Ok(block)
+    }
+
     /// Get the block number for a logical block within an inode
     fn get_inode_block(
         &self,
@@ -2245,94 +2337,7 @@ impl Ext2FileSystem {
         logical_block: u64,
     ) -> Result<u64, FileSystemError> {
         profile_scope!("ext2::get_inode_block");
-        let blocks_per_indirect = self.block_size / 4; // Each pointer is 4 bytes
-
-        if logical_block < 12 {
-            // Direct blocks
-            Ok(inode.block[logical_block as usize] as u64)
-        } else if logical_block < 12 + blocks_per_indirect as u64 {
-            // Single indirect
-            let indirect_block = inode.block[12] as u64;
-            if indirect_block == 0 {
-                return Ok(0);
-            }
-
-            let index = logical_block - 12;
-            let indirect_data = self.read_block_cached(indirect_block)?;
-
-            let block_ptr = u32::from_le_bytes([
-                indirect_data[index as usize * 4],
-                indirect_data[index as usize * 4 + 1],
-                indirect_data[index as usize * 4 + 2],
-                indirect_data[index as usize * 4 + 3],
-            ]);
-
-            Ok(block_ptr as u64)
-        } else if logical_block
-            < 12 + blocks_per_indirect as u64
-                + blocks_per_indirect as u64 * blocks_per_indirect as u64
-        {
-            // Double indirect
-            let double_indirect_block = inode.block[13] as u64;
-            if double_indirect_block == 0 {
-                return Ok(0);
-            }
-
-            let offset_in_double = logical_block - 12 - blocks_per_indirect as u64;
-            let first_indirect_index = offset_in_double / blocks_per_indirect as u64;
-            let second_indirect_index = offset_in_double % blocks_per_indirect as u64;
-
-            // Read double indirect block
-            let double_indirect_data = self.read_block_cached(double_indirect_block)?;
-
-            // Get the first level indirect block pointer
-            let first_indirect_ptr = u32::from_le_bytes([
-                double_indirect_data[first_indirect_index as usize * 4],
-                double_indirect_data[first_indirect_index as usize * 4 + 1],
-                double_indirect_data[first_indirect_index as usize * 4 + 2],
-                double_indirect_data[first_indirect_index as usize * 4 + 3],
-            ]);
-
-            if first_indirect_ptr == 0 {
-                return Ok(0);
-            }
-
-            // Read the first level indirect block
-            let first_indirect_data = self.read_block_cached(first_indirect_ptr as u64)?;
-
-            // Get the final block pointer
-            let block_ptr = u32::from_le_bytes([
-                first_indirect_data[second_indirect_index as usize * 4],
-                first_indirect_data[second_indirect_index as usize * 4 + 1],
-                first_indirect_data[second_indirect_index as usize * 4 + 2],
-                first_indirect_data[second_indirect_index as usize * 4 + 3],
-            ]);
-
-            Ok(block_ptr as u64)
-        } else {
-            let pointers = u64::from(blocks_per_indirect);
-            let triple_start = 12 + pointers + pointers * pointers;
-            let mut relative = logical_block - triple_start;
-            if relative >= pointers * pointers * pointers {
-                return Err(FileSystemError::new(
-                    FileSystemErrorKind::ValueOverflow,
-                    "ext2 logical block exceeds pointer tree",
-                ));
-            }
-            let mut block = u64::from(inode.block[14]);
-            for divisor in [pointers * pointers, pointers, 1] {
-                if block == 0 {
-                    return Ok(0);
-                }
-                let data = self.read_block_cached(block)?;
-                let offset = (relative / divisor) as usize * 4;
-                block = u64::from(u32::from_le_bytes(
-                    data[offset..offset + 4].try_into().unwrap(),
-                ));
-                relative %= divisor;
-            }
-            Ok(block)
-        }
+        self.resolve_inode_pointer(inode, logical_block, 0)
     }
 
     /// Get multiple contiguous block numbers for logical blocks within an inode (batched version)
@@ -2498,8 +2503,21 @@ impl Ext2FileSystem {
                     current_block = double_indirect_end;
                 }
             } else {
-                result.push(self.get_inode_block(inode, current_block)?);
-                current_block += 1;
+                // Triple indirect: resolve each last-level table only once.
+                let (_, _, relative) = self.block_path(current_block)?;
+                let pointers = u64::from(blocks_per_indirect);
+                let first = relative % pointers;
+                let last = (first + (end_block - current_block)).min(pointers);
+                let table = self.resolve_inode_pointer(inode, current_block, 1)?;
+                if table == 0 {
+                    result.extend((first..last).map(|_| 0));
+                } else {
+                    let data = self.read_block_cached(table)?;
+                    result.extend(
+                        (first..last).map(|index| u64::from(table_pointer(&data, index as usize))),
+                    );
+                }
+                current_block += last - first;
             }
         }
 
@@ -2581,7 +2599,7 @@ impl Ext2FileSystem {
 
         profile_scope!("ext2::read_pages_content");
         let inode = self.read_inode(inode_num)?;
-        let file_size = u64::from(inode.get_size());
+        let file_size = inode.get_size();
         let block_size = self.block_size as u64;
         let mut block_nums = Vec::new();
         let mut copies = Vec::new();
@@ -2702,12 +2720,7 @@ impl Ext2FileSystem {
         if pages.is_empty() {
             return Ok(());
         }
-        let file_size_u32 = u32::try_from(file_size).map_err(|_| {
-            FileSystemError::new(
-                FileSystemErrorKind::InvalidData,
-                "ext2 file is too large for 32-bit inode size",
-            )
-        })?;
+        self.check_file_size(file_size as u64)?;
         let block_size = self.block_size as usize;
         if block_size == 0 || crate::environment::PAGE_SIZE % block_size != 0 {
             return Err(FileSystemError::new(
@@ -2717,45 +2730,6 @@ impl Ext2FileSystem {
         }
 
         let mut inode = self.read_inode(inode_num)?;
-        let pointers = u64::from(self.block_size / 4);
-        let allocation_limit = 12 + pointers + pointers * pointers;
-        for &(page_index, paddr) in pages {
-            let page_offset = page_index
-                .checked_mul(crate::environment::PAGE_SIZE as u64)
-                .ok_or_else(|| {
-                    FileSystemError::new(
-                        FileSystemErrorKind::ValueOverflow,
-                        "ext2 page writeback offset overflow",
-                    )
-                })?;
-            if page_offset >= file_size as u64 {
-                continue;
-            }
-            let end =
-                (file_size as u64 - page_offset).min(crate::environment::PAGE_SIZE as u64) as usize;
-            let first = page_offset / block_size as u64;
-            if first + (end.div_ceil(block_size) as u64) <= allocation_limit {
-                continue;
-            }
-            for offset in (0..end).step_by(block_size) {
-                let logical = first + (offset / block_size) as u64;
-                if logical < allocation_limit || self.get_inode_block(&inode, logical)? != 0 {
-                    continue;
-                }
-                let bytes = unsafe {
-                    core::slice::from_raw_parts(
-                        (crate::vm::addr::phys_to_virt(paddr) as *const u8).add(offset),
-                        (end - offset).min(block_size),
-                    )
-                };
-                if bytes.iter().any(|byte| *byte != 0) {
-                    return Err(FileSystemError::new(
-                        FileSystemErrorKind::NotSupported,
-                        "Allocating triple indirect blocks is not supported",
-                    ));
-                }
-            }
-        }
         let mut write_blocks = BTreeMap::new();
         const WRITEBACK_BLOCK_BATCH: usize = 64;
 
@@ -2802,13 +2776,6 @@ impl Ext2FileSystem {
                         if bytes.iter().all(|byte| *byte == 0) {
                             continue;
                         }
-                        let pointers = u64::from(self.block_size / 4);
-                        if (first + relative) as u64 >= 12 + pointers + pointers * pointers {
-                            return Err(FileSystemError::new(
-                                FileSystemErrorKind::NotSupported,
-                                "Allocating triple indirect blocks is not supported",
-                            ));
-                        }
                     }
                     pending.push(((first + relative) as u64, block, paddr, offset, len));
                 }
@@ -2837,7 +2804,7 @@ impl Ext2FileSystem {
                 }
             }
             if !assignments.is_empty() {
-                let tables = self.set_inode_blocks_simple_batch(&mut inode, &assignments)?;
+                let tables = self.set_inode_blocks_batch(&mut inode, &assignments)?;
                 self.add_inode_allocated_blocks(&mut inode, missing as u32 + tables)?;
             }
 
@@ -2865,7 +2832,8 @@ impl Ext2FileSystem {
         }
 
         if publish_size {
-            inode.size = file_size_u32.to_le();
+            inode.set_size(file_size as u64)?;
+            self.ensure_large_file_feature(inode.get_size())?;
         }
         let cache_id =
             crate::fs::vfs_v2::cache::CacheId::new((self.fs_id().get() << 32) | inode_num as u64);
@@ -2885,6 +2853,17 @@ impl Ext2FileSystem {
         }
         self.write_inode(inode_num, &inode)?;
         self.inode_cache.write().insert(inode_num, inode);
+        Ok(())
+    }
+
+    /// Reject a regular file size that ext2 cannot represent.
+    fn check_file_size(&self, size: u64) -> Result<(), FileSystemError> {
+        if size > self.max_file_size() {
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::ValueOverflow,
+                "ext2 file exceeds the maximum file size",
+            ));
+        }
         Ok(())
     }
 
@@ -2989,7 +2968,7 @@ impl Ext2FileSystem {
             );
             crate::mem::page_cache::PageCacheManager::global().set_object_times(
                 cache_id,
-                inode.get_size() as usize,
+                inode.get_size_in_memory()?,
                 modified.map(u64::from),
                 u64::from(inode.get_ctime()),
             );
@@ -4007,8 +3986,8 @@ impl Ext2FileSystem {
         };
 
         // Find a suitable block in the directory with enough space
-        let blocks_in_dir = (parent_dir_inode.get_size() as u64 + self.block_size as u64 - 1)
-            / self.block_size as u64;
+        let blocks_in_dir =
+            (parent_dir_inode.get_size() + self.block_size as u64 - 1) / self.block_size as u64;
 
         for block_idx in 0..blocks_in_dir.max(1) {
             let block_num = self.get_inode_block(&parent_dir_inode, block_idx)?;
@@ -4136,10 +4115,13 @@ impl Ext2FileSystem {
         self.write_block_cached(new_block_num, &new_block_data)?;
 
         let mut parent_dir_inode = self.read_inode(parent_inode)?;
-        let logical_block = parent_dir_inode.get_size() as u64 / self.block_size as u64;
-        self.set_inode_block(&mut parent_dir_inode, logical_block, new_block_num as u32)?;
-        parent_dir_inode.size += self.block_size;
-        parent_dir_inode.blocks += (self.block_size / 512).to_le();
+        let logical_block = parent_dir_inode.get_size() / self.block_size as u64;
+        let tables = self.set_inode_blocks_batch(
+            &mut parent_dir_inode,
+            &[(logical_block, new_block_num as u32)],
+        )?;
+        parent_dir_inode.set_size(parent_dir_inode.get_size() + u64::from(self.block_size))?;
+        self.add_inode_allocated_blocks(&mut parent_dir_inode, 1 + tables)?;
         self.write_inode(parent_inode, &parent_dir_inode)?;
 
         Ok(())
@@ -4202,8 +4184,8 @@ impl Ext2FileSystem {
         }
 
         // Search through all directory blocks to find the entry to remove
-        let blocks_in_dir = (parent_dir_inode.get_size() as u64 + self.block_size as u64 - 1)
-            / self.block_size as u64;
+        let blocks_in_dir =
+            (parent_dir_inode.get_size() + self.block_size as u64 - 1) / self.block_size as u64;
 
         for block_idx in 0..blocks_in_dir {
             let block_num = self.get_inode_block(&parent_dir_inode, block_idx)?;
@@ -4503,13 +4485,9 @@ impl Ext2FileSystem {
 
         // Read the current inode
         let mut inode = self.read_inode(inode_num)?;
-        let old_size = u64::from(inode.get_size());
-        let content_size = u32::try_from(content.len()).map_err(|_| {
-            FileSystemError::new(
-                FileSystemErrorKind::ValueOverflow,
-                "ext2 content exceeds the supported 32-bit inode size",
-            )
-        })?;
+        let old_size = inode.get_size();
+        let content_size = content.len() as u64;
+        self.check_file_size(content_size)?;
 
         // Calculate the number of blocks needed
         let blocks_needed = if content.is_empty() {
@@ -4535,19 +4513,6 @@ impl Ext2FileSystem {
         if blocks_needed > 0 {
             // Use batched block reading to get existing blocks
             block_list = self.get_inode_blocks(&inode, 0, blocks_needed as u64)?;
-            let pointers = u64::from(self.block_size / 4);
-            let allocation_limit = 12 + pointers + pointers * pointers;
-            if block_list
-                .iter()
-                .enumerate()
-                .any(|(logical, block)| logical as u64 >= allocation_limit && *block == 0)
-            {
-                return Err(FileSystemError::new(
-                    FileSystemErrorKind::NotSupported,
-                    "Allocating triple indirect blocks is not supported",
-                ));
-            }
-
             // Find contiguous ranges of blocks that need allocation
             let mut allocation_ranges = Vec::new(); // (start_idx, count)
             allocation_ranges
@@ -4641,7 +4606,7 @@ impl Ext2FileSystem {
         }
 
         if !new_block_assignments.is_empty() {
-            let tables = self.set_inode_blocks_simple_batch(&mut inode, &new_block_assignments)?;
+            let tables = self.set_inode_blocks_batch(&mut inode, &new_block_assignments)?;
             self.add_inode_allocated_blocks(
                 &mut inode,
                 new_block_assignments.len() as u32 + tables,
@@ -4703,14 +4668,15 @@ impl Ext2FileSystem {
         }
 
         // Update inode size, block count, and modification time
-        inode.size = content_size.to_le();
+        inode.set_size(content_size)?;
+        self.ensure_large_file_feature(inode.get_size())?;
         if let Some(time) = current_timestamp() {
             inode.mtime = time.to_le();
             inode.ctime = time.to_le();
         }
 
         // Write updated inode to disk
-        if u64::from(content_size) < old_size {
+        if content_size < old_size {
             self.write_inode_reclaiming_tail(inode_num, &mut inode)?;
         } else {
             self.write_inode(inode_num, &inode)?;
@@ -4752,12 +4718,7 @@ impl Ext2FileSystem {
         old_size: usize,
         new_size: usize,
     ) -> Result<(), FileSystemError> {
-        let size = u32::try_from(new_size).map_err(|_| {
-            FileSystemError::new(
-                FileSystemErrorKind::ValueOverflow,
-                "ext2 file exceeds the supported 32-bit inode size",
-            )
-        })?;
+        self.check_file_size(new_size as u64)?;
         let mut inode = self.read_inode(inode_num)?;
         if new_size < old_size {
             // Only the surviving partial block needs zeroing. Whole blocks
@@ -4770,7 +4731,8 @@ impl Ext2FileSystem {
         } else {
             self.zero_allocated_file_range(&inode, old_size as u64, new_size as u64)?;
         }
-        inode.size = size.to_le();
+        inode.set_size(new_size as u64)?;
+        self.ensure_large_file_feature(inode.get_size())?;
         if let Some(now) = current_timestamp() {
             inode.mtime = now.to_le();
             inode.ctime = now.to_le();
@@ -4795,7 +4757,7 @@ impl Ext2FileSystem {
         inode: &mut Ext2Inode,
     ) -> Result<(), FileSystemError> {
         self.with_allocation_lock(|| {
-            let keep = u64::from(inode.get_size()).div_ceil(u64::from(self.block_size));
+            let keep = inode.get_size().div_ceil(u64::from(self.block_size));
             let mut released = Vec::new();
             for logical in 0..12 {
                 inode.block[logical] = self.prune_inode_subtree(
@@ -4882,7 +4844,7 @@ impl Ext2FileSystem {
     }
 
     /// Zero only allocated bytes in a range. Walk allocated subtrees rather
-    /// than iterating every logical block of a potentially 4 GiB sparse file.
+    /// than iterating every logical block of a potentially huge sparse file.
     /// At most 64 data buffers and three indirect tables are live at once.
     fn zero_allocated_file_range(
         &self,
@@ -5284,546 +5246,94 @@ impl Ext2FileSystem {
         self.with_allocation_lock(|| self.free_block_unlocked(block_number))
     }
 
-    /// Set the block number for a logical block within an inode
-    fn set_inode_block(
-        &self,
-        inode: &mut Ext2Inode,
-        logical_block: u64,
-        block_number: u32,
-    ) -> Result<(), FileSystemError> {
-        profile_scope!("ext2::set_inode_block");
-        let blocks_per_indirect = self.block_size / 4; // Each pointer is 4 bytes
-
-        if logical_block < 12 {
-            // Direct blocks
-            inode.block[logical_block as usize] = block_number;
-            Ok(())
-        } else if logical_block < 12 + blocks_per_indirect as u64 {
-            // Single indirect
-            let index = logical_block - 12;
-
-            // If no indirect block exists, allocate one
-            if inode.block[12] == 0 {
-                let indirect_block = self.allocate_block()? as u32;
-                inode.block[12] = indirect_block;
-
-                // Clear the indirect block
-                let clear_data = vec![0u8; self.block_size as usize];
-                self.write_block_cached(indirect_block as u64, &clear_data)?;
-            }
-
-            let indirect_block = inode.block[12];
-
-            // Read the indirect block
-            let mut indirect_data = self.read_block_cached(indirect_block as u64)?;
-
-            // Update the block pointer
-            let offset = index as usize * 4;
-            let block_bytes = block_number.to_le_bytes();
-            indirect_data[offset..offset + 4].copy_from_slice(&block_bytes);
-
-            // Write back the indirect block
-            self.write_block_cached(indirect_block as u64, &indirect_data)?;
-            Ok(())
-        } else if logical_block
-            < 12 + blocks_per_indirect as u64
-                + blocks_per_indirect as u64 * blocks_per_indirect as u64
-        {
-            // Double indirect
-            let offset_in_double = logical_block - 12 - blocks_per_indirect as u64;
-            let first_indirect_index = offset_in_double / blocks_per_indirect as u64;
-            let second_indirect_index = offset_in_double % blocks_per_indirect as u64;
-
-            // If no double indirect block exists, allocate one
-            if inode.block[13] == 0 {
-                let double_indirect_block = self.allocate_block()? as u32;
-                inode.block[13] = double_indirect_block;
-
-                // Clear the double indirect block
-                let clear_data = vec![0u8; self.block_size as usize];
-                let clear_request = Box::new(crate::device::block::request::BlockIORequest {
-                    request_type: crate::device::block::request::BlockIORequestType::Write,
-                    sector: self.block_to_sector(double_indirect_block as u64),
-                    sector_count: (self.block_size / 512) as usize,
-                    head: 0,
-                    cylinder: 0,
-                    buffer: clear_data,
-                });
-
-                let _results = self.block_device.submit_requests(vec![clear_request]);
-            }
-
-            let double_indirect_block = inode.block[13];
-            let double_indirect_sector = self.block_to_sector(double_indirect_block as u64);
-
-            // Read the double indirect block
-            let request = Box::new(crate::device::block::request::BlockIORequest {
-                request_type: crate::device::block::request::BlockIORequestType::Read,
-                sector: double_indirect_sector as usize,
-                sector_count: (self.block_size / 512) as usize,
-                head: 0,
-                cylinder: 0,
-                buffer: vec![0u8; self.block_size as usize],
-            });
-
-            let results = self.block_device.submit_requests(vec![request]);
-
-            let mut double_indirect_data = if let Some(result) = results.first() {
-                match &result.result {
-                    Ok(_) => result.request.buffer.clone(),
-                    Err(_) => {
-                        return Err(FileSystemError::new(
-                            FileSystemErrorKind::IoError,
-                            "Failed to read double indirect block",
-                        ));
-                    }
-                }
-            } else {
-                return Err(FileSystemError::new(
-                    FileSystemErrorKind::IoError,
-                    "No result from double indirect block read",
-                ));
-            };
-
-            // Get or create the first level indirect block
-            let mut first_indirect_ptr = u32::from_le_bytes([
-                double_indirect_data[first_indirect_index as usize * 4],
-                double_indirect_data[first_indirect_index as usize * 4 + 1],
-                double_indirect_data[first_indirect_index as usize * 4 + 2],
-                double_indirect_data[first_indirect_index as usize * 4 + 3],
-            ]);
-
-            if first_indirect_ptr == 0 {
-                // Allocate a new first level indirect block
-                first_indirect_ptr = self.allocate_block()? as u32;
-
-                // Update the double indirect block
-                let first_indirect_bytes = first_indirect_ptr.to_le_bytes();
-                let offset = first_indirect_index as usize * 4;
-                double_indirect_data[offset..offset + 4].copy_from_slice(&first_indirect_bytes);
-
-                // Write back the double indirect block
-                let write_request = Box::new(crate::device::block::request::BlockIORequest {
-                    request_type: crate::device::block::request::BlockIORequestType::Write,
-                    sector: double_indirect_sector as usize,
-                    sector_count: (self.block_size / 512) as usize,
-                    head: 0,
-                    cylinder: 0,
-                    buffer: double_indirect_data.clone(),
-                });
-
-                let write_results = self.block_device.submit_requests(vec![write_request]);
-
-                if let Some(write_result) = write_results.first() {
-                    match &write_result.result {
-                        Ok(_) => {}
-                        Err(_) => {
-                            return Err(FileSystemError::new(
-                                FileSystemErrorKind::IoError,
-                                "Failed to write double indirect block",
-                            ));
-                        }
-                    }
-                } else {
-                    return Err(FileSystemError::new(
-                        FileSystemErrorKind::IoError,
-                        "No response from double indirect block write",
-                    ));
-                }
-
-                // Clear the new first level indirect block
-                let clear_data = vec![0u8; self.block_size as usize];
-                let clear_request = Box::new(crate::device::block::request::BlockIORequest {
-                    request_type: crate::device::block::request::BlockIORequestType::Write,
-                    sector: self.block_to_sector(first_indirect_ptr as u64),
-                    sector_count: (self.block_size / 512) as usize,
-                    head: 0,
-                    cylinder: 0,
-                    buffer: clear_data,
-                });
-
-                let _results = self.block_device.submit_requests(vec![clear_request]);
-            }
-
-            // Read the first level indirect block
-            let first_indirect_sector = self.block_to_sector(first_indirect_ptr as u64);
-            let request = Box::new(crate::device::block::request::BlockIORequest {
-                request_type: crate::device::block::request::BlockIORequestType::Read,
-                sector: first_indirect_sector as usize,
-                sector_count: (self.block_size / 512) as usize,
-                head: 0,
-                cylinder: 0,
-                buffer: vec![0u8; self.block_size as usize],
-            });
-
-            let results = self.block_device.submit_requests(vec![request]);
-
-            let mut first_indirect_data = if let Some(result) = results.first() {
-                match &result.result {
-                    Ok(_) => result.request.buffer.clone(),
-                    Err(_) => {
-                        return Err(FileSystemError::new(
-                            FileSystemErrorKind::IoError,
-                            "Failed to read first level indirect block",
-                        ));
-                    }
-                }
-            } else {
-                return Err(FileSystemError::new(
-                    FileSystemErrorKind::IoError,
-                    "No result from first level indirect block read",
-                ));
-            };
-
-            // Update the block pointer in the first level indirect block
-            let offset = second_indirect_index as usize * 4;
-            let block_bytes = block_number.to_le_bytes();
-            first_indirect_data[offset..offset + 4].copy_from_slice(&block_bytes);
-
-            // Write back the first level indirect block
-            let write_request = Box::new(crate::device::block::request::BlockIORequest {
-                request_type: crate::device::block::request::BlockIORequestType::Write,
-                sector: first_indirect_sector as usize,
-                sector_count: (self.block_size / 512) as usize,
-                head: 0,
-                cylinder: 0,
-                buffer: first_indirect_data,
-            });
-
-            let write_results = self.block_device.submit_requests(vec![write_request]);
-
-            if let Some(write_result) = write_results.first() {
-                match &write_result.result {
-                    Ok(_) => Ok(()),
-                    Err(_) => Err(FileSystemError::new(
-                        FileSystemErrorKind::IoError,
-                        "Failed to write first level indirect block",
-                    )),
-                }
-            } else {
-                Err(FileSystemError::new(
-                    FileSystemErrorKind::IoError,
-                    "No response from first level indirect block write",
-                ))
-            }
-        } else {
-            // Triple indirect blocks - not implemented yet
-            Err(FileSystemError::new(
-                FileSystemErrorKind::NotSupported,
-                "Triple indirect blocks not yet supported",
-            ))
-        }
-    }
-
-    /// Set multiple inode blocks efficiently by batching operations for Single Indirect blocks
-    fn set_inode_blocks_simple_batch(
+    /// Point logical blocks at their data blocks, adding missing pointer tables
+    /// at every depth. All tables are allocated together, before the inode or
+    /// any existing table changes. Returns the number of tables added, which the
+    /// caller must include in the inode's allocated sectors.
+    fn set_inode_blocks_batch(
         &self,
         inode: &mut Ext2Inode,
         assignments: &[(u64, u32)],
     ) -> Result<u32, FileSystemError> {
-        profile_scope!("ext2::set_inode_blocks_simple_batch");
+        profile_scope!("ext2::set_inode_blocks_batch");
 
-        let blocks_per_indirect = self.block_size / 4;
-        let max_blocks = 12
-            + u64::from(blocks_per_indirect)
-            + u64::from(blocks_per_indirect) * u64::from(blocks_per_indirect);
-        if assignments
-            .iter()
-            .any(|(logical, _)| *logical >= max_blocks)
-        {
-            return Err(FileSystemError::new(
-                FileSystemErrorKind::NotSupported,
-                "Allocating triple indirect blocks is not supported",
-            ));
-        }
-        let mut indirect_blocks_cache = alloc::collections::BTreeMap::new();
-        let mut double_indirect_cache = alloc::collections::BTreeMap::new();
-        let mut _batched_writes = 0;
-        let mut new_indirect_blocks = Vec::new();
-
-        // PRE-ALLOCATE: Calculate needed indirect blocks and allocate in batch
-        let mut needed_indirect_blocks = 0u32;
-        let mut needed_first_level_indirects = alloc::collections::BTreeSet::new();
-        let mut need_single_indirect = false;
-        let mut need_double_indirect = false;
-        let existing_double = if inode.block[13] != 0 {
-            Some(self.read_block_cached(inode.block[13] as u64)?)
-        } else {
-            None
-        };
-
+        let pointers = u64::from(self.block_size / 4);
+        // Loaded and new pointer tables by block number, with a modified flag.
+        let mut tables: BTreeMap<u32, (Vec<u8>, bool)> = BTreeMap::new();
+        // A missing table is identified by its slot, level and position.
+        let mut missing = alloc::collections::BTreeSet::new();
         for &(logical_block, _) in assignments {
-            if logical_block >= 12 && logical_block < 12 + blocks_per_indirect as u64 {
-                if inode.block[12] == 0 {
-                    need_single_indirect = true;
+            let (slot, depth, relative) = self.block_path(logical_block)?;
+            let mut table = u32::from_le(inode.block[slot]);
+            for level in (0..depth).rev() {
+                if table == 0 {
+                    missing.insert((slot, level, relative / pointers.pow(level + 1)));
+                    continue;
                 }
-            } else if logical_block >= 12 + blocks_per_indirect as u64 {
-                if inode.block[13] == 0 {
-                    need_double_indirect = true;
+                if !tables.contains_key(&table) {
+                    let data = self.read_block_cached(u64::from(table))?;
+                    tables.insert(table, (data, false));
                 }
-
-                // Calculate which first-level indirect blocks we need
-                let double_base = 12 + blocks_per_indirect as u64;
-                let double_offset = logical_block - double_base;
-                let first_indirect_index = double_offset / blocks_per_indirect as u64;
-                if first_indirect_index < blocks_per_indirect as u64 {
-                    let pointer = existing_double.as_ref().map_or(0, |data| {
-                        let offset = first_indirect_index as usize * 4;
-                        u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
-                    });
-                    // Existing first-level tables need only a pointer update.
-                    // Reserving one again leaks a block on every later flush.
-                    if pointer == 0 {
-                        needed_first_level_indirects.insert(first_indirect_index);
-                    }
-                }
+                let index = relative / pointers.pow(level) % pointers;
+                table = table_pointer(&tables[&table].0, index as usize);
             }
         }
 
-        // Count total needed indirect blocks
-        if need_single_indirect {
-            needed_indirect_blocks += 1;
-        }
-        if need_double_indirect {
-            needed_indirect_blocks += 1;
-        }
-        needed_indirect_blocks += needed_first_level_indirects.len() as u32;
-
-        // Batch allocate all needed indirect blocks
-        let allocated_indirect_blocks = if needed_indirect_blocks > 0 {
-            #[cfg(test)]
-            crate::println!(
-                "[ext2] set_inode_blocks_simple_batch: Pre-allocating {} indirect blocks",
-                needed_indirect_blocks
-            );
-            self.allocate_blocks_contiguous(needed_indirect_blocks)?
-        } else {
-            Vec::new()
+        let added = missing.len() as u32;
+        let mut allocated = self.allocate_blocks_contiguous(added)?.into_iter();
+        let mut new_table = |tables: &mut BTreeMap<u32, (Vec<u8>, bool)>| {
+            let block = allocated
+                .next()
+                .and_then(|block| u32::try_from(block).ok())
+                .ok_or_else(|| {
+                    FileSystemError::new(
+                        FileSystemErrorKind::NoSpace,
+                        "Incomplete ext2 pointer table allocation",
+                    )
+                })?;
+            tables.insert(block, (vec![0u8; self.block_size as usize], true));
+            Ok::<u32, FileSystemError>(block)
         };
-
-        let mut indirect_block_index = 0;
 
         for &(logical_block, block_number) in assignments {
-            // crate::println!("[ext2] DEBUG: Processing assignment: logical_block={}, block_number={}", logical_block, block_number);
-
-            if logical_block < 12 {
-                // Direct blocks - immediate update
-                inode.block[logical_block as usize] = block_number;
-            } else if logical_block < 12 + blocks_per_indirect as u64 {
-                // Single indirect blocks - batch these
-                let index = logical_block - 12;
-
-                // Ensure indirect block exists
-                if inode.block[12] == 0 {
-                    let indirect_block = if indirect_block_index < allocated_indirect_blocks.len() {
-                        let block = allocated_indirect_blocks[indirect_block_index] as u32;
-                        indirect_block_index += 1;
-                        block
-                    } else {
-                        return Err(FileSystemError::new(
-                            FileSystemErrorKind::NoSpace,
-                            "Not enough pre-allocated indirect blocks",
-                        ));
-                    };
-
-                    inode.block[12] = indirect_block;
-                    new_indirect_blocks.push(indirect_block);
-                    indirect_blocks_cache
-                        .insert(indirect_block, vec![0u8; self.block_size as usize]);
-                }
-
-                let indirect_block = inode.block[12];
-
-                // Cache the indirect block data
-                if !indirect_blocks_cache.contains_key(&indirect_block) {
-                    if new_indirect_blocks.contains(&indirect_block) {
-                        // New block, start with zeros
-                        indirect_blocks_cache
-                            .insert(indirect_block, vec![0u8; self.block_size as usize]);
-                    } else {
-                        // Existing block, read from disk
-                        // crate::println!("[ext2] DEBUG: Reading indirect block {} for caching", indirect_block);
-                        let data = self.read_block_cached(indirect_block as u64)?;
-                        indirect_blocks_cache.insert(indirect_block, data);
-                    }
-                }
-
-                // Update in cache
-                if let Some(indirect_data) = indirect_blocks_cache.get_mut(&indirect_block) {
-                    let offset = index as usize * 4;
-                    let block_bytes = block_number.to_le_bytes();
-                    indirect_data[offset..offset + 4].copy_from_slice(&block_bytes);
-                    _batched_writes += 1;
-                }
-            } else if logical_block
-                < 12 + blocks_per_indirect as u64
-                    + blocks_per_indirect as u64 * blocks_per_indirect as u64
-            {
-                // Double indirect blocks - OPTIMIZE THIS TOO!
-                let double_base = 12 + blocks_per_indirect as u64;
-
-                // Check for underflow before calculation
-                if logical_block < double_base {
-                    crate::println!(
-                        "[ext2] ERROR: Double indirect block calculation would underflow: logical_block={}, double_base={}",
-                        logical_block,
-                        double_base
-                    );
-                    return Err(FileSystemError::new(
-                        FileSystemErrorKind::InvalidData,
-                        "Double indirect block calculation underflow",
-                    ));
-                }
-
-                let double_offset = logical_block - double_base;
-                let first_indirect_index = double_offset / blocks_per_indirect as u64;
-                let second_indirect_index = double_offset % blocks_per_indirect as u64;
-
-                // crate::println!("[ext2] DEBUG: Double indirect calculation: logical_block={}, double_offset={}, first_idx={}, second_idx={}",
-                //                       logical_block, double_offset, first_indirect_index, second_indirect_index);
-
-                // Ensure double indirect block exists
-                if inode.block[13] == 0 {
-                    let double_indirect_block =
-                        if indirect_block_index < allocated_indirect_blocks.len() {
-                            let block = allocated_indirect_blocks[indirect_block_index] as u32;
-                            indirect_block_index += 1;
-                            block
-                        } else {
-                            return Err(FileSystemError::new(
-                                FileSystemErrorKind::NoSpace,
-                                "Not enough pre-allocated double indirect blocks",
-                            ));
-                        };
-
-                    inode.block[13] = double_indirect_block;
-                    new_indirect_blocks.push(double_indirect_block);
-                    double_indirect_cache
-                        .insert(double_indirect_block, vec![0u8; self.block_size as usize]);
-                }
-
-                let double_indirect_block = inode.block[13];
-
-                // Cache double indirect block
-                if !double_indirect_cache.contains_key(&double_indirect_block) {
-                    if new_indirect_blocks.contains(&double_indirect_block) {
-                        double_indirect_cache
-                            .insert(double_indirect_block, vec![0u8; self.block_size as usize]);
-                    } else {
-                        // crate::println!("[ext2] DEBUG: Reading double indirect block {} for caching", double_indirect_block);
-                        let data = self.read_block_cached(double_indirect_block as u64)?;
-                        double_indirect_cache.insert(double_indirect_block, data);
-                    }
-                }
-
-                // Get first level indirect block pointer
-                let first_indirect_ptr =
-                    if let Some(double_data) = double_indirect_cache.get(&double_indirect_block) {
-                        let ptr_offset = first_indirect_index as usize * 4;
-                        u32::from_le_bytes([
-                            double_data[ptr_offset],
-                            double_data[ptr_offset + 1],
-                            double_data[ptr_offset + 2],
-                            double_data[ptr_offset + 3],
-                        ])
-                    } else {
-                        0
-                    };
-
-                // Allocate first level indirect block if needed
-                let first_indirect_block = if first_indirect_ptr == 0 {
-                    let new_block = if indirect_block_index < allocated_indirect_blocks.len() {
-                        let block = allocated_indirect_blocks[indirect_block_index] as u32;
-                        indirect_block_index += 1;
-                        block
-                    } else {
-                        return Err(FileSystemError::new(
-                            FileSystemErrorKind::NoSpace,
-                            "Not enough pre-allocated first-level indirect blocks",
-                        ));
-                    };
-
-                    new_indirect_blocks.push(new_block);
-
-                    // Update double indirect block in cache
-                    if let Some(double_data) = double_indirect_cache.get_mut(&double_indirect_block)
-                    {
-                        let ptr_offset = first_indirect_index as usize * 4;
-                        let block_bytes = new_block.to_le_bytes();
-                        double_data[ptr_offset..ptr_offset + 4].copy_from_slice(&block_bytes);
-                    }
-
-                    // Initialize first level block cache
-                    indirect_blocks_cache.insert(new_block, vec![0u8; self.block_size as usize]);
-                    new_block
+            let (slot, depth, relative) = self.block_path(logical_block)?;
+            if depth == 0 {
+                inode.block[slot] = block_number.to_le();
+                continue;
+            }
+            let mut table = u32::from_le(inode.block[slot]);
+            if table == 0 {
+                table = new_table(&mut tables)?;
+                inode.block[slot] = table.to_le();
+            }
+            for level in (0..depth).rev() {
+                let index = (relative / pointers.pow(level) % pointers) as usize;
+                let mut child = table_pointer(&tables[&table].0, index);
+                if level == 0 {
+                    child = block_number;
+                } else if child != 0 {
+                    table = child;
+                    continue;
                 } else {
-                    first_indirect_ptr
-                };
-
-                // Cache first level indirect block if not already cached
-                if !indirect_blocks_cache.contains_key(&first_indirect_block) {
-                    if new_indirect_blocks.contains(&first_indirect_block) {
-                        indirect_blocks_cache
-                            .insert(first_indirect_block, vec![0u8; self.block_size as usize]);
-                    } else {
-                        // crate::println!("[ext2] DEBUG: Reading first-level indirect block {} for caching", first_indirect_block);
-                        let data = self.read_block_cached(first_indirect_block as u64)?;
-                        indirect_blocks_cache.insert(first_indirect_block, data);
-                    }
+                    child = new_table(&mut tables)?;
                 }
-
-                // Update first level indirect block in cache
-                if let Some(indirect_data) = indirect_blocks_cache.get_mut(&first_indirect_block) {
-                    let offset = second_indirect_index as usize * 4;
-                    let block_bytes = block_number.to_le_bytes();
-                    indirect_data[offset..offset + 4].copy_from_slice(&block_bytes);
-                    _batched_writes += 1;
+                if let Some((data, modified)) = tables.get_mut(&table) {
+                    data[index * 4..index * 4 + 4].copy_from_slice(&child.to_le_bytes());
+                    *modified = true;
                 }
-            } else {
-                // Triple indirect and beyond - fall back to individual calls
-                // crate::println!("[ext2] DEBUG: Fallback to individual set_inode_block for logical_block {} (triple indirect)", logical_block);
-                self.set_inode_block(inode, logical_block, block_number)?;
+                table = child;
             }
         }
 
-        // Write back all cached indirect blocks at once using batched write
-        let total_indirect_blocks = indirect_blocks_cache.len() + double_indirect_cache.len();
-        if total_indirect_blocks > 0 {
-            let mut write_blocks = BTreeMap::new();
-
-            // Add single and first-level indirect blocks
-            for (block_num, data) in indirect_blocks_cache {
-                // crate::println!("[ext2] DEBUG: Adding indirect block {} to write batch", block_num);
-                if block_num as u64 > (1u64 << 32) {
-                    // crate::println!("[ext2] ERROR: Invalid indirect block number: {}", block_num);
-                    return Err(FileSystemError::new(
-                        FileSystemErrorKind::InvalidData,
-                        "Invalid indirect block number",
-                    ));
-                }
-                write_blocks.insert(block_num as u64, data);
-            }
-
-            // Add double indirect blocks
-            for (block_num, data) in double_indirect_cache {
-                // crate::println!("[ext2] DEBUG: Adding double indirect block {} to write batch", block_num);
-                if block_num as u64 > (1u64 << 32) {
-                    // crate::println!("[ext2] ERROR: Invalid double indirect block number: {}", block_num);
-                    return Err(FileSystemError::new(
-                        FileSystemErrorKind::InvalidData,
-                        "Invalid double indirect block number",
-                    ));
-                }
-                write_blocks.insert(block_num as u64, data);
-            }
-
-            // crate::println!("[ext2] DEBUG: Batch writing {} indirect blocks (single + double indirect)", write_blocks.len());
+        let write_blocks: BTreeMap<u64, Vec<u8>> = tables
+            .into_iter()
+            .filter(|(_, (_, modified))| *modified)
+            .map(|(block, (data, _))| (u64::from(block), data))
+            .collect();
+        if !write_blocks.is_empty() {
             self.write_blocks_cached(&write_blocks)?;
         }
-
-        // crate::println!("[ext2] set_inode_blocks_simple_batch: completed {} assignments, {} batched writes",
-        //     assignments.len(), batched_writes);
-        Ok(needed_indirect_blocks)
+        Ok(added)
     }
 
     /// Update group descriptor on disk

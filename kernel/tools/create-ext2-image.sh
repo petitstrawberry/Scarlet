@@ -72,6 +72,13 @@ echo "Binary data test" > "$TEMP_DIR/bin/test_binary"
 # Create a file with Japanese text for UTF-8 testing
 echo "こんにちは、世界！" > "$TEMP_DIR/japanese.txt"
 
+# Create a sparse 5 GiB file with data at both ends and past 4 GiB, so that its
+# size needs 64 bits and its last blocks need the triple indirect tree
+truncate -s 5368709120 "$TEMP_DIR/sparse-5g.img"
+printf 'sparse start' | dd of="$TEMP_DIR/sparse-5g.img" conv=notrunc 2>/dev/null
+printf 'past 4 GiB' | dd of="$TEMP_DIR/sparse-5g.img" bs=1 seek=4831838308 conv=notrunc 2>/dev/null
+printf 'sparse end' | dd of="$TEMP_DIR/sparse-5g.img" bs=1 seek=5368709110 conv=notrunc 2>/dev/null
+
 # Create padding files
 for i in {0..3}; do
     echo "File $i" > "$TEMP_DIR/file$i.txt"
@@ -102,6 +109,7 @@ write $TEMP_DIR/hello.txt hello.txt
 write $TEMP_DIR/readme.txt readme.txt
 write $TEMP_DIR/japanese.txt japanese.txt
 write $TEMP_DIR/config.ini config.ini
+write $TEMP_DIR/sparse-5g.img sparse-5g.img
 cd test_files
 write $TEMP_DIR/test_files/numbers.txt numbers.txt
 write $TEMP_DIR/test_files/small.txt small.txt
