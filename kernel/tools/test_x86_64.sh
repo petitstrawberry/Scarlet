@@ -117,6 +117,12 @@ if grep -q "\[Test Runner\] Test failed" "$TEMP_OUTPUT"; then
     echo "Test failure detected in output"
     exit 1
 elif grep -q "\[Test Runner\] All .* tests passed" "$TEMP_OUTPUT"; then
+    # The large-file test leaves a sparse file over 4 GiB in this image.
+    echo "Checking the ext2 image after the tests..."
+    if ! e2fsck -fn "$KERNEL_DIR/ext2-test.img"; then
+        echo "Error: the tests left errors in the ext2 image"
+        exit 1
+    fi
     echo "All tests passed"
     exit 0
 else

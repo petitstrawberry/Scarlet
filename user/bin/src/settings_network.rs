@@ -5,13 +5,19 @@ use zeroize::Zeroize;
 #[path = "netcfgd/config.rs"]
 mod policy;
 const CONFIG_DIR: &str = "/etc/netcfgd.d";
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Interface {
     name: String,
     pub label: String,
     pub detail: String,
 }
 static REQUESTING: AtomicBool = AtomicBool::new(false);
+/// Each write to a state rebuilds the window, so the monitors skip equal values.
+fn set_if_changed<T: Clone + PartialEq>(state: &State<T>, value: T) {
+    if state.get() != value {
+        state.set(value);
+    }
+}
 pub(super) fn start_monitor(app: &SettingsApp) {
     let network_app = app.clone();
     let app = app.clone();
@@ -38,12 +44,11 @@ pub(super) fn start_monitor(app: &SettingsApp) {
                             display.push_str(&format!("\n{}", value));
                         }
                     }
-                    app.wifi_status.set(display);
-                    app.wifi_networks.set(api::networks(&text));
-                    app.wifi_can_scan
-                        .set(text.lines().any(|l| l == "CAN_SCAN 1"));
+                    set_if_changed(&app.wifi_status, display);
+                    set_if_changed(&app.wifi_networks, api::networks(&text));
+                    set_if_changed(&app.wifi_can_scan, text.lines().any(|l| l == "CAN_SCAN 1"));
                 }
-                Err(e) => app.wifi_status.set(String::from(e)),
+                Err(e) => set_if_changed(&app.wifi_status, String::from(e)),
             }
             thread::sleep(Duration::from_secs(2));
         }
@@ -102,7 +107,7 @@ pub(super) fn start_monitor(app: &SettingsApp) {
                 if routing.is_empty() {
                     routing.push_str("No active default route");
                 }
-                app.network_routes.set(routing);
+                set_if_changed(&app.network_routes, routing);
                 let interfaces: Vec<_> = links
                     .iter()
                     .filter_map(|link| {
@@ -150,9 +155,9 @@ pub(super) fn start_monitor(app: &SettingsApp) {
                     .collect();
                 let selected = app.network_name.get();
                 let index = interfaces.iter().position(|i| i.name == selected);
-                app.network_interfaces.set(interfaces);
+                set_if_changed(&app.network_interfaces, interfaces);
                 if let Some(index) = index {
-                    app.network_index.set(index);
+                    set_if_changed(&app.network_index, index);
                 } else if !app.network_interfaces.get().is_empty() {
                     app.select_network(0);
                 }

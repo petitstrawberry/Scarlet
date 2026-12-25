@@ -1,25 +1,22 @@
-//! One scan thread, one replaceable request, one result: refresh cannot pile up work.
+//! One scan thread, one replaceable request: refresh cannot pile up work.
 use super::scan::{self, Limits, Snapshot};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+type Done = Box<dyn FnOnce(u64, Result<Snapshot, String>) + Send>;
 struct Request {
     generation: u64,
     path: PathBuf,
     cancel: Arc<AtomicBool>,
-}
-pub struct Response {
-    pub generation: u64,
-    pub result: Result<Snapshot, String>,
+    done: Done,
 }
 #[derive(Default)]
 struct Shared {
     generation: u64,
     pending: Option<Request>,
     cancel: Option<Arc<AtomicBool>>,
-    result: Option<Response>,
     closed: bool,
 }
 pub struct Worker {
@@ -46,18 +43,24 @@ impl Worker {
                         state.pending.take().unwrap()
                     };
                     let result = scan::scan(&request.path, &request.cancel, Limits::default());
-                    let mut state = lock.lock().unwrap();
-                    if !state.closed && state.generation == request.generation {
-                        state.result = Some(Response {
-                            generation: request.generation,
-                            result,
-                        });
+                    let wanted = {
+                        let state = lock.lock().unwrap();
+                        !state.closed && state.generation == request.generation
+                    };
+                    if wanted {
+                        (request.done)(request.generation, result);
                     }
                 }
             })?;
         Ok(Self { shared })
     }
-    pub fn start(&self, path: PathBuf) -> u64 {
+    /// Returns the generation of the scan. `done` receives it with the result
+    /// on the scan thread, unless the request is replaced or the worker shut down.
+    pub fn start(
+        &self,
+        path: PathBuf,
+        done: impl FnOnce(u64, Result<Snapshot, String>) + Send + 'static,
+    ) -> u64 {
         let (lock, wake) = &*self.shared;
         let mut state = lock.lock().unwrap();
         if let Some(cancel) = &state.cancel {
@@ -71,8 +74,8 @@ impl Worker {
             generation,
             path,
             cancel,
+            done: Box::new(done),
         });
-        state.result = None;
         wake.notify_one();
         generation
     }
@@ -80,9 +83,6 @@ impl Worker {
         if let Some(cancel) = &self.shared.0.lock().unwrap().cancel {
             cancel.store(true, Ordering::Relaxed);
         }
-    }
-    pub fn take_result(&self) -> Option<Response> {
-        self.shared.0.lock().unwrap().result.take()
     }
     pub fn shutdown(&self) {
         let mut state = self.shared.0.lock().unwrap();
@@ -103,23 +103,42 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const MISSING: &str = "/scarlet-storage-test-path-does-not-exist";
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
     #[test]
     fn repeated_requests_publish_only_the_latest_generation() {
         let worker = Worker::new().unwrap();
+        // Holds up the scan thread, so that every later request has to wait.
+        let (entered, running) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel::<()>();
+        worker.start(PathBuf::from(MISSING), move |_, _| {
+            entered.send(()).unwrap();
+            let _ = blocked.recv();
+        });
+        running.recv_timeout(TIMEOUT).unwrap();
+
+        let (results, received) = mpsc::channel();
+        let start = |path: PathBuf| {
+            let results = results.clone();
+            worker.start(path, move |generation, result| {
+                results.send((generation, result.is_err())).unwrap();
+            })
+        };
         for _ in 0..20 {
-            worker.start(std::env::temp_dir());
+            start(std::env::temp_dir());
         }
         worker.cancel();
-        let last = worker.start(PathBuf::from("/scarlet-storage-test-path-does-not-exist"));
-        let start = std::time::Instant::now();
-        loop {
-            if let Some(response) = worker.take_result() {
-                assert_eq!(response.generation, last);
-                assert!(response.result.is_err());
-                break;
-            }
-            assert!(start.elapsed() < std::time::Duration::from_secs(5));
-            thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let last = start(PathBuf::from(MISSING));
+        drop(results);
+        resume.send(()).unwrap();
+        assert_eq!(received.recv_timeout(TIMEOUT), Ok((last, true)));
+        assert_eq!(
+            received.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 }

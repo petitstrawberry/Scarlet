@@ -1583,6 +1583,7 @@ dependencies = [
  "scarlet-abi",
  "scarlet-hosted-runtime",
  "scarlet-hosted-sgfx-protocol",
+ "scarlet-sys",
  "sgfx-backend-abi",
  "sgfx-backend-wgpu",
  "sgfx-core",
@@ -1596,6 +1597,7 @@ dependencies = [
  "libc",
  "scarlet-abi",
  "scarlet-loader-core",
+ "scarlet-sys",
  "yaxpeax-arch",
  "yaxpeax-arm",
 ]
@@ -1616,6 +1618,13 @@ name = "scarlet-module-prototype"
 version = "1.0.0"
 dependencies = [
  "scarlet",
+]
+
+[[package]]
+name = "scarlet-sys"
+version = "1.0.0"
+dependencies = [
+ "scarlet-abi",
 ]
 
 [[package]]

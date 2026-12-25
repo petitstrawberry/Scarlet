@@ -1,0 +1,14 @@
+[package]
+name = "scarlet-aarch64-user-scarlet-desktop-bsp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+scarlet = { path = "../../../kernel", default-features = false, features = ["hosted", "network", "graphics", "user-fpu", "user-vector", "abi-linux", "abi-android", "abi-xv6"] }
+scarlet-aarch64-user-scarlet-minimum-bsp = { path = "../../aarch64-user-scarlet-minimum/bsp" }
+scarlet-hosted-devices = { path = "../../shared/hosted", features = ["sws"] }
+
+[[bin]]
+name = "scarlet"
+path = "src/main.rs"

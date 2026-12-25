@@ -346,6 +346,7 @@ dependencies = [
  "libc",
  "scarlet",
  "scarlet-hosted-runtime",
+ "scarlet-sys",
 ]
 
 [[package]]
@@ -355,6 +356,7 @@ dependencies = [
  "libc",
  "scarlet-abi",
  "scarlet-loader-core",
+ "scarlet-sys",
  "yaxpeax-arch",
  "yaxpeax-arm",
 ]
@@ -362,6 +364,13 @@ dependencies = [
 [[package]]
 name = "scarlet-loader-core"
 version = "0.1.0"
+dependencies = [
+ "scarlet-abi",
+]
+
+[[package]]
+name = "scarlet-sys"
+version = "1.0.0"
 dependencies = [
  "scarlet-abi",
 ]

@@ -1,5 +1,4 @@
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
 use scarlet_ui::prelude::*;
@@ -211,6 +210,23 @@ impl Application for CalendarApp {
     }
 }
 
+// Also picks up wall-clock/timezone changes without redrawing every second.
+fn watch_date(current_day: State<Option<Date>>) {
+    let seconds = system_time_ns().map(|ns| (ns / 1_000_000_000) as i64);
+    let delay = seconds.map_or(60, |seconds| {
+        let local = seconds + local_utc_offset_seconds().unwrap_or(0);
+        (86400 - local.rem_euclid(86400)).min(60) as u64
+    });
+    after(Duration::from_secs(delay), move || {
+        let now = today();
+        if current_day.get() != now {
+            current_day.set(now);
+        }
+        watch_date(current_day);
+    })
+    .detach();
+}
+
 fn main() -> ExitCode {
     let current = today();
     let mut app = CalendarApp {
@@ -218,22 +234,7 @@ fn main() -> ExitCode {
         today: State::new(StateId::new(1), current),
         focused: State::new(StateId::new(2), true),
     };
-    let current_day = app.today.clone();
-    thread::spawn(move || {
-        loop {
-            // Also pick up wall-clock/timezone changes without redrawing every second.
-            let seconds = system_time_ns().map(|ns| (ns / 1_000_000_000) as i64);
-            let delay = seconds.map_or(60, |seconds| {
-                let local = seconds + local_utc_offset_seconds().unwrap_or(0);
-                (86400 - local.rem_euclid(86400)).min(60) as u64
-            });
-            thread::sleep(Duration::from_secs(delay));
-            let now = today();
-            if current_day.get() != now {
-                current_day.set(now);
-            }
-        }
-    });
+    watch_date(app.today.clone());
     match app.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

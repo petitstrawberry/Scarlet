@@ -384,9 +384,10 @@ impl VfsNode for Ext2Node {
 
         let cache_id =
             crate::fs::vfs_v2::cache::CacheId::new((ext2_fs.fs_id().get() << 32) | self.file_id);
-        let size = PageCacheManager::global()
-            .cached_object_size(cache_id)
-            .unwrap_or_else(|| inode.get_size() as usize);
+        let size = match PageCacheManager::global().cached_object_size(cache_id) {
+            Some(size) => size,
+            None => inode.get_size_in_memory()?,
+        };
         let modified_time = PageCacheManager::global().cached_object_modified_time(cache_id);
         let changed_time = PageCacheManager::global().cached_object_changed_time(cache_id);
 
@@ -437,6 +438,14 @@ impl VfsNode for Ext2Node {
         let inode = ext2_fs.read_inode(self.inode_number)?;
         inode.read_symlink_target(ext2_fs)
     }
+}
+
+/// A file offset or length beyond what this kernel can address.
+fn file_too_large() -> StreamError {
+    StreamError::from(FileSystemError::new(
+        FileSystemErrorKind::ValueOverflow,
+        "ext2 file exceeds the address size",
+    ))
 }
 
 /// ext2 File Object
@@ -541,7 +550,8 @@ impl Ext2FileObject {
                 );
                 StreamError::IoError
             })?
-            .size as usize;
+            .get_size_in_memory()
+            .map_err(StreamError::from)?;
         let eff_size = PageCacheManager::global()
             .cached_object_size(cache_id)
             .unwrap_or_else(|| self.effective_size(on_disk));
@@ -591,15 +601,10 @@ impl Ext2FileObject {
         if buffer.is_empty() {
             return Ok(0);
         }
-        let new_end = off
-            .checked_add(buffer.len())
-            .filter(|end| *end <= u32::MAX as usize)
-            .ok_or_else(|| {
-                StreamError::from(FileSystemError::new(
-                    FileSystemErrorKind::ValueOverflow,
-                    "ext2 file exceeds the supported 32-bit inode size",
-                ))
-            })?;
+        let new_end = off.checked_add(buffer.len()).ok_or_else(file_too_large)?;
+        ext2_fs
+            .check_file_size(new_end as u64)
+            .map_err(StreamError::from)?;
         let stored_size = self.metadata()?.size;
         let first_page = (off / PAGE_SIZE) as PageIndex;
         let last_page = ((new_end - 1) / PAGE_SIZE) as PageIndex;
@@ -723,7 +728,7 @@ impl StreamOps for Ext2FileObject {
         let inode = ext2_fs
             .read_inode(self.inode_number)
             .map_err(|_| StreamError::IoError)?;
-        let file_size = self.effective_size(inode.get_size() as usize);
+        let file_size = self.effective_size(inode.get_size_in_memory().map_err(StreamError::from)?);
 
         if buffer.is_empty() {
             return Ok(0);
@@ -813,7 +818,10 @@ impl StreamOps for Ext2FileObject {
                 usize::try_from(*self.position.lock()).map_err(|_| StreamError::InvalidArgument)?;
             let end_pos = current_pos
                 .checked_add(bytes_to_write)
-                .ok_or(StreamError::InvalidArgument)?;
+                .ok_or_else(file_too_large)?;
+            ext2_fs
+                .check_file_size(end_pos as u64)
+                .map_err(StreamError::from)?;
             let first_page = (current_pos / PAGE_SIZE) as PageIndex;
             let last_page = ((end_pos - 1) / PAGE_SIZE) as PageIndex;
             let page_count = usize::try_from(last_page - first_page + 1)
@@ -880,7 +888,8 @@ impl StreamOps for Ext2FileObject {
                 let base = ext2_fs
                     .read_inode(self.inode_number)
                     .map_err(|_| StreamError::IoError)?
-                    .size as usize;
+                    .get_size_in_memory()
+                    .map_err(StreamError::from)?;
                 if new_end > base {
                     *override_size = Some(new_end);
                 }
@@ -891,7 +900,8 @@ impl StreamOps for Ext2FileObject {
         let inode_size = ext2_fs
             .read_inode(self.inode_number)
             .map_err(|_| StreamError::IoError)?
-            .size as usize;
+            .get_size_in_memory()
+            .map_err(StreamError::from)?;
         PageCacheManager::global().record_object_write(
             cache_id,
             end_pos,
@@ -934,7 +944,10 @@ impl MemoryMappingOps for Ext2FileObject {
         };
         // Only whole pages of file data: resolve_fault zero-fills the last
         // page's tail and pages past the end, which this must not.
-        let whole = self.effective_size(inode.size as usize) / PAGE_SIZE;
+        let Ok(inode_size) = inode.get_size_in_memory() else {
+            return Vec::new();
+        };
+        let whole = self.effective_size(inode_size) / PAGE_SIZE;
         let first = file_offset / PAGE_SIZE;
         let mut pages =
             PageCacheManager::global().resident_range(self.cache_id(), first as u64, count);
@@ -968,7 +981,11 @@ impl MemoryMappingOps for Ext2FileObject {
         let inode = ext2_fs
             .read_inode(self.inode_number)
             .map_err(|_| "Read inode failed")?;
-        let file_size = self.effective_size(inode.size as usize);
+        let file_size = self.effective_size(
+            inode
+                .get_size_in_memory()
+                .map_err(|_| "File exceeds the address size")?,
+        );
 
         if file_size == 0 || offset >= file_size {
             return Err("Offset beyond file size");
@@ -1015,7 +1032,11 @@ impl MemoryMappingOps for Ext2FileObject {
             let inode = ext2_fs
                 .read_inode(self.inode_number)
                 .map_err(|_| "Read inode failed")?;
-            let file_size = self.effective_size(inode.size as usize);
+            let file_size = self.effective_size(
+                inode
+                    .get_size_in_memory()
+                    .map_err(|_| "File exceeds the address size")?,
+            );
 
             if file_size == 0 || offset >= file_size {
                 return Err("Offset beyond file size");
@@ -1145,7 +1166,10 @@ impl MemoryMappingOps for Ext2FileObject {
         let inode = ext2_fs
             .read_inode(self.inode_number)
             .map_err(|_| crate::object::capability::memory_mapping::ResolveFaultError::Invalid)?;
-        let file_size = self.effective_size(inode.size as usize);
+        let file_size =
+            self.effective_size(inode.get_size_in_memory().map_err(|_| {
+                crate::object::capability::memory_mapping::ResolveFaultError::Invalid
+            })?);
 
         let file_offset = range
             .offset
@@ -1243,7 +1267,7 @@ impl FileObject for Ext2FileObject {
             FileType::RegularFile // Default fallback
         };
 
-        let inode_size = inode.size as usize;
+        let inode_size = inode.get_size_in_memory().map_err(StreamError::from)?;
         let size = PageCacheManager::global()
             .cached_object_size(self.cache_id())
             .unwrap_or_else(|| self.effective_size(inode_size));
@@ -1276,7 +1300,8 @@ impl FileObject for Ext2FileObject {
         let inode_size = ext2_fs
             .read_inode(self.inode_number)
             .map_err(|_| StreamError::IoError)?
-            .get_size() as usize;
+            .get_size_in_memory()
+            .map_err(StreamError::from)?;
         let file_size = self.effective_size(inode_size);
         let off = usize::try_from(offset).map_err(|_| StreamError::InvalidArgument)?;
         if off >= file_size || buffer.is_empty() {
@@ -1306,7 +1331,7 @@ impl FileObject for Ext2FileObject {
         if buffer.is_empty() {
             return Ok(0);
         }
-        let off = usize::try_from(offset).map_err(|_| StreamError::InvalidArgument)?;
+        let off = usize::try_from(offset).map_err(|_| file_too_large())?;
         let fs = self
             .filesystem
             .read()
@@ -1380,12 +1405,7 @@ impl FileObject for Ext2FileObject {
     }
 
     fn truncate(&self, size: u64) -> Result<(), StreamError> {
-        let new_size = u32::try_from(size).map_err(|_| {
-            StreamError::from(FileSystemError::new(
-                FileSystemErrorKind::ValueOverflow,
-                "ext2 file exceeds the supported 32-bit inode size",
-            ))
-        })? as usize;
+        let new_size = usize::try_from(size).map_err(|_| file_too_large())?;
         let fs = self
             .filesystem
             .read()
@@ -1396,12 +1416,14 @@ impl FileObject for Ext2FileObject {
             .as_any()
             .downcast_ref::<Ext2FileSystem>()
             .ok_or(StreamError::NotSupported)?;
+        ext2_fs.check_file_size(size).map_err(StreamError::from)?;
         let inode_lock = ext2_fs.get_inode_lock(self.inode_number);
         let _inode_guard = crate::object::capability::file::lock_file_operation(&inode_lock)?;
         let inode_size = ext2_fs
             .read_inode(self.inode_number)
             .map_err(|_| StreamError::IoError)?
-            .size as usize;
+            .get_size_in_memory()
+            .map_err(StreamError::from)?;
         let cur_size = self.effective_size(inode_size);
         if new_size == cur_size {
             return Ok(());
@@ -1863,7 +1885,7 @@ impl FileObject for Ext2DirectoryObject {
 
         Ok(FileMetadata {
             file_type: FileType::Directory,
-            size: inode.size as usize,
+            size: inode.get_size() as usize, // 32 bits for a directory
             permissions,
             created_time: inode.ctime as u64,
             modified_time: inode.mtime as u64,

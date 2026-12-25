@@ -2140,9 +2140,9 @@ pub fn kick_guest_cpu(target_cpu: usize) {
     request_remote_reschedule(target_cpu);
 }
 
-/// Have a task that runs a guest on another CPU return to the kernel, after a
-/// signal has been queued for it.
-#[cfg(feature = "hypervisor")]
+/// Have a task that runs on another CPU, in a guest or at user level, return to
+/// the kernel, after a signal or a request has been recorded for it.
+#[cfg(any(feature = "hypervisor", address_spaces))]
 pub fn interrupt_running_task(task: &Task) {
     let cpu = task.running_cpu.load(Ordering::SeqCst);
     if cpu != NO_CPU {
@@ -6045,17 +6045,25 @@ pub fn process_pending_events_before_user_return(trapframe: &mut Trapframe) {
         current_task.park_for_group_exit(trapframe);
     }
 
-    match current_task.process_pending_events() {
-        Ok(EventProcessOutcome::NeedReschedule | EventProcessOutcome::Exited(_)) => {
-            schedule(trapframe);
-            return;
+    // An event acts on the task's own registers, not on those it has in an
+    // address space it entered: it comes once the task has left.
+    #[cfg(address_spaces)]
+    let deliver = !crate::address_space::stays_inside(&current_task, trapframe);
+    #[cfg(not(address_spaces))]
+    let deliver = true;
+    if deliver {
+        match current_task.process_pending_events() {
+            Ok(EventProcessOutcome::NeedReschedule | EventProcessOutcome::Exited(_)) => {
+                schedule(trapframe);
+                return;
+            }
+            Ok(
+                EventProcessOutcome::Continue
+                | EventProcessOutcome::Pending
+                | EventProcessOutcome::UserHandlerArmed,
+            ) => {}
+            Err(_) => {}
         }
-        Ok(
-            EventProcessOutcome::Continue
-            | EventProcessOutcome::Pending
-            | EventProcessOutcome::UserHandlerArmed,
-        ) => {}
-        Err(_) => {}
     }
 
     let placed = if let Some(reservation) = current_task.deadline_snapshot() {

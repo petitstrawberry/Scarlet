@@ -30,7 +30,7 @@ use scarlet_ui::element::{
 use scarlet_ui::geometry::{Point, Rect, Size};
 use scarlet_ui::prelude::*;
 use scarlet_ui::renderer::{CompositorBackendKind, PaintContext, RendererBackendKind};
-use scarlet_ui::{PlatformWindow, zstack};
+use scarlet_ui::{PlatformWindow, RenderFailure, RenderFailureKind, zstack};
 use std::println;
 
 const WINDOW_WIDTH: f32 = 1024.0;
@@ -227,6 +227,29 @@ impl UiBenchmarkApp {
         }
     }
 
+    /// Set the next frame, or report the result once all are submitted.
+    fn advance(&mut self) {
+        if self.finished {
+            return;
+        }
+
+        let total_frames = self
+            .config
+            .warmup_frames
+            .saturating_add(self.config.measure_frames);
+        if self.scheduled_frames >= total_frames {
+            self.finish(monotonic_time_ns());
+            return;
+        }
+
+        if self.scheduled_frames == self.config.warmup_frames {
+            self.measure_started_ns = Some(monotonic_time_ns());
+        }
+
+        self.scheduled_frames = self.scheduled_frames.saturating_add(1);
+        self.frame.set(self.scheduled_frames);
+    }
+
     fn finish(&mut self, end_ns: u64) {
         let start_ns = self.measure_started_ns.unwrap_or(end_ns);
         let total_ns = end_ns.saturating_sub(start_ns);
@@ -301,26 +324,19 @@ impl Application for UiBenchmarkApp {
         self.scale_milli = window.output_scale_milli().max(1);
     }
 
-    fn on_idle(&mut self) {
-        if self.finished {
+    fn on_frame_presented(&mut self, _ctx: &WindowContext) {
+        self.advance();
+    }
+
+    fn on_render_error(&mut self, _ctx: &WindowContext, failure: &RenderFailure) {
+        if failure.kind == RenderFailureKind::Busy {
             return;
         }
-
-        let total_frames = self
-            .config
-            .warmup_frames
-            .saturating_add(self.config.measure_frames);
-        if self.scheduled_frames >= total_frames {
-            self.finish(monotonic_time_ns());
-            return;
+        println!("[ui-benchmark] {}", failure);
+        if failure.kind == RenderFailureKind::Rejected {
+            // The runner does not retry this frame, so none would follow it.
+            self.advance();
         }
-
-        if self.scheduled_frames == self.config.warmup_frames {
-            self.measure_started_ns = Some(monotonic_time_ns());
-        }
-
-        self.scheduled_frames = self.scheduled_frames.saturating_add(1);
-        self.frame.set(self.scheduled_frames);
     }
 
     fn debug_logging(&self) -> bool {

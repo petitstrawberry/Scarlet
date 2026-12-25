@@ -827,8 +827,9 @@ impl VirtioGpuControl {
     fn gpu_backend_info(&self) -> GpuBackendInfo {
         let negotiated_features = *self.negotiated_features.read();
         // Preserve the original 12-byte prefix. Optional words expose the host
-        // anisotropy limit (IEEE f32 bits), then kernel transfer capabilities.
-        let mut opaque_info = [0u8; 20];
+        // anisotropy limit (IEEE f32 bits), kernel transfer capabilities, then the
+        // host's v1 feature bits as they are on the wire.
+        let mut opaque_info = [0u8; 24];
         opaque_info[..8].copy_from_slice(&negotiated_features.to_le_bytes());
         let acceleration_usable = self.acceleration_usable();
         let dialect_count = if acceleration_usable {
@@ -838,11 +839,12 @@ impl VirtioGpuControl {
         };
         opaque_info[8..12].copy_from_slice(&dialect_count.to_le_bytes());
         if acceleration_usable {
-            let (anisotropy, float_color) = self.virgl_color_metadata(dialect_count);
+            let (anisotropy, float_color, features) = self.virgl_color_metadata(dialect_count);
             opaque_info[12..16].copy_from_slice(&anisotropy.to_le_bytes());
             // Flag 0: D32 transfers. Flag 1: RGBA16F/RGBA32F sampled render targets.
             opaque_info[16..20]
                 .copy_from_slice(&(1u32 | (u32::from(float_color) << 1)).to_le_bytes());
+            opaque_info[20..24].copy_from_slice(&features.to_le_bytes());
         }
 
         let state = if *self.transport_ready.read() {
@@ -880,7 +882,7 @@ impl VirtioGpuControl {
         )
     }
 
-    fn virgl_color_metadata(&self, count: u32) -> (u32, bool) {
+    fn virgl_color_metadata(&self, count: u32) -> (u32, bool, u32) {
         // Stable wire offset in virgl_caps_v2, not a native Rust/C layout.
         // Only transport opaque host metadata; filtering policy stays in userspace.
         const END: usize = 764;
@@ -913,10 +915,12 @@ impl VirtioGpuControl {
                 let float_color = [31, 94]
                     .into_iter()
                     .all(|f| supported(4, f) && supported(68, f));
-                return (anisotropy, float_color);
+                // virgl_caps_v1.bset follows max_version and four format masks.
+                let features = u32::from_le_bytes(caps[260..264].try_into().unwrap());
+                return (anisotropy, float_color, features);
             }
         }
-        (0, false)
+        (0, false, 0)
     }
 
     fn get_backend_dialect_info(
@@ -1552,10 +1556,28 @@ impl VirtioGpuControl {
         Ok((config, physical_addr))
     }
 
-    fn poll_display_resize(&self) -> Result<(), &'static str> {
-        if !self.display_update_needed() {
+    /// Apply a display change noted by [`Self::display_update_needed`].
+    ///
+    /// Callers hold the core lock, which keeps presentations from observing a
+    /// half-replaced framebuffer.
+    ///
+    /// # Returns
+    ///
+    /// Nothing, also when no change is pending. On failure the change stays
+    /// pending for the next call.
+    fn apply_display_update(&self) -> Result<(), &'static str> {
+        // Taken before the query, so a change noted meanwhile stays pending.
+        if !self.display_update_pending.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
+        let result = self.refresh_display();
+        if result.is_err() {
+            self.display_update_pending.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn refresh_display(&self) -> Result<(), &'static str> {
         let old_mode = {
             let display_info = self.display_info.read();
             display_info
@@ -1593,7 +1615,6 @@ impl VirtioGpuControl {
             }
         }
 
-        self.display_update_pending.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1604,27 +1625,39 @@ impl VirtioGpuControl {
     /// One connector per scanout the device advertises, or an empty list
     /// before display information has been read.
     fn connectors(&self) -> Vec<ConnectorInfo> {
+        // Device access before the guard: it can block on the host.
+        let scanouts = (self.read_config_u32(VIRTIO_GPU_CONFIG_NUM_SCANOUTS_OFFSET) as usize)
+            .clamp(1, VIRTIO_GPU_MAX_SCANOUTS);
         let display_info = self.display_info.read();
         let Some(display_info) = display_info.as_ref() else {
             return Vec::new();
         };
-        let scanouts = (self.read_config_u32(VIRTIO_GPU_CONFIG_NUM_SCANOUTS_OFFSET) as usize)
-            .clamp(1, VIRTIO_GPU_MAX_SCANOUTS);
         connectors_from_pmodes(&display_info.pmodes[..scanouts])
     }
 
+    /// Check the device for a display change and note it as pending.
+    ///
+    /// The register access can block on the host, so callers must not hold the
+    /// core lock.
+    ///
+    /// # Returns
+    ///
+    /// Whether a change is waiting for [`Self::apply_display_update`].
     fn display_update_needed(&self) -> bool {
         let events = self.read_config_u32(VIRTIO_GPU_CONFIG_EVENTS_READ_OFFSET);
         if events & VIRTIO_GPU_EVENT_DISPLAY != 0 {
             // Clear before querying: a resize that arrives during the query
-            // remains set for the next snapshot. Retain a local retry bit if
-            // GET_DISPLAY_INFO or framebuffer replacement fails after the ack.
-            self.display_update_pending.store(true, Ordering::Release);
+            // remains set for the next snapshot. Note the change only after the
+            // clear, so whoever takes the note queries the device later than any
+            // event this clear discarded. The guard keeps a forced task exit
+            // from separating the two.
+            let _note = crate::sync::IrqGuard::new();
             self.write_config(
                 VIRTIO_GPU_CONFIG_EVENTS_CLEAR_OFFSET,
                 VIRTIO_GPU_EVENT_DISPLAY,
             );
             crate::arch::io_mb();
+            self.display_update_pending.store(true, Ordering::Release);
         }
         self.display_update_pending.load(Ordering::Acquire)
     }
@@ -1773,6 +1806,8 @@ pub struct VirtioGpuDevice {
     display_identity: Option<alloc::string::String>,
     core: Arc<CoreLock<VirtioGpuDeviceCore>>,
     interrupt_state: Arc<asynchronous::InterruptState>,
+    /// Shared transport, reachable without the core lock.
+    control: Arc<VirtioGpuControl>,
 }
 
 /// DMA and admission ownership must survive forced task exit without relying
@@ -1899,6 +1934,23 @@ fn prune_abandoned_presentations(core: &Arc<CoreLock<VirtioGpuDeviceCore>>) -> b
     // Image/device destructors may re-enter this GPU. Move out, unlock, drop.
     drop(retired);
     true
+}
+
+/// Ring the control queue doorbell for requests published under `core`.
+///
+/// The register access can trap to a host that is busy rendering and take tens
+/// of milliseconds, so the core lock is released first. The IRQ guard keeps a
+/// forced task exit from separating publication from its doorbell.
+///
+/// # Arguments
+///
+/// * `core` - Guard under which the requests were enqueued; released here.
+fn kick_control_queue(core: core_lock::CoreGuard<'_, VirtioGpuDeviceCore>) {
+    let _publication = crate::sync::IrqGuard::new();
+    let control = Arc::clone(&core.control);
+    drop(core);
+    control.notify(0);
+    asynchronous::wake_worker();
 }
 
 struct PresentTicket {
@@ -2102,6 +2154,14 @@ fn presentation_requests(
 }
 
 impl VirtioGpuDevice {
+    /// Pick up a display change, taking the core lock only if there is one.
+    fn poll_display_resize(&self) {
+        if self.control.display_update_needed() {
+            // A failed update stays pending and is retried by the next poll.
+            let _ = self.core.lock().apply_display_update();
+        }
+    }
+
     fn begin_present(
         &self,
         target: PresentTarget,
@@ -2113,7 +2173,7 @@ impl VirtioGpuDevice {
         let owner = crate::sched::scheduler::get_task_by_id(task_id)
             .map(|task| Arc::downgrade(&task))
             .ok_or("VirtIO GPU presentation task is not registered")?;
-        if !asynchronous::register(&self.core) {
+        if !asynchronous::register(&self.core, &self.interrupt_state) {
             return Err("VirtIO GPU presentation completion worker is unavailable");
         }
         let id = {
@@ -2234,8 +2294,7 @@ impl VirtioGpuDevice {
                     // Concurrent presentations can return in a different order.
                     // Do not publish a stale cached scanout from a resumed waiter.
                     *core.scanout_resource_id.write() = None;
-                    core.notify(0);
-                    asynchronous::wake_worker();
+                    kick_control_queue(core);
                     break count;
                 }
             };
@@ -2300,6 +2359,7 @@ impl VirtioGpuDevice {
         Self {
             display_identity: None,
             interrupt_state: Arc::clone(&core.interrupt_state),
+            control: Arc::clone(&core.control),
             core: Arc::new(CoreLock::new(core)),
         }
     }
@@ -2318,6 +2378,7 @@ impl VirtioGpuDevice {
         Self {
             display_identity: None,
             interrupt_state: Arc::clone(&core.interrupt_state),
+            control: Arc::clone(&core.control),
             core: Arc::new(CoreLock::new(core)),
         }
     }
@@ -2409,7 +2470,7 @@ impl VirtioGpuBackend {
     /// A backend-neutral GPU adapter sharing the device transport.
     pub fn from_device(device: &VirtioGpuDevice) -> Self {
         // Register independent progress before advertising async capability.
-        let enabled = asynchronous::register(&device.core);
+        let enabled = asynchronous::register(&device.core, &device.interrupt_state);
         device.core.lock().async_enabled = enabled;
         Self {
             core: Arc::clone(&device.core),
@@ -2855,8 +2916,8 @@ impl GpuBackendQueue for VirtioGpuBackendQueue {
                 crate::timer::get_time_ns(),
             )?;
         }
-        core.notify(0);
-        asynchronous::wake_worker();
+        drop(synchronous);
+        kick_control_queue(guard);
         Ok(())
     }
 }
@@ -3056,10 +3117,9 @@ impl GraphicsDevice for VirtioGpuDevice {
     }
 
     fn connectors(&self) -> Vec<ConnectorInfo> {
-        let core = self.core.lock();
         // Hotplug is reported through the display event; refresh before listing.
-        let _ = core.poll_display_resize();
-        core.connectors()
+        self.poll_display_resize();
+        self.control.connectors()
     }
 
     fn get_framebuffer_config(&self) -> Result<FramebufferConfig, &'static str> {
@@ -3071,8 +3131,8 @@ impl GraphicsDevice for VirtioGpuDevice {
     }
 
     fn get_framebuffer_info(&self) -> Result<(FramebufferConfig, u64), &'static str> {
+        self.poll_display_resize();
         let core = self.core.lock();
-        let _ = core.poll_display_resize();
         let config = core.get_framebuffer_config()?;
         let physical_addr = core.get_framebuffer_address()?;
         Ok((config, physical_addr))
@@ -3122,8 +3182,8 @@ impl GraphicsDevice for VirtioGpuDevice {
         if connector == 0 {
             return self.get_framebuffer_info();
         }
+        self.poll_display_resize();
         let core = self.core.lock();
-        let _ = core.poll_display_resize();
         core.secondary_framebuffer(connector)
     }
 
@@ -3426,21 +3486,59 @@ mod tests {
         // No hardware responds to this request. A snapshot without a display
         // event must leave it pending rather than drain it with IRQs masked.
         let mut registers = [0u32; 128];
-        let device = VirtioGpuDeviceCore::new(registers.as_mut_ptr() as usize);
+        let device = VirtioGpuDevice::new(registers.as_mut_ptr() as usize);
         let request = ControlRequest::new(
             &[0; core::mem::size_of::<VirtioGpuCtrlHdr>()],
             core::mem::size_of::<VirtioGpuCtrlHdr>(),
         )
         .unwrap();
         device
+            .control
             .virtqueues
             .lock()
             .control
             .enqueue(&request, crate::timer::get_time_ns())
             .unwrap();
-        device.poll_display_resize().unwrap();
+        device.poll_display_resize();
         assert_eq!(request.status(), control::ControlStatus::Pending);
-        assert_eq!(*device.virtqueues.lock().control.ring.avail.idx, 1);
+        assert_eq!(*device.control.virtqueues.lock().control.ring.avail.idx, 1);
+    }
+
+    #[test_case]
+    fn failed_display_update_stays_pending() {
+        let mut registers = [0u32; 128];
+        let device = VirtioGpuDeviceCore::new(registers.as_mut_ptr() as usize);
+        assert!(device.apply_display_update().is_ok());
+        let request = ControlRequest::new(
+            &[0; core::mem::size_of::<VirtioGpuCtrlHdr>()],
+            core::mem::size_of::<VirtioGpuCtrlHdr>(),
+        )
+        .unwrap();
+        {
+            // An expired request fails the transport, so the query cannot run.
+            let mut queues = device.virtqueues.lock();
+            queues.control.enqueue(&request, 0).unwrap();
+            assert!(queues.control.reap(u64::MAX).is_err());
+        }
+        device.display_update_pending.store(true, Ordering::Release);
+        assert!(device.apply_display_update().is_err());
+        assert!(device.display_update_pending.load(Ordering::Acquire));
+    }
+
+    #[test_case]
+    fn doorbell_rings_after_the_core_lock_is_released() {
+        use crate::drivers::virtio::device::Register;
+        let mut registers = [0u32; 128];
+        let device = VirtioGpuDevice::new(registers.as_mut_ptr() as usize);
+        let notify = Register::QueueNotify.offset() / 4;
+        registers[notify] = u32::MAX;
+        let count = crate::sync::preempt_count();
+        kick_control_queue(device.core.lock());
+        // SAFETY: the array outlives the device and is aligned for u32.
+        let rung = unsafe { core::ptr::read_volatile(registers.as_ptr().add(notify)) };
+        assert_eq!(rung, 0);
+        assert!(device.core.try_lock().is_some());
+        assert_eq!(crate::sync::preempt_count(), count);
     }
 
     #[test_case]

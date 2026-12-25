@@ -18,7 +18,7 @@
     };
     # Projects that publish what the bundles install from them (`s.published`).
     sgfx = {
-      url = "github:petitstrawberry/sgfx/00942f1dadf01cb16c3d0f76db34680aa68bba1d";
+      url = "github:petitstrawberry/sgfx/5ae1a010bb91391b3fdf9edc1adcab61581d185a";
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
     scarlet-ui = {
@@ -653,7 +653,16 @@
               ext2Overlay = pkgs.writeShellApplication {
                 name = "ext2-overlay";
                 runtimeInputs = [
-                  pkgs.e2fsprogs
+                  # Its debugfs keeps file offsets in 32 bits and writes what is
+                  # past 4 GiB of a file over the start of it.
+                  (pkgs.e2fsprogs.overrideAttrs (old: {
+                    postPatch = (old.postPatch or "") + ''
+                      substituteInPlace misc/create_inode.c --replace-fail \
+                        "write_all(ext2_file_t e2_file, ext2_off_t off" \
+                        "write_all(ext2_file_t e2_file, ext2_off64_t off"
+                    '';
+                    doCheck = false;
+                  }))
                   pkgs.coreutils
                   pkgs.findutils
                   pkgs.gawk

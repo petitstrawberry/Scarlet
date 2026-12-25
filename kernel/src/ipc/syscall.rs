@@ -518,13 +518,8 @@ pub fn sys_shared_memory_create(trapframe: &mut Trapframe) -> usize {
     // Increment PC to avoid infinite loop if creation fails
     trapframe.increment_pc_next(&task);
 
-    // Validate size (must be non-zero and reasonable)
-    if size == 0 || size > 1024 * 1024 * 1024 {
-        // Max 1GB
-        return usize::MAX;
-    }
-
-    // Create the shared memory object
+    // Create the shared memory object. Its size is limited by the memory that
+    // can back it: a hosted system uses one object for all of its RAM.
     #[cfg(feature = "hosted")]
     let shmem =
         SharedMemory::new_with_granule(size, permissions, task.vm_manager.user_mapping_page_size());

@@ -17,25 +17,19 @@ use std::rc::Rc;
 use std::result::Result;
 use std::sync::{Arc, Mutex};
 
-enum ResultMessage {
-    Capture(Result<Pixels, String>),
-    Save(Result<String, String>),
-}
 #[derive(Default)]
 struct Runtime {
-    result: Option<ResultMessage>,
     minimize: bool,
     restore: bool,
     viewport: (u32, u32),
 }
 
 fn finish_worker_start(
-    runtime: &Arc<Mutex<Runtime>>,
     started: std::io::Result<std::thread::JoinHandle<()>>,
-    failed: impl FnOnce(String) -> ResultMessage,
+    failed: impl FnOnce(String),
 ) {
     if let Err(error) = started {
-        runtime.lock().unwrap().result = Some(failed(format!("Cannot start worker: {error}")));
+        failed(format!("Cannot start worker: {error}"));
     }
 }
 #[derive(View, Clone)]
@@ -115,35 +109,69 @@ impl ScreenshotApp {
         self.drag.set(None);
         self.dirty.set(true);
     }
-    fn save(&self, replace: bool, path: String) {
-        if self.busy.get() {
-            return;
+    fn finish_capture(&self, result: Result<Pixels, String>) {
+        self.busy.set(false);
+        self.runtime.get().lock().unwrap().restore = true;
+        match result {
+            Ok(image) => {
+                self.install(image);
+                self.fixture.set(false);
+                self.status
+                    .set("Captured. Select a region or annotate, then save PNG.".into());
+            }
+            Err(error) => self.status.set(error),
         }
-        let Some(pixels) = self.pixels.get() else {
+    }
+    fn save(&self, replace: bool, path: String) {
+        let Some(work) = self.begin_save(replace, path) else {
             return;
         };
+        let app = self.clone();
+        let started = worker::spawn("screenshot-save", move || {
+            let result = work();
+            run_on_ui_thread(move || app.finish_save(result));
+        });
+        finish_worker_start(started, |error| self.finish_save(Err(error)));
+    }
+    /// Returns the work for the save thread if there is something to save.
+    fn begin_save(
+        &self,
+        replace: bool,
+        path: String,
+    ) -> Option<impl FnOnce() -> Result<String, String> + Send + use<>> {
+        if self.busy.get() {
+            return None;
+        }
+        let pixels = self.pixels.get()?;
         if path.trim().is_empty() {
             self.status.set("Choose a PNG destination path".into());
-            return;
+            return None;
         }
         if !replace && model::destination_exists(Path::new(&path)) {
             self.confirm.set(Some(path));
-            return;
+            return None;
         }
         let selected = self.selection.get().unwrap_or_else(|| pixels.full());
         self.busy.set(true);
         self.confirm.set(None);
         self.status.set("Saving PNG…".into());
-        let runtime = self.runtime.get();
-        let completed = runtime.clone();
-        let started = worker::spawn("screenshot-save", move || {
-            let result = pixels
+        Some(move || {
+            pixels
                 .crop(selected)
                 .and_then(|image| model::save_png(&image, Path::new(&path), replace))
-                .map(|()| format!("Saved {path}"));
-            completed.lock().unwrap().result = Some(ResultMessage::Save(result));
-        });
-        finish_worker_start(&runtime, started, |error| ResultMessage::Save(Err(error)));
+                .map(|()| format!("Saved {path}"))
+        })
+    }
+    fn finish_save(&self, result: Result<String, String>) {
+        self.busy.set(false);
+        match result {
+            Ok(status) => {
+                self.dirty.set(false);
+                self.guard.set(0);
+                self.status.set(status);
+            }
+            Err(error) => self.status.set(format!("Save failed: {error}")),
+        }
     }
     fn point(&self, x: i32, y: i32) -> Option<(u32, u32)> {
         let image = self.pixels.get()?;
@@ -443,51 +471,22 @@ impl Application for ScreenshotApp {
                     self.status.set(format!("Cannot hide capture window: {e}"));
                     return;
                 }
-                let completed = shared.clone();
+                let app = self.clone();
                 let started = worker::spawn("screenshot-capture", move || {
                     std::thread::sleep(std::time::Duration::from_millis(350));
                     let result = capture::capture();
-                    completed.lock().unwrap().result = Some(ResultMessage::Capture(result));
+                    run_on_ui_thread(move || app.finish_capture(result));
                 });
-                finish_worker_start(&shared, started, |error| ResultMessage::Capture(Err(error)));
+                finish_worker_start(started, |error| self.finish_capture(Err(error)));
             }
             #[cfg(not(target_os = "scarlet"))]
             {
-                shared.lock().unwrap().result=Some(ResultMessage::Capture(Err("Screen capture is available in Scarlet. On this host, open a PNG fixture with --preview FILE.".into())));
+                self.finish_capture(Err("Screen capture is available in Scarlet. On this host, open a PNG fixture with --preview FILE.".into()));
             }
         }
         if restore {
             let _ = window.restore();
             let _ = window.focus();
-        }
-    }
-    fn on_idle(&mut self) {
-        let result = self.runtime.get().lock().unwrap().result.take();
-        if let Some(result) = result {
-            self.busy.set(false);
-            match result {
-                ResultMessage::Capture(result) => {
-                    self.runtime.get().lock().unwrap().restore = true;
-                    match result {
-                        Ok(image) => {
-                            self.install(image);
-                            self.fixture.set(false);
-                            self.status.set(
-                                "Captured. Select a region or annotate, then save PNG.".into(),
-                            );
-                        }
-                        Err(error) => self.status.set(error),
-                    }
-                }
-                ResultMessage::Save(result) => match result {
-                    Ok(status) => {
-                        self.dirty.set(false);
-                        self.guard.set(0);
-                        self.status.set(status);
-                    }
-                    Err(error) => self.status.set(format!("Save failed: {error}")),
-                },
-            }
         }
     }
     fn on_window_close_requested(&mut self, _: &WindowContext) -> bool {
@@ -571,16 +570,13 @@ mod tests {
 
     #[test]
     fn failed_save_worker_start_releases_busy_and_keeps_unsaved_image() {
-        let mut app = ScreenshotApp::new();
+        let app = ScreenshotApp::new();
         app.install(Pixels::new(2, 1, vec![0; 8]).unwrap());
         let pixels = app.pixels.get().unwrap();
         let selection = app.selection.get();
         app.guard.set(2);
         app.busy.set(true);
-        finish_worker_start(&app.runtime.get(), spawn_failure(), |error| {
-            ResultMessage::Save(Err(error))
-        });
-        app.on_idle();
+        finish_worker_start(spawn_failure(), |error| app.finish_save(Err(error)));
         assert!(!app.busy.get());
         assert!(app.dirty.get());
         assert_eq!(app.guard.get(), 2);
@@ -595,22 +591,24 @@ mod tests {
 
     #[test]
     fn save_worker_completes_png_and_only_then_clears_dirty_state() {
-        let mut app = ScreenshotApp::new();
+        let app = ScreenshotApp::new();
         let image = Pixels::new(2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255]).unwrap();
         app.install(image.clone());
         let directory =
             std::env::temp_dir().join(format!("screenshot-worker-test-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("image.png");
-        app.save(false, path.to_string_lossy().into_owned());
+        let work = app
+            .begin_save(false, path.to_string_lossy().into_owned())
+            .unwrap();
+        let result = worker::spawn("screenshot-save", work)
+            .unwrap()
+            .join()
+            .unwrap();
         assert!(app.busy.get());
         assert!(app.dirty.get());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.busy.get() {
-            app.on_idle();
-            assert!(std::time::Instant::now() < deadline, "PNG worker timed out");
-            std::thread::yield_now();
-        }
+        app.finish_save(result);
+        assert!(!app.busy.get());
         assert!(!app.dirty.get());
         assert_eq!(load_preview(path.to_str().unwrap()).unwrap(), image);
         std::fs::remove_file(path).unwrap();
@@ -619,16 +617,13 @@ mod tests {
 
     #[test]
     fn failed_capture_worker_start_restores_hidden_window_and_keeps_previous_image() {
-        let mut app = ScreenshotApp::new();
+        let app = ScreenshotApp::new();
         app.install(Pixels::new(2, 1, vec![0; 8]).unwrap());
         let pixels = app.pixels.get().unwrap();
         app.dirty.set(false);
         app.start_capture();
         app.runtime.get().lock().unwrap().minimize = false;
-        finish_worker_start(&app.runtime.get(), spawn_failure(), |error| {
-            ResultMessage::Capture(Err(error))
-        });
-        app.on_idle();
+        finish_worker_start(spawn_failure(), |error| app.finish_capture(Err(error)));
         assert!(!app.busy.get());
         assert!(app.runtime.get().lock().unwrap().restore);
         assert!(Arc::ptr_eq(&pixels, &app.pixels.get().unwrap()));

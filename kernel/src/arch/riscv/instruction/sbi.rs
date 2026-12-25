@@ -14,6 +14,8 @@ pub enum Extension {
     Hsm = 0x4853_4d,
     Srst = 0x5352_5354,
     Pmu = 0x504d_55,
+    /// Nested acceleration.
+    Nacl = 0x4e41_434c,
 }
 
 /// Result returned by an SBI v0.2-or-newer function.

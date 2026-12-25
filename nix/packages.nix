@@ -65,6 +65,17 @@ let
     x86_64 = "BOOTX64.EFI";
   };
 
+  # The devices of the hosted BSPs, with every crate they name by path: Cargo
+  # reads the manifests of those for other hosts too.
+  hostedDevices = [
+    "/projects/shared/hosted"
+    "/user/lib/scarlet-os"
+    "/user/lib/scarlet-rt"
+    "/user/lib/std"
+    "/user/lib/sws-client"
+    "/user/lib/sws-protocol"
+  ];
+
   kernel =
     {
       project,
@@ -91,6 +102,7 @@ let
           "/user/lib/scarlet-abi"
           "/user/lib/scarlet-dhcp"
           "/user/lib/scarlet-loader-core"
+          "/user/lib/scarlet-sys"
         ]
         ++ paths
       );
@@ -612,6 +624,24 @@ rec {
     target = "aarch64-unknown-none-elf";
   };
 
+  # Scarlet as a program for Scarlet. Without symbols it is bin/scarlet, the
+  # file to put on the host's root filesystem.
+  scarlet-kernel-aarch64-user-scarlet-desktop =
+    let
+      built = kernel {
+        project = "aarch64-user-scarlet-desktop";
+        target = "aarch64-unknown-scarlet";
+        hosted = true;
+        paths = [ "/projects/aarch64-user-scarlet-minimum/bsp" ] ++ hostedDevices;
+        vendorHash = "sha256-4kyOJYsTf0mhd980XhM2xq2Ml88jkV3TVqKteL9NyHk=";
+      };
+    in
+    pkgs.runCommand "scarlet-kernel-aarch64-user-scarlet-desktop" { nativeBuildInputs = [ pkgs.llvmPackages.llvm ]; } ''
+      mkdir -p $out/bin
+      cp ${built}/kernel.elf ${built}/kernel.json $out/
+      llvm-strip -o $out/bin/scarlet $out/kernel.elf
+    '';
+
   # The initramfs and root filesystem the macOS hosted kernel boots.
   scarlet-image-aarch64-user-macos-full = image {
     project = "aarch64-user-macos-full";
@@ -664,8 +694,8 @@ rec {
     target = "aarch64-apple-darwin";
     hosted = true;
     entitlements = root + "/nix/hosted-hypervisor.entitlements";
-    paths = [ "/projects/shared/hosted" ];
-    vendorHash = "sha256-cKC4nRE5oRdxrpbZYPbtI9JwiXjylhTXT7AHqiyk+8M=";
+    paths = hostedDevices;
+    vendorHash = "sha256-TMVYUnsq2K/hNY8TLkrPzOFqpiblyNimQe7bbjwUTbM=";
   };
 
   # The macOS container host's kernel, a macOS program.
@@ -676,11 +706,11 @@ rec {
     entitlements = root + "/nix/hosted-hypervisor.entitlements";
     # The host reads scbox's command line with the guest's definition.
     paths = [
-      "/projects/shared/hosted"
       "/user/containers/cli"
       "/user/containers/engine"
-    ];
-    vendorHash = "sha256-Z8bNlVBo3szeXZflm9vXz2SpePHG/RaecQyO1Su/C58=";
+    ]
+    ++ hostedDevices;
+    vendorHash = "sha256-eDjI/WQ9PQAdBxbOcZBD0GIkp3WLwe4usRQ7xbSG+Eg=";
   };
 
   # `scbox` for macOS: the container host's kernel as bin/scbox, which finds

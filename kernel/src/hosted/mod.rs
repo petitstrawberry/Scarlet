@@ -31,7 +31,7 @@ pub const DEFAULT_VCPUS: usize = if cfg!(target_os = "ios") { 1 } else { 4 };
 pub enum ExecutionBackend {
     /// One worker process per address space runs the guest's rewritten text
     /// natively; traps reach the kernel as host signals.
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Workers,
     /// Guest text runs on the kernel's own carrier thread.
     #[cfg(target_os = "ios")]
@@ -40,6 +40,10 @@ pub enum ExecutionBackend {
     /// return to the kernel on the same thread (#710).
     #[cfg(target_os = "macos")]
     Hvf,
+    /// Guest code runs in address spaces of the Scarlet kernel below, on the
+    /// kernel's own threads; its traps return there.
+    #[cfg(target_os = "scarlet")]
+    HostSpace,
 }
 
 static EXECUTION_BACKEND: std::sync::OnceLock<ExecutionBackend> = std::sync::OnceLock::new();
@@ -77,6 +81,8 @@ fn choose_execution_backend() -> Result<ExecutionBackend, &'static str> {
     return Ok(ExecutionBackend::InProcess);
     #[cfg(target_os = "linux")]
     return Ok(ExecutionBackend::Workers);
+    #[cfg(target_os = "scarlet")]
+    return Ok(ExecutionBackend::HostSpace);
     #[cfg(target_os = "macos")]
     {
         let requested = std::env::var("SCARLET_HOSTED_BACKEND");
@@ -124,6 +130,19 @@ pub(crate) fn user_counter() -> Option<crate::time::user_clock::UserCounter> {
             nanoseconds,
         });
     }
+    // A guest reads the hardware's counter, as this process does.
+    #[cfg(target_os = "scarlet")]
+    {
+        let (before, multiplier) = crate::arch::timer::host_counter();
+        let nanoseconds = crate::arch::timer::get_time();
+        let (after, _) = crate::arch::timer::host_counter();
+        return Some(crate::time::user_clock::UserCounter {
+            counter: before + (after - before) / 2,
+            multiplier,
+            nanoseconds,
+        });
+    }
+    #[cfg(not(target_os = "scarlet"))]
     None
 }
 
@@ -140,6 +159,8 @@ pub(crate) fn lowest_guest_address() -> usize {
     }
     if cfg!(target_vendor = "apple") {
         0x1_0000_0000
+    } else if cfg!(target_os = "scarlet") {
+        0x1_0000
     } else {
         0
     }
@@ -279,6 +300,7 @@ fn seed_wall_clock() -> Result<(), &'static str> {
 
 struct HostEntropy;
 
+#[cfg(not(target_os = "scarlet"))]
 unsafe extern "C" {
     fn arc4random_buf(buffer: *mut c_void, size: usize);
 }
@@ -289,10 +311,14 @@ impl EntropySource for HostEntropy {
     }
 
     fn read_entropy(&self, buffer: &mut [u8]) -> usize {
+        #[cfg(target_os = "scarlet")]
+        return scarlet_hosted_runtime::scarlet::random(buffer);
+        #[cfg(not(target_os = "scarlet"))]
         if !buffer.is_empty() {
             // SAFETY: The caller supplies writable storage for the entire length.
             unsafe { arc4random_buf(buffer.as_mut_ptr().cast(), buffer.len()) };
         }
+        #[cfg(not(target_os = "scarlet"))]
         buffer.len()
     }
 

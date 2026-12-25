@@ -74,6 +74,8 @@ are in [uni-scarlet](https://github.com/petitstrawberry/uni-scarlet). Their BSP 
 [unikernel components](../kernel/unikernel.md) lists what such an image can
 select. The hosted
 projects ([Linux](../../projects/aarch64-user-linux-minimum/README.md),
+[Scarlet minimum](../../projects/aarch64-user-scarlet-minimum/README.md),
+[Scarlet desktop](../../projects/aarch64-user-scarlet-desktop/README.md),
 [macOS](../../projects/aarch64-user-macos-full/README.md),
 [iOS minimum](../../projects/aarch64-user-ios-minimum/README.md) and
 [iOS desktop](../../projects/aarch64-user-ios-desktop/README.md)) build

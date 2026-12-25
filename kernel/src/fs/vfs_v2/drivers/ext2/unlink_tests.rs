@@ -294,3 +294,27 @@ fn ext2_rename_replaces_open_destination_without_reusing_its_inode() {
     fs.reclaim_unlinked_inodes().unwrap();
     assert_eq!(fs.read_inode(11).unwrap().get_mode(), 0);
 }
+
+#[test_case]
+fn ext2_directory_growth_counts_its_pointer_table() {
+    let fs = unlink_fixture(false);
+    truncate_tests::configure_free_blocks(&fs, 600, 20);
+    let root = fs.root_node();
+    let node = fs.lookup(&root, &String::from("file")).unwrap();
+    // Four 200-byte names per 1 KiB block pass the twelve direct blocks.
+    for index in 0..60 {
+        let name = format!("{index:0>200}");
+        fs.create_hardlink(&root, &name, &node).unwrap();
+    }
+    let inode = fs.read_inode(2).unwrap();
+    assert!(inode.get_size() > 12 * 1024);
+    let mut allocated = 0;
+    fs.walk_inode_allocated_blocks(&inode, &mut |_, _, _| {
+        allocated += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(u64::from(allocated), inode.get_size() / 1024 + 1);
+    // The fixture's first block is not in i_blocks.
+    assert_eq!(inode.get_blocks(), (allocated - 1) * 2);
+}

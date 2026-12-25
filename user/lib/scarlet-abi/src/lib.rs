@@ -6,6 +6,7 @@
 
 #![no_std]
 
+pub mod address_space;
 pub mod bluetooth;
 pub mod data_model;
 pub mod environment;
@@ -1280,6 +1281,13 @@ pub enum Syscall {
     ShvVmCreate = 1100,
     ShvVcpuCreate = 1101,
     ShvVcpuRun = 1102,
+
+    // Address spaces a thread can enter (see `address_space`)
+    AddressSpaceCreate = 1110,
+    AddressSpaceMap = 1111,
+    AddressSpaceUnmap = 1112,
+    AddressSpaceEnter = 1113,
+    AddressSpaceLeave = 1114,
 
     // Loadable module operations
     LsmLoad = 1200,

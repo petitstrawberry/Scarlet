@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,8 +39,8 @@ use scarlet_desktop_config::{
 use scarlet_ui::prelude::*;
 use scarlet_ui::{
     Alignment, BitmapImage, Button, Color, ColorPalette, Divider, GridView, Icon, Image, ImageFit,
-    KeyCode, NavigationLink, Spacer, dismiss_window, hstack, measure_text_sized, navigation,
-    open_window, vstack,
+    KeyCode, NavigationLink, PlatformWindow, Spacer, dismiss_window, hstack, measure_text_sized,
+    navigation, open_window, vstack,
 };
 use scarlet_ui_macros::View;
 use zune_jpeg::JpegDecoder;
@@ -77,9 +77,9 @@ fn file_grid_row_height() -> f32 {
 }
 const JPEG_THUMBNAIL_SOURCE_MAX_PIXELS: usize = 16 * 1024 * 1024;
 const JPEG_THUMBNAIL_FILE_MAX_BYTES: u64 = 32 * 1024 * 1024;
-const THUMBNAIL_WORKER_IDLE_DELAY: Duration = Duration::from_millis(25);
 const SERVICE_RETRY_DELAY: Duration = Duration::from_millis(100);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+/// Wait between a changed filter and the new listing.
 const FILTER_DELAY: Duration = Duration::from_millis(180);
 
 /// Path to the files binary, used to re-exec in standalone picker mode.
@@ -129,20 +129,6 @@ impl PickerRequest {
     }
 }
 
-struct PickerReadResult {
-    request_id: String,
-    generation: u32,
-    path: String,
-    result: std::result::Result<Vec<FileEntry>, String>,
-}
-
-struct DirectoryReadResult {
-    instance_id: u64,
-    generation: u32,
-    path: String,
-    result: std::result::Result<Vec<FileEntry>, String>,
-}
-
 #[derive(Clone)]
 struct FileClipboard {
     source: PathBuf,
@@ -156,21 +142,15 @@ enum FilePrompt {
     Delete(PathBuf),
 }
 
-struct OperationResult {
-    instance_id: u64,
-    directory: String,
-    cut_source: Option<PathBuf>,
-    result: std::result::Result<String, String>,
-}
-
 enum DirectoryJob {
     Main {
-        instance_id: u64,
+        app: FilerApp,
         generation: u32,
         path: String,
         filters: (String, bool, usize),
     },
     Picker {
+        app: FilerApp,
         generation: u32,
         path: String,
         request: PickerRequest,
@@ -180,14 +160,9 @@ enum DirectoryJob {
 impl DirectoryJob {
     fn same_owner(&self, other: &Self) -> bool {
         match (self, other) {
-            (
-                Self::Main {
-                    instance_id: left, ..
-                },
-                Self::Main {
-                    instance_id: right, ..
-                },
-            ) => left == right,
+            (Self::Main { app: left, .. }, Self::Main { app: right, .. }) => {
+                left.directory_read_instance.get() == right.directory_read_instance.get()
+            }
             (Self::Picker { request: left, .. }, Self::Picker { request: right, .. }) => {
                 left.id == right.id
             }
@@ -211,46 +186,42 @@ enum ThumbnailContext {
 }
 
 struct ThumbnailJob {
+    app: Arc<FilerApp>,
     context: ThumbnailContext,
     path: String,
     file_size: u64,
 }
 
-struct ThumbnailResult {
-    context: ThumbnailContext,
-    path: String,
-    thumbnail: Option<BitmapImage>,
-}
-
-struct PickerChild {
-    request: PickerRequest,
-    child: std::process::Child,
-}
-
 static NEXT_FILER_INSTANCE_ID: Mutex<u64> = Mutex::new(1);
 static NEXT_PICKER_REQUEST_ID: Mutex<u32> = Mutex::new(1);
-static PENDING_DIRECTORY_READS: Mutex<Vec<DirectoryReadResult>> = Mutex::new(Vec::new());
-static PENDING_OPERATIONS: Mutex<Vec<OperationResult>> = Mutex::new(Vec::new());
 static PENDING_DIRECTORY_JOBS: Mutex<VecDeque<DirectoryJob>> = Mutex::new(VecDeque::new());
+static DIRECTORY_JOB_QUEUED: Condvar = Condvar::new();
 static DIRECTORY_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
-static PENDING_PICKER_REQUESTS: Mutex<Vec<PickerRequest>> = Mutex::new(Vec::new());
-static PENDING_PICKER_READS: Mutex<Vec<PickerReadResult>> = Mutex::new(Vec::new());
 static PENDING_THUMBNAIL_JOBS: Mutex<VecDeque<ThumbnailJob>> = Mutex::new(VecDeque::new());
-static PENDING_THUMBNAIL_RESULTS: Mutex<Vec<ThumbnailResult>> = Mutex::new(Vec::new());
+static THUMBNAIL_JOB_QUEUED: Condvar = Condvar::new();
 static THUMBNAIL_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
-static PICKER_WINDOW_CLOSING: AtomicBool = AtomicBool::new(false);
 
-/// Picker child processes spawned via `launch_picker_process`. The background
-/// reaper thread polls them with `try_wait` so the UI thread never blocks and
-/// exited children are reaped without becoming zombies. Keeping the request
-/// beside the child also makes retried sbus calls idempotent while that picker
-/// remains alive.
-static PICKER_CHILDREN: Mutex<Vec<PickerChild>> = Mutex::new(Vec::new());
+/// Requests whose picker child process, spawned via `launch_picker_process`,
+/// is still alive. This makes retried sbus calls idempotent.
+static ACTIVE_PICKERS: Mutex<Vec<PickerRequest>> = Mutex::new(Vec::new());
 
 fn mutex_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Take the next job from a worker's queue, waiting until there is one.
+fn next_job<T>(jobs: &Mutex<VecDeque<T>>, queued: &Condvar) -> T {
+    let mut jobs = mutex_lock(jobs);
+    loop {
+        if let Some(job) = jobs.pop_front() {
+            return job;
+        }
+        jobs = queued
+            .wait(jobs)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
 }
 
 fn enqueue_directory_job(job: DirectoryJob) -> std::io::Result<()> {
@@ -259,6 +230,7 @@ fn enqueue_directory_job(job: DirectoryJob) -> std::io::Result<()> {
         pending.retain(|existing| !existing.same_owner(&job));
         pending.push_back(job);
     }
+    DIRECTORY_JOB_QUEUED.notify_one();
     if DIRECTORY_WORKER_STARTED
         .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
         .is_err()
@@ -269,43 +241,30 @@ fn enqueue_directory_job(job: DirectoryJob) -> std::io::Result<()> {
     // navigating quickly. Generation checks reject the obsolete in-flight read.
     workers::spawn("files-directory", || {
         loop {
-            let job = mutex_lock(&PENDING_DIRECTORY_JOBS).pop_front();
-            match job {
-                Some(DirectoryJob::Main {
-                    instance_id,
+            match next_job(&PENDING_DIRECTORY_JOBS, &DIRECTORY_JOB_QUEUED) {
+                DirectoryJob::Main {
+                    app,
                     generation,
                     path,
                     filters,
-                }) => {
+                } => {
                     let result =
                         read_entries_with_options(&path, None, &filters.0, filters.1, filters.2)
                             .map_err(|error| error.to_string());
-                    let mut pending = mutex_lock(&PENDING_DIRECTORY_READS);
-                    pending.retain(|read| read.instance_id != instance_id);
-                    pending.push(DirectoryReadResult {
-                        instance_id,
-                        generation,
-                        path,
-                        result,
-                    });
+                    run_on_ui_thread(move || app.finish_read(generation, path, result));
                 }
-                Some(DirectoryJob::Picker {
+                DirectoryJob::Picker {
+                    app,
                     generation,
                     path,
                     request,
-                }) => {
+                } => {
                     let result =
                         read_entries(&path, Some(&request)).map_err(|error| error.to_string());
-                    let mut pending = mutex_lock(&PENDING_PICKER_READS);
-                    pending.retain(|read| read.request_id != request.id);
-                    pending.push(PickerReadResult {
-                        request_id: request.id,
-                        generation,
-                        path,
-                        result,
+                    run_on_ui_thread(move || {
+                        app.finish_picker_read(request.id, generation, path, result);
                     });
                 }
-                None => thread::sleep(THUMBNAIL_WORKER_IDLE_DELAY),
             }
         }
     })
@@ -359,13 +318,15 @@ fn cancel_picker_thumbnail_jobs(request_id: &str) {
     });
 }
 
-fn enqueue_thumbnail_jobs(context: ThumbnailContext, entries: &[FileEntry]) {
+fn enqueue_thumbnail_jobs(app: &FilerApp, context: ThumbnailContext, entries: &[FileEntry]) {
+    let app = Arc::new(app.clone());
     let jobs: Vec<_> = entries
         .iter()
         .filter(|entry| {
             !entry.is_directory && entry.kind == FileKind::Image && is_jpeg(&entry.name)
         })
         .map(|entry| ThumbnailJob {
+            app: Arc::clone(&app),
             context: context.clone(),
             path: entry.path.clone(),
             file_size: entry.size,
@@ -381,6 +342,7 @@ fn enqueue_thumbnail_jobs(context: ThumbnailContext, entries: &[FileEntry]) {
     let mut pending = mutex_lock(&PENDING_THUMBNAIL_JOBS);
     pending.retain(|job| !thumbnail_context_has_same_owner(&job.context, &context));
     pending.extend(jobs);
+    THUMBNAIL_JOB_QUEUED.notify_one();
 }
 
 fn ensure_thumbnail_worker() -> bool {
@@ -393,18 +355,15 @@ fn ensure_thumbnail_worker() -> bool {
 
     match workers::spawn("files-thumbnails", || {
         loop {
-            let job = mutex_lock(&PENDING_THUMBNAIL_JOBS).pop_front();
-            let Some(job) = job else {
-                thread::sleep(THUMBNAIL_WORKER_IDLE_DELAY);
-                continue;
-            };
-
-            let thumbnail = generate_jpeg_thumbnail(&job.path, job.file_size);
-            mutex_lock(&PENDING_THUMBNAIL_RESULTS).push(ThumbnailResult {
-                context: job.context,
-                path: job.path,
-                thumbnail,
-            });
+            let ThumbnailJob {
+                app,
+                context,
+                path,
+                file_size,
+            } = next_job(&PENDING_THUMBNAIL_JOBS, &THUMBNAIL_JOB_QUEUED);
+            if let Some(thumbnail) = generate_jpeg_thumbnail(&path, file_size) {
+                run_on_ui_thread(move || app.finish_thumbnail(&context, &path, thumbnail));
+            }
         }
     }) {
         Ok(_) => true,
@@ -585,7 +544,7 @@ struct FilerApp {
     show_hidden: State<bool>,
     sort_index: State<usize>,
     applied_filters: State<(String, bool, usize)>,
-    filter_changed_at: State<Option<Instant>>,
+    filter_timer: State<Option<TimerHandle>>,
     clipboard: State<Option<FileClipboard>>,
     prompt: State<Option<FilePrompt>>,
     prompt_name: State<String>,
@@ -639,29 +598,50 @@ impl FilerApp {
     fn refresh(&self) {
         let path = self.current_path.get();
         let generation = self.directory_read_generation.get().wrapping_add(1);
-        let instance_id = self.directory_read_instance.get();
-        cancel_main_thumbnail_jobs(instance_id);
+        cancel_main_thumbnail_jobs(self.directory_read_instance.get());
         self.directory_read_generation.set(generation);
         self.entries.set(Vec::new());
         self.selected.set(None);
         self.last_click.set(None);
         self.status.set(format!("Loading {path}"));
-        let filters = (
-            self.search.get(),
-            self.show_hidden.get(),
-            self.sort_index.get(),
-        );
+        let filters = self.filters();
         self.applied_filters.set(filters.clone());
-        self.filter_changed_at.set(None);
+        self.filter_timer.set(None);
 
         if let Err(error) = enqueue_directory_job(DirectoryJob::Main {
-            instance_id,
+            app: self.clone(),
             generation,
             path,
             filters,
         }) {
             self.status
                 .set(format!("Cannot start folder listing: {error}"));
+        }
+    }
+
+    fn filters(&self) -> (String, bool, usize) {
+        (
+            self.search.get(),
+            self.show_hidden.get(),
+            self.sort_index.get(),
+        )
+    }
+
+    /// Update the listing soon after a filter changed. Changes made until then
+    /// share one listing.
+    fn schedule_filter(&self) {
+        if self.filter_timer.get().is_some() || self.filters() == self.applied_filters.get() {
+            return;
+        }
+        let app = self.clone();
+        self.filter_timer
+            .set(Some(after(FILTER_DELAY, move || app.apply_filter())));
+    }
+
+    fn apply_filter(&self) {
+        self.filter_timer.set(None);
+        if self.filters() != self.applied_filters.get() {
+            self.refresh();
         }
     }
 
@@ -773,6 +753,7 @@ impl FilerApp {
         self.picker_status.set(format!("Loading {path}"));
 
         if let Err(error) = enqueue_directory_job(DirectoryJob::Picker {
+            app: self.clone(),
             generation,
             path,
             request,
@@ -1010,7 +991,7 @@ impl FilerApp {
         }
         self.operation_busy.set(true);
         self.status.set(String::from("Working…"));
-        let instance_id = self.directory_read_instance.get();
+        let app = self.clone();
         let directory = self.current_path.get();
         if let Err(error) = workers::spawn("files-operation", move || {
             let cut_source = match &operation {
@@ -1020,12 +1001,7 @@ impl FilerApp {
                 _ => None,
             };
             let result = operations::execute(&operation);
-            mutex_lock(&PENDING_OPERATIONS).push(OperationResult {
-                instance_id,
-                directory,
-                cut_source,
-                result,
-            });
+            run_on_ui_thread(move || app.finish_operation(directory, cut_source, result));
         }) {
             self.operation_busy.set(false);
             self.status
@@ -1188,200 +1164,141 @@ impl FilerApp {
         self.refresh_picker();
     }
 
-    fn begin_picker(&self, request: PickerRequest) {
-        self.configure_picker(request);
-        open_window(PICKER_WINDOW_KEY);
+    fn finish_operation(
+        &self,
+        directory: String,
+        cut_source: Option<PathBuf>,
+        result: std::result::Result<String, String>,
+    ) {
+        self.operation_busy.set(false);
+        let message = match result {
+            Ok(message) => {
+                if let Some(source) = cut_source {
+                    if self
+                        .clipboard
+                        .get()
+                        .is_some_and(|clipboard| clipboard.cut && clipboard.source == source)
+                    {
+                        self.clipboard.set(None);
+                    }
+                }
+                message
+            }
+            Err(error) => error,
+        };
+        self.status.set(message.clone());
+        if directory == self.current_path.get() {
+            self.refresh_message.set(Some(message));
+            self.refresh();
+        }
     }
 
-    fn process_pending_ui_work(&self) {
-        self.process_details_results();
-        let filters = (
-            self.search.get(),
-            self.show_hidden.get(),
-            self.sort_index.get(),
-        );
-        if filters != self.applied_filters.get() {
-            match self.filter_changed_at.get() {
-                None => self.filter_changed_at.set(Some(Instant::now())),
-                Some(at) if at.elapsed() >= FILTER_DELAY => self.refresh(),
-                _ => {}
-            }
+    fn is_current_read(&self, generation: u32, path: &str) -> bool {
+        self.directory_read_generation.get() == generation && self.current_path.get() == path
+    }
+
+    fn is_current_picker_read(&self, request_id: &str, generation: u32, path: &str) -> bool {
+        self.picker_request
+            .get()
+            .is_some_and(|request| request.id == request_id)
+            && self.picker_read_generation.get() == generation
+            && self.picker_current_path.get() == path
+    }
+
+    fn finish_read(
+        &self,
+        generation: u32,
+        path: String,
+        result: std::result::Result<Vec<FileEntry>, String>,
+    ) {
+        if !self.is_current_read(generation, &path) {
+            return;
         }
-        let operations: Vec<_> = mutex_lock(&PENDING_OPERATIONS).drain(..).collect();
-        for completed in operations {
-            if completed.instance_id != self.directory_read_instance.get() {
-                continue;
+        match result {
+            Ok(entries) => {
+                enqueue_thumbnail_jobs(
+                    self,
+                    ThumbnailContext::Main {
+                        instance_id: self.directory_read_instance.get(),
+                        generation,
+                        directory: path,
+                    },
+                    &entries,
+                );
+                let count = entries.len();
+                self.entries.set(entries);
+                let message = self.refresh_message.get().unwrap_or_else(|| {
+                    format!("{count} item{}", if count == 1 { "" } else { "s" })
+                });
+                self.refresh_message.set(None);
+                self.status.set(message);
             }
-            self.operation_busy.set(false);
-            let message =
-                match completed.result {
-                    Ok(message) => {
-                        if let Some(source) = completed.cut_source {
-                            if self.clipboard.get().is_some_and(|clipboard| {
-                                clipboard.cut && clipboard.source == source
-                            }) {
-                                self.clipboard.set(None);
-                            }
-                        }
-                        message
-                    }
-                    Err(error) => error,
-                };
-            self.status.set(message.clone());
-            if completed.directory == self.current_path.get() {
-                self.refresh_message.set(Some(message));
-                self.refresh();
-            }
+            Err(error) => self.status.set(format!("Cannot open {path}: {error}")),
         }
-        let directory_reads: Vec<_> = mutex_lock(&PENDING_DIRECTORY_READS).drain(..).collect();
-        for read in directory_reads {
-            let is_current = self.directory_read_instance.get() == read.instance_id
-                && self.directory_read_generation.get() == read.generation
-                && self.current_path.get() == read.path;
-            if !is_current {
-                continue;
-            }
+    }
 
-            match read.result {
-                Ok(entries) => {
-                    enqueue_thumbnail_jobs(
-                        ThumbnailContext::Main {
-                            instance_id: read.instance_id,
-                            generation: read.generation,
-                            directory: read.path.clone(),
-                        },
-                        &entries,
-                    );
-                    let count = entries.len();
-                    self.entries.set(entries);
-                    let message = self.refresh_message.get().unwrap_or_else(|| {
-                        format!("{count} item{}", if count == 1 { "" } else { "s" })
-                    });
-                    self.refresh_message.set(None);
-                    self.status.set(message);
-                }
-                Err(error) => self
-                    .status
-                    .set(format!("Cannot open {}: {error}", read.path)),
-            }
+    fn finish_picker_read(
+        &self,
+        request_id: String,
+        generation: u32,
+        path: String,
+        result: std::result::Result<Vec<FileEntry>, String>,
+    ) {
+        if !self.is_current_picker_read(&request_id, generation, &path) {
+            return;
         }
-
-        // The picker scene has one shared state object, so service requests
-        // must be presented serially. Each caller already received its request
-        // id and will get the matching response signal when its turn finishes.
-        // Defer the next queued request for one idle pass after completing a
-        // picker. This lets either a queued DismissWindow command or a close
-        // request from the title bar finish removing the old window first.
-        let picker_window_closing = PICKER_WINDOW_CLOSING.swap(false, AtomicOrdering::AcqRel);
-        if !picker_window_closing && self.picker_request.get().is_none() {
-            let next_request = {
-                let mut pending = mutex_lock(&PENDING_PICKER_REQUESTS);
-                if pending.is_empty() {
-                    None
-                } else {
-                    Some(pending.remove(0))
-                }
-            };
-            if let Some(request) = next_request {
-                self.begin_picker(request);
-            }
-        }
-
-        let reads: Vec<_> = mutex_lock(&PENDING_PICKER_READS).drain(..).collect();
-        for read in reads {
-            let is_current = self
-                .picker_request
-                .get()
-                .as_ref()
-                .is_some_and(|request| request.id == read.request_id)
-                && self.picker_read_generation.get() == read.generation
-                && self.picker_current_path.get() == read.path;
-            if !is_current {
-                continue;
-            }
-
-            match read.result {
-                Ok(entries) => {
-                    enqueue_thumbnail_jobs(
-                        ThumbnailContext::Picker {
-                            request_id: read.request_id.clone(),
-                            generation: read.generation,
-                            directory: read.path.clone(),
-                        },
-                        &entries,
-                    );
-                    self.picker_entries.set(entries);
-                    self.picker_status.set(
-                        if self
-                            .picker_request
-                            .get()
-                            .is_some_and(|request| request.allow_multiple)
-                        {
-                            String::from("Only one item can be selected")
-                        } else {
-                            String::from("Ready")
-                        },
-                    );
-                }
-                Err(error) => self
-                    .picker_status
-                    .set(format!("Cannot open {}: {error}", read.path)),
-            }
-        }
-
-        let thumbnails: Vec<_> = mutex_lock(&PENDING_THUMBNAIL_RESULTS).drain(..).collect();
-        for result in thumbnails {
-            let Some(thumbnail) = result.thumbnail else {
-                continue;
-            };
-
-            match result.context {
-                ThumbnailContext::Main {
-                    instance_id,
-                    generation,
-                    directory,
-                } => {
-                    let is_current = self.directory_read_instance.get() == instance_id
-                        && self.directory_read_generation.get() == generation
-                        && self.current_path.get() == directory;
-                    if !is_current {
-                        continue;
-                    }
-
-                    let mut entries = self.entries.get();
-                    let Some(entry) = entries.iter_mut().find(|entry| entry.path == result.path)
-                    else {
-                        continue;
-                    };
-                    entry.thumbnail = Some(thumbnail);
-                    self.entries.set(entries);
-                }
-                ThumbnailContext::Picker {
-                    request_id,
-                    generation,
-                    directory,
-                } => {
-                    let is_current = self
+        match result {
+            Ok(entries) => {
+                enqueue_thumbnail_jobs(
+                    self,
+                    ThumbnailContext::Picker {
+                        request_id,
+                        generation,
+                        directory: path,
+                    },
+                    &entries,
+                );
+                self.picker_entries.set(entries);
+                self.picker_status.set(
+                    if self
                         .picker_request
                         .get()
-                        .as_ref()
-                        .is_some_and(|request| request.id == request_id)
-                        && self.picker_read_generation.get() == generation
-                        && self.picker_current_path.get() == directory;
-                    if !is_current {
-                        continue;
-                    }
-
-                    let mut entries = self.picker_entries.get();
-                    let Some(entry) = entries.iter_mut().find(|entry| entry.path == result.path)
-                    else {
-                        continue;
-                    };
-                    entry.thumbnail = Some(thumbnail);
-                    self.picker_entries.set(entries);
-                }
+                        .is_some_and(|request| request.allow_multiple)
+                    {
+                        String::from("Only one item can be selected")
+                    } else {
+                        String::from("Ready")
+                    },
+                );
             }
+            Err(error) => self
+                .picker_status
+                .set(format!("Cannot open {path}: {error}")),
         }
+    }
+
+    fn finish_thumbnail(&self, context: &ThumbnailContext, path: &str, thumbnail: BitmapImage) {
+        let entries = match context {
+            ThumbnailContext::Main {
+                generation,
+                directory,
+                ..
+            } if self.is_current_read(*generation, directory) => &self.entries,
+            ThumbnailContext::Picker {
+                request_id,
+                generation,
+                directory,
+            } if self.is_current_picker_read(request_id, *generation, directory) => {
+                &self.picker_entries
+            }
+            _ => return,
+        };
+        // In place, because a large folder delivers many of these in a row.
+        entries.update(|entries| {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.path == path) {
+                entry.thumbnail = Some(thumbnail);
+            }
+        });
     }
 
     fn finish_picker(&self, accepted: bool) {
@@ -1461,7 +1378,6 @@ impl FilerApp {
         self.picker_request.set(None);
         self.picker_file_name.set(String::new());
         self.picker_overwrite.set(None);
-        PICKER_WINDOW_CLOSING.store(true, AtomicOrdering::Release);
         if dismiss {
             dismiss_window(PICKER_WINDOW_KEY);
         }
@@ -1926,8 +1842,9 @@ impl FilerApp {
 }
 
 impl Application for FilerApp {
-    fn on_idle(&mut self) {
-        self.process_pending_ui_work();
+    fn on_window_sync(&mut self, _context: &WindowContext, _window: &mut dyn PlatformWindow) {
+        // Typing in the search field changes only its `State`.
+        self.schedule_filter();
     }
 
     fn on_window_close_requested(&mut self, context: &WindowContext) -> bool {
@@ -2557,6 +2474,135 @@ mod layout_tests {
     }
 }
 
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    fn image(path: &str) -> FileEntry {
+        FileEntry {
+            name: path.into(),
+            path: path.into(),
+            is_directory: false,
+            size: 4,
+            kind: FileKind::Image,
+            thumbnail: None,
+        }
+    }
+
+    #[test]
+    fn filter_changes_share_one_delayed_listing() {
+        let app = FilerApp::default();
+        app.schedule_filter();
+        assert!(app.filter_timer.get().is_none());
+
+        app.search.set("a".into());
+        app.schedule_filter();
+        let first = format!("{:?}", app.filter_timer.get().unwrap());
+        app.search.set("ab".into());
+        app.schedule_filter();
+        assert_eq!(format!("{:?}", app.filter_timer.get().unwrap()), first);
+
+        let generation = app.directory_read_generation.get();
+        app.apply_filter();
+        assert!(app.filter_timer.get().is_none());
+        assert_eq!(app.directory_read_generation.get(), generation + 1);
+        assert_eq!(app.applied_filters.get().0, "ab");
+        app.schedule_filter();
+        assert!(app.filter_timer.get().is_none());
+    }
+
+    #[test]
+    fn a_reverted_filter_or_a_refresh_needs_no_further_listing() {
+        let app = FilerApp::default();
+        app.show_hidden.set(true);
+        app.schedule_filter();
+        app.show_hidden.set(false);
+        app.apply_filter();
+        assert!(app.filter_timer.get().is_none());
+        assert_eq!(app.directory_read_generation.get(), 0);
+
+        app.sort_index.set(2);
+        app.schedule_filter();
+        app.refresh();
+        assert!(app.filter_timer.get().is_none());
+        assert_eq!(app.applied_filters.get().2, 2);
+    }
+
+    #[test]
+    fn stale_folder_results_are_ignored() {
+        let app = FilerApp::default();
+        app.current_path.set("/a".into());
+        app.directory_read_generation.set(2);
+        app.finish_read(1, "/a".into(), Ok(vec![image("/a/old")]));
+        app.finish_read(2, "/b".into(), Ok(vec![image("/b/old")]));
+        assert!(app.entries.get().is_empty());
+        app.finish_read(2, "/a".into(), Ok(vec![image("/a/new")]));
+        assert_eq!(app.entries.get().len(), 1);
+        assert_eq!(app.status.get(), "1 item");
+
+        let context = |generation| ThumbnailContext::Main {
+            instance_id: 0,
+            generation,
+            directory: "/a".into(),
+        };
+        let thumbnail = || BitmapImage::from_bgra(vec![0xff00_0000], 1, 1);
+        app.finish_thumbnail(&context(1), "/a/new", thumbnail());
+        assert!(app.entries.get()[0].thumbnail.is_none());
+        app.finish_thumbnail(&context(2), "/a/new", thumbnail());
+        assert!(app.entries.get()[0].thumbnail.is_some());
+    }
+
+    #[test]
+    fn picker_results_need_the_open_request() {
+        let app = FilerApp::default();
+        app.picker_current_path.set("/a".into());
+        app.finish_picker_read("request-1".into(), 0, "/a".into(), Ok(vec![image("/a/x")]));
+        assert!(app.picker_entries.get().is_empty());
+
+        let mut request = parse_picker_args(&[]);
+        request.id = "request-1".into();
+        app.picker_request.set(Some(request));
+        app.finish_picker_read("request-2".into(), 0, "/a".into(), Ok(vec![image("/a/x")]));
+        assert!(app.picker_entries.get().is_empty());
+        app.finish_picker_read("request-1".into(), 0, "/a".into(), Ok(vec![image("/a/x")]));
+        assert_eq!(app.picker_entries.get().len(), 1);
+        assert_eq!(app.picker_status.get(), "Ready");
+    }
+
+    #[test]
+    fn a_finished_move_clears_the_clipboard_and_refreshes_its_folder() {
+        let app = FilerApp::default();
+        app.current_path.set("/a".into());
+        app.operation_busy.set(true);
+        app.clipboard.set(Some(FileClipboard {
+            source: "/b/x".into(),
+            cut: true,
+        }));
+        app.finish_operation("/a".into(), Some("/b/x".into()), Ok("Moved x".into()));
+        assert!(!app.operation_busy.get());
+        assert!(app.clipboard.get().is_none());
+        assert_eq!(app.refresh_message.get().as_deref(), Some("Moved x"));
+        assert_eq!(app.directory_read_generation.get(), 1);
+
+        app.finish_operation("/b".into(), None, Err("No space".into()));
+        assert_eq!(app.status.get(), "No space");
+        assert_eq!(app.directory_read_generation.get(), 1);
+    }
+
+    #[test]
+    fn a_waiting_worker_receives_a_queued_job() {
+        static JOBS: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
+        static QUEUED: Condvar = Condvar::new();
+        let worker = thread::spawn(|| [next_job(&JOBS, &QUEUED), next_job(&JOBS, &QUEUED)]);
+        for job in [1, 2] {
+            thread::sleep(Duration::from_millis(5));
+            mutex_lock(&JOBS).push_back(job);
+            QUEUED.notify_one();
+        }
+        assert_eq!(worker.join().unwrap(), [1, 2]);
+    }
+}
+
 fn initial_path() -> String {
     home_path()
 }
@@ -2709,25 +2755,11 @@ fn next_filer_instance_id() -> u64 {
     instance_id
 }
 
-fn reap_picker_children_locked(children: &mut Vec<PickerChild>) {
-    let mut index = 0;
-    while index < children.len() {
-        match children[index].child.try_wait() {
-            Ok(Some(_)) | Err(_) => {
-                children.swap_remove(index);
-            }
-            Ok(None) => index += 1,
-        }
-    }
-}
-
 fn active_picker_request_id(request: &PickerRequest) -> Option<String> {
-    let mut children = mutex_lock(&PICKER_CHILDREN);
-    reap_picker_children_locked(&mut children);
-    children
+    mutex_lock(&ACTIVE_PICKERS)
         .iter()
-        .find(|active| active.request.same_invocation(request))
-        .map(|active| active.request.id.clone())
+        .find(|active| active.same_invocation(request))
+        .map(|active| active.id.clone())
 }
 
 #[cfg(target_os = "scarlet")]
@@ -2942,7 +2974,6 @@ fn send_picker_response(_request_id: String, _success: bool, _path: String) {
 #[cfg(target_os = "scarlet")]
 fn run_file_manager_service_forever() {
     thread::spawn(run_picker_service);
-    thread::spawn(picker_reaper);
     loop {
         thread::sleep(Duration::from_secs(3600));
     }
@@ -3003,25 +3034,22 @@ fn launch_picker_process(request: &PickerRequest) {
     let mut command = std::process::Command::new(FILES_BINARY_PATH);
     command.args(&argv_strings[1..]);
     match command.spawn() {
-        Ok(child) => {
-            mutex_lock(&PICKER_CHILDREN).push(PickerChild {
-                request: request.clone(),
-                child,
+        Ok(mut child) => {
+            mutex_lock(&ACTIVE_PICKERS).push(request.clone());
+            let id = request.id.clone();
+            let watcher = thread::Builder::new().spawn(move || {
+                let _ = child.wait();
+                mutex_lock(&ACTIVE_PICKERS).retain(|active| active.id != id);
             });
+            if let Err(error) = watcher {
+                eprintln!("[filer] failed to watch picker process: {error}");
+                mutex_lock(&ACTIVE_PICKERS).retain(|active| active.id != request.id);
+            }
         }
         Err(error) => {
             eprintln!("[filer] failed to spawn picker process: {error}");
             send_picker_response(request.id.clone(), false, String::new());
         }
-    }
-}
-
-/// Background thread that reaps exited picker child processes without blocking
-/// the UI thread. Uses `try_wait` (non-blocking) so it never stalls.
-fn picker_reaper() {
-    loop {
-        reap_picker_children_locked(&mut mutex_lock(&PICKER_CHILDREN));
-        thread::sleep(Duration::from_millis(500));
     }
 }
 

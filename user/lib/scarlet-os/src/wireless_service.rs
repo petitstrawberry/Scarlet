@@ -118,7 +118,7 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
         })
         .collect()
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Network {
     pub ssid: Vec<u8>,
     pub akm: u32,

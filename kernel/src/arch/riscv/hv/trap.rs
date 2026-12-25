@@ -5,10 +5,13 @@ use core::arch::asm;
 use crate::arch::Trapframe;
 use crate::arch::hv::csr::{self, read_htinst};
 use crate::arch::hv::guest_vcpu::GuestVcpu;
+use crate::arch::hv::mmu::TranslationOwner;
+use crate::arch::hv::reg_index::reg;
 use crate::arch::hv::vm::Riscv64VmObject;
+use crate::arch::hv::{nacl, nacl_client, nested};
 use crate::hypervisor::types::{MmioExtend, VmExit};
 
-const INST_WFI: u32 = 0x1050_0073;
+pub(super) const INST_WFI: u32 = 0x1050_0073;
 
 fn read_rdtime() -> u64 {
     let t: u64;
@@ -83,7 +86,7 @@ const CAUSE_LOAD_GUEST_PAGE_FAULT: usize = 21;
 const CAUSE_VIRTUAL_INSTRUCTION: usize = 22;
 const CAUSE_STORE_GUEST_PAGE_FAULT: usize = 23;
 
-fn get_gpa() -> u64 {
+pub(super) fn get_gpa() -> u64 {
     let stval = csr::read_stval();
     let htval = csr::read_htval();
     (htval << 2) | (stval & 0x3)
@@ -91,8 +94,13 @@ fn get_gpa() -> u64 {
 
 /// Whether the guest page fault was on the guest's own table walk, and if so
 /// whether the walk was writing. `htinst` then holds a pseudoinstruction.
-fn implicit_access() -> Option<bool> {
-    match csr::read_htinst() {
+pub(super) fn implicit_access() -> Option<bool> {
+    implicit_access_of(csr::read_htinst())
+}
+
+/// The same for a value of `htinst`.
+pub(super) fn implicit_access_of(htinst: u64) -> Option<bool> {
+    match htinst {
         0x2000 | 0x3000 => Some(false),
         0x2020 | 0x3020 => Some(true),
         _ => None,
@@ -171,7 +179,19 @@ fn load_extension(store: bool, unsigned: bool) -> MmioExtend {
 ///
 /// `None` if the guest cannot fetch it. It just did, so its mapping has changed
 /// since. The guest then has to try again, to get the fault itself.
-fn read_guest_instruction(pc: u64) -> Option<u32> {
+pub(super) fn read_guest_instruction(pc: u64) -> Option<u32> {
+    with_guest_state(|| fetch_guest_instruction(pc))
+}
+
+/// Run `f`, which uses `guest_access`.
+pub(super) fn with_guest_state<R>(f: impl FnOnce() -> R) -> R {
+    match nacl_client::current() {
+        Some(shared) => shared.with_guest_state(f),
+        None => f(),
+    }
+}
+
+fn fetch_guest_instruction(pc: u64) -> Option<u32> {
     let low = read_guest_halfword(pc)?;
     if low & 0x3 != 0x3 {
         return Some(u32::from(low));
@@ -180,52 +200,125 @@ fn read_guest_instruction(pc: u64) -> Option<u32> {
     Some(u32::from(low) | u32::from(high) << 16)
 }
 
+/// A trap of an access that `guest_access` made.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AccessTrap {
+    pub cause: u64,
+    pub value: u64,
+    /// `htval`, the address of a guest page fault.
+    pub guest_address: u64,
+    /// `htinst`.
+    pub instruction: u64,
+}
+
+/// Executes one HLV, HLVX or HSV instruction, given by all but the first two
+/// operands of a `.insn r`. Evaluates to the value loaded, or an [`AccessTrap`].
+/// Interrupts have to be masked.
+macro_rules! guest_access {
+    ($operands:literal, $address:expr, $value:expr) => {{
+        let mut value: u64 = $value;
+        let done: u64;
+        // SAFETY: the access uses the guest's tables and the privilege in
+        // hstatus.SPVP, so it reaches only memory that the guest may access that
+        // way. Interrupts are masked, so only a fault of the access reaches the
+        // temporary trap vector. It changes just the CSRs restored here and those
+        // about the trap, which the caller has read.
+        unsafe {
+            core::arch::asm!(
+                "csrr {sstatus}, sstatus",
+                "csrr {hstatus}, hstatus",
+                "csrr {sepc}, sepc",
+                "li {done}, 0",
+                "lla {tmp}, 2f",
+                "csrrw {stvec}, stvec, {tmp}",
+                concat!(".insn r 0x73, 0x4, ", $operands),
+                "li {done}, 1",
+                ".balign 4",
+                "2:",
+                "csrw stvec, {stvec}",
+                "csrw sepc, {sepc}",
+                "csrw hstatus, {hstatus}",
+                "csrw sstatus, {sstatus}",
+                sstatus = out(reg) _,
+                hstatus = out(reg) _,
+                sepc = out(reg) _,
+                stvec = out(reg) _,
+                tmp = out(reg) _,
+                done = out(reg) done,
+                value = inout(reg) value,
+                address = in(reg) $address,
+                options(nostack),
+            );
+        }
+        if done != 0 {
+            Ok(value)
+        } else {
+            use $crate::arch::hv::csr;
+            Err($crate::arch::hv::trap::AccessTrap {
+                cause: csr::read_scause(),
+                value: csr::read_stval(),
+                guest_address: csr::read_hart_htval(),
+                instruction: csr::read_hart_htinst(),
+            })
+        }
+    }};
+}
+pub(super) use guest_access;
+
 fn read_guest_halfword(address: u64) -> Option<u16> {
-    let value: u64;
-    let done: u64;
-    // SAFETY: HLVX.HU translates `address` with the guest's tables and its
-    // privilege, which hstatus.SPVP has since the guest's trap, and reads only
-    // memory that the guest may execute. Interrupts are masked, so only a fault
-    // of that read reaches the temporary trap vector. It changes just the CSRs
-    // restored here and those about the trap, which the caller has read.
-    unsafe {
-        asm!(
-            "csrr {sstatus}, sstatus",
-            "csrr {hstatus}, hstatus",
-            "csrr {sepc}, sepc",
-            "li {done}, 0",
-            "lla {tmp}, 2f",
-            "csrrw {stvec}, stvec, {tmp}",
-            ".insn r 0x73, 0x4, 0x32, {value}, {address}, x3", // hlvx.hu
-            "li {done}, 1",
-            ".balign 4",
-            "2:",
-            "csrw stvec, {stvec}",
-            "csrw sepc, {sepc}",
-            "csrw hstatus, {hstatus}",
-            "csrw sstatus, {sstatus}",
-            sstatus = out(reg) _,
-            hstatus = out(reg) _,
-            sepc = out(reg) _,
-            stvec = out(reg) _,
-            tmp = out(reg) _,
-            done = out(reg) done,
-            value = out(reg) value,
-            address = in(reg) address,
-            options(nostack),
-        );
-    }
-    (done != 0).then_some(value as u16)
+    // HLVX.HU, which reads only what the guest may execute. hstatus.SPVP has the
+    // guest's privilege since its trap.
+    let value = guest_access!("0x32, {value}, {address}, x3", address, 0);
+    value.ok().map(|value: u64| value as u16)
 }
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static PF_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// The exit that has the VMM complete the guest's load or store at `gpa`. `None`
+/// if the guest has to try again.
+pub(super) fn access_device(trapframe: &mut Trapframe, gpa: u64, is_write: bool) -> Option<VmExit> {
+    let epc = csr::read_sepc();
+    let htinst = csr::read_htinst() as u32;
+    let access = if htinst != 0 {
+        decode_access(htinst, true)
+    } else {
+        decode_access(read_guest_instruction(epc)?, false)
+    };
+    // Atomic and floating-point accesses are not supported.
+    let Some(access) = access.filter(|access| access.store == is_write) else {
+        return Some(FAILED_ACCESS);
+    };
+    trapframe.set_pc(epc.wrapping_add(u64::from(access.inst_len)));
+
+    Some(if is_write {
+        VmExit::MmioWrite {
+            epc,
+            addr: gpa,
+            size: access.size,
+            reg: 0,
+            data: match access.reg {
+                0 => 0,
+                reg => trapframe.regs.reg[reg] as u64,
+            },
+        }
+    } else {
+        VmExit::MmioRead {
+            epc,
+            addr: gpa,
+            size: access.size,
+            reg: access.reg,
+            extend: access.extend,
+        }
+    })
+}
+
 fn arch_guest_trap_handler_inner(
     trapframe: &mut Trapframe,
     vm: &Riscv64VmObject,
     guest: &mut GuestVcpu,
+    translations: &mut TranslationOwner,
 ) -> Option<VmExit> {
     let scause = csr::read_scause();
     let is_interrupt = (scause & 0x8000_0000_0000_0000) != 0;
@@ -266,6 +359,10 @@ fn arch_guest_trap_handler_inner(
         return Some(VmExit::Unknown(scause));
     }
 
+    let is_delegated = super::HEDELEG >> cause & 1 != 0;
+    if guest.nested.virt {
+        return nested::handle_guest_exception(vm, guest, trapframe, cause as u64);
+    }
     match cause {
         CAUSE_ILLEGAL_INSTRUCTION => {
             let epc = csr::read_sepc();
@@ -273,7 +370,7 @@ fn arch_guest_trap_handler_inner(
             guest.take_exception(trapframe, cause as u64, inst.into());
             None
         }
-        CAUSE_BREAKPOINT => {
+        CAUSE_BREAKPOINT if !is_delegated => {
             let epc = csr::read_sepc();
             Some(VmExit::Breakpoint { epc })
         }
@@ -310,43 +407,14 @@ fn arch_guest_trap_handler_inner(
                 return Some(FAILED_ACCESS);
             }
 
-            let epc = csr::read_sepc();
-            let htinst = csr::read_htinst() as u32;
-            let access = if htinst != 0 {
-                decode_access(htinst, true)
-            } else {
-                decode_access(read_guest_instruction(epc)?, false)
-            };
-            // Atomic and floating-point accesses are not supported.
-            let Some(access) = access.filter(|access| access.store == is_write) else {
-                return Some(FAILED_ACCESS);
-            };
-            trapframe.set_pc(epc.wrapping_add(u64::from(access.inst_len)));
-
-            Some(if is_write {
-                VmExit::MmioWrite {
-                    epc,
-                    addr: gpa,
-                    size: access.size,
-                    reg: 0,
-                    data: match access.reg {
-                        0 => 0,
-                        reg => trapframe.regs.reg[reg] as u64,
-                    },
-                }
-            } else {
-                VmExit::MmioRead {
-                    epc,
-                    addr: gpa,
-                    size: access.size,
-                    reg: access.reg,
-                    extend: access.extend,
-                }
-            })
+            access_device(trapframe, gpa, is_write)
         }
         CAUSE_ECALL_FROM_VS => {
             let epc = csr::read_sepc();
             trapframe.set_pc(epc.wrapping_add(4));
+            if guest.nested.enabled && trapframe.regs.reg[reg::A7] as u64 == nacl::NACL {
+                return nacl::handle_call(vm, guest, translations, trapframe);
+            }
             Some(VmExit::FirmwareCall { epc })
         }
         CAUSE_VIRTUAL_INSTRUCTION => {
@@ -369,9 +437,17 @@ fn arch_guest_trap_handler_inner(
                 return Some(VmExit::Wfi);
             }
 
-            // The hart has it, but guests cannot use it: most often a CSR of the
-            // hypervisor extension or a counter.
+            if let Some(exit) = nested::emulate(vm, guest, translations, trapframe, inst) {
+                return exit;
+            }
+            // The hart has it, but guests cannot use it: most often a counter.
             guest.take_exception(trapframe, CAUSE_ILLEGAL_INSTRUCTION as u64, inst.into());
+            None
+        }
+        // Usually the guest takes it without us, but not if it is about to enter a
+        // guest of its own.
+        _ if is_delegated => {
+            guest.take_exception(trapframe, cause as u64, csr::read_stval());
             None
         }
         _ => Some(VmExit::Unknown(cause as u64)),
@@ -384,32 +460,19 @@ pub fn arch_guest_trap_handler(
     trapframe: &mut Trapframe,
     vm: &Riscv64VmObject,
     guest: &mut GuestVcpu,
+    translations: &mut TranslationOwner,
 ) -> Option<VmExit> {
-    arch_guest_trap_handler_inner(trapframe, vm, guest)
+    arch_guest_trap_handler_inner(trapframe, vm, guest, translations)
 }
 
 pub const HSTATUS_SPV: u64 = 1 << 7;
 
 pub fn is_from_guest() -> bool {
-    let hstatus: u64;
-    // SAFETY: reading a RISC-V CSR (hstatus) has no side effects.
-    unsafe {
-        asm!("csrr {0}, hstatus", out(reg) hstatus);
-    }
-    (hstatus & HSTATUS_SPV) != 0
+    csr::read_hstatus() & HSTATUS_SPV != 0
 }
 
 pub fn clear_guest_mode() {
-    let hstatus: u64;
-    // SAFETY: reading then writing hstatus.SPv to 0 is a valid privilege
-    // mode transition operation in HS-mode.
-    unsafe {
-        asm!("csrr {0}, hstatus", out(reg) hstatus);
-    }
-    let hstatus = hstatus & !HSTATUS_SPV;
-    unsafe {
-        asm!("csrw hstatus, {0}", in(reg) hstatus);
-    }
+    csr::set_guest_mode(false);
 }
 
 #[cfg(test)]

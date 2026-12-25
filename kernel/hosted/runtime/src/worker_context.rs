@@ -126,6 +126,7 @@ mod tests {
         ram::{RamArena, host_page_size},
         worker_memory::{Protection, SYSCALL_BREAKPOINT},
     };
+    use std::os::fd::AsFd;
     use std::{
         ffi::c_void,
         process::Command,
@@ -210,7 +211,7 @@ mod tests {
             Mapping::install(
                 ENTRY,
                 page,
-                extent.backing,
+                extent.backing.as_fd(),
                 extent.offset,
                 Protection::ReadExecute(&[0..12]),
             )

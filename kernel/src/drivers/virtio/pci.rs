@@ -420,7 +420,10 @@ fn probe_virtio_pci(device: &PciDeviceInfo) -> Result<(), &'static str> {
         }
         VIRTIO_PCI_TRANSITIONAL_BLOCK_DEVICE_ID | VIRTIO_PCI_MODERN_BLOCK_DEVICE_ID => {
             let name = next_block_device_name();
-            let dev: Arc<dyn Device> = Arc::new(VirtioBlockDevice::new_pci(transport));
+            let dev = Arc::new(VirtioBlockDevice::new_pci(transport));
+            if let Some(interrupt_id) = register_legacy_intx(device, dev.clone()) {
+                dev.enable_interrupts(interrupt_id);
+            }
             DeviceManager::get_manager().register_device_with_name(name.clone(), dev);
             println!("[virtio-pci] Registered block device {}", name);
             Ok(())

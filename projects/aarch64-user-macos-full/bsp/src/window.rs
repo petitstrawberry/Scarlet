@@ -1,16 +1,16 @@
 //! The main thread owns AppKit, the Metal surface and presentation resources.
 mod drawable;
 mod gpu;
-mod input;
 mod presenter;
-mod scanout;
 
-use input::{Input, InputSender, PointerButton};
 use presenter::Presenter;
-use scanout::{Frames, Output, Scanout, dimensions};
 use scarlet::device::{
     graphics::{FramebufferConfig, PixelFormat},
     manager::DeviceManager,
+};
+use scarlet_hosted_devices::{
+    input::{Input, InputSender, PointerButton},
+    scanout::{Frames, Output, Scanout, dimensions},
 };
 use std::sync::{
     Arc, Mutex,
@@ -25,6 +25,7 @@ use winit::{
     keyboard::{KeyCode, ModifiersKeyState, PhysicalKey},
     window::{Window as NativeWindow, WindowId},
 };
+const INPUT_IRQ: u32 = 21;
 const WIDTH: u32 = 1024;
 const HEIGHT: u32 = 640;
 type Stop = Box<dyn FnOnce() + Send>;
@@ -63,11 +64,20 @@ impl BootDisplay {
         )?;
         self.gpu.register()?;
         self.input.register(65536, 65536)?;
+        let (gpu, proxy) = (self.gpu, self.proxy.clone());
         manager.register_device(Arc::new(Output::new(
             scanout,
-            self.gpu,
+            Some(Box::new(move |resource, region, owners| {
+                gpu.begin_present(resource, region, owners)
+            })),
             self.requested,
-            self.proxy.clone(),
+            Box::new(move |generation, config, frames| {
+                let _ = proxy.send_event(UiEvent::Mode {
+                    generation,
+                    config,
+                    frames,
+                });
+            }),
         )));
         self.proxy
             .send_event(UiEvent::Ready(stop))
@@ -136,9 +146,15 @@ impl Display {
         let height = size.height.max(1);
         let gpu_proxy = proxy.clone();
         let (presenter, gpu) = Presenter::open(
-            window.clone(), width, height,
-            move || { let _ = gpu_proxy.send_event(UiEvent::Gpu); },
-            move |frame| { let _ = proxy.send_event(UiEvent::Drawable(frame)); },
+            window.clone(),
+            width,
+            height,
+            move || {
+                let _ = gpu_proxy.send_event(UiEvent::Gpu);
+            },
+            move |frame| {
+                let _ = proxy.send_event(UiEvent::Drawable(frame));
+            },
         )?;
         Ok((
             Self {
@@ -226,7 +242,7 @@ where
         let config = FramebufferConfig::new(width, height, PixelFormat::BGRA8888);
         self.pixels.resize(config.size(), 0);
         let frames = Arc::new(Mutex::new(Frames::new(&config)));
-        let input = InputSender::default();
+        let input = InputSender::new(INPUT_IRQ);
         self.requested
             .store(dimensions(width, height), Ordering::Release);
         let device = BootDisplay {
@@ -288,8 +304,13 @@ where
                 }
             }
             UiEvent::Drawable(frame) => {
-                let Some(display) = &mut self.display else { return };
-                match display.presenter.draw(display.window.inner_size(), !display.occluded, frame) {
+                let Some(display) = &mut self.display else {
+                    return;
+                };
+                match display
+                    .presenter
+                    .draw(display.window.inner_size(), !display.occluded, frame)
+                {
                     Ok(presenter::Draw::Complete) => {
                         display.retry_delay = Duration::from_millis(16);
                     }
@@ -297,7 +318,8 @@ where
                         // A missing drawable can persist while AppKit changes the surface.
                         // Keep damage in the scanout and retry without spinning the event loop.
                         display.retry_at = Some(Instant::now() + display.retry_delay);
-                        display.retry_delay = (display.retry_delay * 2).min(Duration::from_millis(250));
+                        display.retry_delay =
+                            (display.retry_delay * 2).min(Duration::from_millis(250));
                     }
                     Err(e) => {
                         self.result = Err(e);
@@ -378,7 +400,9 @@ where
                 if let Err(error) = display.presenter.request_draw(display.window.inner_size()) {
                     self.result = Err(error);
                     self.closing = true;
-                    if self.ready { events.exit(); }
+                    if self.ready {
+                        events.exit();
+                    }
                 }
             }
             WindowEvent::Occluded(value) => {
@@ -437,15 +461,23 @@ where
                     && let Some(usage) = key_usage(code)
                 {
                     let trace = crate::latency_trace::keyboard(
-                        usage, event.state.is_pressed(), event.repeat,
+                        usage,
+                        event.state.is_pressed(),
+                        event.repeat,
                     );
                     crate::latency_trace::hid_enqueue(trace, false);
-                    input.send(Input::Key(usage, event.state.is_pressed(), event.repeat));
+                    send_key(input, usage, event.state.is_pressed(), event.repeat);
                     crate::latency_trace::hid_enqueue(trace, true);
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn send_key(input: &InputSender, usage: u8, down: bool, repeat: bool) {
+    if let Some(code) = scarlet::drivers::usb::hid::boot::translate_boot_key(usage) {
+        input.send(Input::Key(code, down, repeat));
     }
 }
 
@@ -507,7 +539,7 @@ fn update_modifiers(input: &mut InputSender, modifiers: Modifiers) {
         // Some macOS events include the combined flag without a physical side.
         let right = right == ModifiersKeyState::Pressed;
         let left = left == ModifiersKeyState::Pressed || !right;
-        input.send(Input::Key(0xe0 + index as u8, active && left, false));
-        input.send(Input::Key(0xe4 + index as u8, active && right, false));
+        send_key(input, 0xe0 + index as u8, active && left, false);
+        send_key(input, 0xe4 + index as u8, active && right, false);
     }
 }

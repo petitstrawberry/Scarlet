@@ -294,6 +294,8 @@ struct InnerVmm {
     last_search_cache: Option<(usize, usize, usize)>,
     owner_task_id: Option<usize>,
     process_entry_stack: Option<ProcessEntryStack>,
+    /// Mappings end where they were made to (`fix_extents`).
+    fixed_extents: bool,
 }
 
 impl VirtualMemoryManager {
@@ -441,6 +443,7 @@ impl VirtualMemoryManager {
             last_search_cache: None,
             owner_task_id: None,
             process_entry_stack: None,
+            fixed_extents: false,
         };
         VirtualMemoryManager {
             inner: Arc::new(IrqRwSpinLock::new(inner)),
@@ -452,6 +455,12 @@ impl VirtualMemoryManager {
             mapping_transaction,
             observers: Arc::default(),
         }
+    }
+
+    /// Keep mappings at the size they were made: an access behind one is a
+    /// fault even where its object goes on or has grown.
+    pub(crate) fn fix_extents(&self) {
+        self.write_inner().fixed_extents = true;
     }
 
     /// Report changes of this address space to `observer` while it lives.
@@ -2949,6 +2958,9 @@ impl VirtualMemoryManager {
             // Lock scope
             let mut g = self.write_inner();
             self.record_inner_writer(WRITE_SITE_EXTEND);
+            if g.fixed_extents {
+                return Err("Mappings do not grow in this address space");
+            }
 
             // Find a mapping whose vmarea.end < vaddr and whose owner explicitly
             // supports VMA growth after its backing object was resized.
@@ -5734,6 +5746,57 @@ mod tests {
         assert_eq!(map.vmarea.end, 0x4fff);
         assert!(manager.search_memory_map(fault_addr).is_none());
     }
+
+    #[test_case]
+    fn fixed_extents_keep_a_shared_mapping_from_growing_into_its_object() {
+        use crate::{
+            ipc::SharedMemory,
+            object::capability::memory_mapping::{MappingRequest, MemoryMappingOps},
+        };
+        let access = AccessKind {
+            op: AccessOp::Load,
+            vaddr: 0x5000,
+            size: None,
+        };
+        for fixed in [true, false] {
+            let manager = VirtualMemoryManager::new();
+            let object = SharedMemory::new(2 * PAGE_SIZE, 3).unwrap();
+            let request = MappingRequest {
+                offset: 0,
+                length: PAGE_SIZE,
+                is_shared: true,
+                permissions: 3,
+                private_demand: false,
+                allow_shorter: false,
+            };
+            let prepared = object.prepare_mapping(request).ok().unwrap();
+            let info = prepared.info.unwrap();
+            let map = VirtualMemoryMap::new(
+                crate::vm::vmem::PhysicalMemoryArea::new(
+                    info.paddr,
+                    info.paddr + PAGE_SIZE as u64 - 1,
+                ),
+                MemoryArea::new(0x4000, 0x4fff),
+                0x0b,
+                true,
+                prepared.owner,
+            );
+            manager.add_memory_map(map).unwrap();
+            if fixed {
+                manager.fix_extents();
+            }
+            let result = manager.lazy_map_page_with(access);
+            let end = manager.get_memory_map_by_addr(0x4000).unwrap().vmarea.end;
+            if fixed {
+                assert!(result.is_err());
+                assert_eq!(end, 0x4fff);
+            } else {
+                // Without a page table the growth itself is all there is to see.
+                assert_eq!(end, 0x5fff);
+            }
+        }
+    }
+
     #[test_case]
     fn permission_ceiling_survives_relocation_growth_and_prevents_coalescing() {
         use crate::object::capability::memory_mapping::anon_owner::AnonymousZeroPageOwner;

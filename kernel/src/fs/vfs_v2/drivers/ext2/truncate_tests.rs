@@ -3,7 +3,7 @@ use crate::environment::PAGE_SIZE;
 use crate::fs::vfs_v2::cache::CacheId;
 use crate::mem::page_cache::PageCacheManager;
 
-fn configure_free_blocks(fs: &Ext2FileSystem, first: u32, count: u16) {
+pub(super) fn configure_free_blocks(fs: &Ext2FileSystem, first: u32, count: u16) {
     let mut descriptors = vec![0; 1024];
     descriptors[0..4].copy_from_slice(&3_u32.to_le_bytes());
     descriptors[4..8].copy_from_slice(&4_u32.to_le_bytes());
@@ -333,20 +333,66 @@ fn ext2_truncate_flushes_multiple_dirty_batches_with_pins_and_counts_pointer_tab
 }
 
 #[test_case]
-fn ext2_unsupported_triple_allocation_is_rejected_before_earlier_page_allocation() {
-    let (_device, fs, node) = create_writeback_test_file();
-    configure_free_blocks(&fs, 600, 8);
-    let bitmap = fs.read_block_cached(3).unwrap();
-    let file = fs.open(&node, 0).unwrap();
+fn ext2_triple_allocation_shares_tables_and_is_fully_released() {
+    let (device, fs, node) = create_writeback_test_file();
+    configure_free_blocks(&fs, 600, 16);
+    let before = fs.read_block_cached(3).unwrap();
     let cache_id = CacheId::new((fs.fs_id().get() << 32) | 11);
-    let triple_start = (12 + 256 + 256 * 256) * 1024_u64;
-    file.write_at(PAGE_SIZE as u64, b"early page").unwrap();
-    file.write_at(triple_start, b"unsupported page").unwrap();
-    assert!(file.sync().is_err());
-    assert_eq!(fs.read_block_cached(3).unwrap(), bitmap);
-    assert_eq!(fs.read_inode(11).unwrap().get_blocks(), 2);
-    // Discard unpersisted pages so Drop does not retry unsupported writeback.
-    file.truncate(0).unwrap();
+    let triple_start = 12 + 256 + 256 * 256_u64;
+    let file = fs.open(&node, 0).unwrap();
+    // The last double-indirect block, then two blocks under one triple leaf,
+    // one under the next leaf, and one under the next middle table.
+    let blocks = [
+        triple_start - 4,
+        triple_start + 4,
+        triple_start + 8,
+        triple_start + 256 + 4,
+        triple_start + 256 * 256 + 4,
+    ];
+    for (index, block) in blocks.iter().enumerate() {
+        file.write_at(block * 1024, &[index as u8 + 1; 16]).unwrap();
+        // Separate flushes must reuse the tables of earlier ones.
+        file.sync().unwrap();
+    }
+    // Double: root and leaf. Triple: root, two middle tables, three leaves.
+    let tables = 2 + 1 + 2 + 3;
+    let sectors = (1 + blocks.len() as u32 + tables) * 2;
     drop(file);
     PageCacheManager::global().invalidate(cache_id);
+    let remounted = Ext2FileSystem::new(device).unwrap();
+    let inode = remounted.read_inode(11).unwrap();
+    assert_eq!(inode.get_blocks(), sectors);
+    assert_eq!(inode.get_size(), blocks[4] * 1024 + 16);
+    for (index, block) in blocks.iter().enumerate() {
+        let physical = remounted.get_inode_block(&inode, *block).unwrap();
+        assert_eq!(
+            remounted.read_block_cached(physical).unwrap()[..17],
+            [[index as u8 + 1; 16].as_slice(), &[0]].concat()
+        );
+        assert_eq!(remounted.get_inode_block(&inode, block + 1).unwrap(), 0);
+        // The batched lookup crosses table and level boundaries alike.
+        let first = block - 5;
+        let batch = remounted.get_inode_blocks(&inode, first, 300).unwrap();
+        for (offset, found) in batch.iter().enumerate() {
+            let single = remounted.get_inode_block(&inode, first + offset as u64);
+            assert_eq!(*found, single.unwrap());
+        }
+    }
+
+    // Drop the last middle table and its leaf, then the whole triple tree.
+    let file = fs.open(&node, 0).unwrap();
+    file.truncate((triple_start + 256 * 256) * 1024).unwrap();
+    assert_eq!(fs.read_inode(11).unwrap().get_blocks(), sectors - 3 * 2);
+    file.truncate(triple_start * 1024).unwrap();
+    let inode = fs.read_inode(11).unwrap();
+    assert_eq!(inode.get_blocks(), 4 * 2);
+    let pointers = inode.block;
+    assert_eq!(pointers[14], 0);
+    file.write_at((triple_start + 4) * 1024, b"again").unwrap();
+    drop(file);
+    PageCacheManager::global().invalidate(cache_id);
+    fs.free_inode(11).unwrap();
+    let mut released = before;
+    released[299 / 8] &= !(1 << (299 % 8));
+    assert_eq!(fs.read_block_cached(3).unwrap(), released);
 }

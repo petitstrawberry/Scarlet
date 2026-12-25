@@ -53,7 +53,7 @@ pub trait Application: Clone + 'static {
     fn scenes(&self) -> impl Scene;
 
     fn init(&mut self) {}
-    fn on_idle(&mut self) {}
+    fn on_frame_presented(&mut self, _ctx: &WindowContext) {}
     fn on_window_created(&mut self, _ctx: &WindowContext, _window: &mut dyn PlatformWindow) {}
     fn on_window_sync(&mut self, _ctx: &WindowContext, _window: &mut dyn PlatformWindow) {}
     fn on_window_resize(&mut self, _ctx: &WindowContext, _width: u32, _height: u32) {}

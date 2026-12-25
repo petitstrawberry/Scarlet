@@ -7,25 +7,27 @@ use crate::arch::vcpu::Vcpu;
 use alloc::boxed::Box;
 
 use super::csr;
+use super::nested::{Nested, Trap};
 use super::reg_index::reg;
 
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct GuestVcpu {
-    iregs: IntRegisters,
-    csrs: GuestCsrState,
+    pub(super) iregs: IntRegisters,
+    pub(super) csrs: GuestCsrState,
     pc: u64,
     fpu: FpuContext,
     fpu_used: bool,
     vector: Option<Box<VectorContext>>,
     vector_used: bool,
     asid: usize,
-    mode: Mode,
+    pub(super) mode: Mode,
     vm_id: u32,
     vcpu_id: u32,
     sbi_timer_next_event: u64,
     scounteren: u64,
     senvcfg: u64,
+    pub(super) nested: Nested,
 }
 
 impl GuestVcpu {
@@ -46,12 +48,25 @@ impl GuestVcpu {
             // The time, as the host lets the guest read it.
             scounteren: 0x2,
             senvcfg: 0,
+            nested: Nested::new(true),
         }
     }
 
     /// The state in which firmware starts a hart, apart from its registers.
     pub fn reset(&mut self) {
+        let has_hypervisor_extension = self.nested.enabled;
         *self = Self::new(self.vm_id, self.vcpu_id);
+        self.nested.enabled = has_hypervisor_extension;
+    }
+
+    pub(super) fn id(&self) -> u32 {
+        self.vcpu_id
+    }
+
+    /// Whether the guest can be a hypervisor. This also resets what it has done
+    /// as one.
+    pub(super) fn set_hypervisor_extension(&mut self, enabled: bool) {
+        self.nested = Nested::new(enabled);
     }
 
     /// Exchange the CSRs that guest and host share with the ones on the hart.
@@ -65,24 +80,13 @@ impl GuestVcpu {
     /// Have the guest take an exception at its current instruction, as the hart
     /// would. `trapframe` is that of its last exit.
     pub fn take_exception(&mut self, trapframe: &mut Trapframe, cause: u64, value: u64) {
-        const SIE: u64 = 1 << 1;
-        const SPIE: u64 = 1 << 5;
-        const SPP: u64 = 1 << 8;
-        let old = self.csrs.sstatus;
-        let mut sstatus = old & !(SIE | SPIE | SPP);
-        if old & SIE != 0 {
-            sstatus |= SPIE;
-        }
-        if self.mode == Mode::GuestKernel {
-            sstatus |= SPP;
-        }
-        self.csrs.sstatus = sstatus;
-        self.csrs.sepc = trapframe.get_current_pc();
-        self.csrs.scause = cause;
-        self.csrs.stval = value;
-        self.mode = Mode::GuestKernel;
-        // Only interrupts are vectored.
-        trapframe.set_pc(self.csrs.stvec & !0x3);
+        let trap = Trap {
+            cause,
+            value,
+            ..Trap::default()
+        };
+        let handler = self.trap_to_supervisor(trapframe.get_current_pc(), trap);
+        trapframe.set_pc(handler);
     }
 
     pub fn store(&mut self, vcpu: &Vcpu) {
@@ -368,6 +372,7 @@ impl GuestVcpu {
         other.sbi_timer_next_event = self.sbi_timer_next_event;
         other.scounteren = self.scounteren;
         other.senvcfg = self.senvcfg;
+        other.nested = self.nested.clone();
     }
 }
 

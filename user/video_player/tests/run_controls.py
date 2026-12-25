@@ -57,6 +57,7 @@ fn current_input_environment() -> scarlet_ui::InputEnvironment {
 }
 static DISMISSALS: AtomicU32 = AtomicU32::new(0);
 fn dismiss_window(_: &str) { DISMISSALS.fetch_add(1, Ordering::Relaxed); }
+fn wake_application() {}
 struct PaintSignal;
 impl PaintSignal { fn notify(&self) {} }
 """ + f"#[path={shared}] mod shared_u64;\nuse shared_u64::SharedU64;\n"

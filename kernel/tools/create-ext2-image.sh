@@ -72,6 +72,9 @@ echo "Binary data test" > "$TEMP_DIR/bin/test_binary"
 # Create a file with Japanese text for UTF-8 testing
 echo "こんにちは、世界！" > "$TEMP_DIR/japanese.txt"
 
+# First block of the sparse 5 GiB file, which is extended below
+printf 'sparse start' > "$TEMP_DIR/sparse-5g.img"
+
 # Create padding files
 for i in {0..3}; do
     echo "File $i" > "$TEMP_DIR/file$i.txt"
@@ -102,6 +105,10 @@ write $TEMP_DIR/hello.txt hello.txt
 write $TEMP_DIR/readme.txt readme.txt
 write $TEMP_DIR/japanese.txt japanese.txt
 write $TEMP_DIR/config.ini config.ini
+write $TEMP_DIR/sparse-5g.img sparse-5g.img
+bmap -a sparse-5g.img 1179648
+bmap -a sparse-5g.img 1310719
+sif sparse-5g.img size 5368709120
 cd test_files
 write $TEMP_DIR/test_files/numbers.txt numbers.txt
 write $TEMP_DIR/test_files/small.txt small.txt
@@ -127,6 +134,22 @@ if [ $? -ne 0 ]; then
     # Fallback: create a simpler filesystem
     echo "Hello, Scarlet!" | debugfs -w -R "write /dev/stdin hello.txt" "$IMAGE_PATH" >/dev/null 2>&1
 fi
+
+# Fill the last blocks of the sparse 5 GiB file, so that its size needs 64 bits
+# and its data past 4 GiB needs the triple indirect tree. The write command of
+# debugfs 1.47.3 truncates file offsets to 32 bits, so allocate the blocks with
+# bmap above and write their data straight into the image.
+write_sparse_block() { # logical block, offset in the block, data
+    local block
+    block=$(debugfs -R "bmap sparse-5g.img $1" "$IMAGE_PATH" 2>/dev/null)
+    if ! [[ "$block" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: block $1 of the sparse file was not allocated"
+        exit 1
+    fi
+    printf '%s' "$3" | dd of="$IMAGE_PATH" bs=1 seek=$((block * 4096 + $2)) conv=notrunc 2>/dev/null
+}
+write_sparse_block 1179648 100 'past 4 GiB'
+write_sparse_block 1310719 4086 'sparse end'
 
 # Clean up temporary files
 rm -rf "$TEMP_DIR"

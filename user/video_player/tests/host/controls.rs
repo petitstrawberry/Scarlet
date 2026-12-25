@@ -164,6 +164,35 @@ mod tests {
             &PaintSignal,
         );
     }
+    const TICK: Duration = Duration::from_millis(250);
+    const CONTROLS_HIDE_IDLE_TICKS: u32 =
+        (CONTROLS_HIDE_DELAY.as_millis() / TICK.as_millis()) as u32;
+    /// The auto-hide timer with a simulated clock.
+    struct ControlsAutoHide {
+        state: (u32, bool),
+        idle_ticks: u32,
+    }
+    impl ControlsAutoHide {
+        fn new(c: &ControlsOverlay) -> Self {
+            Self {
+                state: c.auto_hide_state(),
+                idle_ticks: 0,
+            }
+        }
+        fn tick(&mut self, c: &ControlsOverlay) -> bool {
+            let state = c.auto_hide_state();
+            if state != self.state {
+                self.state = state;
+                self.idle_ticks = 0;
+                return false;
+            }
+            if !state.1 {
+                return false;
+            }
+            self.idle_ticks += 1;
+            self.idle_ticks >= CONTROLS_HIDE_IDLE_TICKS && c.hide()
+        }
+    }
     fn idle_until_hidden(c: &ControlsOverlay, timer: &mut ControlsAutoHide) {
         // First tick observes the latest input; the following ticks measure idle time.
         timer.tick(c);
