@@ -3,12 +3,6 @@ use super::*;
 use scarlet_ui::{ListView, MenuBarModel, MenuEntry, MenuItemModel};
 
 pub(super) const WINDOW_KEY: &str = "details";
-static RESULTS: Mutex<Vec<DetailResult>> = Mutex::new(Vec::new());
-struct DetailResult {
-    instance: u64,
-    generation: u64,
-    output: std::result::Result<DetailOutput, String>,
-}
 enum DetailOutput {
     Archive(archive::Index),
     Usage(usage::Usage),
@@ -118,7 +112,8 @@ impl FilerApp {
             .into(),
         );
         self.details_close_requested.set(false);
-        let (instance, generation, cancelled) = self.begin_details_task();
+        let (generation, cancelled) = self.begin_details_task();
+        let app = self.clone();
         open_window(WINDOW_KEY);
         if let Err(error) = workers::spawn("files-details", move || {
             let output = if archive {
@@ -126,22 +121,18 @@ impl FilerApp {
             } else {
                 usage::measure(Path::new(&path), &cancelled).map(DetailOutput::Usage)
             };
-            mutex_lock(&RESULTS).push(DetailResult {
-                instance,
-                generation,
-                output,
-            });
+            run_on_ui_thread(move || app.finish_details(generation, output));
         }) {
             self.details_spawn_failed(error);
         }
     }
-    fn begin_details_task(&self) -> (u64, u64, Arc<AtomicBool>) {
+    fn begin_details_task(&self) -> (u64, Arc<AtomicBool>) {
         self.details_busy.set(true);
         let cancelled = Arc::new(AtomicBool::new(false));
         self.details_cancel.set(Some(cancelled.clone()));
         let generation = self.details_generation.get().wrapping_add(1);
         self.details_generation.set(generation);
-        (self.directory_read_instance.get(), generation, cancelled)
+        (generation, cancelled)
     }
     fn details_spawn_failed(&self, error: std::io::Error) {
         self.details_busy.set(false);
@@ -175,7 +166,8 @@ impl FilerApp {
         }
         let archive = self.details_path.get();
         let directory = self.details_destination.get();
-        let (instance, generation, cancelled) = self.begin_details_task();
+        let (generation, cancelled) = self.begin_details_task();
+        let app = self.clone();
         self.details_status
             .set("Validating and extracting into a new folder…".into());
         if let Err(error) = workers::spawn("files-extract", move || {
@@ -185,59 +177,50 @@ impl FilerApp {
                     archive::extract(Path::new(&archive), &directory, &name, &index, &cancelled)
                 })
                 .map(DetailOutput::Extracted);
-            mutex_lock(&RESULTS).push(DetailResult {
-                instance,
-                generation,
-                output,
-            });
+            run_on_ui_thread(move || app.finish_details(generation, output));
         }) {
             self.details_spawn_failed(error);
         }
     }
-    pub(super) fn process_details_results(&self) {
-        let results: Vec<_> = mutex_lock(&RESULTS).drain(..).collect();
-        for result in results {
-            if result.instance != self.directory_read_instance.get()
-                || result.generation != self.details_generation.get()
-            {
-                continue;
+    fn finish_details(&self, generation: u64, output: std::result::Result<DetailOutput, String>) {
+        if generation != self.details_generation.get() {
+            return;
+        }
+        self.details_busy.set(false);
+        self.details_cancel.set(None);
+        match output {
+            Ok(DetailOutput::Archive(index)) => {
+                self.details_status.set(format!(
+                    "{} archive entries · {} expanded · double-click a folder or press Enter",
+                    index.entries.len(),
+                    format_size(index.total_bytes)
+                ));
+                self.details_entries.set(index.children(""));
+                self.details_index.set(Some(Arc::new(index)));
             }
-            self.details_busy.set(false);
-            self.details_cancel.set(None);
-            match result.output {
-                Ok(DetailOutput::Archive(index)) => {
-                    self.details_status.set(format!(
-                        "{} archive entries · {} expanded · double-click a folder or press Enter",
-                        index.entries.len(),
-                        format_size(index.total_bytes)
-                    ));
-                    self.details_entries.set(index.children(""));
-                    self.details_index.set(Some(Arc::new(index)));
-                }
-                Ok(DetailOutput::Usage(usage)) => {
-                    self.details_status.set(
-                        if usage.incomplete.is_some() {
-                            "Partial calculation — some items could not be measured"
-                        } else {
-                            "Size calculation complete"
-                        }
-                        .into(),
-                    );
-                    self.details_usage_rows.set(usage.largest.clone());
-                    self.details_usage.set(Some(usage));
-                }
-                Ok(DetailOutput::Extracted(path)) => {
-                    let message = format!("Extracted to {}", path.display());
-                    self.details_status.set(message.clone());
-                    self.refresh_message.set(Some(message));
-                    self.refresh();
-                }
-                Err(error) => self.details_status.set(error),
+            Ok(DetailOutput::Usage(usage)) => {
+                self.details_status.set(
+                    if usage.incomplete.is_some() {
+                        "Partial calculation — some items could not be measured"
+                    } else {
+                        "Size calculation complete"
+                    }
+                    .into(),
+                );
+                self.details_usage_rows.set(usage.largest.clone());
+                self.details_usage.set(Some(usage));
             }
-            if self.details_close_requested.get() {
-                self.details_close_requested.set(false);
-                dismiss_window(WINDOW_KEY);
+            Ok(DetailOutput::Extracted(path)) => {
+                let message = format!("Extracted to {}", path.display());
+                self.details_status.set(message.clone());
+                self.refresh_message.set(Some(message));
+                self.refresh();
             }
+            Err(error) => self.details_status.set(error),
+        }
+        if self.details_close_requested.get() {
+            self.details_close_requested.set(false);
+            dismiss_window(WINDOW_KEY);
         }
     }
     fn details_navigate(&self, folder: String) {

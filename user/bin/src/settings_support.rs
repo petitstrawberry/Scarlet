@@ -20,48 +20,115 @@ pub fn atomic_write(path: &str, staging: &str, content: &[u8]) -> Result<(), &'s
     result
 }
 
-/// A failed snapshot is not retried until a new edit or an explicit retry.
+/// Decides when to save. Settled edits and explicit retries are saved, one at a
+/// time. A failed value is not retried until a new edit or an explicit retry.
 pub struct Autosave<T> {
-    attempted: T,
-    pending: Option<T>,
-    quiet_ticks: u8,
-    retry: u64,
+    /// The value that was last saved, or that the running save writes.
+    pub attempted: Option<T>,
+    saving: bool,
+    settled: bool,
+    retry: bool,
 }
 
 impl<T: Clone + PartialEq> Autosave<T> {
-    pub fn new(initial: T, retry: u64) -> Self {
+    pub const fn new() -> Self {
         Self {
-            attempted: initial,
-            pending: None,
-            quiet_ticks: 0,
-            retry,
+            attempted: None,
+            saving: false,
+            settled: false,
+            retry: false,
         }
     }
 
-    /// Called every 100ms. Save once after edits have been stable for 300ms.
-    pub fn poll(&mut self, current: T, retry: u64) -> Option<T> {
-        if retry != self.retry {
-            self.retry = retry;
-            self.attempted = current.clone();
-            self.pending = None;
-            return Some(current);
-        }
-        if current == self.attempted {
-            self.pending = None;
+    /// The value is being edited, so it is not saved until it settles again.
+    pub fn edited(&mut self) {
+        self.settled = false;
+    }
+
+    /// No edit has followed for a while. Returns the value to save now.
+    pub fn settled(&mut self, current: T) -> Option<T> {
+        self.settled = true;
+        self.next(current)
+    }
+
+    /// Save even an unchanged value. Returns the value to save now.
+    pub fn retry(&mut self, current: T) -> Option<T> {
+        self.retry = true;
+        self.next(current)
+    }
+
+    /// The running save has ended. Returns the value to save next.
+    pub fn finished(&mut self, current: T) -> Option<T> {
+        self.saving = false;
+        self.next(current)
+    }
+
+    fn next(&mut self, current: T) -> Option<T> {
+        if self.saving {
             return None;
         }
-        if self.pending.as_ref() != Some(&current) {
-            self.pending = Some(current);
-            self.quiet_ticks = 0;
+        let edited = self.settled && self.attempted.as_ref() != Some(&current);
+        self.settled = false;
+        if !core::mem::take(&mut self.retry) && !edited {
             return None;
         }
-        self.quiet_ticks += 1;
-        if self.quiet_ticks < 3 {
-            return None;
-        }
-        self.pending = None;
-        self.attempted = current.clone();
+        self.saving = true;
+        self.attempted = Some(current.clone());
         Some(current)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PickerResponse {
+    pub request_id: std::string::String,
+    pub accepted: bool,
+    pub path: std::string::String,
+}
+
+/// The open file picker, from asking for it until its response.
+pub struct PickerRequest {
+    pending: bool,
+    id: Option<std::string::String>,
+    /// Files can send the response before its request id is known here.
+    early: std::vec::Vec<PickerResponse>,
+}
+
+impl PickerRequest {
+    pub const fn new() -> Self {
+        Self {
+            pending: false,
+            id: None,
+            early: std::vec::Vec::new(),
+        }
+    }
+
+    /// Returns `false` if a picker is already requested or open.
+    pub fn begin(&mut self) -> bool {
+        !core::mem::replace(&mut self.pending, true)
+    }
+
+    /// Returns the response if it has already arrived.
+    pub fn opened(&mut self, request_id: std::string::String) -> Option<PickerResponse> {
+        self.id = Some(request_id);
+        core::mem::take(&mut self.early)
+            .into_iter()
+            .find_map(|response| self.respond(response))
+    }
+
+    /// Returns the response if it answers the open picker.
+    pub fn respond(&mut self, response: PickerResponse) -> Option<PickerResponse> {
+        if self.id.as_ref() == Some(&response.request_id) {
+            self.cancel();
+            return Some(response);
+        }
+        if self.id.is_none() && self.pending {
+            self.early.push(response);
+        }
+        None
+    }
+
+    pub fn cancel(&mut self) {
+        *self = Self::new();
     }
 }
 
@@ -92,28 +159,98 @@ pub fn commit_timezone(
 mod tests {
     use super::*;
 
+    fn autosave(initial: i32) -> Autosave<i32> {
+        let mut save = Autosave::new();
+        save.attempted = Some(initial);
+        save
+    }
+
     #[test]
-    fn autosave_coalesces_edits_and_does_not_repeat_failed_attempts() {
-        let mut save = Autosave::new(0, 0);
-        assert_eq!(save.poll(1, 0), None);
-        assert_eq!(save.poll(2, 0), None);
-        assert_eq!(save.poll(2, 0), None);
-        assert_eq!(save.poll(2, 0), None);
-        assert_eq!(save.poll(2, 0), Some(2));
+    fn autosave_does_not_repeat_failed_attempts() {
+        let mut save = autosave(0);
+        save.edited();
+        assert_eq!(save.settled(2), Some(2));
+        assert_eq!(save.finished(2), None);
         for _ in 0..20 {
-            assert_eq!(save.poll(2, 0), None);
+            assert_eq!(save.settled(2), None);
         }
-        assert_eq!(save.poll(2, 1), Some(2));
-        assert_eq!(save.poll(2, 1), None);
+        assert_eq!(save.retry(2), Some(2));
+        assert_eq!(save.finished(2), None);
     }
 
     #[test]
     fn autosave_cancels_edits_reverted_before_save() {
-        let mut save = Autosave::new(1, 0);
-        assert_eq!(save.poll(2, 0), None);
+        let mut save = autosave(1);
+        save.edited();
         for _ in 0..5 {
-            assert_eq!(save.poll(1, 0), None);
+            assert_eq!(save.settled(1), None);
         }
+    }
+
+    #[test]
+    fn autosave_coalesces_edits_made_during_a_save() {
+        let mut save = autosave(0);
+        assert_eq!(save.settled(1), Some(1));
+        assert_eq!(save.settled(2), None);
+        assert_eq!(save.settled(3), None);
+        assert_eq!(save.finished(3), Some(3));
+        // An edit that has not settled when the save ends has to wait.
+        assert_eq!(save.settled(4), None);
+        save.edited();
+        assert_eq!(save.finished(5), None);
+        assert_eq!(save.settled(5), Some(5));
+        // An edit reverted to the value being saved needs no other save.
+        assert_eq!(save.settled(6), None);
+        assert_eq!(save.settled(5), None);
+        assert_eq!(save.finished(5), None);
+    }
+
+    #[test]
+    fn autosave_keeps_a_retry_made_during_a_save() {
+        let mut save = autosave(0);
+        assert_eq!(save.retry(0), Some(0));
+        assert_eq!(save.retry(0), None);
+        save.edited();
+        assert_eq!(save.finished(0), Some(0));
+        assert_eq!(save.finished(0), None);
+    }
+
+    fn response(request_id: &str) -> PickerResponse {
+        PickerResponse {
+            request_id: request_id.to_owned(),
+            accepted: true,
+            path: format!("/{request_id}.jpg"),
+        }
+    }
+
+    #[test]
+    fn picker_response_is_applied_once_to_the_open_request() {
+        let mut picker = PickerRequest::new();
+        assert_eq!(picker.respond(response("a")), None);
+        assert!(picker.begin());
+        assert!(!picker.begin());
+        // The response from before the request was not kept.
+        assert_eq!(picker.opened("a".to_owned()), None);
+        assert_eq!(picker.respond(response("b")), None);
+        assert!(!picker.begin());
+        assert_eq!(picker.respond(response("a")), Some(response("a")));
+        assert_eq!(picker.respond(response("a")), None);
+        assert!(picker.begin());
+    }
+
+    #[test]
+    fn picker_response_before_its_request_id_is_kept() {
+        let mut picker = PickerRequest::new();
+        assert!(picker.begin());
+        assert_eq!(picker.respond(response("other")), None);
+        assert_eq!(picker.respond(response("a")), None);
+        assert_eq!(picker.opened("a".to_owned()), Some(response("a")));
+
+        assert!(picker.begin());
+        assert_eq!(picker.respond(response("b")), None);
+        picker.cancel();
+        assert!(picker.begin());
+        assert_eq!(picker.opened("b".to_owned()), None);
     }
 
     #[test]

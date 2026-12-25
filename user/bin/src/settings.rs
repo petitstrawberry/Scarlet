@@ -14,8 +14,11 @@ mod settings_display_editor;
 mod settings_displays;
 mod settings_network;
 mod settings_support;
-use settings_support::{Autosave, TimezoneCommitError, atomic_write, commit_timezone};
+use settings_support::{
+    Autosave, PickerRequest, PickerResponse, TimezoneCommitError, atomic_write, commit_timezone,
+};
 
+use alloc::sync::Arc;
 use core::f32;
 use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
@@ -35,7 +38,9 @@ use scarlet_desktop_config::{
     DESKTOP_SETTINGS_SERVICE_OBJECT_PATH, DESKTOP_SETTINGS_SET_BACKGROUND_METHOD,
     DESKTOP_SETTINGS_SET_STATUS_PREFERENCES_METHOD, StatusItemId, StatusPreferences,
 };
-use scarlet_ui::{NavigationLink, State, StateId, hstack, navigation, prelude::*, vstack};
+use scarlet_ui::{
+    NavigationLink, PlatformWindow, State, StateId, hstack, navigation, prelude::*, vstack,
+};
 use scarlet_ui_macros::View;
 use std::format;
 use std::fs;
@@ -66,8 +71,9 @@ const DEFAULT_CURSOR_THEME_PATH: &str = "/share/cursors/default";
 const MAX_SETTINGS_TEXT_BYTES: usize = 64 * 1024;
 
 static AUDIO_SAS_CLIENT: Mutex<Option<SasClient>> = Mutex::new(None);
-static PICKER_REQUEST_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static PICKER_UI_EVENTS: Mutex<Vec<PickerUiEvent>> = Mutex::new(Vec::new());
+static PICKER: Mutex<PickerRequest> = Mutex::new(PickerRequest::new());
+static BACKGROUND_AUTOSAVE: Mutex<Autosave<Background>> = Mutex::new(Autosave::new());
+static BACKGROUND_SAVE_TIMER: Mutex<Option<TimerHandle>> = Mutex::new(None);
 
 const SBUS_METHOD_TIMEOUT_MS: u64 = 1_000;
 const PICKER_REQUEST_ATTEMPTS: usize = 5;
@@ -78,17 +84,7 @@ struct CursorThemeInfo {
     path: String,
 }
 
-enum PickerUiEvent {
-    Opened(String),
-    OpenFailed(String),
-    Response {
-        request_id: String,
-        accepted: bool,
-        path: String,
-    },
-    /// The file manager service disappeared while a picker was open.
-    ServiceGone,
-}
+type Background = (BackgroundStyle, [u8; 3], Option<String>);
 
 const PRESET_COLORS: &[PresetColor] = &[
     PresetColor {
@@ -412,7 +408,7 @@ fn ensure_file_manager_service() -> core::result::Result<(), sbus_client::Error>
         .map(|_| ())
 }
 
-fn start_picker_response_listener() {
+fn start_picker_response_listener(app: SettingsApp) {
     thread::spawn(move || {
         loop {
             let Ok(mut connection) = SbusConnection::connect() else {
@@ -450,7 +446,8 @@ fn start_picker_response_listener() {
                     if sender == "org.scarlet.sbus" && signal == "ServiceUnregistered" {
                         if let Some(Argument::String(name)) = args.first() {
                             if name == DESKTOP_FILE_MANAGER_BUS_NAME {
-                                PICKER_UI_EVENTS.lock().push(PickerUiEvent::ServiceGone);
+                                let app = app.clone();
+                                run_on_ui_thread(move || app.picker_service_gone());
                             }
                         }
                     }
@@ -466,21 +463,23 @@ fn start_picker_response_listener() {
                     Some(Argument::String(path)) => path.clone(),
                     _ => String::new(),
                 };
-                PICKER_UI_EVENTS.lock().push(PickerUiEvent::Response {
+                let response = PickerResponse {
                     request_id: response_id.clone(),
                     accepted,
                     path,
+                };
+                let app = app.clone();
+                run_on_ui_thread(move || {
+                    let answer = PICKER.lock().respond(response);
+                    app.apply_picker_response(answer);
                 });
             }
         }
     });
 }
 
-fn start_background_picker_request() {
-    if PICKER_REQUEST_IN_FLIGHT
-        .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
-        .is_err()
-    {
+fn start_background_picker_request(app: SettingsApp) {
+    if !PICKER.lock().begin() {
         return;
     }
 
@@ -490,9 +489,7 @@ fn start_background_picker_request() {
         for attempt in 0..PICKER_REQUEST_ATTEMPTS {
             match request_background_picker() {
                 Ok(request_id) => {
-                    PICKER_UI_EVENTS
-                        .lock()
-                        .push(PickerUiEvent::Opened(request_id));
+                    run_on_ui_thread(move || app.picker_opened(request_id));
                     return;
                 }
                 // ServiceNotFound is the only retry-safe failure: sbusd did
@@ -519,33 +516,23 @@ fn start_background_picker_request() {
             }
         }
 
-        PICKER_UI_EVENTS
-            .lock()
-            .push(PickerUiEvent::OpenFailed(last_error));
+        run_on_ui_thread(move || app.picker_open_failed(last_error));
     });
 }
 
 fn start_background_autosave(app: &SettingsApp) {
-    let app = app.clone();
-    // Capture before spawning so a quick first edit cannot become the baseline.
-    let mut autosave = Autosave::new(app.background_snapshot(), app.background_retry.get());
-    thread::spawn(move || {
-        loop {
-            thread::sleep(Duration::from_millis(100));
-            if let Some((style, color, image)) =
-                autosave.poll(app.background_snapshot(), app.background_retry.get())
-            {
-                let result = save_background_via_service(color, style, image.as_deref());
-                app.background_status.set(match result {
-                    Ok(()) => String::new(),
-                    Err(error) => format!(
-                        "Background not saved: {:?}. Choose Save Again to retry.",
-                        error
-                    ),
-                });
-            }
-        }
-    });
+    BACKGROUND_AUTOSAVE.lock().attempted = Some(app.background_snapshot());
+    let inputs: [&dyn Listenable; 5] = [
+        &app.background_style,
+        &app.background_image,
+        &app.red_value,
+        &app.green_value,
+        &app.blue_value,
+    ];
+    for input in inputs {
+        let app = app.clone();
+        input.subscribe_any(Arc::new(move || app.background_edited()));
+    }
 }
 
 fn should_drop_sas_client(error: SasError) -> bool {
@@ -991,7 +978,6 @@ struct SettingsApp {
     background_style_index: State<usize>,
     background_preset_index: State<usize>,
     background_status: State<String>,
-    background_retry: State<u64>,
     output_scale_index: State<usize>,
     output_scale_last_good: State<usize>,
     output_scale_status: State<String>,
@@ -1006,7 +992,6 @@ struct SettingsApp {
     background_style: State<BackgroundStyle>,
     background_image: State<Option<String>>,
     background_image_label: State<String>,
-    picker_request_id: State<Option<String>>,
     red_value: State<f32>,
     green_value: State<f32>,
     blue_value: State<f32>,
@@ -1107,7 +1092,6 @@ impl SettingsApp {
                     .unwrap_or(PRESET_COLORS.len()),
             ),
             background_status: State::new(StateId::new(29), String::new()),
-            background_retry: State::new(StateId::new(30), 0),
             output_scale_index: State::new(StateId::new(31), output_scale_index),
             output_scale_last_good: State::new(StateId::new(32), output_scale_index),
             output_scale_status: State::new(StateId::new(33), output_scale_status),
@@ -1138,7 +1122,6 @@ impl SettingsApp {
             background_style: State::new(StateId::new(0), style),
             background_image: State::new(StateId::new(1), background_image),
             background_image_label: State::new(StateId::new(2), background_image_label),
-            picker_request_id: State::new(StateId::new(3), None),
             red_value: State::new(StateId::new(4), color[0] as f32),
             green_value: State::new(StateId::new(5), color[1] as f32),
             blue_value: State::new(StateId::new(6), color[2] as f32),
@@ -1162,14 +1145,14 @@ impl SettingsApp {
             status_preferences: State::new(StateId::new(25), status_preferences),
             status_preferences_status: State::new(StateId::new(26), status_preferences_status),
         };
-        start_picker_response_listener();
+        start_picker_response_listener(app.clone());
         start_background_autosave(&app);
         settings_network::start_monitor(&app);
         settings_displays::watch(app.display_editor.clone());
         app
     }
 
-    fn background_snapshot(&self) -> (BackgroundStyle, [u8; 3], Option<String>) {
+    fn background_snapshot(&self) -> Background {
         (
             self.background_style.get(),
             self.current_color(),
@@ -1177,10 +1160,44 @@ impl SettingsApp {
         )
     }
 
+    /// Save once no edit has followed for 300 ms.
+    fn background_edited(&self) {
+        BACKGROUND_AUTOSAVE.lock().edited();
+        let app = self.clone();
+        let timer = after(Duration::from_millis(300), move || {
+            app.save_background(Autosave::settled);
+        });
+        *BACKGROUND_SAVE_TIMER.lock() = Some(timer);
+    }
+
     fn save_config(&self) {
         self.background_status.set(String::new());
-        self.background_retry
-            .update(|retry| *retry = retry.wrapping_add(1));
+        self.save_background(Autosave::retry);
+    }
+
+    /// Start the save that `step` asks for, if any.
+    fn save_background(
+        &self,
+        step: fn(&mut Autosave<Background>, Background) -> Option<Background>,
+    ) {
+        let next = step(&mut BACKGROUND_AUTOSAVE.lock(), self.background_snapshot());
+        let Some((style, color, image)) = next else {
+            return;
+        };
+        let app = self.clone();
+        thread::spawn(move || {
+            let status = match save_background_via_service(color, style, image.as_deref()) {
+                Ok(()) => String::new(),
+                Err(error) => format!(
+                    "Background not saved: {:?}. Choose Save Again to retry.",
+                    error
+                ),
+            };
+            run_on_ui_thread(move || {
+                app.background_status.set(status);
+                app.save_background(Autosave::finished);
+            });
+        });
     }
 
     fn sync_background_preset(&self) {
@@ -1360,68 +1377,39 @@ impl SettingsApp {
     }
 
     fn open_background_picker(&self) {
-        start_background_picker_request();
+        start_background_picker_request(self.clone());
     }
 
-    fn process_picker_ui_events(&self) {
-        let events = {
-            let mut pending = PICKER_UI_EVENTS.lock();
-            core::mem::take(&mut *pending)
+    fn picker_opened(&self, request_id: String) {
+        println!("[settings] file picker opened");
+        let answer = PICKER.lock().opened(request_id);
+        self.apply_picker_response(answer);
+    }
+
+    fn picker_open_failed(&self, error: String) {
+        PICKER.lock().cancel();
+        self.background_status.set(format!(
+            "Could not open image picker: {error}. Choose Image to retry."
+        ));
+        println!("[settings] failed to open file picker: {error}");
+    }
+
+    fn picker_service_gone(&self) {
+        PICKER.lock().cancel();
+        self.background_status.set(String::from(
+            "The image picker closed unexpectedly. Choose Image to retry.",
+        ));
+        println!("[settings] file manager service gone, cancelling picker");
+    }
+
+    fn apply_picker_response(&self, answer: Option<PickerResponse>) {
+        let Some(PickerResponse { accepted, path, .. }) = answer else {
+            return;
         };
-
-        for event in events {
-            match event {
-                PickerUiEvent::Opened(request_id) => {
-                    self.picker_request_id.set(Some(request_id));
-                    println!("[settings] file picker opened");
-                }
-                PickerUiEvent::OpenFailed(error) => {
-                    PICKER_REQUEST_IN_FLIGHT.store(false, AtomicOrdering::Release);
-                    self.background_status.set(format!(
-                        "Could not open image picker: {error}. Choose Image to retry."
-                    ));
-                    println!("[settings] failed to open file picker: {error}");
-                }
-                PickerUiEvent::ServiceGone => {
-                    PICKER_REQUEST_IN_FLIGHT.store(false, AtomicOrdering::Release);
-                    self.picker_request_id.set(None);
-                    self.background_status.set(String::from(
-                        "The image picker closed unexpectedly. Choose Image to retry.",
-                    ));
-                    println!("[settings] file manager service gone, cancelling picker");
-                }
-                PickerUiEvent::Response {
-                    request_id,
-                    accepted,
-                    path,
-                } => {
-                    let active_request_id = self.picker_request_id.get();
-                    if active_request_id.as_deref() != Some(request_id.as_str()) {
-                        // Files can emit the signal immediately after replying
-                        // to OpenFile. If the listener wins that race, retain
-                        // the response until the UI has applied Opened and
-                        // knows which request it belongs to.
-                        if active_request_id.is_none()
-                            && PICKER_REQUEST_IN_FLIGHT.load(AtomicOrdering::Acquire)
-                        {
-                            PICKER_UI_EVENTS.lock().push(PickerUiEvent::Response {
-                                request_id,
-                                accepted,
-                                path,
-                            });
-                        }
-                        continue;
-                    }
-
-                    PICKER_REQUEST_IN_FLIGHT.store(false, AtomicOrdering::Release);
-                    self.picker_request_id.set(None);
-                    if accepted && !path.is_empty() {
-                        self.background_image.set(Some(path.clone()));
-                        self.background_image_label.set(path);
-                        self.save_config();
-                    }
-                }
-            }
+        if accepted && !path.is_empty() {
+            self.background_image.set(Some(path.clone()));
+            self.background_image_label.set(path);
+            self.save_config();
         }
     }
 
@@ -1644,8 +1632,9 @@ fn system_description() -> (String, String, String, String) {
 }
 
 impl Application for SettingsApp {
-    fn on_idle(&mut self) {
-        self.process_picker_ui_events();
+    /// Make the display controls show the editor, which may have refused a
+    /// choice or adopted another configuration.
+    fn on_window_sync(&mut self, _ctx: &WindowContext, _window: &mut dyn PlatformWindow) {
         let editor = self.display_editor.get();
         let mode_index = editor.selected_mode_index();
         if self.display_resolution_index.get() != mode_index {

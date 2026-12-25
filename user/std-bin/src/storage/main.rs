@@ -5,14 +5,15 @@ mod worker;
 
 use browser::Browser;
 use scan::{Kind, Snapshot, size};
-use scarlet_ui::file_dialog::{FileDialog, FileDialogHandle, FileDialogMode, FileDialogOutcome};
+use scarlet_ui::file_dialog::{
+    FileDialog, FileDialogHandle, FileDialogMode, FileDialogOutcome, FileDialogResult,
+};
 use scarlet_ui::prelude::*;
 use scarlet_ui::views::Either;
 use scarlet_ui::{
     Event, KeyCode, ListView, MenuBarModel, MenuEntry, MenuItemModel, PlatformWindow,
     WindowContext, WindowId, hstack, vstack,
 };
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -30,7 +31,6 @@ struct Runtime {
     browser: Browser,
     owner: Option<WindowId>,
     dialog: Option<FileDialogHandle>,
-    commands: VecDeque<Command>,
 }
 #[derive(Clone)]
 struct Storage {
@@ -88,11 +88,10 @@ impl Storage {
     fn changed(&self) {
         self.chrome.update(|n| *n = n.wrapping_add(1));
     }
+    /// Run `command` once the current event has been handled.
     fn enqueue(&self, command: Command) {
-        let mut rt = self.runtime.lock().unwrap();
-        if rt.commands.len() < 32 {
-            rt.commands.push_back(command);
-        }
+        let app = self.clone();
+        run_on_ui_thread(move || app.dispatch(command));
     }
     fn update_rows(&self) {
         let rows = {
@@ -108,9 +107,23 @@ impl Storage {
         self.changed();
     }
     fn start(&self, path: PathBuf) {
-        let generation = self.worker.start(path.clone());
+        let app = self.clone();
+        let generation = self.worker.start(path.clone(), move |generation, result| {
+            run_on_ui_thread(move || app.finish_scan(generation, result));
+        });
         self.runtime.lock().unwrap().browser.begin(path, generation);
         self.update_rows();
+    }
+    fn finish_scan(&self, generation: u64, result: std::result::Result<Snapshot, String>) {
+        let changed = self
+            .runtime
+            .lock()
+            .unwrap()
+            .browser
+            .accept(generation, result);
+        if changed {
+            self.update_rows();
+        }
     }
     fn choose(&self) {
         let (owner, initial) = {
@@ -126,7 +139,26 @@ impl Storage {
         let mut dialog = FileDialog::new(FileDialogMode::OpenFolder);
         dialog.title = "Choose Folder to Measure".into();
         dialog.initial_directory = initial.map(Into::into);
-        self.runtime.lock().unwrap().dialog = Some(dialog.show(owner));
+        let handle = dialog.show(owner);
+        self.runtime.lock().unwrap().dialog = Some(handle.clone());
+        let app = self.clone();
+        handle.on_complete(move |result| app.finish_dialog(result));
+        self.changed();
+    }
+    fn finish_dialog(&self, result: FileDialogResult) {
+        // Closing the window takes the dialog and discards its result.
+        if self.runtime.lock().unwrap().dialog.take().is_none() {
+            return;
+        }
+        match result {
+            Ok(FileDialogOutcome::Selected(paths)) if !paths.is_empty() => {
+                self.start(paths[0].as_path().to_path_buf())
+            }
+            Err(error) => {
+                self.runtime.lock().unwrap().browser.error = Some(error.to_string());
+            }
+            _ => {}
+        }
         self.changed();
     }
     fn dispatch(&self, command: Command) {
@@ -422,43 +454,6 @@ impl Storage {
             .on_geometry_change(|layout| layout.size().width.max(0.0) as u32, move |width| { if geometry.get() != width { geometry.set(width); } })
             .on_event_capture(move |event| match event { Event::Keyboard(key) => keys.handle_key(*key), _ => false })
     }
-    fn poll(&self) {
-        let commands = std::mem::take(&mut self.runtime.lock().unwrap().commands);
-        for command in commands {
-            self.dispatch(command);
-        }
-        let dialog = {
-            let mut rt = self.runtime.lock().unwrap();
-            let result = rt.dialog.as_ref().and_then(FileDialogHandle::take_result);
-            if result.is_some() {
-                rt.dialog = None;
-            }
-            result
-        };
-        if let Some(result) = dialog {
-            match result {
-                Ok(FileDialogOutcome::Selected(paths)) if !paths.is_empty() => {
-                    self.start(paths[0].as_path().to_path_buf())
-                }
-                Err(error) => {
-                    self.runtime.lock().unwrap().browser.error = Some(error.to_string());
-                }
-                _ => {}
-            }
-            self.changed();
-        }
-        if let Some(response) = self.worker.take_result() {
-            let changed = self
-                .runtime
-                .lock()
-                .unwrap()
-                .browser
-                .accept(response.generation, response.result);
-            if changed {
-                self.update_rows();
-            }
-        }
-    }
 }
 
 impl View for Storage {
@@ -483,9 +478,6 @@ impl Application for Storage {
     }
     fn on_window_created(&mut self, context: &WindowContext, _: &mut dyn PlatformWindow) {
         self.runtime.lock().unwrap().owner = Some(context.window_id);
-    }
-    fn on_idle(&mut self) {
-        self.poll();
     }
     fn on_window_close_requested(&mut self, _: &WindowContext) -> bool {
         if let Some(dialog) = self.runtime.lock().unwrap().dialog.take() {

@@ -44,5 +44,5 @@ sgfx-backend-abi = { git = "https://github.com/petitstrawberry/sgfx", rev = "040
 
 [target.'cfg(target_os = "scarlet")'.dependencies]
 scarlet-sys = { path = "../../../user/lib/scarlet-sys" }
-scarlet-ui-core = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "a62c088fcf6cd436118c82838735f4af5b4d43db", default-features = false, features = ["std"], optional = true }
+scarlet-ui-core = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "46bb612f4571dd3cdbe5d921fb5fddb43c2cbbf3", default-features = false, features = ["std"], optional = true }
 sws-client = { path = "../../../user/lib/sws-client", default-features = false, features = ["std"], optional = true }

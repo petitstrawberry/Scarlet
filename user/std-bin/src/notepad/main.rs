@@ -2,8 +2,8 @@
 mod document;
 
 use document::{Operation, PendingAction, Session, Ticket};
-use scarlet_ui::clipboard::{ClipboardError, ClipboardHandle, TextClipboard};
-use scarlet_ui::file_dialog::{FileDialog, FileDialogHandle, FileDialogMode, FileDialogOutcome};
+use scarlet_ui::clipboard::{ClipboardError, TextClipboard};
+use scarlet_ui::file_dialog::{FileDialog, FileDialogMode, FileDialogOutcome, FileDialogResult};
 use scarlet_ui::prelude::*;
 use scarlet_ui::{
     Event, KeyCode, MenuBarModel, MenuEntry, MenuItemModel, PlatformWindow, WindowContext,
@@ -30,44 +30,12 @@ struct Runtime {
     owner: Option<WindowId>,
     window_title: String,
     position_key: Option<(TextSelection, u64, bool)>,
-    dialog: Option<(Ticket, Operation, FileDialogHandle)>,
-    results: VecDeque<IoResult>,
     undo: VecDeque<Snapshot>,
     redo: VecDeque<Snapshot>,
     current: Snapshot,
     clipboard: Option<TextClipboard>,
     clipboard_error: Option<String>,
-    clipboard_job: Option<ClipboardJob>,
-}
-enum ClipboardJob {
-    Copy {
-        handle: ClipboardHandle<()>,
-        cut: bool,
-        identity: (u64, u64),
-        selection: TextSelection,
-    },
-    Paste {
-        handle: ClipboardHandle<Option<String>>,
-        identity: (u64, u64),
-        selection: TextSelection,
-    },
-}
-enum ClipboardCompletion {
-    Copy(
-        std::result::Result<(), ClipboardError>,
-        bool,
-        (u64, u64),
-        TextSelection,
-    ),
-    Paste(
-        std::result::Result<Option<String>, ClipboardError>,
-        (u64, u64),
-        TextSelection,
-    ),
-}
-enum IoResult {
-    Open(Ticket, PathBuf, std::result::Result<String, String>),
-    Save(Ticket, PathBuf, std::result::Result<(), String>),
+    clipboard_pending: bool,
 }
 
 type IoTask = Box<dyn FnOnce() + Send>;
@@ -220,25 +188,20 @@ impl NotepadApp {
             return;
         };
         self.status.set(format!("Opening {}…", path.display()));
-        let shared = self.runtime.get();
         let failed_path = path.clone();
-        let output = shared.clone();
+        let app = self.clone();
         if let Err(error) = spawn(
             "notepad-open",
             Box::new(move || {
                 let result = document::read_document(&path).map_err(|e| e.to_string());
-                output
-                    .lock()
-                    .unwrap()
-                    .results
-                    .push_back(IoResult::Open(ticket, path, result));
+                run_on_ui_thread(move || app.finish_open(ticket, path, result));
             }),
         ) {
-            shared.lock().unwrap().results.push_back(IoResult::Open(
+            self.finish_open(
                 ticket,
                 failed_path,
                 Err(format!("Could not start file worker: {error}")),
-            ));
+            );
         }
     }
     fn save_to_path(&self, path: PathBuf) {
@@ -254,26 +217,21 @@ impl NotepadApp {
         };
         let document = self.content.get();
         self.status.set(format!("Saving {}…", path.display()));
-        let shared = self.runtime.get();
         let failed_path = path.clone();
-        let output = shared.clone();
+        let app = self.clone();
         if let Err(error) = spawn(
             "notepad-save",
             Box::new(move || {
                 let result = document::save_atomic(&path, document.as_str().as_bytes())
                     .map_err(|e| e.to_string());
-                output
-                    .lock()
-                    .unwrap()
-                    .results
-                    .push_back(IoResult::Save(ticket, path, result));
+                run_on_ui_thread(move || app.finish_save(ticket, path, result));
             }),
         ) {
-            shared.lock().unwrap().results.push_back(IoResult::Save(
+            self.finish_save(
                 ticket,
                 failed_path,
                 Err(format!("Could not start file worker: {error}")),
-            ));
+            );
         }
     }
     fn save(&self) {
@@ -284,8 +242,7 @@ impl NotepadApp {
         }
     }
     fn show_picker(&self, operation: Operation) {
-        let shared = self.runtime.get();
-        let owner = shared.lock().unwrap().owner;
+        let owner = self.runtime.get().lock().unwrap().owner;
         let Some(owner) = owner else {
             self.status
                 .set("Window is not ready for file selection".into());
@@ -326,109 +283,98 @@ impl NotepadApp {
                     .unwrap_or_else(|| "Untitled.txt".into()),
             );
         }
-        shared.lock().unwrap().dialog = Some((ticket, operation, dialog.show(owner)));
+        let app = self.clone();
+        dialog
+            .show(owner)
+            .on_complete(move |result| app.finish_dialog(ticket, operation, result));
         self.status.set("Waiting for file selection".into());
     }
-    fn poll_results(&self) {
-        let shared = self.runtime.get();
-        let dialog_result = {
-            let mut rt = shared.lock().unwrap();
-            let result = rt
-                .dialog
-                .as_ref()
-                .and_then(|(t, op, h)| h.take_result().map(|r| (*t, *op, r)));
-            if result.is_some() {
-                rt.dialog = None;
-            }
-            result
-        };
-        if let Some((ticket, operation, result)) = dialog_result {
-            let mut session = self.session.get();
-            if session.finish(ticket) {
-                let unchanged = session.unchanged(ticket);
-                self.session.set(session);
-                match result {
-                    Ok(FileDialogOutcome::Selected(paths)) if !paths.is_empty() => {
-                        let path = paths[0].as_path().to_path_buf();
-                        if operation == Operation::OpenPicker && !unchanged {
-                            self.status.set(
-                                "Document changed during file selection; open it again when ready"
-                                    .into(),
-                            );
-                        } else if operation == Operation::OpenPicker {
-                            self.open_path(path);
-                        } else {
-                            self.save_to_path(path);
-                        }
-                    }
-                    Ok(_) => {
-                        self.cancel_pending();
-                        self.status.set("File selection cancelled".into());
-                    }
-                    Err(scarlet_ui::file_dialog::FileDialogError::Unsupported(_)) => {
-                        self.status
-                            .set("File dialogs are unavailable on this platform".into());
-                    }
-                    Err(error) => {
-                        self.status.set(format!("File selection failed: {error}"));
-                    }
+    fn finish_dialog(&self, ticket: Ticket, operation: Operation, result: FileDialogResult) {
+        let mut session = self.session.get();
+        if !session.finish(ticket) {
+            return;
+        }
+        let unchanged = session.unchanged(ticket);
+        self.session.set(session);
+        match result {
+            Ok(FileDialogOutcome::Selected(paths)) if !paths.is_empty() => {
+                let path = paths[0].as_path().to_path_buf();
+                if operation == Operation::OpenPicker && !unchanged {
+                    self.status.set(
+                        "Document changed during file selection; open it again when ready".into(),
+                    );
+                } else if operation == Operation::OpenPicker {
+                    self.open_path(path);
+                } else {
+                    self.save_to_path(path);
                 }
+            }
+            Ok(_) => {
+                self.cancel_pending();
+                self.status.set("File selection cancelled".into());
+            }
+            Err(scarlet_ui::file_dialog::FileDialogError::Unsupported(_)) => {
+                self.status
+                    .set("File dialogs are unavailable on this platform".into());
+            }
+            Err(error) => {
+                self.status.set(format!("File selection failed: {error}"));
             }
         }
-        let results: Vec<_> = shared.lock().unwrap().results.drain(..).collect();
-        for result in results {
-            match result {
-                IoResult::Open(ticket, path, result) => {
-                    let mut session = self.session.get();
-                    if !session.finish(ticket) {
-                        continue;
-                    }
-                    let unchanged = session.unchanged(ticket);
-                    self.session.set(session);
-                    match result {
-                        Ok(text) if unchanged => {
-                            self.load_document(Some(path.clone()), text);
-                            self.status.set(format!("Opened {}", path.display()));
-                        }
-                        Ok(_) => self
-                            .status
-                            .set("Document changed while loading; your edits were kept".into()),
-                        Err(error) => self
-                            .status
-                            .set(format!("Cannot open {}: {error}", path.display())),
-                    }
-                }
-                IoResult::Save(ticket, path, result) => {
-                    let mut session = self.session.get();
-                    if !session.finish(ticket) {
-                        continue;
-                    }
-                    if result.is_ok() {
-                        session.saved(ticket, path.clone());
-                    }
-                    let dirty = session.dirty();
-                    let pending = session.pending.is_some();
-                    self.session.set(session);
-                    self.update_position();
-                    match result {
-                        Ok(()) => {
-                            self.status.set(if dirty {
-                                "Saved earlier version; newer edits remain unsaved".into()
-                            } else {
-                                format!("Saved {}", path.display())
-                            });
-                            if dirty && pending {
-                                open_window("confirm");
-                            } else {
-                                self.continue_pending();
-                            }
-                        }
-                        Err(error) => self
-                            .status
-                            .set(format!("Cannot save {}: {error}", path.display())),
-                    }
+    }
+    fn finish_open(
+        &self,
+        ticket: Ticket,
+        path: PathBuf,
+        result: std::result::Result<String, String>,
+    ) {
+        let mut session = self.session.get();
+        if !session.finish(ticket) {
+            return;
+        }
+        let unchanged = session.unchanged(ticket);
+        self.session.set(session);
+        match result {
+            Ok(text) if unchanged => {
+                self.load_document(Some(path.clone()), text);
+                self.status.set(format!("Opened {}", path.display()));
+            }
+            Ok(_) => self
+                .status
+                .set("Document changed while loading; your edits were kept".into()),
+            Err(error) => self
+                .status
+                .set(format!("Cannot open {}: {error}", path.display())),
+        }
+    }
+    fn finish_save(&self, ticket: Ticket, path: PathBuf, result: std::result::Result<(), String>) {
+        let mut session = self.session.get();
+        if !session.finish(ticket) {
+            return;
+        }
+        if result.is_ok() {
+            session.saved(ticket, path.clone());
+        }
+        let dirty = session.dirty();
+        let pending = session.pending.is_some();
+        self.session.set(session);
+        self.update_position();
+        match result {
+            Ok(()) => {
+                self.status.set(if dirty {
+                    "Saved earlier version; newer edits remain unsaved".into()
+                } else {
+                    format!("Saved {}", path.display())
+                });
+                if dirty && pending {
+                    open_window("confirm");
+                } else {
+                    self.continue_pending();
                 }
             }
+            Err(error) => self
+                .status
+                .set(format!("Cannot save {}: {error}", path.display())),
         }
     }
     fn record_edit(&self) {
@@ -487,7 +433,7 @@ impl NotepadApp {
     fn clipboard_service(&self) -> Option<TextClipboard> {
         let shared = self.runtime.get();
         let runtime = shared.lock().unwrap();
-        if runtime.clipboard_job.is_some() {
+        if runtime.clipboard_pending {
             self.status.set("A clipboard operation is pending".into());
             return None;
         }
@@ -517,77 +463,68 @@ impl NotepadApp {
         let Some(service) = self.clipboard_service() else {
             return;
         };
-        self.runtime.get().lock().unwrap().clipboard_job = Some(ClipboardJob::Copy {
-            handle: service.write_text(selected.into()),
-            cut,
-            identity: self.session.get().identity(),
-            selection,
-        });
+        self.runtime.get().lock().unwrap().clipboard_pending = true;
+        let identity = self.session.get().identity();
+        let app = self.clone();
+        service
+            .write_text(selected.into())
+            .on_complete(move |result| app.finish_copy(result, cut, identity, selection));
         self.status.set("Copying to desktop clipboard…".into());
     }
     fn paste(&self) {
         let Some(service) = self.clipboard_service() else {
             return;
         };
-        self.runtime.get().lock().unwrap().clipboard_job = Some(ClipboardJob::Paste {
-            handle: service.read_text(),
-            identity: self.session.get().identity(),
-            selection: self.selection.get(),
-        });
+        self.runtime.get().lock().unwrap().clipboard_pending = true;
+        let identity = self.session.get().identity();
+        let selection = self.selection.get();
+        let app = self.clone();
+        service
+            .read_text()
+            .on_complete(move |result| app.finish_paste(result, identity, selection));
         self.status.set("Reading desktop clipboard…".into());
     }
     fn clipboard_target_unchanged(&self, identity: (u64, u64), selection: TextSelection) -> bool {
         self.session.get().identity() == identity && self.selection.get() == selection
     }
-    fn poll_clipboard(&self) {
-        let completion = {
-            let shared = self.runtime.get();
-            let mut runtime = shared.lock().unwrap();
-            let ready = match runtime.clipboard_job.as_ref() {
-                Some(ClipboardJob::Copy {
-                    handle,
-                    cut,
-                    identity,
-                    selection,
-                }) => handle
-                    .try_take()
-                    .map(|r| ClipboardCompletion::Copy(r, *cut, *identity, *selection)),
-                Some(ClipboardJob::Paste {
-                    handle,
-                    identity,
-                    selection,
-                }) => handle
-                    .try_take()
-                    .map(|r| ClipboardCompletion::Paste(r, *identity, *selection)),
-                None => None,
-            };
-            if ready.is_some() {
-                runtime.clipboard_job = None;
+    fn finish_copy(
+        &self,
+        result: std::result::Result<(), ClipboardError>,
+        cut: bool,
+        identity: (u64, u64),
+        selection: TextSelection,
+    ) {
+        self.runtime.get().lock().unwrap().clipboard_pending = false;
+        if let Err(error) = result {
+            self.status.set(error.to_string());
+            return;
+        }
+        if cut {
+            if !self.clipboard_target_unchanged(identity, selection) {
+                self.status
+                    .set("Copied; Cut cancelled because the document or selection changed".into());
+                return;
             }
-            ready
-        };
-        match completion {
-            Some(ClipboardCompletion::Copy(Ok(()), cut, identity, selection)) => {
-                if cut {
-                    if !self.clipboard_target_unchanged(identity, selection) {
-                        self.status.set(
-                            "Copied; Cut cancelled because the document or selection changed"
-                                .into(),
-                        );
-                        return;
-                    }
-                    self.replace_range(selection.start().byte..selection.end().byte, "");
-                }
-                self.status.set(
-                    if cut {
-                        "Cut to desktop clipboard"
-                    } else {
-                        "Copied to desktop clipboard"
-                    }
-                    .into(),
-                );
+            self.replace_range(selection.start().byte..selection.end().byte, "");
+        }
+        self.status.set(
+            if cut {
+                "Cut to desktop clipboard"
+            } else {
+                "Copied to desktop clipboard"
             }
-            Some(ClipboardCompletion::Paste(Ok(Some(text)), identity, selection)) => {
+            .into(),
+        );
+    }
+    fn finish_paste(
+        &self,
+        result: std::result::Result<Option<String>, ClipboardError>,
+        identity: (u64, u64),
+        selection: TextSelection,
+    ) {
+        self.runtime.get().lock().unwrap().clipboard_pending = false;
+        match result {
+            Ok(Some(text)) => {
                 if !self.clipboard_target_unchanged(identity, selection) {
                     self.status
                         .set("Paste cancelled because the document or selection changed".into());
@@ -596,14 +533,8 @@ impl NotepadApp {
                 self.replace_range(selection.start().byte..selection.end().byte, &text);
                 self.status.set("Pasted from desktop clipboard".into());
             }
-            Some(ClipboardCompletion::Paste(Ok(None), ..)) => {
-                self.status.set("Desktop clipboard is empty".into())
-            }
-            Some(
-                ClipboardCompletion::Copy(Err(error), ..)
-                | ClipboardCompletion::Paste(Err(error), ..),
-            ) => self.status.set(error.to_string()),
-            None => {}
+            Ok(None) => self.status.set("Desktop clipboard is empty".into()),
+            Err(error) => self.status.set(error.to_string()),
         }
     }
     fn select_all(&self) {
@@ -966,6 +897,8 @@ impl Application for NotepadApp {
         if self.viewport_width.get() != width {
             self.viewport_width.set(width);
         }
+        // Covers caret moves, which TextView reports only through the state.
+        self.update_position();
         let title = self.window_title();
         let shared = self.runtime.get();
         let mut runtime = shared.lock().unwrap();
@@ -986,11 +919,6 @@ impl Application for NotepadApp {
             }
             _ => true,
         }
-    }
-    fn on_idle(&mut self) {
-        self.poll_clipboard();
-        self.poll_results();
-        self.update_position();
     }
 }
 fn trim_history(history: &mut VecDeque<Snapshot>) {
@@ -1065,9 +993,10 @@ mod tests {
         app.load_document(Some("original.txt".into()), "猫".into());
         app.replace_range(3..3, " edited");
         let selection = app.selection.get();
-        app.open_path_with("never-opened.txt".into(), reject_worker);
-        assert!(app.session.get().operation.is_some());
-        app.poll_results();
+        app.open_path_with("never-opened.txt".into(), |name, task| {
+            assert!(app.session.get().operation.is_some());
+            reject_worker(name, task)
+        });
         assert!(app.session.get().operation.is_none());
         assert_eq!(app.session.get().path, Some("original.txt".into()));
         assert!(app.session.get().dirty());
@@ -1086,7 +1015,6 @@ mod tests {
             session.request(PendingAction::Close);
         });
         app.save_to_path_with("never-created.txt".into(), reject_worker);
-        app.poll_results();
         assert!(app.session.get().operation.is_none());
         assert!(app.session.get().dirty());
         assert_eq!(app.session.get().pending, Some(PendingAction::Close));
@@ -1099,13 +1027,17 @@ mod tests {
     }
 
     #[test]
-    fn stale_worker_start_error_cannot_affect_new_document_operation() {
+    fn stale_worker_error_cannot_affect_new_document_operation() {
         let app = NotepadApp::new(None);
-        app.open_path_with("never-opened.txt".into(), reject_worker);
+        let old = app.begin(Operation::Read).unwrap();
         app.load_document(Some("new.txt".into()), "new".into());
         let current = app.begin(Operation::Save).unwrap();
         app.status.set("Current operation".into());
-        app.poll_results();
+        app.finish_open(
+            old,
+            "never-opened.txt".into(),
+            Err("worker capacity exhausted".into()),
+        );
         assert_eq!(
             app.session.get().operation,
             Some((current, Operation::Save))
@@ -1132,13 +1064,13 @@ mod tests {
 
     #[test]
     fn cursor_position_updates_after_release_events() {
-        let mut app = NotepadApp::new(None);
+        let app = NotepadApp::new(None);
         app.load_document(None, "猫\nhello".into());
         let selection = TextSelection::collapsed(6);
         app.selection.set(selection);
-        // Key-up can observe the new selection before the next idle callback.
+        // Key-up can observe the new selection before the next window sync.
         app.runtime.get().lock().unwrap().current.selection = selection;
-        app.on_idle();
+        app.update_position();
         assert!(app.position.get().contains("Ln 2, Col 3"));
     }
 
@@ -1166,34 +1098,17 @@ mod tests {
         assert_eq!(app.content.get().as_str(), "鳥🐈\nhello");
     }
 
-    struct TestClipboard {
-        fail: bool,
-    }
+    struct TestClipboard;
     impl scarlet_ui::clipboard::ClipboardProvider for TestClipboard {
         fn read_text(&self) -> std::result::Result<Option<String>, ClipboardError> {
             Ok(Some("猫".into()))
         }
         fn write_text(&self, _: &str) -> std::result::Result<(), ClipboardError> {
-            if self.fail {
-                Err(ClipboardError::AccessDenied)
-            } else {
-                Ok(())
-            }
+            Ok(())
         }
     }
-    fn finish_clipboard(app: &NotepadApp) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            app.poll_clipboard();
-            if app.runtime.get().lock().unwrap().clipboard_job.is_none() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "clipboard worker timed out"
-            );
-            std::thread::yield_now();
-        }
+    fn clipboard_pending(app: &NotepadApp) -> bool {
+        app.runtime.get().lock().unwrap().clipboard_pending
     }
     #[test]
     fn failed_clipboard_write_preserves_cut_selection_and_document() {
@@ -1201,10 +1116,12 @@ mod tests {
         app.load_document(None, "猫 text".into());
         app.select_all();
         let selection = app.selection.get();
-        app.runtime.get().lock().unwrap().clipboard =
-            Some(TextClipboard::new(TestClipboard { fail: true }));
+        let identity = app.session.get().identity();
+        app.runtime.get().lock().unwrap().clipboard = Some(TextClipboard::new(TestClipboard));
         app.copy(true);
-        finish_clipboard(&app);
+        assert!(clipboard_pending(&app));
+        app.finish_copy(Err(ClipboardError::AccessDenied), true, identity, selection);
+        assert!(!clipboard_pending(&app));
         assert_eq!(app.content.get().as_str(), "猫 text");
         assert_eq!(app.selection.get(), selection);
         assert!(!app.session.get().dirty());
@@ -1215,16 +1132,21 @@ mod tests {
         let app = NotepadApp::new(None);
         app.load_document(None, "猫 text".into());
         app.select_all();
-        app.runtime.get().lock().unwrap().clipboard =
-            Some(TextClipboard::new(TestClipboard { fail: false }));
+        app.runtime.get().lock().unwrap().clipboard = Some(TextClipboard::new(TestClipboard));
+        let (identity, selection) = (app.session.get().identity(), app.selection.get());
         app.copy(true);
-        finish_clipboard(&app);
+        assert!(clipboard_pending(&app));
+        app.finish_copy(Ok(()), true, identity, selection);
         assert_eq!(app.content.get().as_str(), "");
         app.restore_history(false);
         assert_eq!(app.content.get().as_str(), "猫 text");
+        let (identity, selection) = (app.session.get().identity(), app.selection.get());
         app.paste();
+        app.paste();
+        assert!(app.status.get().contains("pending"));
         app.replace_range(0..3, "犬");
-        finish_clipboard(&app);
+        app.finish_paste(Ok(Some("猫".into())), identity, selection);
+        assert!(!clipboard_pending(&app));
         assert_eq!(app.content.get().as_str(), "犬 text");
         assert!(app.status.get().contains("Paste cancelled"));
     }
@@ -1267,13 +1189,7 @@ mod tests {
         });
         let ticket = app.begin(Operation::Save).unwrap();
         app.replace_range(5..5, " newer");
-        app.runtime
-            .get()
-            .lock()
-            .unwrap()
-            .results
-            .push_back(IoResult::Save(ticket, "note.txt".into(), Ok(())));
-        app.poll_results();
+        app.finish_save(ticket, "note.txt".into(), Ok(()));
         assert!(app.session.get().dirty());
         assert_eq!(app.session.get().pending, Some(PendingAction::Close));
         assert_eq!(app.content.get().as_str(), "first newer");
@@ -1288,13 +1204,7 @@ mod tests {
         });
         let ticket = app.begin(Operation::Save).unwrap();
         app.cancel_pending();
-        app.runtime
-            .get()
-            .lock()
-            .unwrap()
-            .results
-            .push_back(IoResult::Save(ticket, "note.txt".into(), Ok(())));
-        app.poll_results();
+        app.finish_save(ticket, "note.txt".into(), Ok(()));
         assert_eq!(app.content.get().as_str(), "keep");
         assert_eq!(app.session.get().pending, None);
         assert!(!app.session.get().dirty());
@@ -1305,32 +1215,12 @@ mod tests {
         let app = NotepadApp::new(None);
         let old = app.begin(Operation::Read).unwrap();
         app.replace_range(0..0, "keep my edit");
-        app.runtime
-            .get()
-            .lock()
-            .unwrap()
-            .results
-            .push_back(IoResult::Open(
-                old,
-                "other.txt".into(),
-                Ok("replacement".into()),
-            ));
-        app.poll_results();
+        app.finish_open(old, "other.txt".into(), Ok("replacement".into()));
         assert_eq!(app.content.get().as_str(), "keep my edit");
         assert!(app.session.get().dirty());
         assert_eq!(app.session.get().path, None);
         let active = app.begin(Operation::Read).unwrap();
-        app.runtime
-            .get()
-            .lock()
-            .unwrap()
-            .results
-            .push_back(IoResult::Open(
-                old,
-                "other.txt".into(),
-                Ok("replacement".into()),
-            ));
-        app.poll_results();
+        app.finish_open(old, "other.txt".into(), Ok("replacement".into()));
         assert_eq!(app.session.get().operation.unwrap().0, active);
         assert_eq!(app.content.get().as_str(), "keep my edit");
     }
@@ -1344,17 +1234,7 @@ mod tests {
             s.request(PendingAction::New);
         });
         let ticket = app.begin(Operation::Save).unwrap();
-        app.runtime
-            .get()
-            .lock()
-            .unwrap()
-            .results
-            .push_back(IoResult::Save(
-                ticket,
-                "different.txt".into(),
-                Err("disk full".into()),
-            ));
-        app.poll_results();
+        app.finish_save(ticket, "different.txt".into(), Err("disk full".into()));
         assert_eq!(app.content.get().as_str(), "new");
         assert!(app.session.get().dirty());
         assert_eq!(app.session.get().path, Some("original.txt".into()));

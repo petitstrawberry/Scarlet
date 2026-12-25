@@ -662,8 +662,8 @@ fn toggle_control_center(open: State<ControlCenterSession>, output: u32) {
         dismiss_window(multi_output::key(output, CONTROL_CENTER_SCENE_KEY));
         open.update(ControlCenterSession::close);
     } else {
-        // The provider worker prepares this opening before on_idle creates
-        // its scene. No provisional unavailable-sized window is exposed.
+        // The provider worker prepares this opening before its scene is
+        // created. No provisional unavailable-sized window is exposed.
         open.update(ControlCenterSession::request_open);
     }
 }
@@ -1056,7 +1056,6 @@ struct ShellApp {
     workspace_state: State<Option<sws::WorkspaceState>>,
     workspace_commands: State<Vec<WorkspaceCommand>>,
     full_app_menus: State<bool>,
-    pending_app_menus: State<Vec<AppMenuMetadata>>,
 }
 
 impl ShellApp {
@@ -1147,7 +1146,6 @@ impl ShellApp {
             workspace_state: State::new(scarlet_ui::state::generate_state_id(), None),
             workspace_commands: State::new(scarlet_ui::state::generate_state_id(), Vec::new()),
             full_app_menus: State::new(scarlet_ui::state::generate_state_id(), false),
-            pending_app_menus: State::new(scarlet_ui::state::generate_state_id(), Vec::new()),
         }
     }
 
@@ -2625,7 +2623,6 @@ fn maintain_workspace_shell_role(
     console_audio: State<(Option<u8>, Option<bool>)>,
     feedback: State<volume_osd::Feedback>,
     full_app_menus: State<bool>,
-    pending_app_menus: State<Vec<AppMenuMetadata>>,
 ) {
     let mut audio_client = None;
     let mut visibility = volume_osd::Visibility::default();
@@ -2753,13 +2750,13 @@ fn maintain_workspace_shell_role(
             }
             if connection.dispatch().is_err() {
                 full_app_menus.set(false);
-                pending_app_menus.set(Vec::new());
                 state.set(None);
                 dismiss_window(multi_output::key(osd_output, volume_osd::SCENE_KEY));
                 visibility = volume_osd::Visibility::default();
                 break;
             }
             let mut volume_batch = volume_policy::KeyBatch::default();
+            let mut menu_updates = Vec::new();
             while let Some(event) = connection.poll_event() {
                 match event {
                     sws::event::Event::Output(event) => {
@@ -2774,18 +2771,12 @@ fn maintain_workspace_shell_role(
                         menu_titles,
                         ..
                     } if accepts_full_menus => {
-                        pending_app_menus.update(|pending| {
-                            // Only a stalled UI can accumulate this many updates.
-                            if pending.len() == 64 {
-                                pending.remove(0);
-                            }
-                            pending.push(AppMenuMetadata {
-                                focused: true,
-                                window_id,
-                                app_name,
-                                title,
-                                menus: menu_titles,
-                            });
+                        menu_updates.push(AppMenuMetadata {
+                            focused: true,
+                            window_id,
+                            app_name,
+                            title,
+                            menus: menu_titles,
                         });
                     }
                     sws::event::Event::ActiveAppChanged {
@@ -2795,17 +2786,12 @@ fn maintain_workspace_shell_role(
                         menu_titles,
                         ..
                     } if accepts_full_menus => {
-                        pending_app_menus.update(|pending| {
-                            if pending.len() == 64 {
-                                pending.remove(0);
-                            }
-                            pending.push(AppMenuMetadata {
-                                focused: false,
-                                window_id,
-                                app_name,
-                                title,
-                                menus: menu_titles,
-                            });
+                        menu_updates.push(AppMenuMetadata {
+                            focused: false,
+                            window_id,
+                            app_name,
+                            title,
+                            menus: menu_titles,
                         });
                     }
                     sws::event::Event::WorkspaceStateChanged(updated) if scoped.is_none() => {
@@ -2831,6 +2817,9 @@ fn maintain_workspace_shell_role(
                     }
                     _ => {}
                 }
+            }
+            if !menu_updates.is_empty() {
+                multi_output::receive_menus(menu_updates);
             }
             if !volume_batch.is_empty() {
                 if audio_client.is_none() {
@@ -3950,33 +3939,6 @@ impl Application for ShellApp {
         }
     }
 
-    fn on_idle(&mut self) {
-        self.sync_control_center_scene();
-        if self.pending_app_menus.get().is_empty() {
-            return;
-        }
-        let mut updates = Vec::new();
-        self.pending_app_menus
-            .update(|pending| updates = core::mem::take(pending));
-        for update in updates {
-            if update.focused {
-                self.apply_focus_metadata(
-                    update.window_id,
-                    &update.app_name,
-                    &update.title,
-                    &update.menus,
-                );
-            } else {
-                self.apply_active_metadata(
-                    update.window_id,
-                    &update.app_name,
-                    &update.title,
-                    &update.menus,
-                );
-            }
-        }
-    }
-
     fn on_window_resize(&mut self, ctx: &WindowContext, width: u32, height: u32) {
         if ctx.scene_key.as_str() != "main" {
             return;
@@ -4179,7 +4141,6 @@ impl Application for ShellApp {
         let console_audio = self.console_audio.clone();
         let feedback = self.volume_feedback.clone();
         let full_app_menus = self.full_app_menus.clone();
-        let pending_app_menus = self.pending_app_menus.clone();
         std::thread::spawn(move || {
             maintain_workspace_shell_role(
                 workspace_state,
@@ -4189,7 +4150,6 @@ impl Application for ShellApp {
                 console_audio,
                 feedback,
                 full_app_menus,
-                pending_app_menus,
             )
         });
     }
@@ -4225,7 +4185,7 @@ impl ShellApp {
         });
     }
 
-    fn sync_control_center_scene(&mut self) {
+    fn sync_control_center_scene(&self) {
         let session = self.control_center_session.get();
         if !session.open {
             set_state_if_changed(&self.control_center_window, None);
@@ -4703,14 +4663,7 @@ mod tests {
             format!(r#"{{"items":[{{"id":"image","title":"Image","items":[{children}]}}]}}"#);
         assert!(menus.len() > 2048);
         app.full_app_menus.set(true);
-        app.pending_app_menus.set(vec![super::AppMenuMetadata {
-            focused: false,
-            window_id: 7,
-            app_name: "Vellum".into(),
-            title: "sample.png — Vellum".into(),
-            menus,
-        }]);
-        app.on_idle();
+        app.apply_active_metadata(7, "Vellum", "sample.png — Vellum", &menus);
         let image_menu = app
             .menu_tree
             .get()
@@ -4722,7 +4675,6 @@ mod tests {
         app.open_menu_index.set(Some(2));
         app.on_focus_changed_with_title(7, "Vellum", "sample.png — Vellum", "");
         assert_eq!(app.open_menu_index.get(), Some(2));
-        assert!(app.pending_app_menus.get().is_empty());
         assert!(
             app.menu_tree
                 .get()

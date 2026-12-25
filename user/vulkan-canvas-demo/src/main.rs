@@ -64,7 +64,6 @@ mod scarlet_app {
         renderer: Rc<RefCell<VulkanCube>>,
         started: Instant,
         rendering_enabled: bool,
-        frame_pending: bool,
         frames_presented: u64,
     }
 
@@ -87,7 +86,6 @@ mod scarlet_app {
                 renderer: Rc::new(RefCell::new(renderer)),
                 started: Instant::now(),
                 rendering_enabled: true,
-                frame_pending: true,
                 frames_presented: 0,
             })
         }
@@ -143,13 +141,20 @@ mod scarlet_app {
             }
         }
 
-        fn on_idle(&mut self) {
-            // The SGFX/SWS path completes composition before reporting the
-            // preceding frame. Keep one surface update pending so this single
-            // shared image is never rewritten ahead of its consumer.
-            if !self.rendering_enabled || self.frame_pending {
+        fn on_frame_presented(&mut self, _context: &WindowContext) {
+            self.frames_presented += 1;
+            if self.frames_presented == 1 || self.frames_presented == 120 {
+                println!(
+                    "ScarletUI presented {} shared Vulkan cube frames",
+                    self.frames_presented
+                );
+            }
+            if !self.rendering_enabled {
                 return;
             }
+            // The SGFX/SWS path completes composition before reporting the
+            // preceding frame. Render only here so this single shared image is
+            // never rewritten ahead of its consumer. `new` renders the first one.
             let seconds = self.started.elapsed().as_secs_f32();
             if let Err(error) = self.renderer.borrow_mut().render(0.58 + seconds * 0.72) {
                 self.rendering_enabled = false;
@@ -158,18 +163,6 @@ mod scarlet_app {
             }
             let texture = self.texture.get();
             self.texture.set(texture);
-            self.frame_pending = true;
-        }
-
-        fn on_frame_presented(&mut self, _context: &WindowContext) {
-            self.frame_pending = false;
-            self.frames_presented += 1;
-            if self.frames_presented == 1 || self.frames_presented == 120 {
-                println!(
-                    "ScarletUI presented {} shared Vulkan cube frames",
-                    self.frames_presented
-                );
-            }
         }
 
         fn debug_logging(&self) -> bool {

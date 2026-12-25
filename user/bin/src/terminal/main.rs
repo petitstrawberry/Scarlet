@@ -25,7 +25,7 @@ use scarlet_ui::{
     Application, ApplicationRunExt, Color, ComponentElement, Element, KeyCode, KeyEvent,
     PlatformWindow, Rect, SWSPlatformWindow, Scene, Size, State, StateId, TextGrid, TextGridBuffer,
     TextGridCell, TextGridCursor, View, ViewExt, Window, WindowContentLayout, WindowContext,
-    WindowGroup, text_grid_cell_width,
+    WindowGroup, text_grid_cell_width, wake_application,
 };
 use std::fs::File;
 use std::handle::Handle;
@@ -239,6 +239,9 @@ impl TerminalApp {
         {
             state.serial = state.serial.saturating_add(1);
             state.last_cursor_rect = Some(cursor_rect);
+        } else {
+            // Repeat in the next cycle.
+            wake_application();
         }
     }
 
@@ -386,8 +389,9 @@ impl Application for TerminalApp {
                             )
                         })
                         .on_click(move || {
-                            click_focus.set(true);
+                            // Setting the state wakes the runner, which reads the flag.
                             show_input_panel.store(true, Ordering::Release);
+                            click_focus.set(true);
                         })
                         .frame(f32::INFINITY, f32::INFINITY),
                 },
