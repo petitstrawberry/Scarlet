@@ -652,7 +652,16 @@
               ext2Overlay = pkgs.writeShellApplication {
                 name = "ext2-overlay";
                 runtimeInputs = [
-                  pkgs.e2fsprogs
+                  # Its debugfs keeps file offsets in 32 bits and writes what is
+                  # past 4 GiB of a file over the start of it.
+                  (pkgs.e2fsprogs.overrideAttrs (old: {
+                    postPatch = (old.postPatch or "") + ''
+                      substituteInPlace misc/create_inode.c --replace-fail \
+                        "write_all(ext2_file_t e2_file, ext2_off_t off" \
+                        "write_all(ext2_file_t e2_file, ext2_off64_t off"
+                    '';
+                    doCheck = false;
+                  }))
                   pkgs.coreutils
                   pkgs.findutils
                   pkgs.gawk
@@ -887,6 +896,51 @@
               rootfs = "${packages.scarlet-rootfs-aarch64-microvm}/.scarlet/images/rootfs-aarch64-microvm.ext2";
             }
             // {
+              # A disk of the full project that also holds Scarlet as a
+              # program and a copy of the project's own initramfs and root
+              # filesystem, for running a desktop in a window of the desktop.
+              # The program writes to its root filesystem, and files of an
+              # overlay belong to root, so that copy is writable for every
+              # user.
+              new-rootfs-aarch64-scarlet-on-scarlet =
+                let
+                  name = "new-rootfs-aarch64-scarlet-on-scarlet";
+                  program = packages.scarlet-kernel-aarch64-user-scarlet-desktop;
+                  initramfs = "${packages.scarlet-initramfs-aarch64-full}/.scarlet/images/initramfs-aarch64-full.cpio";
+                  rootfs = "${packages.scarlet-rootfs-aarch64-full}/.scarlet/images/rootfs-aarch64-full.ext2";
+                in
+                pkgs.writeShellApplication {
+                  inherit name;
+                  runtimeInputs = [ pkgs.coreutils ];
+                  text = ''
+                    disk="''${1:-rootfs-aarch64-scarlet-on-scarlet.qcow2}"
+                    case "$disk" in
+                      -*)
+                        echo "Usage: ${name} [DISK]"
+                        echo
+                        echo "Writes a disk (default: ./rootfs-aarch64-scarlet-on-scarlet.qcow2)"
+                        echo "for run-aarch64-linuxboot-full. On its desktop, start Scarlet with"
+                        echo "  /bin/scarlet --cpus 3 --memory 1000 /boot/initramfs.cpio /boot/root.ext2"
+                        exit 0
+                        ;;
+                    esac
+                    if [ -e "$disk" ]; then
+                      echo "error: $disk exists; move or delete it to make a new one" >&2
+                      exit 1
+                    fi
+                    # Beside the disk: the temporary directory can be too small.
+                    overlay="$(mktemp -d "$(dirname "$disk")/.scarlet-overlay.XXXXXX")"
+                    trap 'rm -rf "$overlay"' EXIT
+                    mkdir "$overlay/bin" "$overlay/boot"
+                    chmod 755 "$overlay/bin" "$overlay/boot"
+                    install -m 755 ${program}/bin/scarlet "$overlay/bin/scarlet"
+                    install -m 644 ${initramfs} "$overlay/boot/initramfs.cpio"
+                    cp --sparse=always ${rootfs} "$overlay/boot/root.ext2"
+                    chmod 666 "$overlay/boot/root.ext2"
+                    ${pkgs.lib.getExe runners.new-rootfs-aarch64-full} --overlay "$overlay" "$disk"
+                  '';
+                };
+
               # The full project booted as a Linux Image: QEMU loads the
               # Nix-built kernel Image and initramfs, with a disk of
               # new-rootfs-aarch64-full as the root filesystem.

@@ -5,43 +5,45 @@ This BSP boots Scarlet as a program on AArch64 Scarlet, like the
 runs, and shows the hosted system's display in a window of the host's desktop.
 The hosted kernel can run this program again.
 
-From the repository's [Nix development environment](../../docs/development/README.md#development-environment):
+## Try it
+
+From the repository root, with nothing but Nix:
 
 ```sh
-cargo scarlet build --project projects/aarch64-user-scarlet-desktop --release --locked
-nix build .#scarlet-image-aarch64-user-scarlet-desktop
+nix run .#new-rootfs-aarch64-scarlet-on-scarlet    # once: ./rootfs-aarch64-scarlet-on-scarlet.qcow2
+nix run .#run-aarch64-linuxboot-full -- rootfs-aarch64-scarlet-on-scarlet.qcow2
 ```
 
-The first command makes the program,
-`bsp/target/aarch64-unknown-scarlet/release/scarlet.stripped`. The second makes
-the initramfs and a root filesystem with the desktop, without the Debian
-userspace of the full project.
-
-## Try it on the full project
-
-Put the three files into a [local overlay](../../docs/development/qemu.md) and
-make a disk of the full project with it. The host kernel must be built from a
-tree that has address spaces, so take both from the same checkout:
-
-```sh
-project=aarch64-user-scarlet-desktop
-overlay=local/scarlet-on-scarlet
-mkdir -p $overlay/bin $overlay/boot
-install -m 755 projects/$project/bsp/target/aarch64-unknown-scarlet/release/scarlet.stripped $overlay/bin/scarlet
-install -m 644 result/initramfs-aarch64-user-linux-minimum.cpio $overlay/boot/initramfs.cpio
-install -m 666 result/rootfs-$project.ext2 $overlay/boot/root.ext2
-
-nix run .#new-rootfs-aarch64-full -- --overlay $overlay scarlet-on-scarlet.qcow2
-nix run .#run-aarch64-linuxboot-full -- scarlet-on-scarlet.qcow2
-```
-
-The hosted system writes to its root filesystem. Files of an overlay belong to
-root, so mode 666 lets the user of the desktop start it. In a terminal of the
-host's desktop:
+The first command writes a disk of the
+[full project](../aarch64-linuxboot-full/README.md) that also holds this program
+and a copy of the project's own initramfs and root filesystem. The second boots
+that disk. In a terminal of its desktop:
 
 ```sh
 /bin/scarlet --cpus 3 --memory 1000 /boot/initramfs.cpio /boot/root.ext2
 ```
+
+A window opens and asks for a new password for the hosted system's root, whose
+desktop follows.
+
+The program has no images of its own: it boots any initramfs and any ext2 root
+filesystem that Scarlet can boot. The user who starts it needs write access to
+the root filesystem.
+
+## Build
+
+`nix build .#scarlet-kernel-aarch64-user-scarlet-desktop` writes the program to
+`result/bin/scarlet`. To build it yourself, in the
+[Nix development environment](../../docs/development/README.md#development-environment):
+
+```sh
+cargo scarlet build --project projects/aarch64-user-scarlet-desktop --release --locked
+```
+
+That program is `bsp/target/aarch64-unknown-scarlet/release/scarlet.stripped`.
+To use other files, put them into a
+[local overlay](../../docs/development/qemu.md) for `new-rootfs-aarch64-full`.
+The host kernel must be built from a tree that has address spaces.
 
 ## Options
 

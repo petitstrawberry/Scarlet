@@ -197,7 +197,6 @@ let
       "aarch64-limine-minimal"
       "aarch64-limine-full"
       "aarch64-user-linux-minimum"
-      "aarch64-user-scarlet-desktop"
       "aarch64-user-macos-full"
       "aarch64-limine-microvm"
       "aarch64-limine-crosvm"
@@ -608,12 +607,32 @@ rec {
     target = "aarch64-unknown-none-elf";
   };
 
-  # The initramfs and root filesystem of a desktop hosted on Scarlet.
-  scarlet-image-aarch64-user-scarlet-desktop = image {
-    project = "aarch64-user-scarlet-desktop";
-    arch = "aarch64";
-    target = "aarch64-unknown-none-elf";
-  };
+  # Scarlet as a program for Scarlet. Without symbols it is bin/scarlet, the
+  # file to put on the host's root filesystem.
+  scarlet-kernel-aarch64-user-scarlet-desktop =
+    let
+      built = kernel {
+        project = "aarch64-user-scarlet-desktop";
+        target = "aarch64-unknown-scarlet";
+        hosted = true;
+        paths = [
+          "/projects/aarch64-user-scarlet-minimum/bsp"
+          "/projects/shared/hosted"
+          "/user/lib/scarlet-os"
+          "/user/lib/scarlet-rt"
+          "/user/lib/scarlet-sys"
+          "/user/lib/std"
+          "/user/lib/sws-client"
+          "/user/lib/sws-protocol"
+        ];
+        vendorHash = "sha256-4kyOJYsTf0mhd980XhM2xq2Ml88jkV3TVqKteL9NyHk=";
+      };
+    in
+    pkgs.runCommand "scarlet-kernel-aarch64-user-scarlet-desktop" { nativeBuildInputs = [ pkgs.llvmPackages.llvm ]; } ''
+      mkdir -p $out/bin
+      cp ${built}/kernel.elf ${built}/kernel.json $out/
+      llvm-strip -o $out/bin/scarlet $out/kernel.elf
+    '';
 
   # The initramfs and root filesystem the macOS hosted kernel boots.
   scarlet-image-aarch64-user-macos-full = image {
