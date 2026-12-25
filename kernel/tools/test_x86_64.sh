@@ -98,6 +98,7 @@ qemu-system-x86_64 \
     -device virtio-blk-pci,drive=x1 \
     -display none \
     -device virtio-gpu-pci \
+    -device virtio-rng-pci,max-bytes=64,period=1 \
     -netdev user,id=net0 \
     -netdev hubport,id=net1,hubid=0 \
     -netdev hubport,id=net2,hubid=0 \

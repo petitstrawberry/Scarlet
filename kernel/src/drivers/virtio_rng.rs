@@ -154,8 +154,8 @@ impl VirtioRngDevice {
         }
 
         // Process completed request
-        let completed_desc = match queue.pop() {
-            Some(idx) => idx,
+        let (completed_desc, used_len) = match queue.pop_used() {
+            Some(used) => used,
             None => {
                 queue.free_desc(desc_idx);
                 return Err("No response from device");
@@ -167,11 +167,12 @@ impl VirtioRngDevice {
             return Err("Invalid descriptor index");
         }
 
-        // Copy data to internal buffer
-        let bytes_received = queue.desc[desc_idx].len as usize;
+        // Copy data to internal buffer. The device may write fewer bytes than
+        // requested, and the rest of the page is not random.
+        let bytes_received = (used_len as usize).min(RNG_BUFFER_SIZE);
         let mut buffer = self.buffer.lock();
         unsafe {
-            for i in 0..bytes_received.min(RNG_BUFFER_SIZE) {
+            for i in 0..bytes_received {
                 buffer.push_back(*data_ptr.add(i));
             }
         }
@@ -285,5 +286,20 @@ impl VirtioDevice for VirtioRngDevice {
         // VirtIO RNG doesn't have device-specific features in the base spec
         // Return 0 to indicate no additional features are requested
         0
+    }
+}
+
+/// tools/test_x86_64.sh limits the device to 64 bytes for each request, fewer
+/// than the driver asks for.
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test_case]
+fn random_bytes_are_only_those_the_device_wrote() {
+    let mut bytes = [0u8; 1024];
+    assert_eq!(
+        crate::random::RandomManager::get_random_bytes(&mut bytes),
+        bytes.len()
+    );
+    for run in bytes.windows(16) {
+        assert!(run.iter().any(|byte| *byte != run[0]));
     }
 }
