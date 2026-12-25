@@ -92,6 +92,9 @@ const SWS_CONNECT_RETRIES: usize = 100;
 const SWS_RETRY_DELAY_MS: u64 = 50;
 const WINDOW_LIST_TIMEOUT_MS: u64 = 250;
 const WINDOW_LIST_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const BACKLIGHT_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// Most machines without a backlight never gain one, so look for it less often.
+const BACKLIGHT_ABSENT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 /// Pause before repeating a workspace command that another change overtook.
 const WORKSPACE_COMMAND_RETRY_DELAY: Duration = Duration::from_millis(16);
 const OVERVIEW_MENU_INDEX: usize = usize::MAX;
@@ -1575,6 +1578,22 @@ fn update_shared_audio_status(
     volume
 }
 
+/// Read the backlight level, dropping the connection only when it has failed.
+///
+/// The compositor answers a machine without a backlight with an error. That
+/// connection still works, and replacing it on every sample costs the
+/// compositor a client thread and a disconnect each time.
+fn sample_backlight(display: &mut Option<sws::Connection>) -> Option<u8> {
+    match display.as_ref()?.backlight_percent() {
+        Ok(percent) => Some(percent),
+        Err(sws::Error::ServerError(_)) => None,
+        Err(_) => {
+            *display = None;
+            None
+        }
+    }
+}
+
 fn apply_control_center_action(
     action: ControlCenterAction,
     audio_client: &mut Option<SasClient>,
@@ -1610,13 +1629,8 @@ fn apply_control_center_action(
                 );
                 // A rejected write must not leave the optimistic slider value
                 // on screen. Read the actual value, or mark it unavailable.
-                let actual = display
-                    .as_ref()
-                    .and_then(|display| display.backlight_percent().ok());
+                let actual = sample_backlight(display);
                 set_state_if_changed(display_brightness_percent, actual);
-                if actual.is_none() {
-                    *display = None;
-                }
             }
         }
         ControlCenterAction::SetVolume(percent) => {
@@ -4444,16 +4458,16 @@ impl ShellApp {
                     if display.is_none() {
                         display = sws::Connection::connect_backlight().ok();
                     }
-                    let actual = display
-                        .as_ref()
-                        .and_then(|display| display.backlight_percent().ok());
+                    let actual = sample_backlight(&mut display);
                     // Observe every sample, including during a drag. Reconcile
                     // only after input releases and queued writes are drained.
                     set_state_if_changed(&display_brightness_percent, actual);
-                    if actual.is_none() {
-                        display = None;
-                    }
-                    next_display_poll = std::time::Instant::now() + Duration::from_secs(1);
+                    next_display_poll = std::time::Instant::now()
+                        + if display.is_some() && actual.is_none() {
+                            BACKLIGHT_ABSENT_REFRESH_INTERVAL
+                        } else {
+                            BACKLIGHT_REFRESH_INTERVAL
+                        };
                 }
                 control_center::reconcile_brightness(
                     &control_center_brightness,

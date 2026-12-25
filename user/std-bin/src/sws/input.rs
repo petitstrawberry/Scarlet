@@ -971,6 +971,8 @@ fn begin_input_start(started: &AtomicBool) -> bool {
 fn input_discovery_supervisor() {
     let active_paths = Arc::new(Mutex::new(Vec::<std::string::String>::new()));
     loop {
+        let present = device_paths();
+        let present = |path: &std::string::String| present.contains(path);
         for (class_index, (prefix, kind)) in [
             ("mouse", InputDeviceKind::Mouse),
             ("touchpad", InputDeviceKind::Touchpad),
@@ -984,28 +986,50 @@ fn input_discovery_supervisor() {
             for index in 0..DEVICE_INDEX_LIMIT {
                 let path = std::format!("/dev/{prefix}{index}");
                 let source = PointerSource::Local(class_index as u8 * DEVICE_INDEX_LIMIT + index);
-                try_spawn_pointer_reader(&active_paths, path, kind, source);
+                if present(&path) {
+                    try_spawn_pointer_reader(&active_paths, path, kind, source);
+                }
             }
         }
         for index in 0..DEVICE_INDEX_LIMIT {
             let path = std::format!("/dev/keyboard{index}");
-            try_spawn_keyboard_reader(&active_paths, path, index);
+            if present(&path) {
+                try_spawn_keyboard_reader(&active_paths, path, index);
+            }
         }
         for index in 0..DEVICE_INDEX_LIMIT {
-            try_spawn_keyboard_reader(
-                &active_paths,
-                std::format!("/dev/buttons{index}"),
-                DEVICE_INDEX_LIMIT + index,
-            );
+            let path = std::format!("/dev/buttons{index}");
+            if present(&path) {
+                try_spawn_keyboard_reader(&active_paths, path, DEVICE_INDEX_LIMIT + index);
+            }
         }
         for index in 0..DEVICE_INDEX_LIMIT {
-            try_spawn_switch_reader(&active_paths, std::format!("/dev/switch{index}"), index);
+            let path = std::format!("/dev/switch{index}");
+            if present(&path) {
+                try_spawn_switch_reader(&active_paths, path, index);
+            }
         }
         for index in 0..DEVICE_INDEX_LIMIT {
-            try_spawn_gamepad_reader(&active_paths, std::format!("/dev/gamepad{index}"), index);
+            let path = std::format!("/dev/gamepad{index}");
+            if present(&path) {
+                try_spawn_gamepad_reader(&active_paths, path, index);
+            }
         }
         thread::sleep(DEVICE_SCAN_INTERVAL);
     }
+}
+
+/// Paths of the devices that exist now.
+///
+/// One listing replaces an open attempt for every name a device could have.
+fn device_paths() -> std::collections::BTreeSet<std::string::String> {
+    std::fs::read_dir("/dev")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .map(|name| std::format!("/dev/{name}"))
+        .collect()
 }
 
 fn claim_device(
