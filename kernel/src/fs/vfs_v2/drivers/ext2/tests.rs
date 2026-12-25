@@ -28,6 +28,14 @@ fn map_ext2_blk() -> usize {
         .expect("ioremap should succeed for ext2 virtio-blk test device")
 }
 
+/// tools/test_aarch64.sh attaches the ext2 image to virtio-mmio-bus.2.
+#[cfg(target_arch = "aarch64")]
+fn map_ext2_blk() -> usize {
+    crate::vm::ioremap(0x0a00_0000, crate::environment::PAGE_SIZE)
+        .expect("ioremap should succeed for ext2 virtio-blk test device")
+        + 2 * 0x200
+}
+
 #[test_case]
 fn test_ext2_driver_registration() {
     let fs_driver_manager = get_fs_driver_manager();
@@ -692,13 +700,15 @@ fn test_ext2_truncate_preserves_cursor_and_rejects_huge_sizes_before_mutation() 
     let mut bytes = [1; 8];
     assert_eq!(file.read_at(0, &mut bytes).unwrap(), bytes.len());
     assert_eq!(&bytes, b"abcd\0\0\0\0");
-    for size in [u64::from(u32::MAX) + 1, u64::MAX] {
+    // 1 KiB blocks: the pointer tree, not the inode's 64-bit size, is the limit.
+    let maximum = (12 + 256 + 256 * 256 + 256 * 256 * 256) * 1024_u64;
+    for size in [maximum + 1, u64::MAX] {
         assert!(
             matches!(file.truncate(size), Err(StreamError::FileSystemError(error))
             if error.kind == FileSystemErrorKind::ValueOverflow)
         );
     }
-    assert!(matches!(file.write_at(u32::MAX as u64, b"X"),
+    assert!(matches!(file.write_at(maximum, b"X"),
         Err(StreamError::FileSystemError(error))
         if error.kind == FileSystemErrorKind::ValueOverflow));
     assert_eq!(file.metadata().unwrap().size, 8);
@@ -2640,6 +2650,9 @@ mod unlink_tests;
 
 #[path = "truncate_tests.rs"]
 mod truncate_tests;
+
+#[path = "large_file_tests.rs"]
+mod large_file_tests;
 
 #[path = "xattr_tests.rs"]
 mod xattr_tests;
