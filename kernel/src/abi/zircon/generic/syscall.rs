@@ -6,9 +6,11 @@ use super::{
     event::{Event, EventPair},
     futex,
     object::{Base, Handle, Object, Signals, rights, signal},
+    port::{self, Observer, Port},
     process::{Context, Process, Registers, Thread},
     status::{Result, Status},
     stream::{DebugLog, Stream},
+    timer::Timer,
     vmar::{Request, Vmar},
     vmo::{self, Vmo},
 };
@@ -19,7 +21,7 @@ use crate::{
     sched::scheduler,
     sync::{WaitResult, Waker},
     task::{CloneFlags, CloneFlagsDef, ExitStatusPolicy, Task},
-    timer::get_time_ns,
+    timer::{TimerPrecision, get_time_ns},
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
@@ -109,6 +111,16 @@ pub(super) const SYSCALLS: &[(&str, Handler)] = &[
         "zx_vmar_unmap_handle_close_thread_exit",
         vmar_unmap_handle_close_thread_exit,
     ),
+    ("zx_channel_call", channel_call),
+    ("zx_channel_call_etc", channel_call_etc),
+    ("zx_object_wait_async", object_wait_async),
+    ("zx_port_cancel_key", port_cancel_key),
+    ("zx_port_create", port_create),
+    ("zx_port_queue", port_queue),
+    ("zx_port_wait", port_wait),
+    ("zx_timer_cancel", timer_cancel),
+    ("zx_timer_create", timer_create),
+    ("zx_timer_set", timer_set),
 ];
 
 /// The rest of what Zircon's vDSO exports. The dynamic linker needs all symbols
@@ -119,8 +131,6 @@ pub(super) const UNIMPLEMENTED: &[&str] = &[
     "zx_bti_pin",
     "zx_bti_release_quarantine",
     "zx_cache_flush",
-    "zx_channel_call",
-    "zx_channel_call_etc",
     "zx_clock_create",
     "zx_clock_get_details",
     "zx_clock_get_details_mapped",
@@ -173,7 +183,6 @@ pub(super) const UNIMPLEMENTED: &[&str] = &[
     "zx_msi_create",
     "zx_object_get_child",
     "zx_object_set_profile",
-    "zx_object_wait_async",
     "zx_pager_create",
     "zx_pager_create_vmo",
     "zx_pager_detach_vmo",
@@ -182,10 +191,6 @@ pub(super) const UNIMPLEMENTED: &[&str] = &[
     "zx_pager_query_vmo_stats",
     "zx_pager_supply_pages",
     "zx_pmt_unpin",
-    "zx_port_cancel_key",
-    "zx_port_create",
-    "zx_port_queue",
-    "zx_port_wait",
     "zx_process_create",
     "zx_process_create_shared",
     "zx_process_read_memory",
@@ -255,9 +260,6 @@ pub(super) const UNIMPLEMENTED: &[&str] = &[
     "zx_thread_read_state",
     "zx_thread_set_rseq",
     "zx_thread_write_state",
-    "zx_timer_cancel",
-    "zx_timer_create",
-    "zx_timer_set",
     "zx_vcpu_create",
     "zx_vcpu_enter",
     "zx_vcpu_interrupt",
@@ -496,21 +498,29 @@ fn channel_create(call: &mut Call) -> Result<usize> {
 }
 
 fn channel_read(call: &mut Call) -> Result<usize> {
-    read_message(call, |_, value| value.to_le_bytes().to_vec())
+    read_message(call, handle_value)
 }
 
 fn channel_read_etc(call: &mut Call) -> Result<usize> {
-    // `zx_handle_info_t`
-    read_message(call, |handle, value| {
-        [value, handle.object.kind(), handle.rights, 0]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect()
-    })
+    read_message(call, handle_info)
 }
 
-/// Read a message; `describe` is what the program gets to know of a handle.
-fn read_message(call: &mut Call, describe: impl Fn(&Handle, u32) -> Vec<u8>) -> Result<usize> {
+/// What a program gets to know of a handle that it receives, with its value.
+type Describe = fn(&Handle, u32) -> Vec<u8>;
+
+fn handle_value(_: &Handle, value: u32) -> Vec<u8> {
+    value.to_le_bytes().to_vec()
+}
+
+/// `zx_handle_info_t`
+fn handle_info(handle: &Handle, value: u32) -> Vec<u8> {
+    [value, handle.object.kind(), handle.rights, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+fn read_message(call: &mut Call, describe: Describe) -> Result<usize> {
     const MAY_DISCARD: usize = 1;
     let [
         handle,
@@ -535,7 +545,17 @@ fn read_message(call: &mut Call, describe: impl Fn(&Handle, u32) -> Vec<u8>) -> 
         call.write_optional(actual_bytes, &bytes.to_le_bytes())?;
         call.write_optional(actual_handles, &handles.to_le_bytes())?;
     }
-    let message = message?;
+    receive(call, message?, bytes, handles, describe)
+}
+
+/// Give the process `message`: its bytes to `bytes`, its handles to `handles`.
+fn receive(
+    call: &Call,
+    message: Message,
+    bytes: usize,
+    handles: usize,
+    describe: Describe,
+) -> Result<usize> {
     call.write(bytes, &message.bytes)?;
     let mut at = handles;
     for handle in message.handles {
@@ -548,68 +568,72 @@ fn read_message(call: &mut Call, describe: impl Fn(&Handle, u32) -> Vec<u8>) -> 
 }
 
 fn channel_write(call: &mut Call) -> Result<usize> {
-    let count = call.arguments[5] as u32 as usize;
-    write_message(call, count, |call, handles| {
-        // The handles leave the process, whatever happens next.
-        let handles: Vec<_> = call
-            .read_vec(handles, count * 4)?
-            .chunks_exact(4)
-            .map(|value| take(call, word(value, 0)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle.and_then(|handle| {
-                    if handle.rights & rights::TRANSFER == 0 {
-                        return Err(Status::AccessDenied);
-                    }
-                    Ok(handle)
-                })
-            })
-            .collect()
-    })
+    write_message(call, take_values)
 }
 
 fn channel_write_etc(call: &mut Call) -> Result<usize> {
-    /// The size of a `zx_handle_disposition_t`, and where its result is.
-    const SIZE: usize = 20;
-    const RESULT: usize = 16;
-    let count = call.arguments[5] as u32 as usize;
-    write_message(call, count, |call, address| {
-        let dispositions = call.read_vec(address, count * SIZE)?;
-        let handles: Vec<_> = dispositions
-            .chunks_exact(SIZE)
-            .map(|entry| {
-                let [operation, value, kind, rights] =
-                    core::array::from_fn(|index| word(entry, index));
-                let handle = match operation {
-                    0 => take(call, value)?,
-                    1 => {
-                        let handle = call.process.handles.get(value)?;
-                        if handle.rights & rights::DUPLICATE == 0 {
-                            return Err(Status::AccessDenied);
-                        }
-                        handle
-                    }
-                    _ => return Err(Status::InvalidArgs),
-                };
+    write_message(call, take_dispositions)
+}
+
+/// Takes a number of handles for a message out of the process, where an array
+/// at an address says which. They leave it whatever happens next.
+type Take = fn(&Call, usize, usize) -> Result<Vec<Handle>>;
+
+fn take_values(call: &Call, address: usize, count: usize) -> Result<Vec<Handle>> {
+    let handles: Vec<_> = call
+        .read_vec(address, count * 4)?
+        .chunks_exact(4)
+        .map(|value| take(call, word(value, 0)))
+        .collect();
+    handles
+        .into_iter()
+        .map(|handle| {
+            handle.and_then(|handle| {
                 if handle.rights & rights::TRANSFER == 0 {
                     return Err(Status::AccessDenied);
                 }
-                if kind != 0 && kind != handle.object.kind() {
-                    return Err(Status::WrongType);
-                }
-                handle.restrict(rights)
+                Ok(handle)
             })
-            .collect();
-        for (index, handle) in handles.iter().enumerate() {
-            let result = handle.as_ref().err().map_or(0, |status| *status as i32);
-            if result != 0 {
-                call.write(address + index * SIZE + RESULT, &result.to_le_bytes())?;
+        })
+        .collect()
+}
+
+fn take_dispositions(call: &Call, address: usize, count: usize) -> Result<Vec<Handle>> {
+    /// The size of a `zx_handle_disposition_t`, and where its result is.
+    const SIZE: usize = 20;
+    const RESULT: usize = 16;
+    let dispositions = call.read_vec(address, count * SIZE)?;
+    let handles: Vec<_> = dispositions
+        .chunks_exact(SIZE)
+        .map(|entry| {
+            let [operation, value, kind, rights] = core::array::from_fn(|index| word(entry, index));
+            let handle = match operation {
+                0 => take(call, value)?,
+                1 => {
+                    let handle = call.process.handles.get(value)?;
+                    if handle.rights & rights::DUPLICATE == 0 {
+                        return Err(Status::AccessDenied);
+                    }
+                    handle
+                }
+                _ => return Err(Status::InvalidArgs),
+            };
+            if handle.rights & rights::TRANSFER == 0 {
+                return Err(Status::AccessDenied);
             }
+            if kind != 0 && kind != handle.object.kind() {
+                return Err(Status::WrongType);
+            }
+            handle.restrict(rights)
+        })
+        .collect();
+    for (index, handle) in handles.iter().enumerate() {
+        let result = handle.as_ref().err().map_or(0, |status| *status as i32);
+        if result != 0 {
+            call.write(address + index * SIZE + RESULT, &result.to_le_bytes())?;
         }
-        handles.into_iter().collect()
-    })
+    }
+    handles.into_iter().collect()
 }
 
 fn word(bytes: &[u8], index: usize) -> u32 {
@@ -626,24 +650,34 @@ fn take(call: &Call, value: u32) -> Result<Handle> {
     call.process.handles.remove(value)
 }
 
-/// Write a message; `handles` takes the handles for it out of the process.
-fn write_message(
-    call: &mut Call,
-    count: usize,
-    handles: impl FnOnce(&Call, usize) -> Result<Vec<Handle>>,
-) -> Result<usize> {
+fn write_message(call: &mut Call, take: Take) -> Result<usize> {
+    let [handle, options, bytes, length, handles, count, ..] = call.arguments;
+    let [length, count] = [length, count].map(|count| count as u32 as usize);
+    let message = compose(call, options, (bytes, length), (handles, count), take)?;
+    let (channel, _) = call.object::<Arc<Channel>>(handle, rights::WRITE)?;
+    check_carries(&channel, &message)?;
+    channel.write(message)?;
+    Ok(0)
+}
+
+/// Make a message of what the program names by address and length.
+fn compose(
+    call: &Call,
+    options: usize,
+    (bytes, length): (usize, usize),
+    (handles, count): (usize, usize),
+    take: Take,
+) -> Result<Message> {
     const USE_IOVEC: usize = 2;
     /// `ZX_CHANNEL_MAX_MSG_IOVECS`
     const MAX_VECTORS: usize = 8192;
-    let [handle, options, bytes, length, addresses, ..] = call.arguments;
-    let length = length as u32 as usize;
     if count > channel::MAX_HANDLES {
         return Err(Status::OutOfRange);
     }
     let handles = if count == 0 {
         Vec::new()
     } else {
-        handles(call, addresses)?
+        take(call, handles, count)?
     };
     if options & !USE_IOVEC != 0 {
         return Err(Status::InvalidArgs);
@@ -671,16 +705,81 @@ fn write_message(
         }
         message
     };
-    let (channel, _) = call.object::<Arc<Channel>>(handle, rights::WRITE)?;
-    // A channel cannot carry its own end.
-    if handles
-        .iter()
-        .any(|handle| handle.object.base().koid == channel.base.koid)
-    {
+    Ok(Message { bytes, handles })
+}
+
+/// A channel cannot carry its own end.
+fn check_carries(channel: &Channel, message: &Message) -> Result<()> {
+    let mut handles = message.handles.iter();
+    if handles.any(|handle| handle.object.base().koid == channel.base.koid) {
         return Err(Status::NotSupported);
     }
-    channel.write(Message { bytes, handles })?;
-    Ok(0)
+    Ok(())
+}
+
+fn channel_call(call: &mut Call) -> Result<usize> {
+    call_channel(call, take_values, handle_value)
+}
+
+fn channel_call_etc(call: &mut Call) -> Result<usize> {
+    call_channel(call, take_dispositions, handle_info)
+}
+
+fn call_channel(call: &mut Call, take: Take, describe: Describe) -> Result<usize> {
+    /// The size of a `zx_channel_call_args_t`.
+    const SIZE: usize = 48;
+    let [
+        handle,
+        options,
+        deadline,
+        arguments,
+        actual_bytes,
+        actual_handles,
+        ..,
+    ] = call.arguments;
+    let arguments = call.read_vec(arguments, SIZE)?;
+    let [send_bytes, send_handles, bytes, handles] =
+        core::array::from_fn(|index| long(&arguments, index));
+    let [length, count, max_bytes, max_handles] =
+        core::array::from_fn(|index| word(&arguments, 8 + index) as usize);
+    let (channel, _) = call.object::<Arc<Channel>>(handle, rights::READ | rights::WRITE)?;
+    let caller = call.task.get_id();
+    // A call that was interrupted comes here again. It is sent already.
+    if channel.answered(caller).is_none() {
+        let message = compose(
+            call,
+            options,
+            (send_bytes, length),
+            (send_handles, count),
+            take,
+        )?;
+        check_carries(&channel, &message)?;
+        channel.call(caller, message)?;
+    }
+    let mut result = Ok(());
+    while let Some(answered) = channel.answered(caller) {
+        let signals = channel.base.signals.clone();
+        let over =
+            move || answered.load(Ordering::Acquire) || signals.get() & signal::PEER_CLOSED != 0;
+        if over() || result.is_err() {
+            break;
+        }
+        result = call.block(channel.base.signals.waker(), deadline as i64, over);
+        if result == Err(Status::Restart) {
+            return Err(Status::Restart);
+        }
+    }
+    let Some(answer) = channel.answer(caller) else {
+        return Err(result.err().unwrap_or(Status::PeerClosed));
+    };
+    let sizes = [answer.bytes.len(), answer.handles.len()];
+    for (address, size) in [actual_bytes, actual_handles].into_iter().zip(sizes) {
+        call.write_optional(address, &(size as u32).to_le_bytes())?;
+    }
+    if sizes[0] > max_bytes || sizes[1] > max_handles {
+        return Err(Status::BufferTooSmall);
+    }
+    receive(call, answer, bytes, handles, describe)
 }
 
 // Handles and what all objects have.
@@ -995,6 +1094,121 @@ fn eventpair_create(call: &mut Call) -> Result<usize> {
     for (out, end) in [(first, ends.0), (second, ends.1)] {
         call.give(out, Handle::new(Object::EventPair(end), rights::EVENT_PAIR))?;
     }
+    Ok(0)
+}
+
+// Ports and timers.
+
+fn port_create(call: &mut Call) -> Result<usize> {
+    let [options, out, ..] = call.arguments;
+    // The one option there is binds interrupts to the port.
+    if options != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let port = Object::Port(Arc::new(Port::new()));
+    call.give(out, Handle::new(port, rights::PORT))?;
+    Ok(0)
+}
+
+fn port_queue(call: &mut Call) -> Result<usize> {
+    let [port, address, ..] = call.arguments;
+    let (port, _) = call.object::<Arc<Port>>(port, rights::WRITE)?;
+    let mut packet = [0; size_of::<port::Packet>()];
+    call.read(address, &mut packet)?;
+    if word(&packet, 2) != port::USER {
+        return Err(Status::InvalidArgs);
+    }
+    port.queue(packet)?;
+    Ok(0)
+}
+
+fn port_wait(call: &mut Call) -> Result<usize> {
+    let [port, deadline, out, ..] = call.arguments;
+    let (port, _) = call.object::<Arc<Port>>(port, rights::READ)?;
+    loop {
+        if let Some(packet) = port.take() {
+            call.write_optional(out, &packet)?;
+            return Ok(0);
+        }
+        let (waker, port) = (port.waker.clone(), port.clone());
+        call.block(waker, deadline as i64, move || port.is_pending())?;
+    }
+}
+
+fn port_cancel_key(call: &mut Call) -> Result<usize> {
+    let [port, options, key, ..] = call.arguments;
+    if options != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let (port, _) = call.object::<Arc<Port>>(port, rights::WRITE)?;
+    port.cancel(key as u64)?;
+    Ok(0)
+}
+
+fn object_wait_async(call: &mut Call) -> Result<usize> {
+    const TIMESTAMP: u32 = 1;
+    const EDGE: u32 = 2;
+    /// The boot clock is the monotonic clock here.
+    const BOOT_TIMESTAMP: u32 = 4;
+    let [value, port, key, wanted, options, ..] = call.arguments;
+    let options = options as u32;
+    let timestamp = options & (TIMESTAMP | BOOT_TIMESTAMP);
+    if options & !(TIMESTAMP | EDGE | BOOT_TIMESTAMP) != 0 || timestamp.count_ones() > 1 {
+        return Err(Status::InvalidArgs);
+    }
+    let (port, _) = call.object::<Arc<Port>>(port, rights::WRITE)?;
+    let handle = call.process.handles.get(value as u32)?;
+    if handle.rights & rights::WAIT == 0 {
+        return Err(Status::AccessDenied);
+    }
+    let observer = Arc::new(Observer {
+        port: Arc::downgrade(&port),
+        key: key as u64,
+        wanted: wanted as u32,
+        edge: options & EDGE != 0,
+        timestamp: timestamp != 0,
+        handle: (call.process.handles.id, value as u32),
+        over: AtomicBool::new(false),
+    });
+    port.expect(&observer);
+    handle.object.base().signals.observe(observer.clone());
+    // Another thread can have closed the handle before the object knew.
+    if call.process.handles.get(value as u32).is_err() {
+        observer.cancel();
+    }
+    Ok(0)
+}
+
+fn timer_create(call: &mut Call) -> Result<usize> {
+    /// `ZX_TIMER_SLACK_LATE` and `ZX_CLOCK_BOOT`, the highest there are. The
+    /// boot clock is the monotonic clock here.
+    const LATE: usize = 2;
+    const BOOT: usize = 1;
+    let [options, clock, out, ..] = call.arguments;
+    if options as u32 as usize > LATE || clock as u32 as usize > BOOT {
+        return Err(Status::InvalidArgs);
+    }
+    let timer = Object::Timer(Arc::new(Timer::new()));
+    call.give(out, Handle::new(timer, rights::TIMER))?;
+    Ok(0)
+}
+
+fn timer_set(call: &mut Call) -> Result<usize> {
+    let [timer, deadline, slack, ..] = call.arguments;
+    let (timer, _) = call.object::<Arc<Timer>>(timer, rights::WRITE)?;
+    let slack = u64::try_from(slack as i64).map_err(|_| Status::OutOfRange)?;
+    // As much of the slack as the kernel can use, and always after the deadline.
+    let precision = [TimerPrecision::Coarse, TimerPrecision::Normal]
+        .into_iter()
+        .find(|precision| precision.slack_ns() <= slack)
+        .unwrap_or(TimerPrecision::Exact);
+    timer.set(deadline as i64, precision);
+    Ok(0)
+}
+
+fn timer_cancel(call: &mut Call) -> Result<usize> {
+    let (timer, _) = call.object::<Arc<Timer>>(call.arguments[0], rights::WRITE)?;
+    timer.cancel();
     Ok(0)
 }
 

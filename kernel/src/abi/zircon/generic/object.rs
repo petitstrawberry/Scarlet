@@ -6,9 +6,11 @@
 use super::{
     channel::Channel,
     event::{Event, EventPair},
+    port::{Observer, Port},
     process::{Job, Process, Thread},
     status::{Result, Status},
     stream::{DebugLog, Stream},
+    timer::Timer,
     vmar::Vmar,
     vmo::Vmo,
 };
@@ -61,10 +63,12 @@ pub(super) mod rights {
         | MANAGE_PROCESS
         | MANAGE_THREAD;
     pub const LOG: u32 = BASIC | WRITE | SIGNAL;
+    pub const PORT: u32 = BASIC & !WAIT | IO;
     pub const PROCESS: u32 =
         BASIC | IO | PROPERTY | ENUMERATE | DESTROY | SIGNAL | MANAGE_PROCESS | MANAGE_THREAD;
     pub const SOCKET: u32 = BASIC | IO | PROPERTY | SIGNAL | SIGNAL_PEER | MANAGE_SOCKET;
     pub const THREAD: u32 = BASIC | IO | PROPERTY | DESTROY | SIGNAL | MANAGE_THREAD;
+    pub const TIMER: u32 = BASIC | WRITE | SIGNAL;
     pub const VMAR: u32 = TRANSFER | DUPLICATE | INSPECT | OP_CHILDREN;
     pub const VMO: u32 = BASIC | IO | PROPERTY | MAP | SIGNAL;
 }
@@ -74,7 +78,7 @@ pub(super) mod signal {
     pub const READABLE: u32 = 1 << 0;
     pub const WRITABLE: u32 = 1 << 1;
     pub const PEER_CLOSED: u32 = 1 << 2;
-    /// An event's own signal.
+    /// An event's or a timer's own signal.
     pub const SIGNALED: u32 = 1 << 3;
     /// A task's.
     pub const TERMINATED: u32 = 1 << 3;
@@ -87,6 +91,8 @@ pub(super) mod signal {
 pub(super) struct Signals {
     asserted: AtomicU32,
     waker: Arc<Waker>,
+    /// Those that a port hears of. The lock also orders the changes.
+    observers: IrqSpinLock<Vec<Arc<Observer>>>,
 }
 
 impl Signals {
@@ -96,19 +102,58 @@ impl Signals {
 
     /// Take `clear` back, then assert `set`.
     pub(super) fn update(&self, clear: u32, set: u32) {
-        let _ = self
-            .asserted
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                Some(old & !clear | set)
-            });
-        if set != 0 {
-            self.waker.wake_all();
+        let mut observers = self.observers.lock();
+        let old = self.asserted.load(Ordering::Acquire);
+        let new = old & !clear | set;
+        self.asserted.store(new, Ordering::Release);
+        if set == 0 {
+            return;
         }
+        observers.retain(|observer| {
+            let before = if observer.edge { old } else { 0 };
+            let due = new & !before & observer.wanted != 0;
+            if due {
+                observer.fire(new);
+            }
+            !due && !observer.is_over()
+        });
+        drop(observers);
+        self.waker.wake_all();
+    }
+
+    /// Let `observer` know once it is due, which can be now.
+    pub(super) fn observe(&self, observer: Arc<Observer>) {
+        let mut observers = self.observers.lock();
+        let asserted = self.get();
+        if !observer.edge && asserted & observer.wanted != 0 {
+            observer.fire(asserted);
+            return;
+        }
+        observers.retain(|observer| !observer.is_over());
+        observers.push(observer);
+    }
+
+    /// End what observes through `handle`, a table and a value in it.
+    pub(super) fn forget(&self, handle: (u64, u32)) {
+        self.observers.lock().retain(|observer| {
+            let ends = observer.handle == handle;
+            if ends {
+                observer.cancel();
+            }
+            !ends
+        });
     }
 
     pub(super) fn waker(&self) -> Arc<Waker> {
         self.waker.clone()
     }
+}
+
+/// A number that nothing had before.
+fn next_koid() -> u64 {
+    // Smaller ones are reserved (`ZX_KOID_FIRST`).
+    static NEXT: AtomicU64 = AtomicU64::new(1024);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The part all objects share.
@@ -124,13 +169,12 @@ impl Base {
     pub(super) const NAME: usize = 32;
 
     pub(super) fn new(signals: u32) -> Self {
-        // Smaller numbers are reserved (`ZX_KOID_FIRST`).
-        static NEXT: AtomicU64 = AtomicU64::new(1024);
         Self {
-            koid: NEXT.fetch_add(1, Ordering::Relaxed),
+            koid: next_koid(),
             signals: Arc::new(Signals {
                 asserted: AtomicU32::new(signals),
                 waker: Arc::new(Waker::new_interruptible("zircon_object")),
+                observers: IrqSpinLock::new(Vec::new()),
             }),
             name: IrqSpinLock::new([0; Self::NAME]),
         }
@@ -199,11 +243,13 @@ objects! {
     Vmo = 3,
     Channel = 4,
     Event = 5,
+    Port = 6,
     DebugLog = 12,
     Stream = 14,
     EventPair = 16,
     Job = 17,
     Vmar = 18,
+    Timer = 22,
 }
 
 impl Object {
@@ -254,8 +300,11 @@ struct Slots {
 
 /// A process's handles. A value has its two low bits set, like every Zircon
 /// handle, then a slot number, then a count that tells a slot's uses apart.
-#[derive(Default)]
-pub(super) struct HandleTable(IrqSpinLock<Slots>);
+pub(super) struct HandleTable {
+    /// Tells the table's handles from those of other tables.
+    pub id: u64,
+    slots: IrqSpinLock<Slots>,
+}
 
 const SLOT_BITS: u32 = 18;
 const GENERATIONS: u32 = 1 << (32 - 2 - SLOT_BITS);
@@ -276,8 +325,15 @@ impl Slots {
 }
 
 impl HandleTable {
+    pub(super) fn new() -> Self {
+        Self {
+            id: next_koid(),
+            slots: IrqSpinLock::new(Slots::default()),
+        }
+    }
+
     pub(super) fn insert(&self, handle: Handle) -> Result<u32> {
-        let mut table = self.0.lock();
+        let mut table = self.slots.lock();
         let index = match table.free.pop() {
             Some(index) => index,
             None if table.slots.len() < 1 << SLOT_BITS => {
@@ -295,16 +351,18 @@ impl HandleTable {
     }
 
     pub(super) fn remove(&self, value: u32) -> Result<Handle> {
-        let mut table = self.0.lock();
+        let mut table = self.slots.lock();
         let (index, slot) = table.find(value)?;
         let handle = slot.handle.take().ok_or(Status::BadHandle)?;
         slot.generation = (slot.generation + 1) % GENERATIONS;
         table.free.push(index);
+        drop(table);
+        handle.object.base().signals.forget((self.id, value));
         Ok(handle)
     }
 
     pub(super) fn get(&self, value: u32) -> Result<Handle> {
-        let mut table = self.0.lock();
+        let mut table = self.slots.lock();
         let (_, slot) = table.find(value)?;
         slot.handle.clone().ok_or(Status::BadHandle)
     }
@@ -326,8 +384,13 @@ impl HandleTable {
 
     /// Close every handle.
     pub(super) fn clear(&self) {
-        let slots = core::mem::take(&mut *self.0.lock());
-        drop(slots);
+        let table = core::mem::take(&mut *self.slots.lock());
+        for (index, slot) in table.slots.into_iter().enumerate() {
+            if let Some(handle) = slot.handle {
+                let value = slot.generation << (2 + SLOT_BITS) | (index as u32) << 2 | 3;
+                handle.object.base().signals.forget((self.id, value));
+            }
+        }
     }
 }
 
@@ -337,7 +400,7 @@ mod tests {
 
     #[test_case]
     fn handles_are_checked_for_reuse_type_and_rights() {
-        let table = HandleTable::default();
+        let table = HandleTable::new();
         let log = || {
             Handle::new(
                 Object::DebugLog(Arc::new(DebugLog { base: Base::new(0) })),

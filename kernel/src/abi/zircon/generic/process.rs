@@ -178,7 +178,7 @@ pub(super) fn start(task: &Task, program: Arc<Vmo>, argv: &[&str], envp: &[&str]
     more.extend(standard_streams(task));
     kernel.write(arguments(own(more), argv, envp))?;
 
-    let handles = HandleTable::default();
+    let handles = HandleTable::new();
     let bootstrap = handles.insert(Handle::new(Object::Channel(user), rights::CHANNEL))?;
     Ok(Start {
         context: Context {

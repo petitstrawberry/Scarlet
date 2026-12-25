@@ -36,7 +36,26 @@ enum Peer {
 pub(super) struct Channel {
     pub base: Base,
     peer: Peer,
-    inbox: IrqSpinLock<VecDeque<Message>>,
+    inbox: IrqSpinLock<Inbox>,
+}
+
+#[derive(Default)]
+struct Inbox {
+    messages: VecDeque<Message>,
+    /// The calls that wait at this end for their answer.
+    calls: Vec<Call>,
+    /// How many calls there were.
+    count: u32,
+}
+
+/// A message that somebody waits for the answer to.
+struct Call {
+    /// The transaction that its first bytes name, and the answer's.
+    transaction: u32,
+    /// The task that waits.
+    caller: usize,
+    answer: Option<Message>,
+    answered: Arc<AtomicBool>,
 }
 
 impl Channel {
@@ -44,7 +63,7 @@ impl Channel {
         Self {
             base: Base::new(signal::WRITABLE),
             peer,
-            inbox: IrqSpinLock::new(VecDeque::new()),
+            inbox: IrqSpinLock::new(Inbox::default()),
         }
     }
 
@@ -81,10 +100,22 @@ impl Channel {
     /// Put `message` where this end reads it.
     pub(super) fn deliver(&self, message: Message) -> Result<()> {
         let mut inbox = self.inbox.lock();
-        if inbox.len() >= MAX_WAITING {
+        let transaction = message.transaction();
+        if let Some(call) = inbox
+            .calls
+            .iter_mut()
+            .find(|call| call.answer.is_none() && Some(call.transaction) == transaction)
+        {
+            call.answer = Some(message);
+            call.answered.store(true, Ordering::Release);
+            drop(inbox);
+            self.base.signals.waker().wake_all();
+            return Ok(());
+        }
+        if inbox.messages.len() >= MAX_WAITING {
             return Err(Status::ShouldWait);
         }
-        inbox.push_back(message);
+        inbox.messages.push_back(message);
         self.base.signals.update(0, signal::READABLE);
         Ok(())
     }
@@ -108,7 +139,7 @@ impl Channel {
         fits: impl FnOnce(usize, usize) -> bool,
     ) -> Result<Message> {
         let mut inbox = self.inbox.lock();
-        let Some(next) = inbox.front() else {
+        let Some(next) = inbox.messages.front() else {
             let open = match &self.peer {
                 Peer::Channel(peer) => peer.strong_count() != 0,
                 Peer::Service(_) => true,
@@ -123,8 +154,8 @@ impl Channel {
         if !fits && !discard {
             return Err(Status::BufferTooSmall);
         }
-        let message = inbox.pop_front().ok_or(Status::ShouldWait)?;
-        if inbox.is_empty() {
+        let message = inbox.messages.pop_front().ok_or(Status::ShouldWait)?;
+        if inbox.messages.is_empty() {
             self.base.signals.update(signal::READABLE, 0);
         }
         drop(inbox);
@@ -133,6 +164,63 @@ impl Channel {
         } else {
             Err(Status::BufferTooSmall)
         }
+    }
+
+    /// Send `message` as `caller`'s, with a transaction of its own as its first
+    /// bytes. The answer goes to [`Self::answer`].
+    pub(super) fn call(&self, caller: usize, mut message: Message) -> Result<()> {
+        let mut inbox = self.inbox.lock();
+        let transaction = loop {
+            inbox.count = inbox.count.wrapping_add(1);
+            // Programs' own transactions are the numbers without this bit.
+            let transaction = inbox.count | 1 << 31;
+            if !inbox
+                .calls
+                .iter()
+                .any(|call| call.transaction == transaction)
+            {
+                break transaction;
+            }
+        };
+        message
+            .bytes
+            .get_mut(..4)
+            .ok_or(Status::InvalidArgs)?
+            .copy_from_slice(&transaction.to_le_bytes());
+        inbox.calls.push(Call {
+            transaction,
+            caller,
+            answer: None,
+            answered: Arc::new(AtomicBool::new(false)),
+        });
+        drop(inbox);
+        self.write(message).inspect_err(|_| {
+            self.answer(caller);
+        })
+    }
+
+    /// Whether `caller`'s call is answered, if it waits for one here.
+    pub(super) fn answered(&self, caller: usize) -> Option<Arc<AtomicBool>> {
+        let inbox = self.inbox.lock();
+        let mut calls = inbox.calls.iter();
+        calls
+            .find(|call| call.caller == caller)
+            .map(|call| call.answered.clone())
+    }
+
+    /// End `caller`'s call.
+    pub(super) fn answer(&self, caller: usize) -> Option<Message> {
+        let mut inbox = self.inbox.lock();
+        let index = inbox.calls.iter().position(|call| call.caller == caller)?;
+        inbox.calls.swap_remove(index).answer
+    }
+}
+
+impl Message {
+    /// The transaction that it belongs to, if it can name one.
+    fn transaction(&self) -> Option<u32> {
+        let bytes = self.bytes.first_chunk()?;
+        Some(u32::from_le_bytes(*bytes))
     }
 }
 
@@ -145,7 +233,9 @@ impl Drop for Channel {
                 .signals
                 .update(signal::WRITABLE, signal::PEER_CLOSED);
         }
-        discard(core::mem::take(&mut *self.inbox.lock()));
+        let inbox = core::mem::take(&mut *self.inbox.lock());
+        let answers = inbox.calls.into_iter().filter_map(|call| call.answer);
+        discard(inbox.messages.into_iter().chain(answers).collect());
     }
 }
 
@@ -204,6 +294,41 @@ mod tests {
             outermost.base.signals.get() & signal::PEER_CLOSED,
             signal::PEER_CLOSED
         );
+    }
+
+    #[test_case]
+    fn answers_go_to_their_callers() {
+        let (client, server) = Channel::pair();
+        assert_eq!(client.call(1, message(b"abc")), Err(Status::InvalidArgs));
+        client.call(1, message(b"....one")).unwrap();
+        client.call(2, message(b"....two")).unwrap();
+        let mut requests: Vec<_> = (0..2)
+            .map(|_| server.read(false, |_, _| true).unwrap())
+            .collect();
+        requests.reverse();
+        for request in requests {
+            assert_ne!(request.transaction().unwrap() >> 31, 0);
+            server.write(request).unwrap();
+        }
+        server.write(message(b"\0\0\0\0event")).unwrap();
+        assert!(client.answered(1).unwrap().load(Ordering::Relaxed));
+        assert_eq!(client.answer(1).unwrap().bytes[4..], *b"one");
+        assert_eq!(client.answer(2).unwrap().bytes[4..], *b"two");
+        assert!(client.answered(1).is_none() && client.answer(1).is_none());
+        assert_eq!(
+            client.read(false, |_, _| true).unwrap().bytes[4..],
+            *b"event"
+        );
+        // An answer that comes too late is a message like any other.
+        client.call(1, message(b"....")).unwrap();
+        assert!(client.answer(1).is_none());
+        server
+            .write(server.read(false, |_, _| true).unwrap())
+            .unwrap();
+        assert!(client.read(false, |_, _| true).is_ok());
+        drop(server);
+        assert_eq!(client.call(1, message(b"....")), Err(Status::PeerClosed));
+        assert!(client.answered(1).is_none());
     }
 
     #[test_case]

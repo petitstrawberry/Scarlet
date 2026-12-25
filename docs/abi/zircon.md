@@ -64,7 +64,7 @@ service is the kernel too: it answers with files from `/lib`.
 
 ## Objects
 
-Channels, VMOs, VMARs, events, threads and the rest live in
+Channels, VMOs, VMARs, events, ports, threads and the rest live in
 `kernel/src/abi/zircon/generic` and belong to this ABI alone, as do handles and their
 rights. Scarlet Native programs cannot hold them.
 
@@ -84,8 +84,9 @@ rights. Scarlet Native programs cannot hold them.
 | Part | State |
 | --- | --- |
 | C and Rust programs, threads, locks, clocks, standard output | Works. |
+| Channels with `zx_channel_call`, events, ports, timers | Works. Ports take no interrupts. |
 | Files | Missing. A process has no namespace. |
-| `zx_channel_call`, ports, timers, streams, FIFOs | Missing. |
+| Sockets of one's own, streams, FIFOs | Missing. |
 | VMO slices and references | Missing. |
 | Starting processes, jobs, exceptions, debugging | Missing. A fault ends the process as in Scarlet Native. |
 | Reading a standard stream | Blocks where a socket returns `ZX_ERR_SHOULD_WAIT`. |
