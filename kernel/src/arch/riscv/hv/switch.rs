@@ -2,6 +2,7 @@
 
 use core::arch::naked_asm;
 
+use super::{nacl, nacl_client};
 use crate::arch::{Arch, Trapframe, hv::guest_vcpu::GuestVcpu};
 
 mod offset {
@@ -28,6 +29,33 @@ mod tf_offset {
     pub const EPC: usize = 256;
 }
 
+/// Saves what `arch_guest_trap_exit` restores, with the arguments of
+/// [`arch_run_guest_loop`].
+macro_rules! save_host {
+    () => {
+        concat!(
+            "addi sp, sp, -112\n",
+            "sd ra, 0(sp)\n",
+            "sd s0, 8(sp)\n",
+            "sd s1, 16(sp)\n",
+            "sd s2, 24(sp)\n",
+            "sd s3, 32(sp)\n",
+            "sd s4, 40(sp)\n",
+            "sd s5, 48(sp)\n",
+            "sd s6, 56(sp)\n",
+            "sd s7, 64(sp)\n",
+            "sd s8, 72(sp)\n",
+            "sd s9, 80(sp)\n",
+            "sd s10, 88(sp)\n",
+            "sd s11, 96(sp)\n",
+            "ld t0, {kernel_stack}(a2)\n",
+            "sd t0, 104(sp)\n",
+            "sd sp, {kernel_stack}(a2)\n",
+            "sd a0, {guest_trapframe_ptr}(a2)\n",
+        )
+    };
+}
+
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_run_guest_loop(
@@ -36,27 +64,7 @@ pub unsafe extern "C" fn arch_run_guest_loop(
     _arch: *const Arch,
 ) {
     naked_asm!(
-        "addi sp, sp, -112",
-        "sd ra, 0(sp)",
-        "sd s0, 8(sp)",
-        "sd s1, 16(sp)",
-        "sd s2, 24(sp)",
-        "sd s3, 32(sp)",
-        "sd s4, 40(sp)",
-        "sd s5, 48(sp)",
-        "sd s6, 56(sp)",
-        "sd s7, 64(sp)",
-        "sd s8, 72(sp)",
-        "sd s9, 80(sp)",
-        "sd s10, 88(sp)",
-        "sd s11, 96(sp)",
-
-        "ld t0, {kernel_stack}(a2)",
-        "sd t0, 104(sp)",
-
-        "sd sp, {kernel_stack}(a2)",
-        "sd a0, {guest_trapframe_ptr}(a2)",
-
+        save_host!(),
         "mv t2, a1",
         "ld t0, {csrs_sscratch}(t2)",
         "csrw vsscratch, t0",
@@ -128,6 +136,52 @@ pub unsafe extern "C" fn arch_run_guest_loop(
         csrs_sie = const offset::CSRS_SIE,
         pc = const offset::PC,
     );
+}
+
+/// The same as [`arch_run_guest_loop`], but the host loads the guest's state from
+/// the memory that this hart shares with it.
+#[unsafe(naked)]
+unsafe extern "C" fn run_guest_by_call(
+    _trapframe: *const Trapframe,
+    _vcpu: *const GuestVcpu,
+    _arch: *const Arch,
+) {
+    naked_asm!(
+        save_host!(),
+        "ld t0, {pc}(a1)",
+        "csrw sepc, t0",
+        "li a7, {extension}",
+        "li a6, {function}",
+        "ecall",
+        "tail {failed}",
+        kernel_stack = const offset::RISCV64_KERNEL_STACK,
+        guest_trapframe_ptr = const offset::GUEST_TRAPFRAME_PTR,
+        pc = const offset::PC,
+        extension = const nacl::NACL,
+        function = const nacl_client::ENTER_FUNCTION,
+        failed = sym nacl_client::entry_failed,
+    );
+}
+
+/// Runs the guest until its next exit.
+///
+/// # Safety
+///
+/// Interrupts are masked, the trap vector is the one for guests, and everything
+/// but `vcpu` that the guest depends on is loaded. `trapframe` gets the guest's
+/// registers.
+pub(super) unsafe fn run_guest(trapframe: &mut Trapframe, vcpu: &GuestVcpu, arch: &Arch) {
+    match nacl_client::current() {
+        Some(shared) => {
+            shared.prepare_entry(vcpu);
+            // SAFETY: as the caller promises.
+            unsafe { run_guest_by_call(trapframe, vcpu, arch) };
+            // A trap does this on a hart, unless it is from a guest.
+            super::csr::set_guest_mode(false);
+        }
+        // SAFETY: as the caller promises.
+        None => unsafe { arch_run_guest_loop(trapframe, vcpu, arch) },
+    }
 }
 
 #[unsafe(naked)]

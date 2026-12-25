@@ -19,6 +19,7 @@ This document tracks the implementation status of the Scarlet Hypervisor (SHV).
 | Native IRQ events / IRQFD disconnect | ✅ Implemented | ✅ Implemented |
 | IRQFD resample | ❌ No guest completion path | ⚠️ Implemented; guest integration pending |
 | Linux `/dev/kvm` compatibility | ✅ Implemented | ✅ Implemented |
+| Nested virtualization | ✅ Implemented, with SBI NACL | ❌ |
 
 ## RISC-V 64-bit (H-extension)
 
@@ -61,8 +62,45 @@ The kernel handles these calls for KVM guests, and for native VMMs that set
 | Base | ✅ | |
 | HSM | ✅ | Start, stop, status and retentive suspend |
 | IPI | ✅ | |
-| RFENCE | ✅ | |
+| RFENCE | ✅ | Including the HFENCE functions, for guests with the H extension |
 | SRST | ✅ | The VMM shuts down or resets |
+| NACL (Nested Acceleration) | ✅ | See below |
+
+### Nested Virtualization
+
+Guests see the H extension and can run guests of their own, with any hypervisor.
+What the guest hypervisor does with the hypervisor's CSRs and instructions traps
+and is emulated (`nested.rs`). Its guest runs directly on the hart, on a shadow
+stage-2 table that combines the guest hypervisor's table with SHV's own and is
+filled on demand (`shadow.rs`).
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| Hypervisor and VS CSRs | ✅ | |
+| HLV, HLVX, HSV | ✅ | |
+| HFENCE, local and through SBI | ✅ | |
+| `hgatp` modes | ✅ | Bare, Sv39x4 and Sv48x4 |
+| Virtual interrupts, `htimedelta` | ✅ | |
+| NACL `SYNC_CSR`, `SYNC_HFENCE`, `SYNC_SRET`, `AUTOSWAP_CSR` | ✅ | Linux KVM uses them on its own |
+| Turning the H extension off | ✅ | `KVM_REG_RISCV_ISA_EXT`; NACL goes with it |
+
+SHV uses NACL itself when its host has all four features, as in Scarlet on Scarlet
+(`nacl_client.rs`). What it writes to CSRs, and its fences, then wait in shared
+memory for the one `SYNC_SRET` that enters its guest. Only `hvip`, when it changed
+and the vCPU leaves to the VMM, and accesses to guest memory with HLV need a call of
+their own.
+
+Limits:
+
+- Shadow tables map 4 KiB pages, whatever the sizes in the other two tables.
+- Without NACL, a guest hypervisor exits for each CSR access. Linux 6.12, which
+  also maps its guests' memory in 4 KiB pages, is much slower than a version with
+  NACL, above all for guests with several vCPUs.
+- A guest hypervisor gets no Sstc, AIA or `henvcfg` features for its guests.
+- `KVM_GET_ONE_REG` and `KVM_SET_ONE_REG` do not cover the hypervisor's CSRs, so
+  a VMM cannot save a guest while it uses them.
+- `sstatus.MXR` of the guest hypervisor does not affect HLV.
+- `htinst` is 0 for faults of HLV and HSV, which the architecture allows.
 
 ### Device Emulation (U-SHV)
 
@@ -97,7 +135,6 @@ The kernel handles these calls for KVM guests, and for native VMMs that set
 | Guest debug (GDB stub) | Low | |
 | Snapshot/restore | Low | |
 | Live migration | Low | |
-| Nested virtualization | Very Low | |
 
 ## AArch64
 
@@ -206,6 +243,7 @@ Guest test programs are available in `guest_tests/`:
 | `uart_test` | UART MMIO test |
 | `sbi_dbcn_test` | SBI debug console test |
 | `smp_test` | Hart start and stop, IPIs and remote fences; run it with `ushv -s 4` |
+| `nested_test` | A small hypervisor and its guest, first by trapping and then with SBI NACL (RISC-V); also runs on a hart with the H extension, without SHV |
 
 ## Contributing
 

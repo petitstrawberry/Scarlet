@@ -184,7 +184,7 @@ pub fn describe_cpus(fdt: &mut FdtWriter, machine: &Description<'_>) -> Result<(
         let cpu = fdt.begin_node(&format!("cpu@{:x}", hart))?;
         fdt.property_string("device_type", "cpu")?;
         fdt.property_string("compatible", "riscv")?;
-        fdt.property_string("riscv,isa", "rv64imafdc_zicsr_zifencei")?;
+        fdt.property_string("riscv,isa", "rv64imafdch_zicsr_zifencei")?;
         fdt.property_string("mmu-type", "riscv,sv39")?;
         fdt.property_u32("reg", hart)?;
         fdt.property_string("status", "okay")?;

@@ -872,7 +872,7 @@ pub fn set_next_mode(mode: Mode) {
                 sstatus = in(reg) sstatus,
             );
             #[cfg(feature = "hypervisor")]
-            asm!("csrc hstatus, {0}", in(reg) (1usize << 7));
+            hv::csr::set_guest_mode(false);
         },
         Mode::Kernel => unsafe {
             let mut sstatus: usize;
@@ -886,7 +886,7 @@ pub fn set_next_mode(mode: Mode) {
                 sstatus = in(reg) sstatus,
             );
             #[cfg(feature = "hypervisor")]
-            asm!("csrc hstatus, {0}", in(reg) (1usize << 7));
+            hv::csr::set_guest_mode(false);
         },
         Mode::GuestUser => unsafe {
             if cfg!(feature = "hypervisor") {
@@ -900,7 +900,8 @@ pub fn set_next_mode(mode: Mode) {
                     "csrw sstatus, {sstatus}",
                     sstatus = in(reg) sstatus,
                 );
-                asm!("csrs hstatus, {0}", in(reg) (1usize << 7));
+                #[cfg(feature = "hypervisor")]
+                hv::csr::set_guest_mode(true);
             } else {
                 panic!("Guest mode not supported without hypervisor feature");
             }
@@ -917,7 +918,8 @@ pub fn set_next_mode(mode: Mode) {
                     "csrw sstatus, {sstatus}",
                     sstatus = in(reg) sstatus,
                 );
-                asm!("csrs hstatus, {0}", in(reg) (1usize << 7));
+                #[cfg(feature = "hypervisor")]
+                hv::csr::set_guest_mode(true);
             } else {
                 panic!("Guest mode not supported without hypervisor feature");
             }
