@@ -109,8 +109,6 @@ interrupt controllers and PCI configuration space, and does not run AML.
 
 ## What x86-64 lacks
 
-- An entropy source, so `sshd` refuses to start. The virtio-rng driver has no
-  PCI transport.
 - ELF thread-local storage in native programs. `exec` refuses such a program.
 - The Linux ABI for x86-64 programs. The ABI modules build, but none of them
   recognizes an x86-64 binary.

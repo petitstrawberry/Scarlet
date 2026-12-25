@@ -24,6 +24,7 @@ use alloc::{boxed::Box, collections::VecDeque, vec};
 
 use crate::drivers::virtio::{
     device::VirtioDevice,
+    pci::VirtioPciTransport,
     queue::{DescriptorFlag, VirtQueue},
 };
 use crate::environment::PAGE_SIZE;
@@ -40,6 +41,8 @@ const RNG_BUFFER_SIZE: usize = 256;
 pub struct VirtioRngDevice {
     /// Base memory address for MMIO access
     base_addr: usize,
+    /// PCI register blocks, for a device on the PCI transport
+    pci_transport: Option<VirtioPciTransport>,
     /// VirtIO queue for random number requests
     virtqueues: IrqSpinLock<[VirtQueue<'static>; 1]>,
     /// Internal buffer for random data
@@ -61,8 +64,26 @@ impl VirtioRngDevice {
     ///
     /// A new VirtioRngDevice instance
     pub fn new(base_addr: usize) -> Self {
+        Self::new_with_transport(base_addr, None)
+    }
+
+    /// Create a VirtIO RNG device on the PCI transport
+    ///
+    /// # Arguments
+    ///
+    /// * `transport` - Mapped VirtIO PCI register blocks
+    ///
+    /// # Returns
+    ///
+    /// A new VirtioRngDevice instance
+    pub fn new_pci(transport: VirtioPciTransport) -> Self {
+        Self::new_with_transport(transport.common_cfg, Some(transport))
+    }
+
+    fn new_with_transport(base_addr: usize, pci_transport: Option<VirtioPciTransport>) -> Self {
         let mut device = Self {
             base_addr,
+            pci_transport,
             virtqueues: IrqSpinLock::new([VirtQueue::new(8)]), // Small queue is sufficient for RNG
             buffer: IrqSpinLock::new(VecDeque::with_capacity(RNG_BUFFER_SIZE)),
             features: IrqRwSpinLock::new(0),
@@ -133,8 +154,8 @@ impl VirtioRngDevice {
         }
 
         // Process completed request
-        let completed_desc = match queue.pop() {
-            Some(idx) => idx,
+        let (completed_desc, used_len) = match queue.pop_used() {
+            Some(used) => used,
             None => {
                 queue.free_desc(desc_idx);
                 return Err("No response from device");
@@ -146,11 +167,12 @@ impl VirtioRngDevice {
             return Err("Invalid descriptor index");
         }
 
-        // Copy data to internal buffer
-        let bytes_received = queue.desc[desc_idx].len as usize;
+        // Copy data to internal buffer. The device may write fewer bytes than
+        // requested, and the rest of the page is not random.
+        let bytes_received = (used_len as usize).min(RNG_BUFFER_SIZE);
         let mut buffer = self.buffer.lock();
         unsafe {
-            for i in 0..bytes_received.min(RNG_BUFFER_SIZE) {
+            for i in 0..bytes_received {
                 buffer.push_back(*data_ptr.add(i));
             }
         }
@@ -216,6 +238,10 @@ impl EntropySource for VirtioRngDevice {
 }
 
 impl VirtioDevice for VirtioRngDevice {
+    fn pci_transport(&self) -> Option<VirtioPciTransport> {
+        self.pci_transport
+    }
+
     fn get_base_addr(&self) -> usize {
         self.base_addr
     }
@@ -260,5 +286,20 @@ impl VirtioDevice for VirtioRngDevice {
         // VirtIO RNG doesn't have device-specific features in the base spec
         // Return 0 to indicate no additional features are requested
         0
+    }
+}
+
+/// tools/test_x86_64.sh limits the device to 64 bytes for each request, fewer
+/// than the driver asks for.
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test_case]
+fn random_bytes_are_only_those_the_device_wrote() {
+    let mut bytes = [0u8; 1024];
+    assert_eq!(
+        crate::random::RandomManager::get_random_bytes(&mut bytes),
+        bytes.len()
+    );
+    for run in bytes.windows(16) {
+        assert!(run.iter().any(|byte| *byte != run[0]));
     }
 }

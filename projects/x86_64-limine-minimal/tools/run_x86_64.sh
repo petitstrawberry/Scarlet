@@ -114,4 +114,5 @@ qemu-system-x86_64 \
     -device virtio-blk-pci,drive=boot,bootindex=0 \
     -netdev user,id=net0 \
     -device virtio-net-pci,netdev=net0 \
+    -device virtio-rng-pci \
     "${QEMU_ARGS[@]}" "${EXTRA_ARGS[@]}"

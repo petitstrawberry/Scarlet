@@ -96,6 +96,8 @@ qemu-system-riscv64 \
     -device virtio-rng-device,bus=virtio-mmio-bus.5
 ```
 
+PCIバスのあるマシン（x86-64のQ35など）では、代わりに`-device virtio-rng-pci`を追加します。
+
 ### Device Registration
 
 デバイスは自動的に検出され、カーネルのRandomManagerに登録されます。最初のRNGデバイスで `/dev/random` が作成されます。
