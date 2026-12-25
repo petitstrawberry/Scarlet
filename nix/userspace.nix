@@ -156,7 +156,7 @@ let
         throw "no Nix build for the ${slug} app recipe (${parsed.build.kind})"
     }/${slug}.app";
 
-  skkDictionary = pkgs.runCommand "SKK-JISYO.L" { nativeBuildInputs = [ pkgs.libiconv ]; } ''
+  skkDictionary = pkgs.runCommand "SKK-JISYO.L" { nativeBuildInputs = [ pkgs.iconv ]; } ''
     iconv -f EUC-JP -t UTF-8 ${
       pkgs.fetchurl {
         url = "https://raw.githubusercontent.com/skk-dev/dict/0a164e6b990c5eb5b59eb7d8789f08865dc2f644/SKK-JISYO.L";
