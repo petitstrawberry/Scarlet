@@ -24,6 +24,7 @@ use alloc::{boxed::Box, collections::VecDeque, vec};
 
 use crate::drivers::virtio::{
     device::VirtioDevice,
+    pci::VirtioPciTransport,
     queue::{DescriptorFlag, VirtQueue},
 };
 use crate::environment::PAGE_SIZE;
@@ -40,6 +41,8 @@ const RNG_BUFFER_SIZE: usize = 256;
 pub struct VirtioRngDevice {
     /// Base memory address for MMIO access
     base_addr: usize,
+    /// PCI register blocks, for a device on the PCI transport
+    pci_transport: Option<VirtioPciTransport>,
     /// VirtIO queue for random number requests
     virtqueues: IrqSpinLock<[VirtQueue<'static>; 1]>,
     /// Internal buffer for random data
@@ -61,8 +64,26 @@ impl VirtioRngDevice {
     ///
     /// A new VirtioRngDevice instance
     pub fn new(base_addr: usize) -> Self {
+        Self::new_with_transport(base_addr, None)
+    }
+
+    /// Create a VirtIO RNG device on the PCI transport
+    ///
+    /// # Arguments
+    ///
+    /// * `transport` - Mapped VirtIO PCI register blocks
+    ///
+    /// # Returns
+    ///
+    /// A new VirtioRngDevice instance
+    pub fn new_pci(transport: VirtioPciTransport) -> Self {
+        Self::new_with_transport(transport.common_cfg, Some(transport))
+    }
+
+    fn new_with_transport(base_addr: usize, pci_transport: Option<VirtioPciTransport>) -> Self {
         let mut device = Self {
             base_addr,
+            pci_transport,
             virtqueues: IrqSpinLock::new([VirtQueue::new(8)]), // Small queue is sufficient for RNG
             buffer: IrqSpinLock::new(VecDeque::with_capacity(RNG_BUFFER_SIZE)),
             features: IrqRwSpinLock::new(0),
@@ -216,6 +237,10 @@ impl EntropySource for VirtioRngDevice {
 }
 
 impl VirtioDevice for VirtioRngDevice {
+    fn pci_transport(&self) -> Option<VirtioPciTransport> {
+        self.pci_transport
+    }
+
     fn get_base_addr(&self) -> usize {
         self.base_addr
     }

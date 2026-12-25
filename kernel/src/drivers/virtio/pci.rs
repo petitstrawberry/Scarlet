@@ -1,7 +1,7 @@
 //! VirtIO PCI transport support.
 //!
-//! This module discovers modern VirtIO PCI capabilities and binds PCI block
-//! and GPU devices to the existing VirtIO device implementations.
+//! This module discovers modern VirtIO PCI capabilities and binds PCI
+//! devices to the existing VirtIO device implementations.
 
 extern crate alloc;
 
@@ -29,6 +29,7 @@ use crate::drivers::network::virtio_net::VirtioNetDevice;
 use crate::drivers::virtio::next_block_device_name;
 #[cfg(feature = "network")]
 use crate::drivers::virtio::next_net_device_name;
+use crate::drivers::virtio_rng::VirtioRngDevice;
 use crate::drivers::virtio_snd::{VirtioSndDevice, register_audio_device};
 use crate::drivers::virtio_video::VirtioVideoDevice;
 use crate::interrupt::{InterruptId, InterruptManager};
@@ -59,6 +60,8 @@ const VIRTIO_PCI_TRANSITIONAL_NET_DEVICE_ID: u16 = 0x1000;
 const VIRTIO_PCI_MODERN_NET_DEVICE_ID: u16 = 0x1041;
 const VIRTIO_PCI_TRANSITIONAL_BLOCK_DEVICE_ID: u16 = 0x1001;
 const VIRTIO_PCI_MODERN_BLOCK_DEVICE_ID: u16 = 0x1042;
+const VIRTIO_PCI_TRANSITIONAL_RNG_DEVICE_ID: u16 = 0x1005;
+const VIRTIO_PCI_MODERN_RNG_DEVICE_ID: u16 = 0x1044;
 const VIRTIO_PCI_TRANSITIONAL_GPU_DEVICE_ID: u16 = 0x1010;
 const VIRTIO_PCI_MODERN_GPU_DEVICE_ID: u16 = 0x1050;
 const VIRTIO_PCI_MODERN_SOUND_DEVICE_ID: u16 = 0x1059;
@@ -455,6 +458,12 @@ fn probe_virtio_pci(device: &PciDeviceInfo) -> Result<(), &'static str> {
         VIRTIO_PCI_TRANSITIONAL_GPU_DEVICE_ID | VIRTIO_PCI_MODERN_GPU_DEVICE_ID => {
             Err("virtio GPU device requires the gpu feature")
         }
+        VIRTIO_PCI_TRANSITIONAL_RNG_DEVICE_ID | VIRTIO_PCI_MODERN_RNG_DEVICE_ID => {
+            // The driver polls its queue, so INTx stays disabled.
+            let rng = Arc::new(VirtioRngDevice::new_pci(transport));
+            crate::random::RandomManager::register_entropy_source(rng);
+            Ok(())
+        }
         VIRTIO_PCI_MODERN_SOUND_DEVICE_ID => {
             let backend = Arc::new(VirtioSndDevice::new_pci(transport));
             let name = register_audio_device(backend);
@@ -492,6 +501,8 @@ pub(crate) fn register_driver() {
     let mut id_table = vec![
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_TRANSITIONAL_BLOCK_DEVICE_ID),
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_MODERN_BLOCK_DEVICE_ID),
+        PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_TRANSITIONAL_RNG_DEVICE_ID),
+        PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_MODERN_RNG_DEVICE_ID),
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_TRANSITIONAL_GPU_DEVICE_ID),
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_MODERN_GPU_DEVICE_ID),
         PciDeviceId::new(vendor::REDHAT, VIRTIO_PCI_MODERN_SOUND_DEVICE_ID),
