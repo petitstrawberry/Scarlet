@@ -20,16 +20,15 @@ fn main() {
         println!("cargo:rustc-cfg=scheduler");
     }
 
-    // `guest_spaces`: a task can run guest code in another address space, and
-    // the kernel hands the guest's traps back to it (`guest_space`). A hosted
-    // kernel whose guests live in worker processes, or in its own, has no
-    // second address space to give a task.
-    println!("cargo::rustc-check-cfg=cfg(guest_spaces)");
+    // `address_spaces`: a task can enter an address space other than its own
+    // (`address_space`). A hosted kernel whose guests live in worker processes,
+    // or in its own, has no second address space to give a task.
+    println!("cargo::rustc-check-cfg=cfg(address_spaces)");
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let one_space = feature("HOSTED") && matches!(os.as_str(), "linux" | "ios");
     if arch == "aarch64" && !feature("UNIKERNEL") && !one_space {
-        println!("cargo:rustc-cfg=guest_spaces");
+        println!("cargo:rustc-cfg=address_spaces");
     }
 
     // `terminal`: objects can be terminals (line discipline, controlling

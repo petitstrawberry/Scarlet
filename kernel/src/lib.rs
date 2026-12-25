@@ -284,6 +284,8 @@
 #![reexport_test_harness_main = "test_main"]
 
 pub mod abi;
+#[cfg(address_spaces)]
+pub mod address_space;
 pub mod arch;
 pub mod boot;
 pub mod breadcrumb;
@@ -294,8 +296,6 @@ pub mod earlyfb;
 pub mod environment;
 pub mod executor;
 pub mod fs;
-#[cfg(guest_spaces)]
-pub mod guest_space;
 #[cfg(feature = "hosted")]
 pub mod hosted;
 #[cfg(feature = "hypervisor")]

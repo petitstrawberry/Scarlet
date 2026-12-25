@@ -2135,14 +2135,14 @@ fn request_remote_reschedule(target_cpu: usize) {
 }
 
 /// Interrupt `target_cpu`, if it is another CPU, so that it leaves a guest.
-#[cfg(any(feature = "hypervisor", guest_spaces))]
+#[cfg(feature = "hypervisor")]
 pub fn kick_guest_cpu(target_cpu: usize) {
     request_remote_reschedule(target_cpu);
 }
 
-/// Have a task that runs a guest on another CPU return to the kernel, after a
-/// signal has been queued for it.
-#[cfg(feature = "hypervisor")]
+/// Have a task that runs on another CPU, in a guest or at user level, return to
+/// the kernel, after a signal or a request has been recorded for it.
+#[cfg(any(feature = "hypervisor", address_spaces))]
 pub fn interrupt_running_task(task: &Task) {
     let cpu = task.running_cpu.load(Ordering::SeqCst);
     if cpu != NO_CPU {
@@ -6045,11 +6045,11 @@ pub fn process_pending_events_before_user_return(trapframe: &mut Trapframe) {
         current_task.park_for_group_exit(trapframe);
     }
 
-    // An event acts on the task's own registers, not on those of a guest it
-    // runs: it comes with the end of that run.
-    #[cfg(guest_spaces)]
-    let deliver = !crate::guest_space::stays_in_guest(&current_task, trapframe);
-    #[cfg(not(guest_spaces))]
+    // An event acts on the task's own registers, not on those it has in an
+    // address space it entered: it comes once the task has left.
+    #[cfg(address_spaces)]
+    let deliver = !crate::address_space::stays_inside(&current_task, trapframe);
+    #[cfg(not(address_spaces))]
     let deliver = true;
     if deliver {
         match current_task.process_pending_events() {

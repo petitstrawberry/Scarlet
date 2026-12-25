@@ -158,9 +158,9 @@ pub(super) enum InterruptTarget {
     /// The vCPU the permit names.
     #[cfg(target_os = "macos")]
     Hvf,
-    /// A host guest space, whose slots are this kernel's CPUs.
+    /// The thread of the CPU the permit names.
     #[cfg(target_os = "scarlet")]
-    HostSpace(Arc<scarlet_hosted_runtime::scarlet::GuestSpace>),
+    HostThread,
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -181,7 +181,7 @@ impl InterruptTarget {
             #[cfg(target_os = "macos")]
             Self::Hvf => hvf::kick_permit(permit),
             #[cfg(target_os = "scarlet")]
-            Self::HostSpace(space) => scarlet::kick(space, permit.vcpu),
+            Self::HostThread => scarlet::kick(permit.vcpu),
         }
     }
 
@@ -410,7 +410,7 @@ impl Image {
         if super::execution_backend() == super::ExecutionBackend::Hvf {
             return false;
         }
-        // A guest space keeps the host's own page tables: the same holds.
+        // The host resolves faults in its own page tables: the same holds.
         !cfg!(target_os = "scarlet")
     }
 
@@ -984,10 +984,10 @@ pub fn enter(tf: &mut Trapframe) -> ! {
                 let owner = id.and_then(scheduler::get_task_by_id).map(|task| (task.get_id(),task.running_cpu.load(Ordering::SeqCst),task.get_state()));
                 panic!("No owned user Task on vCPU {cpu}, current={id:?} owner={owner:?}, guest pc={:#x}",tf.elr)
             });
-            // The task's own address space, or the guest space it is in.
-            #[cfg(guest_spaces)]
-            let vm = crate::guest_space::active_vm(&task);
-            #[cfg(not(guest_spaces))]
+            // The task's own address space, or the one it has entered.
+            #[cfg(address_spaces)]
+            let vm = crate::address_space::active_vm(&task);
+            #[cfg(not(address_spaces))]
             let vm = task.vm_manager.clone();
             let result = vm.hosted_image().run(&vm, &task, tf);
             match result {

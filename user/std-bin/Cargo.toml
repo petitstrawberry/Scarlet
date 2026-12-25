@@ -23,8 +23,8 @@ name = "power-info"
 path = "src/power_info.rs"
 
 [[bin]]
-name = "guest-space-test"
-path = "src/guest_space_test.rs"
+name = "address-space-test"
+path = "src/address_space_test.rs"
 
 [[bin]]
 name = "abi-run"

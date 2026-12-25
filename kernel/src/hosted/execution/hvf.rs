@@ -725,7 +725,7 @@ pub(super) fn run(
         // choosing the CPU until the guest has stopped and the permit is
         // returned, so the permit names the CPU (and vCPU) that runs it.
         let irq = crate::sync::irq_guard::IrqGuard::new();
-        if !crate::guest_space::publish_entry(task) {
+        if !crate::address_space::may_return_to_user(task) {
             return Ok(GuestRun::Resume);
         }
         let cpu = crate::arch::get_cpu().get_cpuid();

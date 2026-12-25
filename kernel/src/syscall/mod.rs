@@ -282,21 +282,21 @@ fn sys_shv_vcpu_run(tf: &mut Trapframe) -> usize {
     usize::MAX
 }
 
-#[cfg(guest_spaces)]
-use crate::guest_space::{
-    sys_guest_space_create, sys_guest_space_interrupt, sys_guest_space_map, sys_guest_space_run,
-    sys_guest_space_unmap,
+#[cfg(address_spaces)]
+use crate::address_space::{
+    sys_address_space_create, sys_address_space_enter, sys_address_space_leave,
+    sys_address_space_map, sys_address_space_unmap,
 };
 
-#[cfg(not(guest_spaces))]
-use self::guest_space_stubs::{
-    sys_guest_space_create, sys_guest_space_interrupt, sys_guest_space_map, sys_guest_space_run,
-    sys_guest_space_unmap,
+#[cfg(not(address_spaces))]
+use self::address_space_stubs::{
+    sys_address_space_create, sys_address_space_enter, sys_address_space_leave,
+    sys_address_space_map, sys_address_space_unmap,
 };
 
-/// Guest address spaces are not implemented for this architecture or image.
-#[cfg(not(guest_spaces))]
-mod guest_space_stubs {
+/// Entering address spaces is not implemented for this architecture or image.
+#[cfg(not(address_spaces))]
+mod address_space_stubs {
     use crate::{arch::Trapframe, task::mytask};
 
     pub(super) fn unsupported(tf: &mut Trapframe) -> usize {
@@ -304,11 +304,11 @@ mod guest_space_stubs {
         usize::MAX
     }
 
-    pub(super) use self::unsupported as sys_guest_space_create;
-    pub(super) use self::unsupported as sys_guest_space_map;
-    pub(super) use self::unsupported as sys_guest_space_unmap;
-    pub(super) use self::unsupported as sys_guest_space_run;
-    pub(super) use self::unsupported as sys_guest_space_interrupt;
+    pub(super) use self::unsupported as sys_address_space_create;
+    pub(super) use self::unsupported as sys_address_space_map;
+    pub(super) use self::unsupported as sys_address_space_unmap;
+    pub(super) use self::unsupported as sys_address_space_enter;
+    pub(super) use self::unsupported as sys_address_space_leave;
 }
 
 syscall_table! {
@@ -597,12 +597,12 @@ syscall_table! {
     ShvVcpuCreate = 1101 => sys_shv_vcpu_create,
     ShvVcpuRun = 1102 => sys_shv_vcpu_run,
 
-    // === Guest Address Spaces ===
-    GuestSpaceCreate = 1110 => sys_guest_space_create,       // Empty address space for guest code
-    GuestSpaceMap = 1111 => sys_guest_space_map,             // Map shared memory into it
-    GuestSpaceUnmap = 1112 => sys_guest_space_unmap,         // Remove a range
-    GuestSpaceRun = 1113 => sys_guest_space_run,             // Run guest code until it traps
-    GuestSpaceInterrupt = 1114 => sys_guest_space_interrupt, // Stop one of its threads
+    // === Address Spaces ===
+    AddressSpaceCreate = 1110 => sys_address_space_create, // Empty address space
+    AddressSpaceMap = 1111 => sys_address_space_map,       // Map shared memory into it
+    AddressSpaceUnmap = 1112 => sys_address_space_unmap,   // Remove a range
+    AddressSpaceEnter = 1113 => sys_address_space_enter,   // Go on in it until a trap
+    AddressSpaceLeave = 1114 => sys_address_space_leave,   // Have a thread leave
 
     // === Loadable Module Operations ===
     LsmLoad = 1200 => sys_lsm_load,

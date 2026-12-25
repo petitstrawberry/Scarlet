@@ -1,11 +1,11 @@
-//! Guests in the guest address spaces of the Scarlet kernel below.
+//! Guests in address spaces of the Scarlet kernel below.
 //!
 //! The host keeps one address space per Scarlet address space. It caches the
-//! extents the hosted page metadata publishes, as mappings of the shared
-//! memory objects that hold this kernel's RAM. A guest runs on the thread of
-//! its hosted CPU, and its traps come back there as the hardware reported them,
-//! so this kernel needs nothing its host does not offer to its own guests:
-//! hosted kernels can run in each other to any depth.
+//! extents the hosted page metadata publishes, as mappings of the shared memory
+//! objects that hold this kernel's RAM. To run a guest, the thread of a hosted
+//! CPU enters the address space, and comes back with the guest's trap as the
+//! hardware reported it. So this kernel needs nothing its host does not offer
+//! to its own guests: hosted kernels can run in each other to any depth.
 
 use super::{
     Extent, GuestRun, Image, InterruptTarget,
@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     arch::Trapframe,
+    environment::MAX_NUM_CPUS,
     sched::scheduler,
     task::Task,
     vm::{manager::VirtualMemoryManager, vmem::VirtualMemoryPermission as Perm},
@@ -21,11 +22,12 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use scarlet_hosted_runtime::{
     run_gate::{MappingOutcome, RunGate, TaskId, WorkerId},
-    scarlet::{GUEST_EXIT_INTERRUPTED, GUEST_SPACE_SLOTS, GuestMapping, GuestSpace, GuestState},
+    scarlet::{AddressSpace, AddressSpaceMapping, LEAVE_REQUESTED, Thread, ThreadState},
 };
-use std::io;
-
-const _: () = assert!(crate::environment::MAX_NUM_CPUS <= GUEST_SPACE_SLOTS);
+use std::{
+    io,
+    sync::{LazyLock, OnceLock},
+};
 
 const CONDITION_FLAGS: u64 = 0xf000_0000;
 /// ESR_ELx.EC of a trapped WFI or WFE.
@@ -33,8 +35,7 @@ const WAIT_CLASS: u64 = 0x01;
 
 /// The host's address space for an [`Image`].
 pub(in crate::hosted) struct Space {
-    host: Arc<GuestSpace>,
-    interrupts: Arc<InterruptTarget>,
+    host: Arc<AddressSpace>,
     publication: Publication,
     gate: Arc<RunGate>,
 }
@@ -42,10 +43,8 @@ pub(in crate::hosted) struct Space {
 impl Space {
     fn new(asid: u16) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let host = Arc::new(GuestSpace::new()?);
         Ok(Self {
-            interrupts: Arc::new(InterruptTarget::HostSpace(host.clone())),
-            host,
+            host: Arc::new(AddressSpace::new()?),
             publication: Publication::default(),
             gate: Arc::new(RunGate::new(WorkerId {
                 address_space: asid as usize,
@@ -63,9 +62,7 @@ impl Space {
         let parked = if removed.is_empty() && !self.publication.resync_code {
             None
         } else {
-            Some(publication::park(&self.gate, |permit| {
-                kick(&self.host, permit.vcpu)
-            })?)
+            Some(publication::park(&self.gate, |permit| kick(permit.vcpu))?)
         };
         // Neighbours go in one call.
         let mut gone: Option<(usize, usize)> = None;
@@ -100,7 +97,7 @@ impl Space {
                 extent.pa,
                 extent.len,
                 |backing, offset, _, len| {
-                    mappings.push(GuestMapping {
+                    mappings.push(AddressSpaceMapping {
                         address,
                         length: len as u64,
                         offset: offset as u64,
@@ -132,14 +129,27 @@ fn synchronize_code(extent: &Extent) -> io::Result<()> {
     })
 }
 
-/// Stop the guest that runs, or is about to, on hosted CPU `cpu` in `space`.
-pub(super) fn kick(space: &GuestSpace, cpu: usize) {
-    space.interrupt(cpu).expect("A hosted CPU has a guest slot");
+/// The threads of the hosted CPUs.
+static THREADS: [OnceLock<Thread>; MAX_NUM_CPUS] = [const { OnceLock::new() }; MAX_NUM_CPUS];
+static INTERRUPTS: LazyLock<Arc<InterruptTarget>> =
+    LazyLock::new(|| Arc::new(InterruptTarget::HostThread));
+
+/// The calling thread is hosted CPU `cpu` from now on.
+pub(in crate::hosted) fn bind_cpu(cpu: usize) {
+    THREADS[cpu]
+        .set(Thread::current())
+        .expect("A hosted CPU keeps its thread");
+}
+
+/// Stop the guest that runs, or is about to, on hosted CPU `cpu`.
+pub(super) fn kick(cpu: usize) {
+    let thread = THREADS[cpu].get().expect("A hosted CPU has a thread");
+    thread.leave().expect("The thread of a hosted CPU lives");
 }
 
 pub(super) fn quiesce(image: &Image) {
     if let Some(space) = image.host_space.read().unwrap().as_ref() {
-        publication::quiesce(&space.gate, |permit| kick(&space.host, permit.vcpu));
+        publication::quiesce(&space.gate, |permit| kick(permit.vcpu));
     }
 }
 
@@ -164,7 +174,7 @@ pub(super) fn run(
     task: &Task,
     tf: &mut Trapframe,
 ) -> io::Result<GuestRun> {
-    let (permit, gate, host, interrupts, _irq) = {
+    let (permit, gate, host, _irq) = {
         // Shared: entries of other threads proceed together; a change to the
         // mappings (exclusive) waits for them, and stops the running ones.
         let _transaction = vm.mapping_transaction_shared();
@@ -183,10 +193,10 @@ pub(super) fn run(
         }
         let space = image.host_space.read().unwrap();
         let space = space.as_ref().unwrap();
-        // The permit names the CPU whose slot the guest runs in: stay on it
+        // The permit names the CPU whose thread runs the guest: stay on it
         // until the guest has stopped.
         let irq = crate::sync::irq_guard::IrqGuard::new();
-        if !crate::guest_space::publish_entry(task) {
+        if !crate::address_space::may_return_to_user(task) {
             return Ok(GuestRun::Resume);
         }
         let id = task.get_id();
@@ -202,22 +212,16 @@ pub(super) fn run(
             .map_err(|error| {
                 io::Error::other(alloc::format!("Address space cannot admit Task: {error:?}"))
             })?;
-        (
-            permit,
-            space.gate.clone(),
-            space.host.clone(),
-            space.interrupts.clone(),
-            irq,
-        )
+        (permit, space.gate.clone(), space.host.clone(), irq)
     };
     let mut state = load(task, tf);
-    super::super::interrupts::guest_entered(permit, Arc::downgrade(&interrupts));
-    let result = host.run(permit.vcpu, &mut state);
+    super::super::interrupts::guest_entered(permit, Arc::downgrade(&INTERRUPTS));
+    let result = host.enter(&mut state);
     super::super::interrupts::guest_stopped(permit);
     gate.acknowledge_stop(permit);
     result?;
     store(task, tf, &state);
-    let interrupted = state.exit == GUEST_EXIT_INTERRUPTED;
+    let interrupted = state.reason == LEAVE_REQUESTED;
     let waits = !interrupted && state.syndrome >> 26 == WAIT_CLASS;
     if waits {
         // As on a CPU with nothing to wait for: a yield.
@@ -231,8 +235,8 @@ pub(super) fn run(
     })
 }
 
-fn load(task: &Task, tf: &Trapframe) -> GuestState {
-    let mut state = GuestState::new();
+fn load(task: &Task, tf: &Trapframe) -> ThreadState {
+    let mut state = ThreadState::new();
     state.x = tf.regs.reg.map(|value| value as u64);
     state.sp = tf.sp;
     state.pc = tf.elr;
@@ -248,7 +252,7 @@ fn load(task: &Task, tf: &Trapframe) -> GuestState {
     state
 }
 
-fn store(task: &Task, tf: &mut Trapframe, state: &GuestState) {
+fn store(task: &Task, tf: &mut Trapframe, state: &ThreadState) {
     tf.regs.reg = state.x.map(|value| value as usize);
     tf.sp = state.sp;
     tf.elr = state.pc;

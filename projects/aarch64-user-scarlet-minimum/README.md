@@ -1,7 +1,7 @@
 # AArch64 Scarlet hosted Scarlet, minimum project
 
-This BSP boots Scarlet as a program on AArch64 Scarlet. The host kernel runs
-its user tasks in [guest address spaces](../../docs/architecture/user-mode-kernel.md#scarlet-as-the-host),
+This BSP boots Scarlet as a program on AArch64 Scarlet. It runs its
+user tasks by [entering address spaces of the host](../../docs/architecture/user-mode-kernel.md#scarlet-as-the-host),
 so it needs no virtualization hardware, and the hosted kernel can run this
 program again. It has a writable ext2 root and a console on its standard input
 and output.
@@ -37,5 +37,5 @@ scarlet --memory 512 /boot/initramfs.cpio /boot/root.ext2 \
     /bin/scarlet --memory 128 /boot/initramfs.cpio /boot/root.ext2 /bin/hello
 ```
 
-`guest-space-test` from `user/std-bin` checks the guest address spaces of the
-kernel it runs on, whether that kernel is hosted or not.
+`address-space-test` from `user/std-bin` checks these system calls of the kernel
+it runs on, whether that kernel is hosted or not.

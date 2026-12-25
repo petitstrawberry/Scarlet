@@ -25,6 +25,8 @@ impl CpuBinding {
             .map_err(|_| "Logical CPU is already bound")?;
         crate::arch::aarch64::init_host_cpu(id);
         cpu_binding::bind(id);
+        #[cfg(target_os = "scarlet")]
+        super::execution::scarlet::bind_cpu(id);
         Ok(Self {
             id,
             _thread: PhantomData,

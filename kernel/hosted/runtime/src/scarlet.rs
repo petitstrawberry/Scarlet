@@ -1,12 +1,10 @@
-//! Scarlet as the host: its shared memory objects and guest address spaces.
+//! Scarlet as the host: its shared memory objects and address spaces.
 //!
-//! A guest runs in an address space the host keeps for it, on the thread that
-//! asks for it, so there is neither a worker process nor a rewritten
-//! instruction. The host may itself be a hosted kernel.
+//! A guest runs on the thread that asks for it, which enters the address space
+//! the host keeps for the guest and comes back with its traps. So there is
+//! neither a worker process nor a rewritten instruction. The host may itself be a hosted kernel.
 
-pub use scarlet_abi::guest_space::{
-    GUEST_EXIT_INTERRUPTED, GUEST_SPACE_SLOTS, GuestMapping, GuestState,
-};
+pub use scarlet_abi::address_space::{AddressSpaceMapping, LEAVE_REQUESTED, ThreadState};
 use scarlet_sys::{Syscall, syscall0, syscall1, syscall2, syscall3, syscall6};
 use std::{ffi::c_void, io, ptr::NonNull};
 
@@ -18,7 +16,7 @@ const MAP_PRIVATE: usize = 0x02;
 const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
 
-/// `GuestSpaceMap` takes at most this many mappings.
+/// `AddressSpaceMap` takes at most this many mappings.
 const MAP_BATCH: usize = 1024;
 
 fn check(result: usize, operation: &str) -> io::Result<usize> {
@@ -47,7 +45,7 @@ impl Backing {
         check(handle, "SharedMemoryCreate").map(|handle| Self(Handle(handle)))
     }
 
-    /// The object's handle, for a [`GuestMapping`].
+    /// The object's handle, for an [`AddressSpaceMapping`].
     pub fn handle(&self) -> u32 {
         self.0.0 as u32
     }
@@ -129,31 +127,31 @@ pub fn random(buffer: &mut [u8]) -> usize {
     if count > buffer.len() { 0 } else { count }
 }
 
-/// An address space the host runs guest code in.
-pub struct GuestSpace(Handle);
+/// An address space of the host for guest code.
+pub struct AddressSpace(Handle);
 
-impl GuestSpace {
+impl AddressSpace {
     pub fn new() -> io::Result<Self> {
         // SAFETY: no arguments.
         check(
-            unsafe { syscall0(Syscall::GuestSpaceCreate) },
-            "GuestSpaceCreate",
+            unsafe { syscall0(Syscall::AddressSpaceCreate) },
+            "AddressSpaceCreate",
         )
         .map(|handle| Self(Handle(handle)))
     }
 
-    pub fn map(&self, mappings: &[GuestMapping]) -> io::Result<()> {
+    pub fn map(&self, mappings: &[AddressSpaceMapping]) -> io::Result<()> {
         for batch in mappings.chunks(MAP_BATCH) {
             // SAFETY: the array lives across the call.
             let result = unsafe {
                 syscall3(
-                    Syscall::GuestSpaceMap,
+                    Syscall::AddressSpaceMap,
                     self.0.0,
                     batch.as_ptr().expose_provenance(),
                     batch.len(),
                 )
             };
-            check(result, "GuestSpaceMap")?;
+            check(result, "AddressSpaceMap")?;
         }
         Ok(())
     }
@@ -161,31 +159,41 @@ impl GuestSpace {
     /// Once this returns, no guest thread can use what the range mapped.
     pub fn unmap(&self, address: usize, len: usize) -> io::Result<()> {
         // SAFETY: this changes only the guest's address space.
-        let result = unsafe { syscall3(Syscall::GuestSpaceUnmap, self.0.0, address, len) };
-        check(result, "GuestSpaceUnmap").map(|_| ())
+        let result = unsafe { syscall3(Syscall::AddressSpaceUnmap, self.0.0, address, len) };
+        check(result, "AddressSpaceUnmap").map(|_| ())
     }
 
-    /// Run the guest that `state` describes on this thread until it traps or
-    /// `slot` is interrupted.
-    pub fn run(&self, slot: usize, state: &mut GuestState) -> io::Result<()> {
+    /// Go on with the registers of `state` in this address space, until a trap
+    /// there or [`Thread::leave`] ends it.
+    pub fn enter(&self, state: &mut ThreadState) -> io::Result<()> {
         // SAFETY: the state is exclusively borrowed across the call, and the
         // guest can reach nothing of this process but the objects mapped.
         let result = unsafe {
-            syscall3(
-                Syscall::GuestSpaceRun,
+            syscall2(
+                Syscall::AddressSpaceEnter,
                 self.0.0,
-                slot,
-                (state as *mut GuestState).expose_provenance(),
+                (state as *mut ThreadState).expose_provenance(),
             )
         };
-        check(result, "GuestSpaceRun").map(|_| ())
+        check(result, "AddressSpaceEnter").map(|_| ())
+    }
+}
+
+/// A thread of this process, by the host's ID for it.
+#[derive(Clone, Copy, Debug)]
+pub struct Thread(usize);
+
+impl Thread {
+    pub fn current() -> Self {
+        // SAFETY: no arguments. Scarlet answers with the ID of the thread.
+        Self(unsafe { syscall0(Syscall::Getpid) })
     }
 
-    /// Stop the run in `slot`, or the next one that begins there.
-    pub fn interrupt(&self, slot: usize) -> io::Result<()> {
+    /// Have it leave the address space it is in, or the next one it enters.
+    pub fn leave(self) -> io::Result<()> {
         // SAFETY: no pointer arguments.
-        let result = unsafe { syscall2(Syscall::GuestSpaceInterrupt, self.0.0, slot) };
-        check(result, "GuestSpaceInterrupt").map(|_| ())
+        let result = unsafe { syscall1(Syscall::AddressSpaceLeave, self.0) };
+        check(result, "AddressSpaceLeave").map(|_| ())
     }
 }
 

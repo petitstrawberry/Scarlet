@@ -50,9 +50,9 @@ pub enum KernelObject {
     /// GPU child capability object with optional control, mapping, and readiness capabilities.
     #[cfg(feature = "gpu")]
     Gpu(Arc<dyn GpuObject>),
-    /// An address space for guest code (see [`crate::guest_space`]).
-    #[cfg(guest_spaces)]
-    GuestSpace(Arc<crate::guest_space::GuestSpace>),
+    /// An address space that tasks can enter (see [`crate::address_space`]).
+    #[cfg(address_spaces)]
+    AddressSpace(Arc<crate::address_space::AddressSpace>),
     #[cfg(feature = "hypervisor")]
     HypervisorVm(hypervisor::VmRef),
     #[cfg(feature = "hypervisor")]
@@ -316,8 +316,8 @@ impl<'a> KernelObjectRef<'a> {
             KernelObject::VfsView(_) => "VfsView",
             #[cfg(feature = "network")]
             KernelObject::Socket(_) => "Socket",
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => "GuestSpace",
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => "AddressSpace",
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => "HypervisorVm",
             #[cfg(feature = "hypervisor")]
@@ -520,8 +520,8 @@ impl KernelObject {
             KernelObject::VfsView(_) => "VfsView",
             #[cfg(feature = "network")]
             KernelObject::Socket(_) => "Socket",
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => "GuestSpace",
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => "AddressSpace",
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => "HypervisorVm",
             #[cfg(feature = "hypervisor")]
@@ -678,8 +678,8 @@ impl KernelObject {
             | KernelObject::ShieldPolicy(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => None,
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => None,
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => None,
             #[cfg(feature = "hypervisor")]
@@ -731,8 +731,8 @@ impl KernelObject {
             | KernelObject::ShieldPolicy(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => None,
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => None,
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => None,
             #[cfg(feature = "hypervisor")]
@@ -783,8 +783,8 @@ impl KernelObject {
             | KernelObject::ShieldPolicy(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => None,
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => None,
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => None,
             #[cfg(feature = "hypervisor")]
@@ -834,8 +834,8 @@ impl KernelObject {
             | KernelObject::ShieldPolicy(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => None,
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => None,
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => None,
             #[cfg(feature = "hypervisor")]
@@ -924,8 +924,8 @@ impl KernelObject {
             | KernelObject::ShieldPolicy(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => None,
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => None,
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => None,
             #[cfg(feature = "hypervisor")]
@@ -976,8 +976,8 @@ impl KernelObject {
             | KernelObject::ShieldPolicy(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => None,
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => None,
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(vm) => {
                 let control_ops: &dyn ControlOps = vm.as_ref();
@@ -1035,8 +1035,8 @@ impl KernelObject {
             | KernelObject::ShieldPolicy(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => None,
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => None,
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => None,
             #[cfg(feature = "hypervisor")]
@@ -1090,8 +1090,8 @@ impl KernelObject {
             | KernelObject::ShieldPolicy(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => None,
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => None,
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => None,
             #[cfg(feature = "hypervisor")]
@@ -1128,8 +1128,8 @@ impl KernelObject {
                     gpu: Arc::clone(gpu),
                 }) as Arc<dyn MemoryMappingOps>
             }),
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => None,
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => None,
             #[cfg(feature = "hypervisor")]
@@ -1213,8 +1213,8 @@ impl KernelObject {
             | KernelObject::ShieldPolicy(_)
             | KernelObject::Environment(_)
             | KernelObject::VfsView(_) => None,
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(_) => None,
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(_) => None,
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(_) => None,
             #[cfg(feature = "hypervisor")]
@@ -1261,8 +1261,8 @@ impl KernelObject {
             }
             KernelObject::Environment(env) => KernelObject::Environment(env.clone()),
             KernelObject::VfsView(view) => KernelObject::VfsView(view.clone()),
-            #[cfg(guest_spaces)]
-            KernelObject::GuestSpace(space) => KernelObject::GuestSpace(Arc::clone(space)),
+            #[cfg(address_spaces)]
+            KernelObject::AddressSpace(space) => KernelObject::AddressSpace(Arc::clone(space)),
             #[cfg(feature = "hypervisor")]
             KernelObject::HypervisorVm(vm) => KernelObject::HypervisorVm(Arc::clone(vm)),
             #[cfg(feature = "hypervisor")]
@@ -1307,8 +1307,8 @@ impl Clone for KernelObject {
                 }
                 KernelObject::Environment(env) => KernelObject::Environment(env.clone()),
                 KernelObject::VfsView(view) => KernelObject::VfsView(view.clone()),
-                #[cfg(guest_spaces)]
-                KernelObject::GuestSpace(space) => KernelObject::GuestSpace(Arc::clone(space)),
+                #[cfg(address_spaces)]
+                KernelObject::AddressSpace(space) => KernelObject::AddressSpace(Arc::clone(space)),
                 #[cfg(feature = "hypervisor")]
                 KernelObject::HypervisorVm(vm) => KernelObject::HypervisorVm(Arc::clone(vm)),
                 #[cfg(feature = "hypervisor")]

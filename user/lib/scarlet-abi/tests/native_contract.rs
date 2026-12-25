@@ -301,12 +301,12 @@ fn network_management_v1_layouts() {
 }
 
 #[test]
-fn guest_space_layouts() {
-    assert_layout!(abi::guest_space::GuestState, 832, 16, {
+fn address_space_layouts() {
+    assert_layout!(abi::address_space::ThreadState, 832, 16, {
         x: 0, sp: 248, pc: 256, pstate: 264, tls: 272, fpcr: 280, fpsr: 288,
-        exit: 296, syndrome: 304, address: 312, q: 320,
+        reason: 296, syndrome: 304, address: 312, q: 320,
     });
-    assert_layout!(abi::guest_space::GuestMapping, 32, 8, {
+    assert_layout!(abi::address_space::AddressSpaceMapping, 32, 8, {
         address: 0, length: 8, offset: 16, memory: 24, permissions: 28,
     });
 }
@@ -388,8 +388,8 @@ fn native_syscall_numbers() {
         NetworkForwardingConfigureV1 = 924,
         GetCpuDebugInfo = 997, GetTaskDebugInfo = 998, ProfilerDump = 999,
         Shutdown = 1000, ShvVmCreate = 1100, ShvVcpuCreate = 1101,
-        ShvVcpuRun = 1102, GuestSpaceCreate = 1110, GuestSpaceMap = 1111,
-        GuestSpaceUnmap = 1112, GuestSpaceRun = 1113, GuestSpaceInterrupt = 1114, LsmLoad = 1200, LsmUnload = 1201, LsmList = 1202,
+        ShvVcpuRun = 1102, AddressSpaceCreate = 1110, AddressSpaceMap = 1111,
+        AddressSpaceUnmap = 1112, AddressSpaceEnter = 1113, AddressSpaceLeave = 1114, LsmLoad = 1200, LsmUnload = 1201, LsmList = 1202,
         EnvironmentCreate = 1300, EnvironmentSetRoot = 1301,
         EnvironmentRemoveRoot = 1302, EnvironmentSeal = 1303,
         EnvironmentCurrent = 1304, EnvironmentGetRoot = 1305,

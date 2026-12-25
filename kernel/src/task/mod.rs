@@ -984,9 +984,9 @@ pub struct Task {
     #[cfg(all(feature = "hosted", any(target_os = "linux", target_os = "macos")))]
     pub(crate) hosted_thread: crate::hosted::execution::TaskThread,
     pub vcpu: IrqSpinLock<Vcpu>,
-    /// The guest address space this task runs in at user level, if any.
-    #[cfg(guest_spaces)]
-    pub(crate) guest: crate::guest_space::TaskGuest,
+    /// The address space this task has entered, if any.
+    #[cfg(address_spaces)]
+    pub(crate) stay: crate::address_space::Stay,
     /// Kernel context for context switching
     pub kernel_context: KernelContextIrqSpinLock,
     /// Virtual memory manager (already thread-safe internally)
@@ -1282,8 +1282,8 @@ impl Task {
                 TaskType::Kernel => crate::arch::Mode::Kernel,
                 TaskType::User => crate::arch::Mode::User,
             })),
-            #[cfg(guest_spaces)]
-            guest: Default::default(),
+            #[cfg(address_spaces)]
+            stay: Default::default(),
             kernel_context: KernelContextIrqSpinLock::new(KernelContext::new()),
             vm_manager,
             #[cfg(feature = "unikernel")]
@@ -4179,12 +4179,12 @@ impl Task {
         *enabled = false;
     }
 
-    /// The address space this task runs in at user level: its own, unless it is
-    /// in a guest space.
+    /// The address space this task runs in at user level: its own, unless it
+    /// has entered another.
     pub(crate) fn user_asid(&self) -> u16 {
-        #[cfg(guest_spaces)]
-        return crate::guest_space::active_asid(self);
-        #[cfg(not(guest_spaces))]
+        #[cfg(address_spaces)]
+        return crate::address_space::active_asid(self);
+        #[cfg(not(address_spaces))]
         self.vm_manager.get_asid()
     }
 
