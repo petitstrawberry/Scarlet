@@ -43,7 +43,7 @@ is in `[bsp.kernel].features`. The reference AArch64 full project explicitly
 disables `hypervisor`, while the microvm project enables it. `profiler`,
 `sync-debug`, and `linux-boot` are separate opt-ins. Compatibility ABIs are
 individually selectable with `abi-linux`, `abi-android` (which requires
-`abi-linux`), and `abi-xv6`; all three are enabled by default, while the
+`abi-linux`), `abi-xv6`, and `abi-zircon`; all are enabled by default, while the
 Scarlet native ABI is always built. `hosted` and explicit
 `default-features = false` consumers must include the ABI features they need.
 The opt-in `unikernel` feature runs a linked `scarlet_unikernel_main`
