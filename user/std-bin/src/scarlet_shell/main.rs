@@ -24,6 +24,7 @@ mod power_request;
 mod status;
 mod volume_osd;
 mod volume_policy;
+mod wake;
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -85,11 +86,14 @@ use network_status::{ConnectionState, NetworkKind, NetworkStatus};
 use options::{Options, ShellMode};
 use power::{PowerIcon, PowerStatus};
 use status::{StatusPresentation, StatusProvider, StatusProviderSnapshot};
+use wake::{IDLE_WAIT, Signal, Watch, until, watched};
 
 const SWS_CONNECT_RETRIES: usize = 100;
 const SWS_RETRY_DELAY_MS: u64 = 50;
 const WINDOW_LIST_TIMEOUT_MS: u64 = 250;
-const WINDOW_LIST_REFRESH_TICKS: u32 = 60;
+const WINDOW_LIST_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// Pause before repeating a workspace command that another change overtook.
+const WORKSPACE_COMMAND_RETRY_DELAY: Duration = Duration::from_millis(16);
 const OVERVIEW_MENU_INDEX: usize = usize::MAX;
 const CONTROL_CENTER_SCENE_KEY: &str = "control-center";
 const HOME_SCENE_KEY: &str = "home";
@@ -950,7 +954,7 @@ fn listen_for_input_environment_changes(
         }
 
         loop {
-            if conn.dispatch().is_err() {
+            if conn.wait_for_window_events(IDLE_WAIT).is_err() || conn.dispatch().is_err() {
                 set_state_if_changed(&snapshot, None);
                 println!("[StatusBar] Input-environment listener transport lost; reconnecting");
                 break;
@@ -978,7 +982,6 @@ fn listen_for_input_environment_changes(
                     _ => {}
                 }
             }
-            std::thread::sleep(Duration::from_millis(16));
         }
     }
 }
@@ -1743,9 +1746,10 @@ fn listen_for_window_changes(windows: State<Vec<ShellWindow>>) {
             continue;
         }
 
-        let mut ticks_until_refresh = WINDOW_LIST_REFRESH_TICKS;
+        let mut next_refresh = std::time::Instant::now() + WINDOW_LIST_REFRESH_INTERVAL;
         loop {
-            if conn.dispatch().is_err() {
+            if conn.wait_for_window_events(until(next_refresh)).is_err() || conn.dispatch().is_err()
+            {
                 break;
             }
             let mut refresh_needed = false;
@@ -1758,18 +1762,12 @@ fn listen_for_window_changes(windows: State<Vec<ShellWindow>>) {
                         | sws::event::Event::SurfaceStateChanged { .. }
                 );
             }
-            if ticks_until_refresh == 0 {
-                refresh_needed = true;
-            }
-            if refresh_needed {
+            if refresh_needed || std::time::Instant::now() >= next_refresh {
                 if refresh_window_model(&conn, &windows).is_err() {
                     break;
                 }
-                ticks_until_refresh = WINDOW_LIST_REFRESH_TICKS;
-            } else {
-                ticks_until_refresh = ticks_until_refresh.saturating_sub(1);
+                next_refresh = std::time::Instant::now() + WINDOW_LIST_REFRESH_INTERVAL;
             }
-            std::thread::sleep(Duration::from_millis(16));
         }
     }
 }
@@ -2552,6 +2550,10 @@ fn maintain_home_filter(
     selected: State<Option<usize>>,
     hovered: State<Option<usize>>,
 ) {
+    let signal = Signal::default();
+    let raise = signal.clone();
+    let mut watch = Watch::new(move || raise.raise());
+    watch.follow([watched(&applications), watched(&query)]);
     let mut previous_applications = Vec::new();
     let mut previous_query = String::new();
     loop {
@@ -2582,7 +2584,7 @@ fn maintain_home_filter(
             previous_applications = current_applications;
             previous_query = current_query;
         }
-        std::thread::sleep(Duration::from_millis(16));
+        signal.wait(IDLE_WAIT);
     }
 }
 
@@ -2642,8 +2644,18 @@ fn maintain_workspace_shell_role(
         if scoped.is_none() {
             state.set(Some(snapshot.clone()));
         }
+        let waker = connection.event_waker();
+        let mut watch = Watch::new(move || waker.wake());
         loop {
+            let mut command_waiting = false;
             if let Some(bus) = scoped {
+                watch.follow(
+                    bus.endpoints
+                        .get()
+                        .iter()
+                        .map(|endpoint| watched(&endpoint.commands))
+                        .chain([watched(&bus.endpoints)]),
+                );
                 for endpoint in bus.endpoints.get() {
                     let Some(command) = endpoint.commands.get().first().copied() else {
                         continue;
@@ -2666,7 +2678,8 @@ fn maintain_workspace_shell_role(
                         ),
                     }
                     // Launch/focus and global Overview may change membership
-                    // between query and apply. Re-read on the next service tick.
+                    // between query and apply. Re-read on the next pass.
+                    command_waiting |= retry;
                     if !retry {
                         endpoint.commands.update(|pending| {
                             if pending.first().copied() == Some(command) {
@@ -2675,6 +2688,9 @@ fn maintain_workspace_shell_role(
                         });
                     }
                 }
+            }
+            if scoped.is_none() {
+                watch.follow([watched(&commands)]);
             }
             if scoped.is_none()
                 && let Some(command) = commands.get().first().copied()
@@ -2697,6 +2713,7 @@ fn maintain_workspace_shell_role(
                         println!("[Shell] Workspace command failed: {:?}", error);
                     }
                 }
+                command_waiting |= retry;
                 if !retry {
                     commands.update(|pending| {
                         if pending.first().copied() == Some(command) {
@@ -2837,7 +2854,15 @@ fn maintain_workspace_shell_role(
             if visibility.expire(std::time::Instant::now()) {
                 dismiss_window(multi_output::key(osd_output, volume_osd::SCENE_KEY));
             }
-            std::thread::sleep(Duration::from_millis(16));
+            let timeout = if command_waiting {
+                WORKSPACE_COMMAND_RETRY_DELAY
+            } else {
+                visibility.deadline().map_or(IDLE_WAIT, until)
+            };
+            // The next pass reports a lost connection.
+            if connection.wait_for_window_events(timeout).is_err() {
+                std::thread::sleep(Duration::from_millis(SWS_RETRY_DELAY_MS));
+            }
         }
     }
 }
@@ -4368,6 +4393,17 @@ impl ShellApp {
         });
 
         std::thread::spawn(move || {
+            let signal = Signal::default();
+            let raise = signal.clone();
+            let mut watch = Watch::new(move || raise.raise());
+            // A slider sets its value before it requests the action, so waking
+            // for the value would reconcile it away before the request arrives.
+            watch.follow([
+                watched(&control_center_action),
+                watched(&control_center_status),
+                watched(&control_center_session),
+                watched(&brightness_dragging),
+            ]);
             let mut audio_client: Option<SasClient> = None;
             let mut display = None;
             let mut brightness_write = PercentWriteState::default();
@@ -4454,7 +4490,12 @@ impl ShellApp {
                         set_state_if_changed(&control_center_volume, volume as f32);
                     }
                 }
-                std::thread::sleep(Duration::from_millis(16));
+                let deadline = if session.open {
+                    next_display_poll.min(next_snapshot_poll)
+                } else {
+                    next_display_poll
+                };
+                signal.wait(until(deadline));
             }
         });
 

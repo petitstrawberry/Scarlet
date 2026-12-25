@@ -21,9 +21,11 @@ use super::{
     TaskMenuEntry, TaskMenuItem, build_menu_items, build_overview_items,
     connect_sws_with_screen_size_retry, menu_bar_popup_x, multi_output, overview_app_menu_indices,
     overview_page_capacity, overview_page_count, scale_i32, scale_u32, unscale_u32,
+    wake::{IDLE_WAIT, Watch, until, watched},
 };
 
 const SUBMENU_HOVER_DELAY: Duration = Duration::from_millis(140);
+const REPAINT_RETRY_DELAY: Duration = Duration::from_millis(16);
 
 struct PopupMenuRenderer {
     menu: MenuRenderObject,
@@ -747,9 +749,26 @@ pub(super) fn run(mut endpoint: multi_output::Endpoint) {
     let mut cascade = MenuCascade::default();
     let mut previous = None;
     let mut endpoint_generation = 0;
+    let waker = conn.event_waker();
+    let mut watch = Watch::new(move || waker.wake());
     loop {
-        if let Some(bus) = multi_output::session() {
-            let endpoints = bus.endpoints.get();
+        let bus = multi_output::session();
+        let endpoints = bus.map_or_else(Vec::new, |bus| bus.endpoints.get());
+        watch.follow(
+            endpoints
+                .iter()
+                // Another output may ask for its menu at any time.
+                .map(|endpoint| watched(&endpoint.open_menu))
+                .chain(bus.map(|bus| watched(&bus.endpoints)))
+                .chain([
+                    watched(&endpoint.open_menu),
+                    watched(&endpoint.menu_tree),
+                    watched(&endpoint.active_window),
+                    watched(&endpoint.overview_page),
+                    watched(&endpoint.windows),
+                ]),
+        );
+        if let Some(bus) = bus {
             let generation = bus.topology_generation();
             let next = endpoints
                 .iter()
@@ -778,6 +797,8 @@ pub(super) fn run(mut endpoint: multi_output::Endpoint) {
                     display.size = Size::new(context.rect.width as f32, context.rect.height as f32);
                     display.scale = context.scale_milli;
                 }
+                // Follow the new endpoint's states before reading them.
+                continue;
             }
         }
 
@@ -891,7 +912,17 @@ pub(super) fn run(mut endpoint: multi_output::Endpoint) {
                     pane.repaint(&conn);
                 }
             }
-            std::thread::sleep(Duration::from_millis(if open.is_some() { 8 } else { 16 }));
+            let timeout = if cascade.panes.iter().any(|pane| pane.dirty) {
+                REPAINT_RETRY_DELAY
+            } else {
+                cascade
+                    .preview
+                    .map_or(IDLE_WAIT, |(_, _, deadline)| until(deadline))
+            };
+            // The next pass reports a lost connection.
+            if conn.wait_for_window_events(timeout).is_err() {
+                std::thread::sleep(REPAINT_RETRY_DELAY);
+            }
         }
         if changed {
             previous = Some((open, tree, active_window, overview));

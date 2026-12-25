@@ -2,6 +2,7 @@
 //!
 //! Renders a full-screen desktop background as a regular SWS client.
 
+use super::wake::IDLE_WAIT;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use sbus::Message as SbusMessage;
@@ -11,14 +12,17 @@ use scarlet_desktop_config::{
     DESKTOP_SETTINGS_OBJECT_PATH, DESKTOP_SETTINGS_SIGNAL_SENDER,
 };
 use std::println;
+use std::sync::{Mutex, PoisonError};
 use std::thread;
-use sws_client::{Connection, Event, SurfaceBuilder};
+use sws_client::{Connection, Event, EventWaker, SurfaceBuilder};
 use sws_protocol::window_types;
 
 const SWS_CONNECT_RETRIES: usize = 100;
 const SWS_RETRY_DELAY_MS: u64 = 50;
 
 static BACKGROUND_CHANGED: AtomicBool = AtomicBool::new(false);
+/// Ends the event wait of the current connection once the flag is set.
+static BACKGROUND_WAKER: Mutex<Option<EventWaker>> = Mutex::new(None);
 
 #[path = "wallpaper.rs"]
 mod wallpaper;
@@ -56,6 +60,13 @@ fn background_signal_listener() {
                     && signal == DESKTOP_BACKGROUND_CHANGED_SIGNAL =>
                 {
                     BACKGROUND_CHANGED.store(true, Ordering::Release);
+                    let waker = BACKGROUND_WAKER
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -165,6 +176,9 @@ pub fn run() {
         let Ok(mut conn) = connect_sws_with_retry() else {
             return;
         };
+        *BACKGROUND_WAKER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(conn.event_waker());
         let mut background = load_background_state();
         let mut surfaces = Vec::new();
         let Ok(mut outputs) = conn.outputs() else {
@@ -231,7 +245,9 @@ pub fn run() {
                     background = next;
                 }
             }
-            let _ = conn.wait_for_window_events(Duration::from_millis(100));
+            if conn.wait_for_window_events(IDLE_WAIT).is_err() {
+                break;
+            }
         }
     }
 }
