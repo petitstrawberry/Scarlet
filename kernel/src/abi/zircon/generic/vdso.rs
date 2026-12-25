@@ -1,92 +1,94 @@
-//! The vDSO: one small function per system call, in pages every process shares.
+//! The vDSO: one small function per system call, in one VMO that every process
+//! maps.
 
-use super::{arch, syscall::SYSCALLS};
-use crate::{
-    abi::vdso::SharedObject,
-    environment::PAGE_SIZE,
-    mem::page::ContiguousPages,
-    sync::Once,
-    vm::{manager::VirtualMemoryManager, vmem::VirtualMemoryPermission as Perm},
+use super::{
+    arch,
+    object::rights,
+    status::Result,
+    syscall::{self, SYSCALLS, UNIMPLEMENTED},
+    vmar::{Request, Vmar, option},
+    vmo::Vmo,
 };
-use alloc::{format, vec::Vec};
+use crate::{abi::vdso::SharedObject, sync::Once, vm::manager::VirtualMemoryManager};
+use alloc::{format, sync::Arc, vec::Vec};
 
 const ENTRY: usize = arch::VDSO_ENTRY;
 
-/// The image's pages, and where its code starts in them.
+/// What a program may do with the VMO of the vDSO.
+pub(super) const RIGHTS: u32 =
+    rights::BASIC | rights::READ | rights::EXECUTE | rights::MAP | rights::GET_PROPERTY;
+
 struct Image {
-    pages: ContiguousPages,
-    count: usize,
+    vmo: Arc<Vmo>,
     text: usize,
 }
 
-// Written once, before it is shared.
-unsafe impl Send for Image {}
-unsafe impl Sync for Image {}
+static IMAGE: Once<Result<Image>> = Once::new();
 
-static IMAGE: Once<Option<Image>> = Once::new();
-
-/// The addresses of a process's vDSO.
-pub(super) struct Mapping {
-    /// The ELF header.
+/// A process's vDSO.
+pub(super) struct Mapped {
+    pub vmo: Arc<Vmo>,
+    /// The address of the ELF header.
     pub base: usize,
-    /// The code.
+    /// The address of the code.
     pub text: usize,
 }
 
-/// Map the vDSO into `vm`.
-pub(super) fn map_into(vm: &VirtualMemoryManager) -> Result<Mapping, &'static str> {
+/// Map the vDSO into a new region of `root`, for as long as the process lives.
+pub(super) fn map(vm: &VirtualMemoryManager, root: &Vmar) -> Result<Mapped> {
     let image = IMAGE
-        .call_once(load_image)
-        .as_ref()
-        .ok_or("No memory for the Zircon vDSO")?;
-    let user = Perm::User as usize | Perm::Read as usize;
-    let pages: Vec<(u64, usize)> = (0..image.count)
-        .map(|index| {
-            let offset = index * PAGE_SIZE;
-            let execute = if offset >= image.text {
-                Perm::Execute as usize
-            } else {
-                0
-            };
-            (image.pages.as_paddr() + offset as u64, user | execute)
+        .call_once(|| {
+            let image = build_image();
+            let vmo = Vmo::new(image.bytes.len(), false)?;
+            vmo.base.set_name(b"vdso/stable");
+            vmo.write(0, &image.bytes)?;
+            Ok(Image {
+                vmo,
+                text: image.text,
+            })
         })
-        .collect();
-    let base = vm.map_shared_physical_pages(&pages)?;
-    Ok(Mapping {
-        base,
-        text: base + image.text,
+        .as_ref()
+        .map_err(|status| *status)?;
+    let size = image.vmo.size();
+    let region = root.allocate(option::CAN_MAP, 0, size)?;
+    for (permissions, start, end) in [
+        (option::READ, 0, image.text),
+        (option::READ | option::EXECUTE, image.text, size),
+    ] {
+        region.map(
+            vm,
+            Request {
+                options: permissions | option::SPECIFIC,
+                offset: start,
+                vmo: &image.vmo,
+                rights: RIGHTS,
+                vmo_offset: start,
+                length: end - start,
+                fixed: true,
+            },
+        )?;
+    }
+    Ok(Mapped {
+        vmo: image.vmo.clone(),
+        base: region.start,
+        text: region.start + image.text,
     })
 }
 
 /// Whether the system call `number`, made at `pc`, comes from its own function in
 /// the vDSO code at `text`.
 pub(super) fn is_call_site(text: usize, number: usize, pc: usize) -> bool {
-    number < SYSCALLS.len() && pc == text + number * ENTRY + arch::VDSO_CALL
-}
-
-fn load_image() -> Option<Image> {
-    let image = build_image();
-    let count = image.bytes.len().div_ceil(PAGE_SIZE);
-    let pages = ContiguousPages::new(count)?;
-    let alias = crate::vm::addr::phys_to_virt(pages.as_paddr());
-    // SAFETY: fresh pages that hold the whole image, not yet shared.
-    unsafe {
-        core::ptr::copy_nonoverlapping(image.bytes.as_ptr(), alias as *mut u8, image.bytes.len())
-    };
-    crate::arch::sync_icache_for_execution(alias, image.bytes.len());
-    Some(Image {
-        pages,
-        count,
-        text: image.text,
-    })
+    number < syscall::COUNT && pc == text + number * ENTRY + arch::VDSO_CALL
 }
 
 fn build_image() -> crate::abi::vdso::Image {
-    const _: () = assert!(SYSCALLS.len() <= arch::VDSO_CALLS);
-    let text: Vec<u8> = (0..SYSCALLS.len()).flat_map(arch::vdso_entry).collect();
+    const _: () = assert!(syscall::COUNT <= arch::VDSO_CALLS);
+    let text: Vec<u8> = (0..syscall::COUNT).flat_map(arch::vdso_entry).collect();
     let names: Vec<_> = SYSCALLS
         .iter()
-        .map(|(name, _)| (*name, format!("_{name}")))
+        .map(|(name, _)| *name)
+        .chain(UNIMPLEMENTED.iter().copied())
+        .map(|name| (name, format!("_{name}")))
         .collect();
     let functions: Vec<(&str, usize)> = names
         .iter()
@@ -110,14 +112,14 @@ mod tests {
     #[test_case]
     fn each_call_is_accepted_only_from_its_own_entry() {
         let image = build_image();
-        for number in 0..SYSCALLS.len() {
+        for number in 0..syscall::COUNT {
             let entry = image.text + number * ENTRY;
             assert_eq!(image.bytes[entry..][..ENTRY], arch::vdso_entry(number));
             assert!(is_call_site(image.text, number, entry + CALL));
             assert!(!is_call_site(image.text, number + 1, entry + CALL));
             assert!(!is_call_site(image.text, number, entry + CALL + 4));
         }
-        let past = image.text + SYSCALLS.len() * ENTRY + CALL;
-        assert!(!is_call_site(image.text, SYSCALLS.len(), past));
+        let past = image.text + syscall::COUNT * ENTRY + CALL;
+        assert!(!is_call_site(image.text, syscall::COUNT, past));
     }
 }

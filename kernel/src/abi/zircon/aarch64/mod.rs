@@ -1,6 +1,7 @@
 //! What the Zircon ABI has to know about AArch64.
 
-use super::generic::Registers;
+use super::generic::process::Registers;
+pub(super) use crate::arch::dcache_line_size;
 use crate::arch::{Trapframe, vcpu::Vcpu};
 
 pub(super) const NAME: &str = "fuchsia-aarch64";
@@ -38,11 +39,18 @@ pub(super) fn arguments(frame: &Trapframe) -> [usize; 8] {
 /// Let a thread start with `registers` and zeros in the others.
 pub(super) fn set_registers(vcpu: &mut Vcpu, registers: &Registers) {
     vcpu.reset_iregs();
-    vcpu.set_tls_pointer(0);
+    vcpu.set_tls_pointer(registers.tls);
     vcpu.set_tpidrro_el0(0);
     vcpu.set_pc(registers.entry as u64);
     vcpu.set_sp(registers.stack);
     vcpu.iregs.reg[..2].copy_from_slice(&registers.arguments);
+    vcpu.iregs.reg[18] = registers.abi;
+}
+
+/// What `ZX_FEATURE_KIND_CPU` says: that features are known, and that there are
+/// floating point and SIMD.
+pub(super) fn cpu_features() -> u32 {
+    if cfg!(feature = "user-fpu") { 0b111 } else { 1 }
 }
 
 #[cfg(test)]

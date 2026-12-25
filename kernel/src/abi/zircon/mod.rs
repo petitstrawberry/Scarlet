@@ -9,8 +9,8 @@
 //! [`generic`] is all of it but what depends on the architecture. That is in a
 //! module for each architecture, which [`generic`] knows as `arch`.
 //!
-//! So far a process can write to the debug console and exit. There are no
-//! handles, and programs that need `ld.so.1` are identified but not started.
+//! Fuchsia's own `ld.so.1` runs, and C and Rust programs that it links. What is
+//! missing is in `docs/abi/zircon.md`.
 //!
 //! A hosted kernel leaves this module out. It takes over the system calls in
 //! code that it loads from files, not the ones in a vDSO that it generates.

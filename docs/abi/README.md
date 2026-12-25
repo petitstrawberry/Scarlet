@@ -19,7 +19,7 @@ CPU instructions between architectures. See the
 | Scarlet native | Main in-tree userland and services. |
 | xv6 RISC-V 64 | Supported for shell and common xv6 commands. |
 | Linux RISC-V/AArch64 | Partial but actively used syscall layer for selected Buildroot/BusyBox, GUI, and service workloads. |
-| Zircon AArch64 | Early: position-independent static programs that only write to the debug console and exit. |
+| Zircon AArch64 | Early: C and Rust programs with threads and standard output, linked by Fuchsia's own `ld.so.1`. |
 
 The Linux ABI also exposes a `/dev/kvm` compatibility layer backed by SHV, so
 KVM-oriented VMMs can target Scarlet's hypervisor path instead of a separate

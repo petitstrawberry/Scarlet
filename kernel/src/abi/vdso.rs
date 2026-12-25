@@ -28,6 +28,7 @@ pub(crate) struct SharedObject<'a> {
 pub(crate) struct Image {
     pub bytes: Vec<u8>,
     /// Where `text` starts.
+    #[cfg_attr(not(feature = "abi-zircon"), allow(dead_code))]
     pub text: usize,
 }
 

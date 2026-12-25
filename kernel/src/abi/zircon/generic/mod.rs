@@ -1,7 +1,17 @@
 //! What the Zircon ABI is on every architecture.
 
+mod channel;
+mod event;
+mod futex;
+mod loader;
+mod object;
+pub(super) mod process;
+mod status;
+mod stream;
 mod syscall;
 mod vdso;
+mod vmar;
+mod vmo;
 
 use super::arch;
 use crate::{
@@ -9,44 +19,55 @@ use crate::{
     arch::Trapframe,
     ipc::{Event, EventContent, event::ProcessControlType},
     object::KernelObject,
+    sync::Once,
     task::{
         Task,
-        elf_loader::{
-            LoadStrategy, analyze_and_load_mapped_elf, find_interpreter_path, read_elf_header,
-        },
+        elf_loader::{find_interpreter_path, read_elf_header},
         mytask,
     },
-    vm::setup_user_stack,
 };
 use alloc::{
     boxed::Box,
     string::{String, ToString},
+    sync::Arc,
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
-use syscall::{SYSCALLS, ZX_OK};
+use core::sync::atomic::Ordering;
+use object::signal;
+use process::{Context, Thread};
+use status::Status;
+use syscall::Call;
 
 /// The interpreter a Fuchsia executable names. It is not a path: the loader
 /// service finds the dynamic linker by this name.
 const INTERPRETER: &str = "ld.so.1";
-/// The entry's first argument when the process gets no bootstrap channel.
-const ZX_HANDLE_INVALID: usize = 0;
 /// `ZX_TASK_RETCODE_SYSCALL_KILL`: ended by another process.
 const RETCODE_SYSCALL_KILL: i32 = -1024;
 /// `ZX_TASK_RETCODE_EXCEPTION_KILL`: ended by an exception nobody handled.
 const RETCODE_EXCEPTION_KILL: i32 = -1028;
 
-/// What a thread starts with.
-pub(super) struct Registers {
-    pub entry: usize,
-    pub stack: usize,
-    pub arguments: [usize; 2],
-}
-
 /// The Zircon ABI of a process.
 #[derive(Default)]
 pub struct ZirconAbi {
-    /// The address of the vDSO's code, set when a program is loaded.
-    vdso_text: AtomicUsize,
+    /// Set when a program is loaded.
+    current: Once<Current>,
+}
+
+/// Which thread a task is.
+#[derive(Clone)]
+struct Current {
+    process: Arc<Context>,
+    thread: Arc<Thread>,
+}
+
+impl ZirconAbi {
+    /// Belong to the new `thread` of the same process.
+    fn become_thread(&mut self, thread: Arc<Thread>) {
+        if let Some(current) = self.current.get() {
+            let process = current.process.clone();
+            self.current = Once::new();
+            self.current.call_once(|| Current { process, thread });
+        }
+    }
 }
 
 impl AbiModule for ZirconAbi {
@@ -63,18 +84,19 @@ impl AbiModule for ZirconAbi {
     }
 
     fn clone_boxed(&self) -> Box<dyn AbiModule + Send + Sync> {
-        Box::new(Self {
-            vdso_text: AtomicUsize::new(self.vdso_text.load(Ordering::Relaxed)),
-        })
+        let current = Once::new();
+        if let Some(this) = self.current.get() {
+            current.call_once(|| this.clone());
+        }
+        Box::new(Self { current })
     }
 
     fn handle_syscall(&mut self, trapframe: &mut Trapframe) -> Result<usize, &'static str> {
         let task = mytask().ok_or("no current task")?;
+        let Current { process, .. } = self.current.get().ok_or("no Zircon program")?;
         let number = trapframe.get_syscall_number();
-        let pc = trapframe.get_current_pc() as usize;
-        let status = if vdso::is_call_site(self.vdso_text.load(Ordering::Relaxed), number, pc) {
-            SYSCALLS[number].1(&task, &arch::arguments(trapframe))
-        } else {
+        let pc = trapframe.get_current_pc();
+        if !vdso::is_call_site(process.vdso_text, number, pc as usize) {
             // Zircon raises an exception here, which ends the process unless a
             // debugger handles it.
             crate::println!(
@@ -84,10 +106,45 @@ impl AbiModule for ZirconAbi {
                 pc
             );
             task.request_deferred_exit_group(RETCODE_EXCEPTION_KILL);
-            ZX_OK
-        };
-        trapframe.increment_pc_next(&task);
-        Ok(status as isize as usize)
+            return Ok(0);
+        }
+        let arguments = arch::arguments(trapframe);
+        let result = syscall::dispatch(
+            number,
+            &mut Call {
+                task: &task,
+                process,
+                frame: trapframe,
+                arguments,
+            },
+        );
+        match result {
+            Ok(value) => Ok(value),
+            Err(Status::Restart) => Ok(trapframe.restart_syscall(arguments[0])),
+            Err(status) => Ok(status as i32 as usize),
+        }
+    }
+
+    fn on_process_exit(&mut self, _task: &Task) {
+        // Others notice now that the process is gone, not when it is reaped.
+        if let Some(Current { process, .. }) = self.current.get() {
+            process.handles.clear();
+            process.object.base.signals.update(0, signal::TERMINATED);
+        }
+    }
+
+    fn on_task_exit(&mut self, task: &Task) {
+        if let Some(Current { process, thread }) = self.current.get() {
+            thread
+                .base
+                .signals
+                .update(signal::THREAD_RUNNING, signal::TERMINATED);
+            // Every task of the process holds it. The last one takes the
+            // process along.
+            if Arc::strong_count(process) == 1 {
+                self.on_process_exit(task);
+            }
+        }
     }
 
     fn can_execute_binary(
@@ -111,7 +168,7 @@ impl AbiModule for ZirconAbi {
         &self,
         file_object: &KernelObject,
         argv: &[&str],
-        _envp: &[&str],
+        envp: &[&str],
         task: &Task,
         trapframe: &mut Trapframe,
     ) -> Result<(), &'static str> {
@@ -123,41 +180,25 @@ impl AbiModule for ZirconAbi {
         }
         task.brk.store(usize::MAX, Ordering::SeqCst);
 
-        let strategy = LoadStrategy {
-            choose_base_address: |_, _| arch::USER_BASE as u64,
-            resolve_interpreter: |_| None,
-        };
-        let image = analyze_and_load_mapped_elf(
-            file,
-            file_object.as_memory_mappable_arc(),
-            task,
-            &strategy,
-        )
-        .map_err(|error| {
-            crate::println!("zircon: ELF loading failed: {}", error.message);
-            "Failed to load ELF binary"
-        })?;
-        if image.base_address.is_none() {
-            return Err("Zircon programs must be position independent");
-        }
-        *task.name.write() = argv.first().unwrap_or(&"Unnamed Task").to_string();
-
         crate::arch::vm::get_root_pagetable(task.vm_manager.get_asid())
             .ok_or("No page table for the new image")?
             .unmap_all_no_flush();
         crate::arch::vm::setup_trampoline_for_user(&task.vm_manager);
-        let stack = setup_user_stack(task)?.1;
-        let vdso = vdso::map_into(&task.vm_manager)?;
-        self.vdso_text.store(vdso.text, Ordering::Relaxed);
+        let path = argv.first().copied().unwrap_or("Unnamed Task");
+        let start = loader::read(file, path.rsplit('/').next().unwrap_or(path))
+            .and_then(|program| process::start(task, program, argv, envp))
+            .map_err(|status| {
+                crate::println!("zircon: cannot start {}: {:?}", path, status);
+                "Failed to load Zircon program"
+            })?;
+        *task.name.write() = path.to_string();
+        self.current.call_once(|| Current {
+            process: Arc::new(start.context),
+            thread: start.thread,
+        });
 
-        let registers = Registers {
-            entry: usize::try_from(image.entry_point)
-                .map_err(|_| "ELF entry exceeds native address width")?,
-            stack,
-            arguments: [ZX_HANDLE_INVALID, vdso.base],
-        };
         let mut vcpu = task.vcpu.lock();
-        arch::set_registers(&mut vcpu, &registers);
+        arch::set_registers(&mut vcpu, &start.registers);
         crate::arch::vm::flush_all_tlb();
         vcpu.switch(trapframe);
         Ok(())
