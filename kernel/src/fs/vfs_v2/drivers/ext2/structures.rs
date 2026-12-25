@@ -13,6 +13,12 @@ pub const EXT2_SUPER_MAGIC: u16 = 0xEF53;
 /// The compatible feature bit indicating that external EA blocks are in use.
 pub const EXT2_FEATURE_COMPAT_EXT_ATTR: u32 = 0x0008;
 
+/// The read-only-compatible feature bit required once a regular file's size
+/// no longer fits in a signed 32-bit integer.
+pub const EXT2_FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
+/// Largest regular file that does not need the `large_file` feature.
+pub const EXT2_MAX_NON_LARGE_SIZE: u64 = i32::MAX as u64;
+
 /// ext2 extended-attribute block magic (`0xEA020000` on disk).
 pub const EXT2_XATTR_MAGIC: u32 = 0xEA02_0000;
 pub const EXT2_XATTR_REFCOUNT_MAX: u32 = 1024;
@@ -414,7 +420,7 @@ pub struct Ext2Inode {
     pub mode: u16,
     /// Owner UID
     pub uid: u16,
-    /// Size in bytes
+    /// Low 32 bits of the size in bytes; use `get_size`/`set_size`
     pub size: u32,
     /// Access time
     pub atime: u32,
@@ -440,7 +446,7 @@ pub struct Ext2Inode {
     pub generation: u32,
     /// File ACL
     pub file_acl: u32,
-    /// Directory ACL / high 32 bits of file size
+    /// High 32 bits of a regular file's size; directory ACL otherwise
     pub dir_acl: u32,
     /// Fragment address
     pub faddr: u32,
@@ -511,9 +517,42 @@ impl Ext2Inode {
         u16::from_le(self.mode)
     }
 
-    /// Get file size in bytes
-    pub fn get_size(&self) -> u32 {
-        u32::from_le(self.size)
+    /// Get file size in bytes. Only regular files keep the upper half in
+    /// `dir_acl`. Like Linux and e2fsprogs, read it without consulting the
+    /// `large_file` feature: the field is zero whenever the size fits 32 bits.
+    pub fn get_size(&self) -> u64 {
+        let low = u64::from(u32::from_le(self.size));
+        if self.is_file() {
+            low | (u64::from(u32::from_le(self.dir_acl)) << 32)
+        } else {
+            low
+        }
+    }
+
+    /// File size as an in-memory length. Fails instead of truncating when a
+    /// 32-bit kernel meets a file it cannot address.
+    pub fn get_size_in_memory(&self) -> Result<usize, FileSystemError> {
+        usize::try_from(self.get_size()).map_err(|_| {
+            FileSystemError::new(
+                FileSystemErrorKind::ValueOverflow,
+                "ext2 file size exceeds the address size",
+            )
+        })
+    }
+
+    /// Set both halves of the file size. The caller enables the `large_file`
+    /// feature before writing an inode larger than `EXT2_MAX_NON_LARGE_SIZE`.
+    pub fn set_size(&mut self, size: u64) -> Result<(), FileSystemError> {
+        if self.is_file() {
+            self.dir_acl = ((size >> 32) as u32).to_le();
+        } else if size > u64::from(u32::MAX) {
+            return Err(FileSystemError::new(
+                FileSystemErrorKind::ValueOverflow,
+                "ext2 size of a non-regular file exceeds 32 bits",
+            ));
+        }
+        self.size = (size as u32).to_le();
+        Ok(())
     }
 
     /// Get modification time
