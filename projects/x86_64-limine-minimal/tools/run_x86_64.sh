@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot the kernel with the console programs on QEMU's Q35 machine.
+# Boot the kernel with the user programs on QEMU's Q35 machine.
 #
 # usage: run_x86_64.sh [--debug] [KERNEL]
 #
@@ -42,7 +42,7 @@ if [ ! -f "$KERNEL" ]; then
     exit 1
 fi
 if [ ! -x "$PROGRAMS/init" ]; then
-    echo "Error: no programs in $PROGRAMS. Run cargo make build-userbin-release-x86_64"
+    echo "Error: no programs in $PROGRAMS. Run cargo make build-userbin-std-release-x86_64"
     exit 1
 fi
 

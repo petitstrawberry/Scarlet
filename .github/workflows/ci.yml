@@ -290,8 +290,8 @@ jobs:
       with:
         name: ${{ env.CACHIX_CACHE_NAME }}
 
-    - name: Build console programs (x86_64)
-      run: nix develop .#default --command cargo make build-userbin-release-x86_64
+    - name: Build user programs (x86_64)
+      run: nix develop .#default --command cargo make build-userbin-std-release-x86_64
 
     - name: Build scarlet kernel (x86_64)
       run: nix develop .#default --command cargo make build-kernel-release-x86_64

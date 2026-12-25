@@ -292,9 +292,6 @@ else
 fi
 '''
 
-# The x86-64 target has no OS name, and the flags name it instead: the Rust fork
-# refuses to finish a link for Scarlet on this architecture, as it does not know
-# which ELF machine to mark. set_osabi.py does the marking here.
 [tasks.build-release-x86_64]
 description = "Build the console programs for x86-64 with OSABI=83 (release mode)"
 script_runner = "@shell"
@@ -303,8 +300,7 @@ set -e
 dist=dist/x86_64
 rm -rf "$dist"
 mkdir -p "$dist"
-RUSTFLAGS='-Aexplicit_builtin_cfgs_in_flags --cfg target_os="scarlet" --cfg getrandom_backend="custom"' \
-    cargo build --release --no-default-features \
+cargo build --release --no-default-features \
     --target ../targets/x86_64-unknown-scarlet-elf.json --out-dir "$dist"
 for program in "$dist"/*; do
     if [ -x "$program" ]; then

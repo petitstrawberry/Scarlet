@@ -11,7 +11,7 @@ s:
 
   # Native ELF64 interpreter. RV32 skips this layer until scarlet-ld gains
   # 32-bit ELF support.
-  (s.only [ "aarch64" "riscv64" ] (s.bin "scarlet-ld" "scarlet-ld" "/bin/scarlet-ld"))
+  (s.only [ "aarch64" "riscv64" "x86_64" ] (s.bin "scarlet-ld" "scarlet-ld" "/bin/scarlet-ld"))
   (s.bin "userprogram" "init" "/init")
   (s.bin "userprogram" "sh" "/bin/sh")
   (s.bin "userprogram" "run-as" "/bin/run-as")

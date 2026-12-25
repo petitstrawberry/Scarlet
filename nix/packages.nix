@@ -417,7 +417,7 @@ rec {
 
   # The bundles as plain layer lists, for other projects' lib.mkImages images
   # (the flake's `bundles` output). Architectures evaluate only when used.
-  bundles = lib.genAttrs [ "aarch64" "riscv64" ] (arch: (layout arch { }).bundles);
+  bundles = lib.genAttrs [ "aarch64" "riscv64" "x86_64" ] (arch: (layout arch { }).bundles);
 
   scarlet-kernel-riscv32-sbi-desktop = kernel {
     project = "riscv32-sbi-desktop";
@@ -438,6 +438,7 @@ rec {
   # for building them together.
   scarlet-userspace-aarch64 = pkgs.linkFarm "scarlet-userspace-aarch64" (layout "aarch64" { }).built.crates;
   scarlet-userspace-riscv32 = pkgs.linkFarm "scarlet-userspace-riscv32" (layout "riscv32" { }).built.crates;
+  scarlet-userspace-x86_64 = pkgs.linkFarm "scarlet-userspace-x86_64" (layout "x86_64" { }).built.crates;
 
   scarlet-ios-fixtures = ios.fixtures;
   # The iOS projects' images, and what their apps package from them.

@@ -109,10 +109,6 @@ interrupt controllers and PCI configuration space, and does not run AML.
 
 ## What x86-64 lacks
 
-- A published Rust toolchain with the `x86_64-unknown-scarlet` target. The
-  target exists in the Rust fork's sources, and programs that use `std` run when
-  built with it, but the toolchain that `flake.lock` names builds only the
-  `no_std` programs in `user/bin`.
 - An entropy source, so `sshd` refuses to start. The virtio-rng driver has no
   PCI transport.
 - ELF thread-local storage in native programs. `exec` refuses such a program.

@@ -10,10 +10,5 @@ linker = "rust-lld"
 [target.x86_64-unknown-scarlet]
 linker = "rust-lld"
 
-# ring's x86-64 C code includes <immintrin.h>. Clang's copy then wants the C
-# library's <stdlib.h> for _mm_malloc, which neither has here.
-[env]
-CFLAGS_x86_64_unknown_scarlet = "-D__MM_MALLOC_H"
-
 [unstable]
 unstable-options = true

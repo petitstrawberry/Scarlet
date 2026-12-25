@@ -45,6 +45,7 @@ fn main() {
             "aarch64" => "aarch64-unknown-none-elf",
             "riscv32" => "riscv32-unknown-none-elf",
             "riscv64" => "riscv64-unknown-none-elf",
+            "x86_64" => "x86_64-unknown-none-elf",
             _ => panic!("unsupported native architecture"),
         };
         build.compiler(env::var("SCARLET_NATIVE_CC").unwrap());

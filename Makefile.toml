@@ -632,8 +632,8 @@ cwd = "user/bin"
 command = "cargo"
 args = ["make", "build-release-x86_64"]
 
-# Needs a Rust toolchain with the x86_64-unknown-scarlet target. The console
-# programs come first, as their build empties the directory both write to.
+# The console programs come first, as their build empties the directory both
+# write to.
 [tasks.build-userbin-std-release-x86_64]
 description = "Build Rust std user programs for x86-64 in release mode"
 cwd = "user/std-bin"
@@ -650,13 +650,13 @@ args = ["scarlet", "build", "--project", "projects/x86_64-limine-minimal", "--re
 description = "Run the x86-64 console system (release)"
 command = "cargo"
 args = ["scarlet", "run", "--project", "projects/x86_64-limine-minimal", "--release"]
-dependencies = ["build-userbin-release-x86_64"]
+dependencies = ["build-userbin-std-release-x86_64"]
 
 [tasks.debug-x86_64]
 description = "Start the x86-64 console system paused with a GDB server"
 command = "cargo"
 args = ["scarlet", "run", "--project", "projects/x86_64-limine-minimal", "--", "--debug"]
-dependencies = ["build-userbin-release-x86_64"]
+dependencies = ["build-userbin-std-release-x86_64"]
 
 [tasks.run-aarch64]
 description = "Run the Nix-built AArch64 full kernel with a root filesystem disk (default ./rootfs-aarch64-full.qcow2)"

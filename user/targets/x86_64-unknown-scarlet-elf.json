@@ -10,7 +10,7 @@
   "linker-flavor": "ld.lld",
   "llvm-target": "x86_64-unknown-none-elf",
   "max-atomic-width": 64,
-  "os": "none",
+  "os": "scarlet",
   "metadata": {
     "description": "Scarlet user program x86-64 (baseline ISA with SSE2)",
     "host_tools": false,
