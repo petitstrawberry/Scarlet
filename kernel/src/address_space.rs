@@ -1,10 +1,10 @@
-//! Address spaces a task can enter: it goes on at user level in an address space
-//! other than its own, until it traps there or is asked to leave.
+//! Address spaces as kernel objects: mappings that belong to no task, in which a
+//! task runs code with a synchronous call.
 //!
-//! This is what a kernel hosted on Scarlet runs its user tasks with. It needs
-//! no virtualization hardware (that is [`crate::hypervisor`]) and no change to
-//! the code that runs there. A hosted kernel offers the same object, so hosted
-//! kernels nest.
+//! `AddressSpaceEnter` continues the calling task at user level in the address
+//! space, and the exception that ends its stay is the result of the call. The
+//! object holds mappings only. Execution is the calling task's, and the registers
+//! are in its memory. `docs/kernel/address-spaces.md` describes the system calls.
 //!
 //! Entering makes no new thread and no kernel frames of its own.
 //! `AddressSpaceEnter` puts the caller's registers aside, puts the given ones

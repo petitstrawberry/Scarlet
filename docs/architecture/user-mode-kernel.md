@@ -145,36 +145,18 @@ and returns control to Scarlet's task teardown and exit handling.
 
 A Scarlet kernel also runs as a program on AArch64 Scarlet, and in that kernel
 as well, to any depth. It needs neither worker processes nor changed guest
-code: a thread on Scarlet can enter an address space other than its own, and
-comes back with the trap it takes there
-([ABI](../../user/lib/scarlet-abi/src/address_space.rs),
-[implementation](../../kernel/src/address_space.rs)).
+code: it runs its user tasks in [address spaces](../kernel/address-spaces.md) it
+gets from its host.
 
-| System call | Effect |
-| --- | --- |
-| `AddressSpaceCreate` | A handle to an empty address space |
-| `AddressSpaceMap`, `AddressSpaceUnmap` | Put parts of shared memory objects into it, or take a range out |
-| `AddressSpaceEnter` | The calling thread goes on at EL0 in that address space, with the given registers. The call returns when the thread traps there or is asked to leave |
-| `AddressSpaceLeave` | Have a thread of the process leave the address space it is in, or the next one it enters |
-
-The object is an address space and nothing more: it has no CPUs, and entering it
-makes no new thread. A virtual machine, which runs a whole system with its
-kernel, is the business of the [hypervisor](../hypervisor/README.md).
-
-The hosted kernel's RAM is a set of shared memory objects. It keeps one such
+The hosted kernel's RAM is a set of shared memory objects. It keeps one host
 address space for each of its own and maps the pages it has published there.
 Each vCPU is a thread, and `AddressSpaceEnter` is its user entry: the guest's
-`SVC` ends the call with the hardware's syndrome and fault address, from which
-the regular trap dispatcher continues. The host resolves faults its mappings
-explain. Everything else goes to the hosted kernel. Mappings end where they were
-made to, even where their object goes on, so a guest reaches only what its
-kernel mapped.
+`SVC` ends the call, and the regular trap dispatcher continues from the syndrome
+and fault address. A guest reaches only what its kernel mapped.
 
-The host needs no virtualization extension for this, since the guest is
-ordinary EL0 code in another address space. A hosted kernel implements the same
-system calls with the address spaces its own host gives it. That is all nesting
-takes: a trap at any depth goes to the bare-metal kernel, which returns it to
-the kernel that runs the guest.
+A hosted kernel implements the same system calls with the address spaces its own
+host gives it. That is all nesting takes: a trap at any depth goes to the
+bare-metal kernel, which returns it to the kernel that runs the guest.
 
 Each system call a hosted kernel makes while it handles a trap is itself a trap
 one level below, so the cost of a trap multiplies with each level. The entry

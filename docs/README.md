@@ -72,6 +72,8 @@ this is not a claim that every historical document or device was revalidated.
 - [Shield](security/shield.md) - policy authority, bounded updates, credentials,
   file labels and execution constraints.
 - [Process scopes](task/process-scopes.md) - explicit reapers and lifetime control.
+- [Address spaces](kernel/address-spaces.md) - running code in another address
+  space as a synchronous call.
 - [Mount namespaces](kernel/mount-namespaces.md),
   [propagation](kernel/mount-propagation.md), and
   [restrictions](kernel/mount-restrictions.md) - retained filesystem views.
