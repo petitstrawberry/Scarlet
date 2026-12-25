@@ -23,6 +23,8 @@ pub mod android;
 #[cfg(feature = "abi-linux")]
 pub mod linux;
 pub mod scarlet;
+#[cfg(all(target_arch = "aarch64", feature = "abi-linux"))]
+mod vdso;
 #[cfg(feature = "abi-xv6")]
 pub mod xv6;
 
