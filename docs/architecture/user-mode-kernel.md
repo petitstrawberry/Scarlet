@@ -179,8 +179,11 @@ only when that thread must act earlier than it would by itself. Round trips of
 hardware's, took 0.12 ms on the bare-metal kernel, 0.9 ms one level up and
 5 to 7 ms two levels up.
 
-[The BSP](../../projects/aarch64-user-scarlet-minimum/README.md) has a block
-root and a console. It has no network, graphics, or sharing of host files.
+[The minimum BSP](../../projects/aarch64-user-scarlet-minimum/README.md) has a
+block root and a console. [The desktop BSP](../../projects/aarch64-user-scarlet-desktop/README.md)
+adds a display and input devices: it is a client of the host's window server,
+and copies the guest's scanout into its window. Neither has a GPU, a network, or
+sharing of host files.
 
 ## Devices
 

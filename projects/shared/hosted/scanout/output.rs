@@ -1,4 +1,5 @@
-//! macOS display endpoint with a resizable shared CPU scanout.
+//! Display endpoint of a host window, with a scanout that follows its size.
+use super::{Frames, Scanout, padded_size};
 use scarlet::{
     device::{
         Device,
@@ -14,40 +15,54 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-pub(super) use common::{Frames, Scanout};
-use common::{graphics_endpoint, padded_size};
-use scarlet_hosted_devices::scanout as common;
+super::graphics_endpoint!(Output, |output: &Output| output.boot.device_name);
 
-graphics_endpoint!(Output, |_: &Output| "macos-display");
-
-pub(super) fn dimensions(w: u32, h: u32) -> u64 {
+/// A window size in the form [`Output`] reads it.
+pub fn dimensions(w: u32, h: u32) -> u64 {
     (u64::from(w) << 32) | u64::from(h)
 }
 
-pub(super) struct Output {
-    gpu: crate::gpu::Endpoint,
+/// Shows a resource of the host GPU in the window.
+pub type GpuPresent = Box<
+    dyn Fn(
+            GpuDisplayResource,
+            DisplayRegion,
+            PresentationOwners,
+        ) -> Result<Option<Box<dyn PresentationWait>>, &'static str>
+        + Send
+        + Sync,
+>;
+
+/// Receives each new scanout with its generation, which counts up.
+pub type ModeChanged = Box<dyn Fn(u64, FramebufferConfig, Arc<Mutex<Frames>>) + Send + Sync>;
+
+pub struct Output {
+    gpu: Option<GpuPresent>,
     // GraphicsManager's original fb0 resource retains its boot-time physical address.
-    _boot: Arc<Scanout>,
+    boot: Arc<Scanout>,
     current: scarlet::sync::IrqRwSpinLock<(u64, Arc<Scanout>)>,
     requested: Arc<AtomicU64>,
-    proxy: winit::event_loop::EventLoopProxy<super::UiEvent>,
+    changed: ModeChanged,
 }
+
 impl Output {
+    /// The guest gets the size in `requested` when it next asks for its mode.
     pub fn new(
         scanout: Scanout,
-        gpu: crate::gpu::Endpoint,
+        gpu: Option<GpuPresent>,
         requested: Arc<AtomicU64>,
-        proxy: winit::event_loop::EventLoopProxy<super::UiEvent>,
+        changed: ModeChanged,
     ) -> Self {
         let scanout = Arc::new(scanout);
         Self {
             gpu,
-            _boot: scanout.clone(),
+            boot: scanout.clone(),
             current: scarlet::sync::IrqRwSpinLock::new((0, scanout)),
             requested,
-            proxy,
+            changed,
         }
     }
+
     fn snapshot(&self) -> Arc<Scanout> {
         let desired = self.requested.load(Ordering::Acquire);
         let current = self.current.read().1.clone();
@@ -57,12 +72,12 @@ impl Output {
         let config = FramebufferConfig::new(
             (desired >> 32) as u32,
             desired as u32,
-            scarlet::device::graphics::PixelFormat::BGRA8888,
+            self.boot.config.format,
         );
         let frames = Arc::new(Mutex::new(Frames::new(&config)));
         let Ok(next) = Scanout::new(
-            "macos-display",
-            "Scarlet macOS window",
+            self.boot.device_name,
+            self.boot.display_name,
             config.clone(),
             frames.clone(),
             current.wake.clone(),
@@ -80,11 +95,7 @@ impl Output {
             guard.1 = next.clone();
             guard.0
         };
-        let _ = self.proxy.send_event(super::UiEvent::Mode {
-            generation,
-            config,
-            frames,
-        });
+        (self.changed)(generation, config, frames);
         next
     }
 }
@@ -96,11 +107,14 @@ impl GraphicsDevice for Output {
         _options: GpuPresentOptions,
         owners: PresentationOwners,
     ) -> Result<Option<Box<dyn PresentationWait>>, &'static str> {
-        self.gpu.begin_present(resource, region, owners)
+        match &self.gpu {
+            Some(present) => present(resource, region, owners),
+            None => Err("This display has no GPU"),
+        }
     }
 
     fn get_display_name(&self) -> &'static str {
-        "Scarlet macOS window"
+        self.boot.display_name
     }
     fn init_graphics(&self) -> Result<(), &'static str> {
         Ok(())
@@ -125,7 +139,7 @@ impl GraphicsDevice for Output {
         index: u32,
     ) -> Result<Option<Arc<dyn Device>>, &'static str> {
         if index != 0 {
-            return Err("Unknown macOS connector");
+            return Err("Unknown window connector");
         }
         Ok(Some(self.snapshot()))
     }
