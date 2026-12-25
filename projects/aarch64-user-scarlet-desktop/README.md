@@ -9,11 +9,41 @@ From the repository's [Nix development environment](../../docs/development/READM
 
 ```sh
 cargo scarlet build --project projects/aarch64-user-scarlet-desktop --release --locked
+nix build .#scarlet-image-aarch64-user-scarlet-desktop
 ```
 
-The program is `bsp/target/aarch64-unknown-scarlet/release/scarlet.stripped`.
-It needs an initramfs and an ext2 root filesystem with the desktop, at a
-writable path of the host. This project does not build them.
+The first command makes the program,
+`bsp/target/aarch64-unknown-scarlet/release/scarlet.stripped`. The second makes
+the initramfs and a root filesystem with the desktop, without the Debian
+userspace of the full project.
+
+## Try it on the full project
+
+Put the three files into a [local overlay](../../docs/development/qemu.md) and
+make a disk of the full project with it. The host kernel must be built from a
+tree that has address spaces, so take both from the same checkout:
+
+```sh
+project=aarch64-user-scarlet-desktop
+overlay=local/scarlet-on-scarlet
+mkdir -p $overlay/bin $overlay/boot
+install -m 755 projects/$project/bsp/target/aarch64-unknown-scarlet/release/scarlet.stripped $overlay/bin/scarlet
+install -m 644 result/initramfs-aarch64-user-linux-minimum.cpio $overlay/boot/initramfs.cpio
+install -m 666 result/rootfs-$project.ext2 $overlay/boot/root.ext2
+
+nix run .#new-rootfs-aarch64-full -- --overlay $overlay scarlet-on-scarlet.qcow2
+nix run .#run-aarch64-linuxboot-full -- scarlet-on-scarlet.qcow2
+```
+
+The hosted system writes to its root filesystem. Files of an overlay belong to
+root, so mode 666 lets the user of the desktop start it. In a terminal of the
+host's desktop:
+
+```sh
+/bin/scarlet --cpus 3 --memory 1000 /boot/initramfs.cpio /boot/root.ext2
+```
+
+## Options
 
 ```text
 scarlet [--cpus N] [--memory MIB] [--size WIDTHxHEIGHT] INITRAMFS ROOTFS [COMMAND [ARGUMENT...]]

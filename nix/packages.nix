@@ -197,6 +197,7 @@ let
       "aarch64-limine-minimal"
       "aarch64-limine-full"
       "aarch64-user-linux-minimum"
+      "aarch64-user-scarlet-desktop"
       "aarch64-user-macos-full"
       "aarch64-limine-microvm"
       "aarch64-limine-crosvm"
@@ -603,6 +604,13 @@ rec {
   # The initramfs and root filesystem the Linux hosted kernel boots.
   scarlet-image-aarch64-user-linux-minimum = image {
     project = "aarch64-user-linux-minimum";
+    arch = "aarch64";
+    target = "aarch64-unknown-none-elf";
+  };
+
+  # The initramfs and root filesystem of a desktop hosted on Scarlet.
+  scarlet-image-aarch64-user-scarlet-desktop = image {
+    project = "aarch64-user-scarlet-desktop";
     arch = "aarch64";
     target = "aarch64-unknown-none-elf";
   };
