@@ -7,17 +7,29 @@ The hosted kernel can run this program again.
 
 ## Try it
 
-From the repository root, with nothing but Nix:
+The program boots any initramfs and any ext2 root filesystem that Scarlet can
+boot. This puts it, with those of the
+[full project](../aarch64-linuxboot-full/README.md), on a disk of the full
+project. From the repository root:
 
 ```sh
-nix run .#new-rootfs-aarch64-scarlet-on-scarlet    # once: ./rootfs-aarch64-scarlet-on-scarlet.qcow2
-nix run .#run-aarch64-linuxboot-full -- rootfs-aarch64-scarlet-on-scarlet.qcow2
+nix build .#scarlet-kernel-aarch64-user-scarlet-desktop -o local/scarlet
+nix build .#scarlet-initramfs-aarch64-full -o local/initramfs
+nix build .#scarlet-rootfs-aarch64-full -o local/rootfs-full
+
+mkdir -p local/nested/bin local/nested/boot
+cp local/scarlet/bin/scarlet local/nested/bin/scarlet
+cp local/initramfs/.scarlet/images/initramfs-aarch64-full.cpio local/nested/boot/initramfs.cpio
+cp local/rootfs-full/.scarlet/images/rootfs-aarch64-full.ext2 local/nested/boot/root.ext2
+chmod 666 local/nested/boot/root.ext2
+
+nix run .#new-rootfs-aarch64-full -- --overlay local/nested nested.qcow2
+nix run .#run-aarch64-linuxboot-full -- nested.qcow2
 ```
 
-The first command writes a disk of the
-[full project](../aarch64-linuxboot-full/README.md) that also holds this program
-and a copy of the project's own initramfs and root filesystem. The second boots
-that disk. In a terminal of its desktop:
+Files of an overlay belong to root, and the program writes to its root
+filesystem, so the `chmod` lets the user of the desktop start it. In a terminal
+of the desktop:
 
 ```sh
 /bin/scarlet --cpus 3 --memory 1000 /boot/initramfs.cpio /boot/root.ext2
@@ -25,10 +37,6 @@ that disk. In a terminal of its desktop:
 
 A window opens and asks for a new password for the hosted system's root, whose
 desktop follows.
-
-The program has no images of its own: it boots any initramfs and any ext2 root
-filesystem that Scarlet can boot. The user who starts it needs write access to
-the root filesystem.
 
 ## Build
 
@@ -41,8 +49,6 @@ cargo scarlet build --project projects/aarch64-user-scarlet-desktop --release --
 ```
 
 That program is `bsp/target/aarch64-unknown-scarlet/release/scarlet.stripped`.
-To use other files, put them into a
-[local overlay](../../docs/development/qemu.md) for `new-rootfs-aarch64-full`.
 The host kernel must be built from a tree that has address spaces.
 
 ## Options
