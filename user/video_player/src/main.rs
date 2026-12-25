@@ -50,8 +50,9 @@ use scarlet_ui::event::{TouchChange, TouchPhase};
 use scarlet_ui::{
     Application, ApplicationRunExt, Canvas, Color, ColorPalette, ComponentElement, Element, Event,
     InteractionMode, InvalidationKind, KeyCode, KeyEvent, Listenable, MenuBarModel, MenuEntry,
-    MenuItemModel, MouseButton, MouseEvent, Scene, Size, SubscriptionId, View, ViewExt, Window,
-    WindowGroup, current_input_environment, dismiss_window, graphics,
+    MenuItemModel, MouseButton, MouseEvent, Scene, Size, SubscriptionId, TimerHandle, View,
+    ViewExt, Window, WindowGroup, after, current_input_environment, dismiss_window, graphics,
+    wake_application,
 };
 use scarlet_video_client::{
     AUTOMATIC_TIMESTAMP, DecodedImage, DecodedOutput, DecoderOptions, OwnedDecodedFrame,
@@ -89,8 +90,7 @@ const VIDEO_HEIGHT: u32 = 360;
 const DISPLAY_WIDTH: u32 = 640;
 const DISPLAY_HEIGHT: u32 = 360;
 const FRAME_INTERVAL_MS: u64 = 33;
-const CONTROLS_HIDE_INTERVAL_MS: u64 = 250;
-const CONTROLS_HIDE_IDLE_TICKS: u32 = 16;
+const CONTROLS_HIDE_DELAY: Duration = Duration::from_secs(4);
 const CONTROLS_DISMISS_TARGET: u32 = 5;
 const STREAM_POLL_INTERVAL_MS: u64 = 25;
 const STREAM_REORDER_HOLD_SAMPLES: usize = 8;
@@ -496,8 +496,17 @@ impl ControlsOverlay {
         self.visible.swap(false, Ordering::AcqRel) != false
     }
 
-    fn activity_epoch(&self) -> u32 {
-        self.activity_epoch.load(Ordering::Acquire)
+    /// The activity epoch, and whether the controls may hide by themselves.
+    /// A change of either restarts the delay.
+    fn auto_hide_state(&self) -> (u32, bool) {
+        (
+            self.activity_epoch.load(Ordering::Acquire),
+            self.is_visible()
+                && !self.is_paused()
+                && !self.is_scrubbing()
+                && !self.confirm_held.load(Ordering::Acquire)
+                && self.touch_contact.lock().is_none(),
+        )
     }
 
     fn is_paused(&self) -> bool {
@@ -525,6 +534,8 @@ impl ControlsOverlay {
     fn mark_finished(&self) {
         self.finished.store(true, Ordering::Release);
         self.paused.store(false, Ordering::Release);
+        // on_window_sync restarts the auto-hide delay.
+        wake_application();
     }
 
     fn request_replay(&self) {
@@ -569,6 +580,7 @@ impl ControlsOverlay {
             && self.pause_after_seek.swap(false, Ordering::AcqRel)
         {
             self.paused.store(true, Ordering::Release);
+            wake_application();
         }
     }
 
@@ -758,44 +770,6 @@ struct TouchContact {
     start: (i32, i32),
     started_at_ns: u64,
     moved: bool,
-}
-
-struct ControlsAutoHide {
-    last_epoch: u32,
-    idle_ticks: u32,
-}
-
-impl ControlsAutoHide {
-    fn new(controls: &ControlsOverlay) -> Self {
-        Self {
-            last_epoch: controls.activity_epoch(),
-            idle_ticks: 0,
-        }
-    }
-
-    fn tick(&mut self, controls: &ControlsOverlay) -> bool {
-        let epoch = controls.activity_epoch();
-        if epoch != self.last_epoch {
-            self.last_epoch = epoch;
-            self.idle_ticks = 0;
-            return false;
-        }
-        if controls.is_visible()
-            && !controls.is_paused()
-            && !controls.is_scrubbing()
-            && !controls.confirm_held.load(Ordering::Acquire)
-            && controls.touch_contact.lock().is_none()
-        {
-            self.idle_ticks = self.idle_ticks.saturating_add(1);
-            if self.idle_ticks >= CONTROLS_HIDE_IDLE_TICKS {
-                self.idle_ticks = 0;
-                return controls.hide();
-            }
-        } else {
-            self.idle_ticks = 0;
-        }
-        false
-    }
 }
 
 struct PaintSignal {
@@ -1041,6 +1015,8 @@ struct VideoPlayerApp {
     loop_playback: bool,
     frame_store: Arc<VideoFrameStore>,
     controls: Arc<ControlsOverlay>,
+    auto_hide_state: (u32, bool),
+    auto_hide_timer: Option<TimerHandle>,
     paint_signal: Arc<PaintSignal>,
     title_signal: Arc<PaintSignal>,
     picker_request_id: Arc<Mutex<Option<String>>>,
@@ -1104,12 +1080,32 @@ impl VideoPlayerApp {
             loop_playback,
             frame_store: Arc::new(VideoFrameStore::new()),
             controls: Arc::new(ControlsOverlay::new(loop_playback)),
+            auto_hide_state: (0, false),
+            auto_hide_timer: None,
             paint_signal: Arc::new(PaintSignal::new(InvalidationKind::Paint)),
             title_signal: Arc::new(PaintSignal::new(InvalidationKind::Build)),
             picker_request_id: Arc::new(Mutex::new(None)),
             playback,
             runtime,
         }
+    }
+
+    fn update_auto_hide(&mut self) {
+        let state = self.controls.auto_hide_state();
+        if state == self.auto_hide_state {
+            return;
+        }
+        self.auto_hide_state = state;
+        let controls = self.controls.clone();
+        let paint_signal = self.paint_signal.clone();
+        let (_, may_hide) = state;
+        self.auto_hide_timer = may_hide.then(|| {
+            after(CONTROLS_HIDE_DELAY, move || {
+                if controls.auto_hide_state() == state && controls.hide() {
+                    paint_signal.notify();
+                }
+            })
+        });
     }
 }
 
@@ -1296,6 +1292,12 @@ impl Application for VideoPlayerApp {
     ) {
         self.window_id = window.surface_id();
         let _ = window.set_gamepad_input(false, true);
+        // ScarletUI calls `init()` before creating the first SWS window. Keep
+        // cold media I/O and decoder/audio startup out of that phase so a
+        // direct file launch follows the same ordering as a picker response.
+        if let Some(request) = self.initial_request.take() {
+            self.playback.request(request);
+        }
     }
 
     fn on_window_sync(
@@ -1303,6 +1305,7 @@ impl Application for VideoPlayerApp {
         _: &scarlet_ui::WindowContext,
         window: &mut dyn scarlet_ui::PlatformWindow,
     ) {
+        self.update_auto_hide();
         if self
             .controls
             .fullscreen_request_pending
@@ -1361,11 +1364,6 @@ impl Application for VideoPlayerApp {
 
     fn init(&mut self) {
         let shutdown = self.runtime.shutdown.clone();
-        self.runtime.add_worker(start_controls_thread(
-            self.controls.clone(),
-            self.paint_signal.clone(),
-            shutdown.clone(),
-        ));
         self.runtime.add_worker(start_picker_listener(
             self.picker_request_id.clone(),
             self.playback.clone(),
@@ -1383,15 +1381,6 @@ impl Application for VideoPlayerApp {
             self.controls.clone(),
             shutdown,
         ));
-    }
-
-    fn on_idle(&mut self) {
-        // ScarletUI calls `init()` before creating the first SWS window. Keep
-        // cold media I/O and decoder/audio startup out of that phase so a
-        // direct file launch follows the same ordering as a picker response.
-        if let Some(request) = self.initial_request.take() {
-            self.playback.request(request);
-        }
     }
 
     fn on_active_app_changed(&mut self, window_id: u32, _: &str, _: &str) {
@@ -1804,29 +1793,6 @@ fn start_display_thread(
             }
         })
         .expect("failed to spawn video display thread")
-}
-
-fn start_controls_thread(
-    controls: Arc<ControlsOverlay>,
-    paint_signal: Arc<PaintSignal>,
-    shutdown: Arc<AtomicBool>,
-) -> JoinHandle {
-    thread::Builder::new()
-        .name("video-controls")
-        .spawn(move || {
-            let mut auto_hide = ControlsAutoHide::new(&controls);
-
-            loop {
-                if shutdown.load(Ordering::Acquire) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(CONTROLS_HIDE_INTERVAL_MS));
-                if auto_hide.tick(&controls) {
-                    paint_signal.notify();
-                }
-            }
-        })
-        .expect("failed to spawn video controls thread")
 }
 
 fn decode_loop_hardware(

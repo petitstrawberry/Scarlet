@@ -7,7 +7,6 @@ use scarlet_ui::views::Either;
 use scarlet_ui::{ScrollView, Select, hstack, measure_text_sized, vstack};
 use scarlet_ui_macros::View;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 const APP_ID: &str = "org.scarlet-os.desktop.applications";
 const APPS_ROOT: &str = "/applications";
@@ -20,10 +19,6 @@ enum Completion {
         apps: std::result::Result<Vec<AppInfo>, String>,
     },
 }
-#[derive(Default)]
-struct Runtime {
-    completion: Option<Completion>,
-}
 #[derive(Clone, View)]
 struct ApplicationsApp {
     apps: State<Vec<AppInfo>>,
@@ -34,7 +29,6 @@ struct ApplicationsApp {
     remove_confirmation: State<Option<AppInfo>>,
     busy: State<bool>,
     status: State<String>,
-    runtime: State<Arc<Mutex<Runtime>>>,
 }
 impl ApplicationsApp {
     fn new() -> Self {
@@ -52,16 +46,48 @@ impl ApplicationsApp {
         }
         self.busy.set(true);
         self.status.set(message.into());
-        let runtime = self.runtime.get();
+        let app = self.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("app-operation".into())
             .spawn(move || {
-                runtime.lock().unwrap().completion = Some(work());
+                let completion = work();
+                run_on_ui_thread(move || app.finish(completion));
             })
         {
             self.busy.set(false);
             self.status
                 .set(format!("Cannot start application operation: {error}"));
+        }
+    }
+    fn finish(&self, completion: Completion) {
+        self.busy.set(false);
+        match completion {
+            Completion::List(Ok(apps)) => {
+                self.status
+                    .set(format!("{} installed packages", apps.len()));
+                self.update_apps(apps);
+            }
+            Completion::List(Err(error)) => {
+                self.status.set(format!("Cannot refresh packages: {error}"))
+            }
+            Completion::Inspect(Ok(app)) => {
+                self.status.set(
+                    "Package structure is valid. Install only packages from a source you trust."
+                        .into(),
+                );
+                self.inspected.set(Some(app));
+            }
+            Completion::Inspect(Err(error)) => self
+                .status
+                .set(format!("Package inspection failed: {error}")),
+            Completion::Change { outcome, apps } => {
+                let mut status = outcome.unwrap_or_else(|error| error);
+                match apps {
+                    Ok(apps) => self.update_apps(apps),
+                    Err(error) => status.push_str(&format!(". Cannot refresh packages: {error}")),
+                }
+                self.status.set(status);
+            }
         }
     }
     fn refresh(&self, reconcile: bool) {
@@ -332,39 +358,6 @@ impl Application for ApplicationsApp {
     }
     fn debug_logging(&self) -> bool {
         false
-    }
-    fn on_idle(&mut self) {
-        let completion = self.runtime.get().lock().unwrap().completion.take();
-        if let Some(completion) = completion {
-            self.busy.set(false);
-            match completion {
-                Completion::List(Ok(apps)) => {
-                    self.status
-                        .set(format!("{} installed packages", apps.len()));
-                    self.update_apps(apps);
-                }
-                Completion::List(Err(error)) => {
-                    self.status.set(format!("Cannot refresh packages: {error}"))
-                }
-                Completion::Inspect(Ok(app)) => {
-                    self.status.set("Package structure is valid. Install only packages from a source you trust.".into());
-                    self.inspected.set(Some(app));
-                }
-                Completion::Inspect(Err(error)) => self
-                    .status
-                    .set(format!("Package inspection failed: {error}")),
-                Completion::Change { outcome, apps } => {
-                    let mut status = outcome.unwrap_or_else(|error| error);
-                    match apps {
-                        Ok(apps) => self.update_apps(apps),
-                        Err(error) => {
-                            status.push_str(&format!(". Cannot refresh packages: {error}"))
-                        }
-                    }
-                    self.status.set(status);
-                }
-            }
-        }
     }
     fn on_window_close_requested(&mut self, _: &WindowContext) -> bool {
         if self.busy.get() {

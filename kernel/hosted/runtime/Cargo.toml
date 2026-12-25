@@ -6,8 +6,14 @@ publish = false
 
 [dependencies]
 libc = "0.2"
+
+[target.'cfg(not(target_os = "scarlet"))'.dependencies]
 yaxpeax-arch = { version = "0.3", default-features = false }
 yaxpeax-arm = { version = "0.5", default-features = false }
+
+[target.'cfg(target_os = "scarlet")'.dependencies]
+scarlet-abi = { path = "../../../user/lib/scarlet-abi" }
+scarlet-sys = { path = "../../../user/lib/scarlet-sys" }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 scarlet-abi = { path = "../../../user/lib/scarlet-abi" }

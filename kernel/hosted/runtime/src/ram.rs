@@ -5,10 +5,15 @@ mod local;
 #[cfg(target_os = "ios")]
 pub use local::LocalWindow;
 
+#[cfg(not(target_os = "scarlet"))]
+#[path = "ram/unix.rs"]
+pub(crate) mod host;
+#[cfg(target_os = "scarlet")]
+pub(crate) use crate::scarlet as host;
+
+pub use host::Backing;
 use std::{
-    fs::File,
     io,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
     ptr::NonNull,
     sync::{
         Arc, Mutex, RwLock,
@@ -16,6 +21,12 @@ use std::{
     },
 };
 
+#[cfg(target_os = "scarlet")]
+pub fn host_page_size() -> io::Result<usize> {
+    Ok(4096)
+}
+
+#[cfg(not(target_os = "scarlet"))]
 pub fn host_page_size() -> io::Result<usize> {
     // SAFETY: sysconf has no pointer arguments.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -29,7 +40,7 @@ pub struct RamArena {
     base: u64,
     len: usize,
     alias: NonNull<u8>,
-    backing: File,
+    backing: Backing,
 }
 
 // The API provides raw aliases. Synchronization of accesses to mapped bytes
@@ -38,7 +49,7 @@ unsafe impl Send for RamArena {}
 unsafe impl Sync for RamArena {}
 
 pub struct FrameRange<'a> {
-    pub backing: BorrowedFd<'a>,
+    pub backing: &'a Backing,
     pub offset: usize,
     pub len: usize,
     pub alias: NonNull<u8>,
@@ -60,28 +71,10 @@ impl RamArena {
                 "RAM arena must be a nonempty aligned logical range",
             ));
         }
-        let file_len = libc::off_t::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let backing = create_backing(file_len)?;
-        // SAFETY: The file retains the complete initialized extent. The host
-        // chooses a free aligned address for the kernel's read/write alias.
-        let mapping = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                backing.as_raw_fd(),
-                0,
-            )
-        };
-        if mapping == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let Some(alias) = NonNull::new(mapping.cast()) else {
-            // SAFETY: mmap reported a successful mapping at address zero.
-            unsafe { libc::munmap(mapping, len) };
-            return Err(io::Error::other("RAM alias mapped at the null address"));
-        };
+        let backing = Backing::new(len)?;
+        // SAFETY: The host chooses a free aligned address for the kernel's
+        // read/write alias of the complete object.
+        let alias = unsafe { backing.map(None, len) }?.cast();
         Ok(Self {
             base,
             len,
@@ -97,7 +90,7 @@ impl RamArena {
             return None;
         }
         Some(FrameRange {
-            backing: self.backing.as_fd(),
+            backing: &self.backing,
             offset,
             len,
             // SAFETY: The checked nonempty range is within the live mapping.
@@ -114,7 +107,7 @@ impl RamArena {
 impl Drop for RamArena {
     fn drop(&mut self) {
         // SAFETY: The arena owns this complete mapping until its final drop.
-        unsafe { libc::munmap(self.alias.as_ptr().cast(), self.len) };
+        unsafe { host::unmap(self.alias.cast(), self.len) };
     }
 }
 
@@ -132,11 +125,11 @@ pub struct RamReservation {
 struct Extent {
     start: usize,
     end: usize,
-    backing: Arc<File>,
+    backing: Arc<Backing>,
 }
 
 pub struct ReservedFrameRange {
-    pub backing: Arc<File>,
+    pub backing: Arc<Backing>,
     pub offset: usize,
     pub alias: NonNull<u8>,
 }
@@ -151,23 +144,7 @@ impl RamReservation {
         if limit == 0 || !limit.is_multiple_of(page_size) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let alias = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                limit,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if alias == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let Some(alias) = NonNull::new(alias.cast()) else {
-            unsafe { libc::munmap(alias, limit) };
-            return Err(io::Error::other("RAM reservation mapped at address zero"));
-        };
+        let alias = host::reserve(limit)?.cast();
         Ok(Self {
             limit,
             alias,
@@ -179,7 +156,8 @@ impl RamReservation {
     }
 
     pub fn commit(&self, size: usize) -> io::Result<()> {
-        let size = size.checked_next_multiple_of(self.page_size)
+        let size = size
+            .checked_next_multiple_of(self.page_size)
             .filter(|&size| size <= self.limit)
             .ok_or(io::ErrorKind::InvalidInput)?;
         let _growth = self.growth.lock().unwrap();
@@ -187,25 +165,15 @@ impl RamReservation {
         if size <= old_size {
             return Ok(());
         }
-        let len = libc::off_t::try_from(size - old_size).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let backing = Arc::new(create_backing(len)?);
+        let backing = Arc::new(Backing::new(size - old_size)?);
         // SAFETY: The uncommitted tail belongs exclusively to this reservation.
         // No worker can observe it until the successfully mapped prefix is published.
-        let address = unsafe { self.alias.add(old_size).as_ptr() }.cast();
-        let mapped = unsafe {
-            libc::mmap(
-                address,
-                size - old_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                backing.as_raw_fd(),
-                0,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        self.extents.write().unwrap().push(Extent { start: old_size, end: size, backing });
+        unsafe { backing.map(Some(self.alias.add(old_size).cast()), size - old_size) }?;
+        self.extents.write().unwrap().push(Extent {
+            start: old_size,
+            end: size,
+            backing,
+        });
         self.committed.store(size, Ordering::Release);
         Ok(())
     }
@@ -251,97 +219,14 @@ impl Drop for RamReservation {
     fn drop(&mut self) {
         // SAFETY: The entire virtual extent, including committed prefixes,
         // remains owned by the reservation until this destructor.
-        unsafe { libc::munmap(self.alias.as_ptr().cast(), self.limit) };
+        unsafe { host::unmap(self.alias.cast(), self.limit) };
     }
-}
-
-#[cfg(target_os = "linux")]
-fn create_backing(len: libc::off_t) -> io::Result<File> {
-    let fd = unsafe { libc::memfd_create(c"scarlet-ram".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let backing = unsafe { File::from_raw_fd(fd) };
-    backing.set_len(len as u64)?;
-    Ok(backing)
-}
-
-#[cfg(target_os = "ios")]
-fn create_backing(len: libc::off_t) -> io::Result<File> {
-    use std::{
-        fs::OpenOptions,
-        os::unix::fs::OpenOptionsExt,
-        sync::atomic::AtomicU64,
-    };
-
-    static NEXT_ARENA: AtomicU64 = AtomicU64::new(0);
-    let temp = std::env::temp_dir();
-    let backing = loop {
-        let next = NEXT_ARENA.fetch_add(1, Ordering::Relaxed);
-        let path = temp.join(format!("scarlet-ram-{}-{next}", std::process::id()));
-        // The iOS app sandbox supplies a private temporary directory. Keep
-        // only the descriptor so frame aliases never depend on a pathname.
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => {
-                std::fs::remove_file(path)?;
-                break file;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    backing.set_len(len as u64)?;
-    Ok(backing)
-}
-
-#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
-fn create_backing(len: libc::off_t) -> io::Result<File> {
-    use std::{ffi::CString, sync::atomic::AtomicU64};
-
-    static NEXT_ARENA: AtomicU64 = AtomicU64::new(0);
-    let backing = loop {
-        let next = NEXT_ARENA
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| io::Error::other("RAM backing identifiers exhausted"))?;
-        // Leave room for the PID and counter under Darwin's name limit.
-        let name = CString::new(format!("/scar-{:x}-{next:x}", std::process::id())).unwrap();
-        // SAFETY: name points to a NUL-terminated exclusive name. No other
-        // process receives access through the namespace.
-        let fd = unsafe {
-            libc::shm_open(
-                name.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-                libc::c_uint::from(libc::S_IRUSR | libc::S_IWUSR),
-            )
-        };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                continue;
-            }
-            return Err(error);
-        }
-        // SAFETY: The new descriptor is uniquely owned. Unlink immediately so
-        // future users can access it only through the descriptor.
-        let file = unsafe { File::from_raw_fd(fd) };
-        if unsafe { libc::shm_unlink(name.as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        break file;
-    };
-    backing.set_len(len as u64)?;
-    Ok(backing)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn file_mapping_and_kernel_alias_share_the_same_bytes() {

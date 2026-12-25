@@ -1,9 +1,10 @@
 //! One set of desktop services, with independent visual state per output.
 use super::*;
+use scarlet_ui::run_on_ui_thread;
 use scarlet_ui::scene::{SceneBuilder, SceneWindowKey};
 use scarlet_ui::state::Listenable;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use sws_protocol::outputs::{OutputEvent, OutputRole, OutputSnapshot};
 
 const SCENES: &[&str] = &[
@@ -75,11 +76,34 @@ pub(super) struct SessionBus {
     pub windows: State<Vec<ShellWindow>>,
     pub panel_output: State<u32>,
     topology: Arc<AtomicU64>,
-    changed: Arc<AtomicU64>,
+    /// An observed state has changed since the models were synchronized.
+    changed: Arc<AtomicBool>,
 }
-static SESSION: OnceLock<SessionBus> = OnceLock::new();
+static SESSION: OnceLock<ShellSession> = OnceLock::new();
 pub(super) fn session() -> Option<&'static SessionBus> {
-    SESSION.get()
+    SESSION.get().map(|session| &session.bus)
+}
+
+/// Bring the desktops up to date on the UI thread, before the next window pass.
+fn schedule_synchronize() {
+    run_on_ui_thread(|| {
+        if let Some(session) = SESSION.get() {
+            session.lock().synchronize(Vec::new());
+        }
+    });
+}
+
+/// Hand over menu metadata that the workspace connection received.
+pub(super) fn receive_menus(updates: Vec<AppMenuMetadata>) {
+    run_on_ui_thread(move || {
+        if let Some(session) = SESSION.get() {
+            let mut desktops = session.lock();
+            // The connection may have been lost in the meantime.
+            if desktops.primary.full_app_menus.get() {
+                desktops.synchronize(updates);
+            }
+        }
+    });
 }
 
 impl SessionBus {
@@ -89,13 +113,16 @@ impl SessionBus {
     pub fn observe(&self, state: &dyn Listenable) {
         let changed = self.changed.clone();
         state.subscribe_any(Arc::new(move || {
-            changed.fetch_add(1, Ordering::Relaxed);
+            changed.store(true, Ordering::Release);
+            schedule_synchronize();
         }));
     }
     pub(super) fn set_outputs(&self, snapshot: OutputSnapshot) {
         if self.outputs.get().as_ref() != Some(&snapshot) {
             self.outputs.set(Some(snapshot));
             self.topology.fetch_add(1, Ordering::Release);
+            // `reconcile` acts only on a new generation, so this comes after it.
+            schedule_synchronize();
         }
     }
     pub fn receive(&self, event: OutputEvent) {
@@ -183,35 +210,40 @@ impl WorkspaceMenus {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct ShellSession {
+/// The desktops of all outputs. Used on the UI thread only.
+struct Desktops {
     primary: ShellApp,
     primary_active: bool,
     secondary: Vec<ShellApp>,
     bus: SessionBus,
     topology_generation: u32,
-    model_generation: u64,
-    filter_queries: BTreeMap<u32, String>,
     scene_owners: BTreeMap<u32, u32>,
     menus: WorkspaceMenus,
     menus_changed: bool,
 }
 
-impl ShellSession {
-    pub fn new(primary: ShellApp, outputs: Option<OutputSnapshot>) -> Self {
+impl Desktops {
+    fn new(primary: ShellApp, outputs: Option<OutputSnapshot>) -> Self {
         let make_id = scarlet_ui::state::generate_state_id;
         let bus = SessionBus {
             outputs: State::new(make_id(), None),
             endpoints: State::new(make_id(), vec![Endpoint::of(&primary)]),
             windows: State::new(make_id(), Vec::new()),
             panel_output: State::new(make_id(), 0),
-            changed: Arc::new(AtomicU64::new(1)),
+            changed: Arc::new(AtomicBool::new(true)),
             topology: Arc::new(AtomicU64::new(0)),
         };
         bus.observe(&bus.outputs);
         bus.observe(&bus.windows);
         bus.observe(&primary.home_applications);
         bus.observe(&primary.workspace_state);
+        // These decide which output shows Control Center.
+        for state in [
+            &primary.control_center_session as &dyn Listenable,
+            &bus.panel_output,
+        ] {
+            state.subscribe_any(Arc::new(schedule_synchronize));
+        }
         // Older servers without an output catalog use the original single desktop.
         let primary_active = outputs.is_none();
         if let Some(snapshot) = outputs {
@@ -223,8 +255,6 @@ impl ShellSession {
             secondary: Vec::new(),
             bus,
             topology_generation: 0,
-            model_generation: 0,
-            filter_queries: BTreeMap::new(),
             scene_owners: BTreeMap::new(),
             menus: WorkspaceMenus::default(),
             menus_changed: false,
@@ -245,20 +275,6 @@ impl ShellSession {
                 .iter_mut()
                 .find(|app| app.output_id.get() == id)
         }
-    }
-    fn split_key(&self, key: &SceneWindowKey) -> Option<(u32, SceneWindowKey)> {
-        if let Some(rest) = key.as_str().strip_prefix("output-") {
-            let (id, local) = rest.split_once('/')?;
-            Some((id.parse().ok()?, local.into()))
-        } else {
-            Some((0, key.clone()))
-        }
-    }
-    fn local_context(&self, context: &WindowContext) -> Option<(u32, WindowContext)> {
-        let (id, local) = self.split_key(&context.scene_key)?;
-        let mut context = context.clone();
-        context.scene_key = local;
-        Some((id, context))
     }
     fn owner(&self, window: u32) -> u32 {
         if let Some(output) = self.scene_owners.get(&window) {
@@ -290,7 +306,6 @@ impl ShellSession {
     fn update_desktops(&mut self, snapshot: &OutputSnapshot) -> Vec<u32> {
         let active = |id| is_desktop(snapshot, id);
         self.scene_owners.retain(|_, owner| active(*owner));
-        self.filter_queries.retain(|owner, _| active(*owner));
         let mut added = Vec::new();
         if active(0) != self.primary_active {
             self.primary_active = active(0);
@@ -392,7 +407,7 @@ impl ShellSession {
                 app.open_desktop_scenes();
             }
         }
-        self.bus.changed.fetch_add(1, Ordering::Relaxed);
+        self.bus.changed.store(true, Ordering::Release);
     }
     fn receive_menu(&mut self, update: AppMenuMetadata) {
         let output = self.owner(update.window_id);
@@ -446,13 +461,10 @@ impl ShellSession {
     }
 
     fn synchronize_models(&mut self) {
-        let generation = self.bus.changed.load(Ordering::Relaxed);
-        let changed = generation != self.model_generation;
-        if !changed {
+        if !self.bus.changed.swap(false, Ordering::Acquire) {
             return;
         }
-        self.model_generation = generation;
-        let catalog = changed.then(|| self.primary.home_applications.get());
+        let applications = self.primary.home_applications.get();
         let all_windows = self.bus.windows.get();
         self.menus.update_windows(&all_windows);
         self.menus_changed = true;
@@ -480,26 +492,74 @@ impl ShellSession {
                 continue;
             } // Primary's existing filter owns its query.
             let query = app.home_query.get();
-            if changed || self.filter_queries.get(&app.output_id.get()) != Some(&query) {
-                let applications = catalog
-                    .clone()
-                    .unwrap_or_else(|| self.primary.home_applications.get());
-                let next = filter_home_applications(&applications, &query);
-                let previous = app.home_filtered_applications.get();
-                set_state_if_changed(
-                    &app.home_selected,
-                    home_catalog::refreshed_selection(
-                        &previous,
-                        &next,
-                        app.home_selected.get(),
-                        true,
-                    ),
-                );
-                set_state_if_changed(&app.home_filtered_applications, next);
-                set_state_if_changed(&app.home_hovered, None);
-                self.filter_queries.insert(app.output_id.get(), query);
-            }
+            let next = filter_home_applications(&applications, &query);
+            let previous = app.home_filtered_applications.get();
+            set_state_if_changed(
+                &app.home_selected,
+                home_catalog::refreshed_selection(&previous, &next, app.home_selected.get(), true),
+            );
+            set_state_if_changed(&app.home_filtered_applications, next);
+            set_state_if_changed(&app.home_hovered, None);
         }
+    }
+
+    /// Apply every change made since the last call, and the received menus.
+    fn synchronize(&mut self, menu_updates: Vec<AppMenuMetadata>) {
+        self.reconcile();
+        self.synchronize_models();
+        for update in menu_updates {
+            self.receive_menu(update);
+        }
+        self.synchronize_menus();
+        for app in self.desktops() {
+            app.sync_control_center_scene();
+        }
+    }
+}
+
+/// The application. The runner keeps a clone of it in each window.
+#[derive(Clone)]
+pub(super) struct ShellSession {
+    bus: SessionBus,
+    desktops: Arc<Mutex<Desktops>>,
+    /// The desktop whose window this clone shows. Its states must still be
+    /// found to unsubscribe from them when the desktop has been retired.
+    mounted: OnceLock<ShellApp>,
+}
+
+impl ShellSession {
+    pub fn new(primary: ShellApp, outputs: Option<OutputSnapshot>) -> Self {
+        let desktops = Desktops::new(primary, outputs);
+        Self {
+            bus: desktops.bus.clone(),
+            desktops: Arc::new(Mutex::new(desktops)),
+            mounted: OnceLock::new(),
+        }
+    }
+    fn lock(&self) -> MutexGuard<'_, Desktops> {
+        self.desktops.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// A handle to the desktop of an output, which shares all of its states.
+    fn app(&self, id: u32) -> Option<ShellApp> {
+        self.lock().app(id).cloned()
+    }
+    fn split_key(&self, key: &SceneWindowKey) -> Option<(u32, SceneWindowKey)> {
+        if let Some(rest) = key.as_str().strip_prefix("output-") {
+            let (id, local) = rest.split_once('/')?;
+            Some((id.parse().ok()?, local.into()))
+        } else {
+            Some((0, key.clone()))
+        }
+    }
+    fn local_app(&self, context: &WindowContext) -> Option<(ShellApp, WindowContext)> {
+        let (id, local) = self.split_key(&context.scene_key)?;
+        let mut context = context.clone();
+        context.scene_key = local;
+        Some((self.app(id)?, context))
+    }
+    fn receive_menu(&self, update: AppMenuMetadata) {
+        self.lock().receive_menu(update);
+        schedule_synchronize();
     }
 }
 
@@ -518,7 +578,7 @@ impl ShellApp {
 
 impl View for ShellSession {
     fn create_element(&self) -> Box<dyn scarlet_ui::element::Element> {
-        self.primary.create_element()
+        self.lock().primary.create_element()
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -536,15 +596,19 @@ impl Scene for ShellScenes {
 }
 impl Application for ShellSession {
     fn scenes(&self) -> impl Scene {
-        ShellScenes(self.desktops().cloned().collect())
+        ShellScenes(self.lock().desktops().cloned().collect())
     }
     fn scene_view(&self, scene: &SceneWindowKey) -> Option<Box<dyn View>> {
         let (id, local) = self.split_key(scene)?;
-        self.app(id)?.scene_view(&local)
+        let app = self.mounted.get().cloned().or_else(|| self.app(id))?;
+        app.scene_view(&local)
     }
     fn scene_listenables(&self, scene: &SceneWindowKey) -> Option<Vec<&dyn Listenable>> {
         let (id, local) = self.split_key(scene)?;
-        let app = self.app(id)?;
+        if self.mounted.get().is_none() {
+            let _ = self.mounted.set(self.app(id)?);
+        }
+        let app = self.mounted.get()?;
         let mut dependencies = app
             .scene_listenables(&local)
             .unwrap_or_else(|| app.listenables());
@@ -554,63 +618,36 @@ impl Application for ShellSession {
         Some(dependencies)
     }
     fn init(&mut self) {
-        let _ = SESSION.set(self.bus.clone());
-        if self.primary_active {
-            self.primary.open_desktop_scenes();
+        let _ = SESSION.set(self.clone());
+        let mut desktops = self.lock();
+        if desktops.primary_active {
+            desktops.primary.open_desktop_scenes();
         } else {
-            self.reconcile();
+            desktops.reconcile();
         }
-        self.primary.init();
-    }
-    fn on_idle(&mut self) {
-        self.reconcile();
-        self.synchronize_models();
-        let mut updates = Vec::new();
-        if !self.primary.pending_app_menus.get().is_empty() {
-            self.primary
-                .pending_app_menus
-                .update(|pending| updates = core::mem::take(pending));
-        }
-        for update in updates {
-            self.receive_menu(update);
-        }
-        self.synchronize_menus();
-        if self.primary_active {
-            self.primary.sync_control_center_scene();
-        }
-        for app in &mut self.secondary {
-            app.sync_control_center_scene();
-        }
+        desktops.primary.init();
+        schedule_synchronize();
     }
     fn on_window_created(&mut self, context: &WindowContext, window: &mut dyn PlatformWindow) {
-        if let Some((id, local)) = self.local_context(context) {
-            if let Some(app) = self.app_mut(id) {
-                app.on_window_created(&local, window);
-                self.scene_owners
-                    .insert(context.platform_window_id as u32, id);
-            }
+        if let Some((mut app, local)) = self.local_app(context) {
+            app.on_window_created(&local, window);
+            self.lock()
+                .scene_owners
+                .insert(context.platform_window_id as u32, app.output_id.get());
         }
     }
     fn on_window_sync(&mut self, context: &WindowContext, window: &mut dyn PlatformWindow) {
-        if let Some((id, local)) = self.local_context(context) {
-            if let Some(app) = self.app_mut(id) {
-                app.on_window_sync(&local, window);
-            }
+        if let Some((mut app, local)) = self.local_app(context) {
+            app.on_window_sync(&local, window);
         }
     }
     fn on_window_close_requested(&mut self, context: &WindowContext) -> bool {
-        self.local_context(context)
-            .and_then(|(id, local)| {
-                self.app_mut(id)
-                    .map(|app| app.on_window_close_requested(&local))
-            })
-            .unwrap_or(true)
+        self.local_app(context)
+            .is_none_or(|(mut app, local)| app.on_window_close_requested(&local))
     }
     fn on_frame_presented(&mut self, context: &WindowContext) {
-        if let Some((id, local)) = self.local_context(context) {
-            if let Some(app) = self.app_mut(id) {
-                app.on_frame_presented(&local);
-            }
+        if let Some((mut app, local)) = self.local_app(context) {
+            app.on_frame_presented(&local);
         }
     }
     fn on_focus_changed_with_title(
@@ -620,7 +657,7 @@ impl Application for ShellSession {
         title: &str,
         menus: &str,
     ) {
-        if !self.primary.full_app_menus.get() {
+        if !self.lock().primary.full_app_menus.get() {
             self.receive_menu(AppMenuMetadata {
                 focused: true,
                 window_id: window,
@@ -637,7 +674,7 @@ impl Application for ShellSession {
         title: &str,
         menus: &str,
     ) {
-        if !self.primary.full_app_menus.get() {
+        if !self.lock().primary.full_app_menus.get() {
             self.receive_menu(AppMenuMetadata {
                 focused: false,
                 window_id: window,
@@ -691,19 +728,27 @@ mod tests {
             });
         }
         let app = ShellApp::new(ShellLayout::from_tablet_mode(Some(false)));
-        let mut session = ShellSession::new(app, Some(snapshot.clone()));
-        assert_eq!(session.update_desktops(&snapshot), [0, 1]);
-        session.primary.home_window_id.set(42);
-        session
-            .primary
+        let session = ShellSession::new(app, Some(snapshot.clone()));
+        assert_eq!(session.lock().update_desktops(&snapshot), [0, 1]);
+        let primary = session.app(0).unwrap();
+        primary.home_window_id.set(42);
+        primary
             .workspace_commands
             .set(vec![WorkspaceCommand::ToggleOverview]);
-        session.primary.open_menu_index.set(Some(0));
+        primary.open_menu_index.set(Some(0));
+        // The runner mounts a clone in the window and unmounts it later.
+        let window = session.clone();
+        let subscriptions: Vec<_> = window
+            .scene_listenables(&"main".into())
+            .unwrap()
+            .iter()
+            .map(|state| state.subscribe_any(Arc::new(|| {})))
+            .collect();
         let extended = snapshot.clone();
         for role in [OutputRole::Disabled, OutputRole::Mirror] {
             snapshot.generation += 1;
             snapshot.configuration[0].role = role;
-            assert!(session.update_desktops(&snapshot).is_empty());
+            assert!(session.lock().update_desktops(&snapshot).is_empty());
             assert_eq!(
                 session
                     .bus
@@ -726,15 +771,76 @@ mod tests {
             assert!(session.scene_view(&"main".into()).is_none());
             assert!(!session.exit_when_all_windows_closed());
         }
-        assert_eq!(session.primary.home_window_id.get(), 0);
-        assert!(session.primary.workspace_commands.get().is_empty());
-        assert!(session.primary.open_menu_index.get().is_none());
+        let states = window.scene_listenables(&"main".into()).unwrap();
+        assert_eq!(states.len(), subscriptions.len());
+        for (state, subscription) in states.iter().zip(subscriptions) {
+            assert!(state.unsubscribe(subscription));
+        }
+        assert_eq!(primary.home_window_id.get(), 0);
+        assert!(primary.workspace_commands.get().is_empty());
+        assert!(primary.open_menu_index.get().is_none());
         session.bus.receive(OutputEvent::Snapshot(snapshot.clone()));
         session.bus.receive(OutputEvent::Snapshot(extended));
         assert_eq!(session.bus.outputs.get(), Some(snapshot.clone()));
         snapshot.configuration[0].role = OutputRole::Extend;
-        assert_eq!(session.update_desktops(&snapshot), [0]);
-        assert!(session.update_desktops(&snapshot).is_empty());
+        assert_eq!(session.lock().update_desktops(&snapshot), [0]);
+        assert!(session.lock().update_desktops(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn a_synchronize_applies_models_menus_and_control_center_changes() {
+        let app = ShellApp::new(ShellLayout::from_tablet_mode(Some(false)));
+        let mut session = ShellSession::new(app.clone(), None);
+        session.lock().synchronize(Vec::new());
+        app.full_app_menus.set(true);
+        app.workspace_state.set(Some(sws::WorkspaceState {
+            generation: 1,
+            active_workspace: 1,
+            normal_workspace: 1,
+            presentation: sws::ShellPresentation::Workspace,
+            workspaces: vec![sws::WorkspaceSnapshot {
+                id: 1,
+                window_ids: vec![7],
+                tablet_layout: sws::TabletLayout::Empty,
+            }],
+        }));
+        let window = |window_id| WindowSnapshot {
+            window_id,
+            window_type: sws_protocol::window_types::NORMAL,
+            app_id: format!("app-{window_id}"),
+            title: "sample.png".into(),
+            visible: true,
+            focused: false,
+            minimized: false,
+        };
+        let windows = build_window_model(vec![window(7), window(8)]);
+        assert_eq!(windows.len(), 2);
+        session.bus.windows.set(windows);
+        app.control_center_window.set(Some((0, 9)));
+        session.lock().synchronize(vec![AppMenuMetadata {
+            focused: true,
+            window_id: 7,
+            app_name: "Vellum".into(),
+            title: "sample.png".into(),
+            menus: "Image".into(),
+        }]);
+        let windows = app.windows.get();
+        assert_eq!(windows.iter().map(|w| w.window_id).collect::<Vec<_>>(), [7]);
+        assert_eq!(app.active_window_id.get(), 7);
+        assert_eq!(app.control_center_window.get(), None);
+
+        // The window connection repeats the event with shortened menus.
+        app.open_menu_index.set(Some(1));
+        session.on_focus_changed_with_title(7, "Vellum", "sample.png", "");
+        session.lock().synchronize(Vec::new());
+        assert_eq!(app.open_menu_index.get(), Some(1));
+        assert!(app.menu_tree.get().items.iter().any(|m| m.id == "Image"));
+
+        // Without the full connection these events are the only source.
+        app.full_app_menus.set(false);
+        session.on_focus_changed_with_title(7, "Vellum", "other.png", "Layer");
+        session.lock().synchronize(Vec::new());
+        assert!(app.menu_tree.get().items.iter().any(|m| m.id == "Layer"));
     }
 
     #[test]

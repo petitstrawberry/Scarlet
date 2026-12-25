@@ -1,5 +1,6 @@
 //! AAPCS64 kernel continuations and their guarded host stacks.
 
+use crate::ram::host;
 use std::{arch::naked_asm, ffi::c_void, io, ptr::NonNull};
 
 /// A saved host continuation. Guest registers and TLS belong to the worker.
@@ -74,15 +75,13 @@ unsafe impl Send for GuardedStack {}
 
 impl GuardedStack {
     fn new(size: usize) -> io::Result<Self> {
-        // SAFETY: sysconf has no pointer arguments.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if size == 0 || page_size <= 0 {
+        if size == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Stack and host page sizes must be positive",
+                "Stack size must be positive",
             ));
         }
-        let guard_size = page_size as usize;
+        let guard_size = crate::ram::host_page_size()?;
         let stack_size = size
             .checked_next_multiple_of(guard_size)
             .ok_or(io::ErrorKind::InvalidInput)?;
@@ -90,36 +89,13 @@ impl GuardedStack {
             .checked_add(2 * guard_size)
             .ok_or(io::ErrorKind::InvalidInput)?;
 
-        // SAFETY: A fresh anonymous mapping has no file or fixed address.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                mapping_size,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
         let stack = Self {
-            base: NonNull::new(base).expect("macOS returned a null stack mapping"),
+            base: host::reserve(mapping_size)?,
             mapping_size,
             guard_size,
         };
         // SAFETY: The middle range is page-aligned and lies within our mapping.
-        let result = unsafe {
-            libc::mprotect(
-                base.byte_add(guard_size),
-                stack_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        unsafe { host::commit(stack.base.byte_add(guard_size), stack_size) }?;
         Ok(stack)
     }
 
@@ -131,7 +107,7 @@ impl GuardedStack {
 impl Drop for GuardedStack {
     fn drop(&mut self) {
         // SAFETY: The context owner has stopped executing on this stack.
-        unsafe { libc::munmap(self.base.as_ptr(), self.mapping_size) };
+        unsafe { host::unmap(self.base, self.mapping_size) };
     }
 }
 

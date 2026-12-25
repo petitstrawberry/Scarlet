@@ -7,6 +7,9 @@ use scarlet::{
 };
 use std::sync::{Arc, Mutex};
 
+mod output;
+pub use output::{GpuPresent, ModeChanged, Output, dimensions};
+
 /// Only owned pixel snapshots cross to the event-loop thread.
 pub struct Frames {
     pixels: Vec<u8>,
@@ -35,6 +38,37 @@ impl Frames {
             out[row.clone()].copy_from_slice(&self.pixels[row]);
         }
         Some(region)
+    }
+
+    /// Give each damaged row inside `width` and `height` to `draw`, with the
+    /// position of its first pixel.
+    pub fn take_rows(
+        &mut self,
+        width: u32,
+        height: u32,
+        mut draw: impl FnMut(u32, u32, &[u8]),
+    ) -> Option<DisplayRegion> {
+        let mut region = self.damage.take()?;
+        region.width = region.width.min(width.saturating_sub(region.x));
+        region.height = region.height.min(height.saturating_sub(region.y));
+        if region.width == 0 || region.height == 0 {
+            return None;
+        }
+        for (y, row) in (region.y..).zip(self.rows(region)) {
+            draw(region.x, y, &self.pixels[row]);
+        }
+        Some(region)
+    }
+
+    /// Have the next take cover the whole scanout.
+    pub fn damage_all(&mut self) {
+        let height = self.pixels.len() / self.stride;
+        self.damage = Some(DisplayRegion::new(
+            0,
+            0,
+            self.stride as u32 / 4,
+            height as u32,
+        ));
     }
 }
 

@@ -1,4 +1,4 @@
-//! Broker-side display and input for an optional native window.
+//! Keyboard and pointer of a hosted instance's native window.
 use scarlet::device::{
     input::{
         abs_codes::{ABS_X, ABS_Y},
@@ -17,7 +17,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 const SYNC: (u16, u16, i32) = (EV_SYN, SYN_REPORT, 0);
 #[derive(Clone, Copy)]
-pub(super) enum PointerButton {
+pub enum PointerButton {
     Left,
     Middle,
     Right,
@@ -81,10 +81,8 @@ impl WindowInput {
         Self::key_event(&self.pointer, &mut self.buttons, code, down, false);
     }
 
-    pub fn key(&mut self, usage: u8, down: bool, repeat: bool) {
-        if let Some(code) = scarlet::drivers::usb::hid::boot::translate_boot_key(usage) {
-            Self::key_event(&self.keyboard, &mut self.keys, code, down, repeat);
-        }
+    pub fn key(&mut self, code: u16, down: bool, repeat: bool) {
+        Self::key_event(&self.keyboard, &mut self.keys, code, down, repeat);
     }
 
     pub fn release_all(&mut self) {
@@ -119,20 +117,33 @@ use scarlet::interrupt::{
     InterruptClaim, InterruptId, InterruptManager, InterruptResult, InterruptSource,
 };
 use std::{collections::VecDeque, sync::Mutex};
-const IRQ: InterruptId = 21;
+
 #[derive(Clone, Copy)]
-pub(super) enum Input {
+pub enum Input {
     Motion(i32, i32),
     Wheel(i32, i32),
     Button(PointerButton, bool),
-    Key(u8, bool, bool),
+    /// An evdev key code, whether it is down, and whether it repeats.
+    Key(u16, bool, bool),
     ReleaseAll,
 }
-#[derive(Clone, Default)]
-pub(super) struct InputSender(Arc<Mutex<VecDeque<Input>>>);
+
+#[derive(Clone)]
+pub struct InputSender {
+    queue: Arc<Mutex<VecDeque<Input>>>,
+    irq: InterruptId,
+}
+
 impl InputSender {
+    pub fn new(irq: InterruptId) -> Self {
+        Self {
+            queue: Arc::default(),
+            irq,
+        }
+    }
+
     pub fn send(&self, event: Input) {
-        let mut queue = self.0.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
         if matches!(event, Input::Motion(..)) && matches!(queue.back(), Some(Input::Motion(..))) {
             *queue.back_mut().unwrap() = event;
             return;
@@ -145,36 +156,37 @@ impl InputSender {
         queue.push_back(event);
         drop(queue);
         if wake {
-            let _ = scarlet::hosted::raise_external_interrupt(0, IRQ);
+            let _ = scarlet::hosted::raise_external_interrupt(0, self.irq);
         }
     }
+
     pub fn register(&self, width: u32, height: u32) -> Result<(), &'static str> {
         let source: Arc<dyn InterruptSource> = Arc::new(InputIrq {
-            queue: self.clone(),
+            sender: self.clone(),
             devices: scarlet::sync::IrqSpinLock::new(WindowInput::register(width, height)?),
         });
         let manager = InterruptManager::global();
         manager
-            .register_interrupt_source(IRQ, source.clone())
+            .register_interrupt_source(self.irq, source.clone())
             .map_err(|_| "Cannot register window input IRQ")?;
-        if manager.enable_external_interrupt(IRQ, 0).is_err() {
-            manager.unregister_interrupt_source(IRQ, &source);
+        if manager.enable_external_interrupt(self.irq, 0).is_err() {
+            manager.unregister_interrupt_source(self.irq, &source);
             return Err("Cannot enable window input IRQ");
         }
         Ok(())
     }
 }
 struct InputIrq {
-    queue: InputSender,
+    sender: InputSender,
     devices: scarlet::sync::IrqSpinLock<WindowInput>,
 }
 impl InterruptSource for InputIrq {
     fn interrupt_id(&self) -> Option<InterruptId> {
-        Some(IRQ)
+        Some(self.sender.irq)
     }
     fn claim_interrupt(&self) -> InterruptResult<InterruptClaim> {
         let (events, more) = {
-            let mut queue = self.queue.0.lock().unwrap();
+            let mut queue = self.sender.queue.lock().unwrap();
             if queue.is_empty() {
                 return Ok(InterruptClaim::NotMine);
             }
@@ -198,7 +210,7 @@ impl InterruptSource for InputIrq {
             }
         }
         if more {
-            scarlet::hosted::raise_external_interrupt(0, IRQ)?;
+            scarlet::hosted::raise_external_interrupt(0, self.sender.irq)?;
         }
         Ok(InterruptClaim::Handled)
     }

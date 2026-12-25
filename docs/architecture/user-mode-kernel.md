@@ -141,6 +141,55 @@ arrives as the vCPU goes to sleep. Worker termination wakes outstanding waits
 and returns control to Scarlet's task teardown and exit handling.
 [Scheduler](scheduler.md) and [timekeeping](../timekeeping.md).
 
+## Scarlet as the host
+
+A Scarlet kernel also runs as a program on AArch64 Scarlet, and in that kernel
+as well, to any depth. It needs neither worker processes nor changed guest
+code: a thread on Scarlet can enter an address space other than its own, and
+comes back with the trap it takes there
+([ABI](../../user/lib/scarlet-abi/src/address_space.rs),
+[implementation](../../kernel/src/address_space.rs)).
+
+| System call | Effect |
+| --- | --- |
+| `AddressSpaceCreate` | A handle to an empty address space |
+| `AddressSpaceMap`, `AddressSpaceUnmap` | Put parts of shared memory objects into it, or take a range out |
+| `AddressSpaceEnter` | The calling thread goes on at EL0 in that address space, with the given registers. The call returns when the thread traps there or is asked to leave |
+| `AddressSpaceLeave` | Have a thread of the process leave the address space it is in, or the next one it enters |
+
+The object is an address space and nothing more: it has no CPUs, and entering it
+makes no new thread. A virtual machine, which runs a whole system with its
+kernel, is the business of the [hypervisor](../hypervisor/README.md).
+
+The hosted kernel's RAM is a set of shared memory objects. It keeps one such
+address space for each of its own and maps the pages it has published there.
+Each vCPU is a thread, and `AddressSpaceEnter` is its user entry: the guest's
+`SVC` ends the call with the hardware's syndrome and fault address, from which
+the regular trap dispatcher continues. The host resolves faults its mappings
+explain. Everything else goes to the hosted kernel. Mappings end where they were
+made to, even where their object goes on, so a guest reaches only what its
+kernel mapped.
+
+The host needs no virtualization extension for this, since the guest is
+ordinary EL0 code in another address space. A hosted kernel implements the same
+system calls with the address spaces its own host gives it. That is all nesting
+takes: a trap at any depth goes to the bare-metal kernel, which returns it to
+the kernel that runs the guest.
+
+Each system call a hosted kernel makes while it handles a trap is itself a trap
+one level below, so the cost of a trap multiplies with each level. The entry
+path therefore reads the time from the counter and wakes its interrupt thread
+only when that thread must act earlier than it would by itself. Round trips of
+`address-space-test` under QEMU's TCG, whose traps are much slower than
+hardware's, took about 0.1 ms on the bare-metal kernel, 0.6 ms one level up and
+3 ms two levels up.
+
+[The minimum BSP](../../projects/aarch64-user-scarlet-minimum/README.md) has a
+block root and a console. [The desktop BSP](../../projects/aarch64-user-scarlet-desktop/README.md)
+adds a display and input devices: it is a client of the host's window server,
+and copies the guest's scanout into its window. Neither has a GPU, a network, or
+sharing of host files.
+
 ## Devices
 
 **Storage and networking.** The host supplies block reads and writes, network

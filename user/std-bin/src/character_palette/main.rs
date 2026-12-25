@@ -1,11 +1,12 @@
 //! Searchable Unicode palette with real asynchronous desktop clipboard access.
 mod catalog;
 use catalog::{CATEGORIES, Entry, codepoints, search};
-use scarlet_ui::clipboard::{ClipboardHandle, TextClipboard};
+use scarlet_ui::clipboard::{ClipboardError, TextClipboard};
 use scarlet_ui::prelude::*;
 use scarlet_ui::views::Either;
 use scarlet_ui::{
-    Event, GridView, KeyCode, KeyEvent, PlatformWindow, Select, WindowContext, hstack, vstack,
+    Event, GridView, KeyCode, KeyEvent, Listenable, PlatformWindow, Select, WindowContext, hstack,
+    vstack,
 };
 use scarlet_ui_macros::View;
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,6 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct Runtime {
     clipboard: Option<TextClipboard>,
-    pending: Option<(Entry, ClipboardHandle<()>)>,
     filter_key: Option<(String, usize)>,
 }
 #[derive(View, Clone)]
@@ -36,13 +36,22 @@ impl CharacterPalette {
         let app = Self::default();
         app.columns.set(8);
         app.visible_rows.set(3);
+        for state in [&app.query as &dyn Listenable, &app.category] {
+            let app = app.clone();
+            state.subscribe_any(Arc::new(move || app.refilter()));
+        }
         app.refilter();
         app
     }
     fn refilter(&self) {
         let key = (self.query.get(), self.category.get());
+        let runtime = self.runtime.get();
+        // An edit that keeps the text also notifies, but must keep the selection.
+        if runtime.lock().unwrap().filter_key.as_ref() == Some(&key) {
+            return;
+        }
         let entries = search(&key.0, key.1);
-        self.runtime.get().lock().unwrap().filter_key = Some(key);
+        runtime.lock().unwrap().filter_key = Some(key);
         self.selected
             .set(if entries.is_empty() { None } else { Some(0) });
         self.entries.set(entries);
@@ -53,18 +62,18 @@ impl CharacterPalette {
             .and_then(|index| self.entries.get().get(index).cloned())
     }
     fn copy(&self, entry: Entry) {
-        let runtime = self.runtime.get();
-        let mut runtime = runtime.lock().unwrap();
-        if runtime.pending.is_some() {
+        if self.copying.get() {
             return;
         }
-        let Some(clipboard) = runtime.clipboard.as_ref() else {
+        let Some(clipboard) = self.runtime.get().lock().unwrap().clipboard.clone() else {
             self.status
                 .set("Desktop clipboard is unavailable on this backend".into());
             return;
         };
-        let task = clipboard.write_text(entry.text.clone());
-        runtime.pending = Some((entry, task));
+        let app = self.clone();
+        clipboard
+            .write_text(entry.text.clone())
+            .on_complete(move |result| app.finish_copy(entry, result));
         self.copying.set(true);
         self.status.set("Copying…".into());
     }
@@ -105,34 +114,19 @@ impl CharacterPalette {
         self.selected.set(Some(next.min(count - 1)));
         true
     }
-    fn poll(&self) {
-        let key = (self.query.get(), self.category.get());
-        if self.runtime.get().lock().unwrap().filter_key.as_ref() != Some(&key) {
-            self.refilter();
-        }
-        let runtime = self.runtime.get();
-        let completed = {
-            let mut runtime = runtime.lock().unwrap();
-            let result = runtime
-                .pending
-                .as_ref()
-                .and_then(|(_, task)| task.try_take());
-            result.map(|result| (runtime.pending.take().unwrap().0, result))
-        };
-        if let Some((entry, result)) = completed {
-            self.copying.set(false);
-            match result {
-                Ok(()) => {
-                    self.status
-                        .set(format!("Copied {} to the desktop clipboard", entry.name));
-                    self.recent.update(|recent| {
-                        recent.retain(|old| old.text != entry.text);
-                        recent.insert(0, entry);
-                        recent.truncate(8);
-                    });
-                }
-                Err(error) => self.status.set(error.to_string()),
+    fn finish_copy(&self, entry: Entry, result: std::result::Result<(), ClipboardError>) {
+        self.copying.set(false);
+        match result {
+            Ok(()) => {
+                self.status
+                    .set(format!("Copied {} to the desktop clipboard", entry.name));
+                self.recent.update(|recent| {
+                    recent.retain(|old| old.text != entry.text);
+                    recent.insert(0, entry);
+                    recent.truncate(8);
+                });
             }
+            Err(error) => self.status.set(error.to_string()),
         }
     }
 }
@@ -140,7 +134,6 @@ impl Application for CharacterPalette {
     fn scenes(&self) -> impl Scene {
         let colors = ColorPalette::default();
         let cell_colors = colors.clone();
-        let category = self.clone();
         let cells = self.clone();
         let copy = self.clone();
         let keys = self.clone();
@@ -166,7 +159,7 @@ impl Application for CharacterPalette {
                 Text::new("No characters found").font_size(19.0),
                 Text::new("Try a name, a symbol or a code such as U+263A.").font_size(12.0).color(colors.text_secondary()),
                 Button::new("Clear filters").on_click(move || {
-                    reset_search.query.set(String::new()); reset_search.category.set(0); reset_search.refilter();
+                    reset_search.query.set(String::new()); reset_search.category.set(0);
                 }),
                 Spacer::new(),
             }.spacing(12.0).frame(f32::INFINITY, f32::INFINITY))
@@ -204,7 +197,7 @@ impl Application for CharacterPalette {
             TextField::new(self.query.clone()).placeholder("Search names, symbols or U+1F600").autofocus(true)
                 .frame(f32::INFINITY, 38.0),
             hstack! {
-                Select::new(CATEGORIES.iter().map(|name| (*name).into()).collect(), self.category.clone()).width(240.0).on_change(move |_| category.refilter()),
+                Select::new(CATEGORIES.iter().map(|name| (*name).into()).collect(), self.category.clone()).width(240.0),
                 Spacer::new(), Text::new("Select to preview").font_size(11.0).color(colors.text_secondary()),
             }.spacing(12.0),
             Divider::new(),
@@ -232,9 +225,6 @@ impl Application for CharacterPalette {
             Ok(clipboard) => self.runtime.get().lock().unwrap().clipboard = Some(clipboard),
             Err(error) => self.status.set(error.to_string()),
         }
-    }
-    fn on_idle(&mut self) {
-        self.poll();
     }
     fn debug_logging(&self) -> bool {
         false
@@ -276,20 +266,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scarlet_ui::clipboard::{ClipboardError, ClipboardProvider};
+    use scarlet_ui::clipboard::ClipboardProvider;
     use std::sync::Barrier;
-
-    fn finish_copy(app: &CharacterPalette) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.copying.get() {
-            app.poll();
-            assert!(
-                std::time::Instant::now() < deadline,
-                "clipboard worker timed out"
-            );
-            std::thread::yield_now();
-        }
-    }
 
     struct DelayedClipboard {
         gate: Arc<Barrier>,
@@ -318,12 +296,20 @@ mod tests {
         let requested = search("woman technologist", 0).remove(0);
         app.copy(requested.clone());
         app.query.set("U+3042".into());
-        app.poll();
         app.copy_selection();
         assert!(app.copying.get());
         assert!(app.recent.get().is_empty());
         gate.wait();
-        finish_copy(&app);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while writes.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "clipboard worker timed out"
+            );
+            std::thread::yield_now();
+        }
+        app.finish_copy(requested.clone(), Ok(()));
+        assert!(!app.copying.get());
         assert_eq!(*writes.lock().unwrap(), ["👩‍💻"]);
         assert_eq!(app.recent.get(), [requested]);
         assert_eq!(app.selection().unwrap().text, "あ");
@@ -347,10 +333,11 @@ mod tests {
         app.recent.set(vec![previous.clone()]);
         app.runtime.get().lock().unwrap().clipboard = Some(TextClipboard::new(DeniedClipboard));
         app.copy_selection();
-        finish_copy(&app);
+        assert!(app.copying.get());
+        app.finish_copy(app.selection().unwrap(), Err(ClipboardError::AccessDenied));
         assert_eq!(app.recent.get(), [previous]);
         assert_eq!(app.status.get(), ClipboardError::AccessDenied.to_string());
-        assert!(app.runtime.get().lock().unwrap().pending.is_none());
+        assert!(!app.copying.get());
     }
 
     #[test]
@@ -373,11 +360,32 @@ mod tests {
         app.grid_key(&event(KeyCode::Right));
         assert_eq!(app.selected.get(), Some(app.entries.get().len() - 1));
         app.query.set("U+3042".into());
-        app.poll();
         assert_eq!(app.selection().unwrap().text, "あ");
         app.query.set("no such symbol qzqz".into());
-        app.poll();
         assert!(app.selection().is_none());
         assert!(!app.grid_key(&event(KeyCode::Down)));
+    }
+
+    #[test]
+    fn typing_filters_before_the_next_key_and_equal_text_keeps_the_selection() {
+        use scarlet_ui::pipeline::RenderingPipeline;
+        use scarlet_ui::scene::SceneBuilder;
+        let app = CharacterPalette::new();
+        let mut scenes = SceneBuilder::new();
+        app.scenes().build(&mut scenes);
+        let mut pipeline = RenderingPipeline::new();
+        pipeline.set_root(scenes.into_declarations().remove(0).view.create_element());
+        pipeline.layout_initial();
+        for c in "arrow".chars() {
+            pipeline.handle_event(&Event::Keyboard(KeyEvent::Char { c }));
+        }
+        assert_eq!(app.query.get(), "arrow");
+        assert_eq!(app.entries.get(), search("arrow", 0));
+        app.selected.set(Some(3));
+        app.query.set("arrow".into());
+        assert_eq!(app.selected.get(), Some(3));
+        app.category.set(3);
+        assert!(app.entries.get().is_empty());
+        assert_eq!(app.selected.get(), None);
     }
 }

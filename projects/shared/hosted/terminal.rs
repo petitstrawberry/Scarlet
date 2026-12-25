@@ -28,15 +28,8 @@ use scarlet::{
 use std::{
     any::Any,
     collections::VecDeque,
-    fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io,
     marker::PhantomData,
-    mem::MaybeUninit,
-    os::{
-        fd::AsRawFd,
-        unix::{fs::OpenOptionsExt, net::UnixStream},
-    },
-    path::Path,
     sync::{
         Arc, Mutex, TryLockError, Weak,
         atomic::{AtomicBool, Ordering},
@@ -44,11 +37,32 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
+#[cfg(not(target_os = "scarlet"))]
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    mem::MaybeUninit,
+    os::{
+        fd::AsRawFd,
+        unix::{fs::OpenOptionsExt, net::UnixStream},
+    },
+    path::Path,
+};
+
+#[cfg(target_os = "scarlet")]
+#[path = "terminal/scarlet.rs"]
+mod host;
+#[cfg(target_os = "scarlet")]
+use host::{Notify, RawTerminal, notifier, run_terminal};
 
 const RX_IRQ_BATCH: usize = 256;
 const RX_CAPACITY: usize = 64 * 1024;
 const TX_CAPACITY: usize = 256 * 1024;
 const ESCAPE_BYTE: u8 = 0x1d; // Ctrl-]
+#[cfg(not(target_os = "scarlet"))]
+const RECEIVE_OVERRUN: u32 = libc::ENOBUFS as u32;
+#[cfg(target_os = "scarlet")]
+const RECEIVE_OVERRUN: u32 = 105;
 
 /// Owns the host terminal session on the bootstrap thread. The host I/O
 /// thread restores terminal settings before invoking the host stop callback.
@@ -158,6 +172,16 @@ impl HostTerminal {
         Self::attach(Path::new("/dev/tty"), cpu, irq, stop)
     }
 
+    /// Use this process's standard input and output.
+    #[cfg(target_os = "scarlet")]
+    pub fn attach_console(
+        cpu: CpuId,
+        irq: InterruptId,
+        stop: impl FnOnce(io::Result<()>) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::attach_transport(cpu, irq, RawTerminal::open, stop)
+    }
+
     /// Register a serial device before the TTY late initcall. Ctrl-C remains
     /// a guest byte. Ctrl-] followed by q requests host shutdown even when the guest is
     /// stalled. The callback runs on the host thread after terminal restore
@@ -174,6 +198,7 @@ impl HostTerminal {
         Self::attach_transport(cpu, irq, RawTerminal::to_log, stop)
     }
 
+    #[cfg(not(target_os = "scarlet"))]
     pub fn attach(
         path: &Path,
         cpu: CpuId,
@@ -204,9 +229,7 @@ impl HostTerminal {
             ));
         }
         let terminal = open()?;
-        let (notify, wake) = UnixStream::pair()?;
-        notify.set_nonblocking(true)?;
-        wake.set_nonblocking(true)?;
+        let (notify, wake) = notifier()?;
         // The terminal reader cannot block on a vCPU holding the ingress lock.
         // Coalesce IRQ requests and let this relay perform the ingress call.
         let (raise_irq, pending_irq) = mpsc::sync_channel(1);
@@ -248,7 +271,7 @@ impl HostTerminal {
                 let mut terminal = terminal;
                 let result = if wait.recv().is_ok() {
                     let host_escape = terminal.saved.is_some();
-                    run_terminal(&mut terminal.file, wake, &worker_port, host_escape)
+                    run_terminal(&mut terminal, wake, &worker_port, host_escape)
                 } else {
                     Ok(false)
                 };
@@ -346,11 +369,13 @@ impl Drop for HostTerminal {
     }
 }
 
+#[cfg(not(target_os = "scarlet"))]
 struct RawTerminal {
     file: File,
     saved: Option<libc::termios>,
 }
 
+#[cfg(not(target_os = "scarlet"))]
 impl RawTerminal {
     // A GUI launch may have no controlling tty. Keep the normal guest serial
     // device alive and forward its output to the launcher's stdout.
@@ -451,6 +476,7 @@ impl RawTerminal {
     }
 }
 
+#[cfg(not(target_os = "scarlet"))]
 impl Drop for RawTerminal {
     fn drop(&mut self) {
         let _ = self.restore();
@@ -467,10 +493,36 @@ struct Buffers {
     readiness_changed: bool,
 }
 
+/// Wakes the terminal thread from its `poll`.
+#[cfg(not(target_os = "scarlet"))]
+struct Notify(UnixStream);
+
+#[cfg(not(target_os = "scarlet"))]
+impl Notify {
+    fn wake(&self) {
+        let mut notify = &self.0;
+        while let Err(error) = notify.write(&[1]) {
+            if error.kind() != io::ErrorKind::Interrupted {
+                // A full socket already has a pending wake, and a closed
+                // socket has no worker left to notify.
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "scarlet"))]
+fn notifier() -> io::Result<(Notify, UnixStream)> {
+    let (notify, wake) = UnixStream::pair()?;
+    notify.set_nonblocking(true)?;
+    wake.set_nonblocking(true)?;
+    Ok((Notify(notify), wake))
+}
+
 struct Port {
     buffers: Mutex<Buffers>,
     closed: AtomicBool,
-    notify: UnixStream,
+    notify: Notify,
     raise_irq: mpsc::SyncSender<()>,
     relay_done: Arc<AtomicBool>,
     cpu: CpuId,
@@ -479,14 +531,7 @@ struct Port {
 
 impl Port {
     fn wake(&self) {
-        let mut notify = &self.notify;
-        while let Err(error) = notify.write(&[1]) {
-            if error.kind() != io::ErrorKind::Interrupted {
-                // A full socket already has a pending wake, and a closed
-                // socket has no worker left to notify.
-                break;
-            }
-        }
+        self.notify.wake();
     }
 
     fn signal(&self) {
@@ -519,48 +564,111 @@ impl Port {
     }
 }
 
+/// The host I/O thread's side of the queues in [`Port`].
+#[derive(Default)]
+struct Exchange {
+    output: Option<(Vec<u8>, usize)>,
+    received: VecDeque<u8>,
+    receive_overrun: bool,
+    escaped: bool,
+    finished_bytes: usize,
+}
+
+impl Exchange {
+    /// Pass on what was received and fetch what to write next. Returns false
+    /// when the guest holds the queue, which must not block host control.
+    fn transfer(&mut self, port: &Port) -> io::Result<bool> {
+        let mut buffers = match port.buffers.try_lock() {
+            Ok(buffers) => buffers,
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(io::Error::other("Terminal queue poisoned"));
+            }
+        };
+        let new_input = !self.received.is_empty() || self.receive_overrun;
+        let count = self.received.len().min(RX_CAPACITY - buffers.input.len());
+        buffers.receive_overrun |= self.receive_overrun || count < self.received.len();
+        buffers.input.extend(self.received.drain(..count));
+        self.received.clear();
+        self.receive_overrun = false;
+        let became_writable = self.finished_bytes != 0 && buffers.output_bytes == TX_CAPACITY;
+        buffers.output_bytes -= std::mem::take(&mut self.finished_bytes);
+        buffers.readiness_changed |= became_writable;
+        if self.output.is_none() {
+            self.output = buffers.output.pop_front().map(|packet| (packet, 0));
+        }
+        drop(buffers);
+        if new_input || became_writable {
+            port.signal();
+        }
+        Ok(true)
+    }
+
+    /// Take in bytes the host read. Returns true for the host stop sequence.
+    fn receive(&mut self, bytes: &[u8], host_escape: bool) -> bool {
+        for &byte in bytes {
+            if !host_escape {
+                self.enqueue(byte);
+                continue;
+            }
+            if self.escaped {
+                self.escaped = false;
+                if byte == b'q' {
+                    return true;
+                }
+                if byte != ESCAPE_BYTE {
+                    self.enqueue(ESCAPE_BYTE);
+                }
+            } else if byte == ESCAPE_BYTE {
+                self.escaped = true;
+                continue;
+            }
+            self.enqueue(byte);
+        }
+        false
+    }
+
+    fn enqueue(&mut self, byte: u8) {
+        if self.received.len() < RX_CAPACITY {
+            self.received.push_back(byte);
+        } else {
+            self.receive_overrun = true;
+        }
+    }
+
+    /// The host wrote `count` bytes of the current packet.
+    fn wrote(&mut self, count: usize) {
+        if let Some((packet, offset)) = &mut self.output {
+            *offset += count;
+            if *offset == packet.len() {
+                self.finished_bytes += packet.len();
+                self.output = None;
+            }
+        }
+    }
+}
+
 /// Returns true only for an explicit host stop sequence.
+#[cfg(not(target_os = "scarlet"))]
 fn run_terminal(
-    file: &mut File,
+    terminal: &mut RawTerminal,
     mut wake: UnixStream,
     port: &Port,
     host_escape: bool,
 ) -> io::Result<bool> {
-    let mut output: Option<(Vec<u8>, usize)> = None;
-    let mut received = VecDeque::<u8>::new();
-    let mut receive_overrun = false;
-    let mut escaped = false;
-    let mut finished_bytes = 0;
+    let file = &mut terminal.file;
+    let mut exchange = Exchange::default();
     let mut bytes = [0; 4096];
 
     loop {
         if port.closed.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let waiting_for_queue = match port.buffers.try_lock() {
-            Ok(mut buffers) => {
-                let new_input = !received.is_empty() || receive_overrun;
-                let count = received.len().min(RX_CAPACITY - buffers.input.len());
-                buffers.receive_overrun |= receive_overrun || count < received.len();
-                buffers.input.extend(received.drain(..count));
-                received.clear();
-                receive_overrun = false;
-                let became_writable = finished_bytes != 0 && buffers.output_bytes == TX_CAPACITY;
-                buffers.output_bytes -= std::mem::take(&mut finished_bytes);
-                buffers.readiness_changed |= became_writable;
-                if output.is_none() {
-                    output = buffers.output.pop_front().map(|packet| (packet, 0));
-                }
-                drop(buffers);
-                if new_input || became_writable {
-                    port.signal();
-                }
-                false
-            }
-            Err(TryLockError::WouldBlock) => true,
-            Err(TryLockError::Poisoned(_)) => {
-                return Err(io::Error::other("Terminal queue poisoned"));
-            }
+        let waiting_for_queue = !exchange.transfer(port)?;
+        let writes = if exchange.output.is_some() {
+            libc::POLLOUT
+        } else {
+            0
         };
         let mut fds = [
             libc::pollfd {
@@ -570,7 +678,7 @@ fn run_terminal(
             },
             libc::pollfd {
                 fd: file.as_raw_fd(),
-                events: libc::POLLIN | if output.is_some() { libc::POLLOUT } else { 0 },
+                events: libc::POLLIN | writes,
                 revents: 0,
             },
         ];
@@ -594,31 +702,8 @@ fn run_terminal(
             match file.read(&mut bytes) {
                 Ok(0) => return Ok(false),
                 Ok(count) => {
-                    let mut enqueue = |byte| {
-                        if received.len() < RX_CAPACITY {
-                            received.push_back(byte);
-                        } else {
-                            receive_overrun = true;
-                        }
-                    };
-                    for &byte in &bytes[..count] {
-                        if !host_escape {
-                            enqueue(byte);
-                            continue;
-                        }
-                        if escaped {
-                            escaped = false;
-                            if byte == b'q' {
-                                return Ok(true);
-                            }
-                            if byte != ESCAPE_BYTE {
-                                enqueue(ESCAPE_BYTE);
-                            }
-                        } else if byte == ESCAPE_BYTE {
-                            escaped = true;
-                            continue;
-                        }
-                        enqueue(byte);
+                    if exchange.receive(&bytes[..count], host_escape) {
+                        return Ok(true);
                     }
                 }
                 Err(error) if transient(&error) => {}
@@ -629,17 +714,11 @@ fn run_terminal(
             return Err(io::Error::other("Host terminal became unavailable"));
         }
         if fds[1].revents & libc::POLLOUT != 0
-            && let Some((packet, offset)) = &mut output
+            && let Some((packet, offset)) = &exchange.output
         {
             match file.write(&packet[*offset..]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(count) => {
-                    *offset += count;
-                    if *offset == packet.len() {
-                        finished_bytes += packet.len();
-                        output = None;
-                    }
-                }
+                Ok(count) => exchange.wrote(count),
                 Err(error) if transient(&error) => {}
                 Err(error) => return Err(error),
             }
@@ -647,6 +726,7 @@ fn run_terminal(
     }
 }
 
+#[cfg(not(target_os = "scarlet"))]
 fn transient(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -707,7 +787,7 @@ impl InterruptSource for SerialIrq {
         }
         if overrun {
             serial.emit_event(&ErrorEvent {
-                error_code: libc::ENOBUFS as u32,
+                error_code: RECEIVE_OVERRUN,
             });
         }
         if count != 0 {
@@ -925,7 +1005,7 @@ mod tests {
         let port = Arc::new(Port {
             buffers: Mutex::new(Buffers::default()),
             closed: AtomicBool::new(false),
-            notify,
+            notify: Notify(notify),
             raise_irq,
             relay_done: Arc::new(AtomicBool::new(false)),
             cpu: 0,

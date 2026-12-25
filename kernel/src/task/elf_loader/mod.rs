@@ -47,12 +47,12 @@ enum ImageRole {
     Interpreter,
 }
 
-#[cfg(feature = "hosted")]
+#[cfg(all(feature = "hosted", not(target_os = "scarlet")))]
 fn executable_load_bias(requested: u64) -> u64 {
     requested.max(crate::environment::HOSTED_PIE_BASE)
 }
 
-#[cfg(not(feature = "hosted"))]
+#[cfg(any(not(feature = "hosted"), target_os = "scarlet"))]
 fn executable_load_bias(requested: u64) -> u64 {
     requested
 }

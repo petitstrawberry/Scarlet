@@ -17,6 +17,7 @@
 //! - **600-699**: IPC operations (pipe, shared memory, message queues)
 //! - **700-799**: Memory mapping operations (memory_map, memory_unmap)
 //! - **900-999**: Socket operations (socket_create, bind, connect, accept, etc.)
+//! - **1110-1114**: Guest address spaces (create, map, unmap, run, interrupt)
 //!
 //! Legacy POSIX-like system calls (20-35) are maintained for backward compatibility
 //! and redirect to the appropriate capability-based implementations.
@@ -279,6 +280,35 @@ fn sys_shv_vcpu_run(tf: &mut Trapframe) -> usize {
     use crate::task::mytask;
     tf.increment_pc_next(&mytask().unwrap());
     usize::MAX
+}
+
+#[cfg(address_spaces)]
+use crate::address_space::{
+    sys_address_space_create, sys_address_space_enter, sys_address_space_leave,
+    sys_address_space_map, sys_address_space_unmap,
+};
+
+#[cfg(not(address_spaces))]
+use self::address_space_stubs::{
+    sys_address_space_create, sys_address_space_enter, sys_address_space_leave,
+    sys_address_space_map, sys_address_space_unmap,
+};
+
+/// Entering address spaces is not implemented for this architecture or image.
+#[cfg(not(address_spaces))]
+mod address_space_stubs {
+    use crate::{arch::Trapframe, task::mytask};
+
+    pub(super) fn unsupported(tf: &mut Trapframe) -> usize {
+        tf.increment_pc_next(&mytask().unwrap());
+        usize::MAX
+    }
+
+    pub(super) use self::unsupported as sys_address_space_create;
+    pub(super) use self::unsupported as sys_address_space_map;
+    pub(super) use self::unsupported as sys_address_space_unmap;
+    pub(super) use self::unsupported as sys_address_space_enter;
+    pub(super) use self::unsupported as sys_address_space_leave;
 }
 
 syscall_table! {
@@ -566,6 +596,13 @@ syscall_table! {
     ShvVmCreate = 1100 => sys_shv_vm_create,
     ShvVcpuCreate = 1101 => sys_shv_vcpu_create,
     ShvVcpuRun = 1102 => sys_shv_vcpu_run,
+
+    // === Address Spaces ===
+    AddressSpaceCreate = 1110 => sys_address_space_create, // Empty address space
+    AddressSpaceMap = 1111 => sys_address_space_map,       // Map shared memory into it
+    AddressSpaceUnmap = 1112 => sys_address_space_unmap,   // Remove a range
+    AddressSpaceEnter = 1113 => sys_address_space_enter,   // Go on in it until a trap
+    AddressSpaceLeave = 1114 => sys_address_space_leave,   // Have a thread leave
 
     // === Loadable Module Operations ===
     LsmLoad = 1200 => sys_lsm_load,

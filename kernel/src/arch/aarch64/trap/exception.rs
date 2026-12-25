@@ -364,7 +364,7 @@ pub fn arch_exception_handler(trapframe: &mut Trapframe, trap_kind: usize) {
 /// EL0 cache maintenance may set WnR without storing to user memory. Resolve
 /// its translation fault with read access so DC CVAU on a lazy RX JIT alias
 /// can populate the page without granting write access or breaking COW.
-fn user_data_abort_is_write(esr: u64) -> bool {
+pub(crate) fn user_data_abort_is_write(esr: u64) -> bool {
     const WNR: u64 = 1 << 6;
     const CM: u64 = 1 << 8;
     esr & WNR != 0 && esr & CM == 0
@@ -373,7 +373,7 @@ fn user_data_abort_is_write(esr: u64) -> bool {
 /// TBI0 applies to TTBR0 only. Retain bits 55:48 so invalid addresses cannot
 /// alias a valid user mapping, and leave TTBR1/kernel addresses unchanged.
 #[cfg(scheduler)]
-fn user_data_fault_address(address: u64) -> usize {
+pub(crate) fn user_data_fault_address(address: u64) -> usize {
     if address & (1 << 55) == 0 {
         (address & 0x00ff_ffff_ffff_ffff) as usize
     } else {

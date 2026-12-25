@@ -188,6 +188,7 @@ pub(crate) fn logical_address(alias: usize) -> Option<u64> {
     Some(backing.base + (alias - base) as u64)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn worker_backing(
     address: u64,
     len: usize,
@@ -197,7 +198,7 @@ pub(super) fn worker_backing(
         .get()
         .and_then(|memory| memory.arena.resolve(address, len))
     {
-        return Ok((frame.backing.try_clone_to_owned()?, frame.offset));
+        return Ok((frame.backing.as_fd().try_clone_to_owned()?, frame.offset));
     }
     let registry = SHARED.read().unwrap();
     let frame = registry
@@ -212,4 +213,45 @@ pub(super) fn worker_backing(
         })
         .ok_or_else(|| std::io::Error::other("Missing hosted frame extent"))?;
     Ok((frame.backing.as_fd().try_clone_to_owned()?, frame.offset))
+}
+
+/// Split `len` bytes at `address` where the host objects behind them end, and
+/// give each part's object, its offset there, its alias and its length.
+#[cfg(target_os = "scarlet")]
+pub(super) fn visit_host_extents(
+    address: u64,
+    len: usize,
+    mut visit: impl FnMut(&scarlet_hosted_runtime::ram::Backing, usize, core::ptr::NonNull<u8>, usize),
+) -> std::io::Result<()> {
+    if let Some(frame) = MEMORY
+        .get()
+        .and_then(|memory| memory.arena.resolve(address, len))
+    {
+        visit(frame.backing, frame.offset, frame.alias, len);
+        return Ok(());
+    }
+    let missing = || std::io::Error::other("Missing hosted frame extent");
+    let backing = {
+        let registry = SHARED.read().unwrap();
+        registry
+            .frames
+            .range(..=address)
+            .next_back()
+            .and_then(|(_, entry)| entry.upgrade())
+            .ok_or_else(missing)?
+    };
+    let mut offset = (address - backing.base) as usize;
+    let end = offset + len;
+    while offset < end {
+        let part = backing
+            .extent_length(offset, end - offset)
+            .ok_or_else(missing)?;
+        let frame = backing
+            .reservation()
+            .resolve(offset, part)
+            .ok_or_else(missing)?;
+        visit(&frame.backing, frame.offset, frame.alias, part);
+        offset += part;
+    }
+    Ok(())
 }

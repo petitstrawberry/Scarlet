@@ -120,8 +120,10 @@ impl SharedMemory {
         }
 
         // Calculate number of pages needed (round up)
-        let num_pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-        let aligned_size = num_pages * PAGE_SIZE;
+        let aligned_size = size
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or("Shared memory size is too large")?;
+        let num_pages = aligned_size / PAGE_SIZE;
 
         // Allocate physical memory for the shared region
         let pages = allocate_raw_pages(num_pages);
@@ -448,6 +450,12 @@ impl Drop for SharedMemoryState {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    #[test_case]
+    fn shared_memory_larger_than_memory_is_refused() {
+        assert!(SharedMemory::new(usize::MAX, 0x3).is_err());
+        assert!(SharedMemory::new(usize::MAX / 2 + 1, 0x3).is_err());
+    }
 
     #[test_case]
     fn test_shared_memory_creation() {

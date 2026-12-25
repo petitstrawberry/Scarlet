@@ -23,6 +23,10 @@ name = "power-info"
 path = "src/power_info.rs"
 
 [[bin]]
+name = "address-space-test"
+path = "src/address_space_test.rs"
+
+[[bin]]
 name = "abi-run"
 path = "src/abi_run.rs"
 
@@ -40,7 +44,7 @@ csv = "1.3"
 des = "0.8"
 framebuffer = { path = "../lib/framebuffer", default-features = false, features = ["std"] }
 # VirGL is loaded from the installed driver DSO; the other GPU backends remain built in.
-sgfx = { git = "https://github.com/petitstrawberry/sgfx", rev = "9a678fe961c3f97f41f3bfed0d17b1ef4e262166", default-features = false, features = ["std", "backend-dynamic", "backend-wgpu"] }
+sgfx = { git = "https://github.com/petitstrawberry/sgfx", rev = "f19cc61dddd720335a4df1183efd588a70716a69", default-features = false, features = ["std", "backend-dynamic", "backend-wgpu"] }
 httparse = "1.9"
 libm = "0.2"
 log-protocol = { path = "../lib/log-protocol" }
@@ -49,7 +53,7 @@ lyon_tessellation = "1.0"
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 scarlet-sys = { path = "../lib/scarlet-sys" }
 scarlet-abi = { path = "../lib/scarlet-abi" }
-scarlet-ui-macros = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d", package = "scarlet-ui-macros" }
+scarlet-ui-macros = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "46bb612f4571dd3cdbe5d921fb5fddb43c2cbbf3", package = "scarlet-ui-macros" }
 rust_h264 = { git = "https://github.com/petitstrawberry/rust_h264.git", rev = "a559fe2545fd88def12146dcc06286475b53ead3", default-features = false, features = ["portable-simd"] }
 symphonia-core = { git = "https://github.com/petitstrawberry/Symphonia.git", rev = "71f92f0bc0fdd9d4f2a77129a543ee6c99611009", default-features = false, optional = true }
 symphonia-codec-aac = { git = "https://github.com/petitstrawberry/Symphonia.git", rev = "71f92f0bc0fdd9d4f2a77129a543ee6c99611009", default-features = false, optional = true }
@@ -85,11 +89,11 @@ tokio = { version = "1.53.1", features = ["macros", "net", "rt", "time"] }
 # SGFX has no 32-bit Scarlet API, so the UI is for 64-bit Scarlet targets;
 # the console programs build without it.
 [target.'cfg(all(target_os = "scarlet", target_pointer_width = "64"))'.dependencies]
-scarlet-ui-renderer-sgfx = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d", package = "scarlet-ui-renderer-sgfx" }
-scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d", package = "scarlet-ui", default-features = false, features = ["std", "platform-sws"] }
+scarlet-ui-renderer-sgfx = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "46bb612f4571dd3cdbe5d921fb5fddb43c2cbbf3", package = "scarlet-ui-renderer-sgfx" }
+scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "46bb612f4571dd3cdbe5d921fb5fddb43c2cbbf3", package = "scarlet-ui", default-features = false, features = ["std", "platform-sws"] }
 
 [target.'cfg(not(target_os = "scarlet"))'.dependencies]
-scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "51764e317caf465a029f5d6047f58ac5979e823d", package = "scarlet-ui", default-features = false, features = ["std", "platform-winit"] }
+scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "46bb612f4571dd3cdbe5d921fb5fddb43c2cbbf3", package = "scarlet-ui", default-features = false, features = ["std", "platform-winit"] }
 
 [[bin]]
 name = "gpu-async-smoke"

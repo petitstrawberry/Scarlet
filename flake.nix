@@ -652,7 +652,16 @@
               ext2Overlay = pkgs.writeShellApplication {
                 name = "ext2-overlay";
                 runtimeInputs = [
-                  pkgs.e2fsprogs
+                  # Its debugfs keeps file offsets in 32 bits and writes what is
+                  # past 4 GiB of a file over the start of it.
+                  (pkgs.e2fsprogs.overrideAttrs (old: {
+                    postPatch = (old.postPatch or "") + ''
+                      substituteInPlace misc/create_inode.c --replace-fail \
+                        "write_all(ext2_file_t e2_file, ext2_off_t off" \
+                        "write_all(ext2_file_t e2_file, ext2_off64_t off"
+                    '';
+                    doCheck = false;
+                  }))
                   pkgs.coreutils
                   pkgs.findutils
                   pkgs.gawk

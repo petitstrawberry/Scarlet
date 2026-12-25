@@ -16,6 +16,8 @@ audio = []
 network = ["scarlet/network", "dep:scarlet-abi"]
 # CPU scanout surfaces behind Scarlet's display endpoint.
 scanout = ["scarlet/graphics"]
+# A window of the Scarlet window server; Scarlet hosts only.
+sws = ["scanout", "dep:scarlet-ui-core", "dep:sws-client"]
 # SGFX command execution on the host GPU through wgpu.
 sgfx = [
     "scarlet/gpu",
@@ -39,3 +41,8 @@ scarlet-hosted-sgfx-protocol = { path = "sgfx/protocol", optional = true }
 sgfx-backend-wgpu = { path = "sgfx/wgpu", optional = true }
 sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "3a6a987aaa5284056d4b1dcb0cd45326d30b3fe1", features = ["backend-abi"], optional = true }
 sgfx-backend-abi = { git = "https://github.com/petitstrawberry/sgfx", rev = "040dbb5cf42b75489504e1765183d37f6131f54c", optional = true }
+
+[target.'cfg(target_os = "scarlet")'.dependencies]
+scarlet-sys = { path = "../../../user/lib/scarlet-sys" }
+scarlet-ui-core = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "46bb612f4571dd3cdbe5d921fb5fddb43c2cbbf3", default-features = false, features = ["std"], optional = true }
+sws-client = { path = "../../../user/lib/sws-client", default-features = false, features = ["std"], optional = true }

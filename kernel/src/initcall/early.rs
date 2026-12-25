@@ -14,9 +14,12 @@ macro_rules! early_initcall {
             target_vendor = "apple",
             unsafe(link_section = "__DATA,__sc_init_early")
         )]
-        #[cfg_attr(target_os = "linux", unsafe(link_section = "sc_init_early"))]
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
+            any(target_os = "linux", target_os = "scarlet"),
+            unsafe(link_section = "sc_init_early")
+        )]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "scarlet", target_vendor = "apple")),
             unsafe(link_section = ".initcall.early")
         )]
         #[used]

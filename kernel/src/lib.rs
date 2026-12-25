@@ -284,6 +284,8 @@
 #![reexport_test_harness_main = "test_main"]
 
 pub mod abi;
+#[cfg(address_spaces)]
+pub mod address_space;
 pub mod arch;
 pub mod boot;
 pub mod breadcrumb;

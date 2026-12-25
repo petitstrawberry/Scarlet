@@ -20,6 +20,10 @@ impl Visibility {
         self.deadline = Some(now + LIFETIME);
         opened
     }
+    /// When [`Self::expire`] has to be called next.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
     pub fn expire(&mut self, now: Instant) -> bool {
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             self.deadline = None;

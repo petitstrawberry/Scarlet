@@ -1,7 +1,6 @@
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
-use std::thread;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use scarlet_ui::graphics::Canvas;
@@ -488,92 +487,78 @@ fn draw_clock(canvas: &mut Canvas, w: u32, h: u32, light: bool) {
     canvas.fill_rect(cx - 4, cy - 4, 8, 8, Color::rgb(255, 255, 255));
 }
 
-// Sleep until the next visible time change, or until an input changes the
-// schedule. Paused utilities do not continuously rebuild the view tree.
+/// Time until the visible time changes or the timer finishes. Paused utilities
+/// do not continuously rebuild the view tree.
+fn next_update(
+    mode: usize,
+    timer: &Timer,
+    stopwatch: &Stopwatch,
+    now: Duration,
+    wall_ns: Option<u64>,
+) -> Option<Duration> {
+    let mut delay: Option<Duration> = None;
+    let mut consider = |duration: Duration| {
+        delay = Some(delay.map_or(duration, |current| current.min(duration)));
+    };
+    if mode == 0 {
+        consider(Duration::from_nanos(
+            1_000_000_000 - wall_ns.unwrap_or(0) % 1_000_000_000,
+        ));
+    }
+    if timer.phase(now) == TimerPhase::Running {
+        let remaining = timer.remaining(now);
+        consider(if mode == 1 {
+            let nanos = remaining.subsec_nanos();
+            if nanos == 0 {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_nanos(u64::from(nanos))
+            }
+        } else {
+            remaining
+        });
+    }
+    if mode == 2 && stopwatch.running() {
+        consider(Duration::from_nanos(
+            100_000_000 - u64::from(stopwatch.elapsed(now).subsec_nanos()) % 100_000_000,
+        ));
+    }
+    delay.map(|delay| delay.max(Duration::from_millis(1)))
+}
+
+/// Replace the pending update. Runs on the UI thread.
+fn schedule_update(app: &ClockApp, pending: &Arc<Mutex<Option<TimerHandle>>>) {
+    let delay = next_update(
+        app.mode.get(),
+        &app.timer.get(),
+        &app.stopwatch.get(),
+        monotonic_time(),
+        system_time_ns(),
+    );
+    let next = delay.map(|delay| {
+        let app = app.clone();
+        let pending = Arc::clone(pending);
+        after(delay, move || {
+            app.tick.update(|value| *value = value.wrapping_add(1));
+            schedule_update(&app, &pending);
+        })
+    });
+    *pending.lock().unwrap() = next;
+}
+
 fn start_updates(app: &ClockApp) {
-    let (wake, changes) = mpsc::sync_channel(1);
+    let pending = Arc::new(Mutex::new(None));
     for state in [&app.mode as &dyn Listenable, &app.timer, &app.stopwatch] {
-        let wake = wake.clone();
+        let app = app.clone();
+        let pending = Arc::clone(&pending);
+        // Menu callbacks may change these on another thread.
         state.subscribe_any(Arc::new(move || {
-            let _ = wake.try_send(());
+            let app = app.clone();
+            let pending = Arc::clone(&pending);
+            run_on_ui_thread(move || schedule_update(&app, &pending));
         }));
     }
-    let tick = app.tick.clone();
-    let mode = app.mode.clone();
-    let timer = app.timer.clone();
-    let stopwatch = app.stopwatch.clone();
-    thread::spawn(move || {
-        let mut previous = None;
-        loop {
-            let now = monotonic_time();
-            let mode = mode.get();
-            let timer = timer.get();
-            let stopwatch = stopwatch.get();
-            let phase = timer.phase(now);
-            let remaining = timer.remaining(now);
-            let elapsed = stopwatch.elapsed(now);
-            let wall = system_time_ns();
-            let signature = (
-                mode,
-                if mode == 0 {
-                    wall.map(|ns| ns / 1_000_000_000)
-                } else {
-                    None
-                },
-                if mode == 1 {
-                    ceil_seconds(remaining)
-                } else {
-                    0
-                },
-                if mode == 2 {
-                    elapsed.as_millis() / 100
-                } else {
-                    0
-                },
-                phase == TimerPhase::Finished,
-            );
-            if previous != Some(signature) {
-                tick.update(|value| *value = value.wrapping_add(1));
-                previous = Some(signature);
-            }
-            let mut delay: Option<Duration> = None;
-            let mut consider = |duration: Duration| {
-                delay = Some(delay.map_or(duration, |current| current.min(duration)));
-            };
-            if mode == 0 {
-                consider(Duration::from_nanos(
-                    1_000_000_000 - wall.unwrap_or(0) % 1_000_000_000,
-                ));
-            }
-            if phase == TimerPhase::Running {
-                consider(if mode == 1 {
-                    let nanos = remaining.subsec_nanos();
-                    if nanos == 0 {
-                        Duration::from_secs(1)
-                    } else {
-                        Duration::from_nanos(u64::from(nanos))
-                    }
-                } else {
-                    remaining
-                });
-            }
-            if mode == 2 && stopwatch.running() {
-                consider(Duration::from_nanos(
-                    100_000_000 - u64::from(elapsed.subsec_nanos()) % 100_000_000,
-                ));
-            }
-            match delay {
-                Some(delay) => {
-                    let _ = changes.recv_timeout(delay.max(Duration::from_millis(1)));
-                }
-                None => {
-                    if changes.recv().is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
+    schedule_update(app, &pending);
 }
 
 fn main() -> ExitCode {
@@ -646,7 +631,7 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while !changed() {
                 assert!(std::time::Instant::now() < deadline, "menu callback: {id}");
-                thread::sleep(Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(1));
             }
             assert!(
                 !find_menu_item(app.menu_bar().items(), id)
@@ -738,6 +723,33 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn updates_follow_the_visible_time_and_a_hidden_running_timer() {
+        let ms = Duration::from_millis;
+        let mut timer = Timer::new(ms(5_000));
+        let mut watch = Stopwatch::default();
+        let next = |mode, timer: &Timer, watch: &Stopwatch, now| {
+            next_update(mode, timer, watch, now, Some(7_300_000_000))
+        };
+
+        assert_eq!(next(0, &timer, &watch, ms(0)), Some(ms(700)));
+        assert_eq!(next(1, &timer, &watch, ms(0)), None);
+        assert_eq!(next(2, &timer, &watch, ms(0)), None);
+
+        timer.start(ms(100));
+        assert_eq!(next(1, &timer, &watch, ms(100)), Some(ms(1_000)));
+        assert_eq!(next(1, &timer, &watch, ms(350)), Some(ms(750)));
+        assert_eq!(next(2, &timer, &watch, ms(1_100)), Some(ms(4_000)));
+        assert_eq!(next(0, &timer, &watch, ms(5_000)), Some(ms(100)));
+        assert_eq!(next(2, &timer, &watch, ms(5_100)), None);
+
+        watch.start(ms(6_000));
+        assert_eq!(next(2, &timer, &watch, ms(6_130)), Some(ms(70)));
+        assert_eq!(next(1, &timer, &watch, ms(6_130)), None);
+        watch.pause(ms(6_130));
+        assert_eq!(next(2, &timer, &watch, ms(6_200)), None);
     }
 
     fn shortcut(app: &ClockApp, keycode: KeyCode) -> bool {

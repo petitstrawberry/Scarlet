@@ -3,7 +3,7 @@
 mod model;
 
 use model::{CATEGORIES, convert, evaluate, format_value, units};
-use scarlet_ui::clipboard::{ClipboardHandle, TextClipboard};
+use scarlet_ui::clipboard::{ClipboardError, TextClipboard};
 use scarlet_ui::prelude::*;
 use scarlet_ui::views::Either;
 use scarlet_ui::{
@@ -22,9 +22,7 @@ struct Calculation {
 #[derive(Default)]
 struct ClipboardRuntime {
     service: Option<TextClipboard>,
-    pending: Option<ClipboardHandle<()>>,
-    cut: Option<EditSnapshot>,
-    paste: Option<(ClipboardHandle<Option<String>>, EditSnapshot)>,
+    pending: bool,
     unavailable: Option<String>,
 }
 
@@ -106,14 +104,17 @@ impl CalculatorApp {
     fn write_clipboard(&self, text: String, cut: Option<EditSnapshot>) {
         let shared = self.clipboard.get();
         let mut runtime = shared.lock().unwrap();
-        if runtime.pending.is_some() || runtime.paste.is_some() {
+        if runtime.pending {
             self.notice.set("Clipboard operation is pending".into());
             return;
         }
         match runtime.service.as_ref() {
             Some(service) => {
-                runtime.pending = Some(service.write_text(text));
-                runtime.cut = cut;
+                let app = self.clone();
+                service
+                    .write_text(text)
+                    .on_complete(move |result| app.finish_write(result, cut));
+                runtime.pending = true;
                 self.notice.set("Copying…".into());
             }
             None => self.notice.set(
@@ -146,12 +147,17 @@ impl CalculatorApp {
         self.evaluated.set(false);
         let shared = self.clipboard.get();
         let mut runtime = shared.lock().unwrap();
-        if runtime.pending.is_some() || runtime.paste.is_some() {
+        if runtime.pending {
             self.notice.set("Clipboard operation is pending".into());
             return;
         }
         if let Some(service) = runtime.service.as_ref() {
-            runtime.paste = Some((service.read_text(), self.edit_snapshot()));
+            let app = self.clone();
+            let snapshot = self.edit_snapshot();
+            service
+                .read_text()
+                .on_complete(move |result| app.finish_paste(result, snapshot));
+            runtime.pending = true;
             self.notice.set("Reading clipboard…".into());
         } else {
             self.notice.set(
@@ -189,48 +195,39 @@ impl CalculatorApp {
         true
     }
 
-    fn poll_clipboard(&self) {
-        let (write, read) = {
-            let shared = self.clipboard.get();
-            let mut runtime = shared.lock().unwrap();
-            let write = runtime
-                .pending
-                .as_ref()
-                .and_then(|job| job.try_take())
-                .map(|result| (result, runtime.cut.take()));
-            if write.is_some() {
-                runtime.pending = None;
-            }
-            let read = runtime.paste.as_ref().and_then(|(job, snapshot)| {
-                job.try_take().map(|result| (result, snapshot.clone()))
-            });
-            if read.is_some() {
-                runtime.paste = None;
-            }
-            (write, read)
-        };
-        if let Some((result, cut)) = write {
-            match result {
-                Ok(()) => {
-                    if let Some(snapshot) = cut {
-                        self.apply_clipboard_edit(&snapshot, "");
-                    } else {
-                        self.notice.set("Copied to desktop clipboard".into());
-                    }
+    fn finish_write(
+        &self,
+        result: std::result::Result<(), ClipboardError>,
+        cut: Option<EditSnapshot>,
+    ) {
+        self.clipboard.get().lock().unwrap().pending = false;
+        match result {
+            Ok(()) => {
+                if let Some(snapshot) = cut {
+                    self.apply_clipboard_edit(&snapshot, "");
+                } else {
+                    self.notice.set("Copied to desktop clipboard".into());
                 }
-                Err(error) => self.notice.set(error.to_string()),
             }
-        }
-        if let Some((result, snapshot)) = read {
-            match result {
-                Ok(Some(text)) => {
-                    self.apply_clipboard_edit(&snapshot, &text);
-                }
-                Ok(None) => self.notice.set("Clipboard has no text".into()),
-                Err(error) => self.notice.set(error.to_string()),
-            }
+            Err(error) => self.notice.set(error.to_string()),
         }
     }
+
+    fn finish_paste(
+        &self,
+        result: std::result::Result<Option<String>, ClipboardError>,
+        snapshot: EditSnapshot,
+    ) {
+        self.clipboard.get().lock().unwrap().pending = false;
+        match result {
+            Ok(Some(text)) => {
+                self.apply_clipboard_edit(&snapshot, &text);
+            }
+            Ok(None) => self.notice.set("Clipboard has no text".into()),
+            Err(error) => self.notice.set(error.to_string()),
+        }
+    }
+
     fn set_expression(&self, text: String) {
         self.selection.set(TextSelection::collapsed(text.len()));
         self.expression.set(text);
@@ -918,9 +915,6 @@ impl Application for CalculatorApp {
             Err(error) => runtime.unavailable = Some(error.to_string()),
         }
     }
-    fn on_idle(&mut self) {
-        self.poll_clipboard();
-    }
 }
 
 fn main() {
@@ -933,42 +927,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct TestClipboard {
-        fail: bool,
-    }
+    struct TestClipboard;
     impl scarlet_ui::clipboard::ClipboardProvider for TestClipboard {
-        fn read_text(
-            &self,
-        ) -> std::result::Result<Option<String>, scarlet_ui::clipboard::ClipboardError> {
+        fn read_text(&self) -> std::result::Result<Option<String>, ClipboardError> {
             Ok(Some("π+2".into()))
         }
-        fn write_text(
-            &self,
-            _: &str,
-        ) -> std::result::Result<(), scarlet_ui::clipboard::ClipboardError> {
-            if self.fail {
-                Err(scarlet_ui::clipboard::ClipboardError::AccessDenied)
-            } else {
-                Ok(())
-            }
+        fn write_text(&self, _: &str) -> std::result::Result<(), ClipboardError> {
+            Ok(())
         }
     }
-    fn finish_clipboard(app: &CalculatorApp) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            app.poll_clipboard();
-            let shared = app.clipboard.get();
-            let runtime = shared.lock().unwrap();
-            if runtime.pending.is_none() && runtime.paste.is_none() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "clipboard worker timed out"
-            );
-            drop(runtime);
-            std::thread::yield_now();
-        }
+    fn clipboard_pending(app: &CalculatorApp) -> bool {
+        app.clipboard.get().lock().unwrap().pending
     }
     #[test]
     fn clipboard_cut_waits_for_success_and_paste_targets_original_selection() {
@@ -978,22 +947,28 @@ mod tests {
             anchor: TextPosition::new(0),
             caret: TextPosition::new(2),
         });
-        app.clipboard.get().lock().unwrap().service =
-            Some(TextClipboard::new(TestClipboard { fail: true }));
+        app.clipboard.get().lock().unwrap().service = Some(TextClipboard::new(TestClipboard));
+        let snapshot = app.edit_snapshot();
         app.copy_selection(true);
-        finish_clipboard(&app);
+        assert!(clipboard_pending(&app));
+        app.finish_write(Err(ClipboardError::AccessDenied), Some(snapshot.clone()));
+        assert!(!clipboard_pending(&app));
         assert_eq!(app.expression.get(), "12+3");
-        app.clipboard.get().lock().unwrap().service =
-            Some(TextClipboard::new(TestClipboard { fail: false }));
         app.copy_selection(true);
-        finish_clipboard(&app);
+        assert_eq!(app.expression.get(), "12+3");
+        app.finish_write(Ok(()), Some(snapshot));
         assert_eq!(app.expression.get(), "+3");
+        let snapshot = app.edit_snapshot();
         app.paste_selection();
-        finish_clipboard(&app);
+        app.copy_selection(false);
+        assert!(app.notice.get().contains("pending"));
+        app.finish_paste(Ok(Some("π+2".into())), snapshot);
+        assert!(!clipboard_pending(&app));
         assert_eq!(app.expression.get(), "π+2+3");
+        let snapshot = app.edit_snapshot();
         app.paste_selection();
         app.mode.set(1);
-        finish_clipboard(&app);
+        app.finish_paste(Ok(Some("π+2".into())), snapshot);
         assert_eq!(app.amount.get(), "1");
         assert!(app.notice.get().contains("cancelled"));
     }

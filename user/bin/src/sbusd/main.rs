@@ -76,10 +76,9 @@ const SBUS_SELF_OBJECT_PATH: &str = "/org/scarlet/sbus";
 const SBUS_SELF_INTERFACE: &str = "org.scarlet.sbus";
 const SBUS_SERVICE_UNREGISTERED_SIGNAL: &str = "ServiceUnregistered";
 
-/// How long `poll` blocks waiting for a client socket to become readable.
-/// Long enough that an idle handler thread sleeps instead of spinning, short
-/// enough to stay responsive. This replaces the previous 1 ms busy-poll.
-const CLIENT_READ_POLL_TIMEOUT_NS: i64 = 250_000_000;
+/// An idle client has no deadline: data, a disconnect and the shutdown after a
+/// failed write all end its read wait.
+const CLIENT_READ_POLL_TIMEOUT_NS: i64 = -1;
 /// Delay after `poll` reports readability but a non-blocking read cannot progress.
 const CLIENT_SPURIOUS_READ_BACKOFF_MS: u64 = 10;
 /// Consecutive false readiness reports tolerated before dropping a broken client.

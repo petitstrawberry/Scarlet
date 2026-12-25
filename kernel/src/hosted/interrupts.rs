@@ -34,6 +34,11 @@ struct State {
     // Keep the IRQ helper armed across short syscalls. The idle vCPU takes
     // over its own deadline until the next guest entry.
     watch_guest: bool,
+    /// Until when the IRQ helper sleeps, `u64::MAX` for good. `None` while it
+    /// is awake: it looks at this state again before it sleeps.
+    helper_sleeps: Option<u64>,
+    /// The vCPU sleeps in [`wait`].
+    idle_sleeps: bool,
     deadline: Option<u64>,
     arm_generation: u64,
     timer_enabled: bool,
@@ -56,6 +61,8 @@ impl Default for State {
         Self {
             guest: None,
             watch_guest: false,
+            helper_sleeps: None,
+            idle_sleeps: false,
             deadline: None,
             arm_generation: 0,
             timer_enabled: false,
@@ -86,6 +93,19 @@ impl State {
         self.ipi_enabled && self.ipi_pending
     }
 
+    /// Whether the IRQ helper must wake to stop the guest, now or earlier than
+    /// it would by itself. Waking it for less would cost every guest entry a
+    /// system call.
+    fn helper_needed(&self) -> bool {
+        self.guest.is_some()
+            && self.helper_sleeps.is_some_and(|until| {
+                self.ipi_ready()
+                    || self.has_external()
+                    || (self.timer_enabled
+                        && self.deadline.is_some_and(|deadline| deadline < until))
+            })
+    }
+
     fn eligible(&self, line: &Line) -> bool {
         line.enabled && line.pending && !line.active && line.priority > self.threshold
     }
@@ -107,13 +127,14 @@ impl Ingress {
     fn update(&self, operation: impl FnOnce(&mut State)) {
         let mut state = self.state.lock().unwrap();
         operation(&mut state);
-        let waiter = if state.watch_guest {
-            &self.guest_changed
-        } else {
-            &self.idle_changed
-        };
+        let (helper, idle) = (state.helper_needed(), state.idle_sleeps);
         drop(state);
-        waiter.notify_one();
+        if helper {
+            self.guest_changed.notify_one();
+        }
+        if idle {
+            self.idle_changed.notify_one();
+        }
     }
 }
 
@@ -154,14 +175,17 @@ pub(super) fn initialize(count: usize) -> Result<(), &'static str> {
                         .deadline
                         .filter(|&t| state.watch_guest && state.timer_enabled && t > now)
                     {
+                        state.helper_sleeps = Some(deadline);
                         state = ingress
                             .guest_changed
                             .wait_timeout(state, Duration::from_nanos(deadline - now))
                             .unwrap()
                             .0;
-                        continue;
+                    } else {
+                        state.helper_sleeps = Some(u64::MAX);
+                        state = ingress.guest_changed.wait(state).unwrap();
                     }
-                    state = ingress.guest_changed.wait(state).unwrap();
+                    state.helper_sleeps = None;
                 }
             })
             .map_err(|_| "Cannot start hosted IRQ delivery")?;
@@ -172,14 +196,9 @@ pub(super) fn initialize(count: usize) -> Result<(), &'static str> {
 pub(super) fn guest_entered(permit: RunPermit, target: Weak<InterruptTarget>) {
     let ingress = cpu(permit.vcpu as CpuId).unwrap();
     let mut state = ingress.state.lock().unwrap();
-    let resume_watch = !state.watch_guest;
     state.watch_guest = true;
     state.guest = Some((permit, target));
-    if (resume_watch && state.timer_enabled && state.deadline.is_some())
-        || state.timer_due(get_time())
-        || state.ipi_ready()
-        || state.has_external()
-    {
+    if state.helper_needed() {
         drop(state);
         ingress.guest_changed.notify_one();
     }
@@ -247,6 +266,7 @@ pub(super) fn wait(cpu_id: CpuId) -> Pending {
         }
         if let Some(deadline) = state.deadline.filter(|_| state.timer_enabled) {
             let generation = state.arm_generation;
+            state.idle_sleeps = true;
             let (next, _) = ingress
                 .idle_changed
                 .wait_timeout_while(
@@ -262,8 +282,10 @@ pub(super) fn wait(cpu_id: CpuId) -> Pending {
                 .unwrap();
             state = next;
         } else {
+            state.idle_sleeps = true;
             state = ingress.idle_changed.wait(state).unwrap();
         }
+        state.idle_sleeps = false;
     }
 }
 
