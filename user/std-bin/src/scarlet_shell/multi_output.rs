@@ -96,6 +96,8 @@ impl SessionBus {
         if self.outputs.get().as_ref() != Some(&snapshot) {
             self.outputs.set(Some(snapshot));
             self.topology.fetch_add(1, Ordering::Release);
+            // on_idle reads the generation, which is not a State.
+            scarlet_ui::wake_application();
         }
     }
     pub fn receive(&self, event: OutputEvent) {
@@ -561,6 +563,9 @@ impl Application for ShellSession {
             self.reconcile();
         }
         self.primary.init();
+    }
+    fn needs_idle_ticks(&self) -> bool {
+        false
     }
     fn on_idle(&mut self) {
         self.reconcile();

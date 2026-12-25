@@ -879,6 +879,17 @@ fn status_bar_resize_needed(current: Size, desired: Size) -> bool {
     current != desired
 }
 
+/// Return whether a window request made by the sync hook succeeded.
+///
+/// The hook repeats a failed one. No event follows a failure, so this asks the
+/// runner for the cycle that does.
+fn window_request_done<T, E>(result: core::result::Result<T, E>) -> bool {
+    if result.is_err() {
+        scarlet_ui::wake_application();
+    }
+    result.is_ok()
+}
+
 fn control_center_body_position(screen_width: f32, popup_y: i32, body_size: Size) -> (i32, i32) {
     let outsets = ElevationRole::Floating.paint_outsets();
     (
@@ -1281,7 +1292,11 @@ fn query_status_preferences() -> core::result::Result<StatusPreferences, ()> {
 fn listen_for_status_preferences(status_snapshot: State<StatusProviderSnapshot>) {
     loop {
         if let Ok(preferences) = query_status_preferences() {
-            status_snapshot.update(|snapshot| snapshot.preferences = preferences);
+            // This repeats while the service is unavailable. Writing an equal
+            // value would redraw the status bar each time.
+            if status_snapshot.get().preferences != preferences {
+                status_snapshot.update(|snapshot| snapshot.preferences = preferences);
+            }
         }
 
         let mut connection = match SbusConnection::connect() {
@@ -3979,12 +3994,14 @@ impl Application for ShellApp {
             let (size, x, y) =
                 volume_osd::geometry(self.screen_width.get(), self.screen_height.get());
             if status_bar_resize_needed(window.size(), size) {
-                let _ = window.resize(size.width as u32, size.height as u32);
+                window_request_done(window.resize(size.width as u32, size.height as u32));
             }
-            if self.volume_position.get() != Some((x, y)) && window.move_window(x, y).is_ok() {
+            if self.volume_position.get() != Some((x, y))
+                && window_request_done(window.move_window(x, y))
+            {
                 self.volume_position.set(Some((x, y)));
             }
-            let _ = window.set_surface_regions(true, &[]);
+            window_request_done(window.set_surface_regions(true, &[]));
             return;
         }
         if ctx.scene_key.as_str() == CONSOLE_CHROME_SCENE_KEY {
@@ -3992,17 +4009,18 @@ impl Application for ShellApp {
             let layout = console::ConsoleLayout::resolve(&snapshot);
             let desired = Size::new(layout.width, layout.chrome_height());
             if status_bar_resize_needed(window.size(), desired) {
-                let _ = window.resize(desired.width as u32, desired.height as u32);
+                window_request_done(window.resize(desired.width as u32, desired.height as u32));
             }
             let top = layout.chrome_top() as i32;
-            if self.console_chrome_position.get() != Some(top) && window.move_window(0, top).is_ok()
+            if self.console_chrome_position.get() != Some(top)
+                && window_request_done(window.move_window(0, top))
             {
                 self.console_chrome_position.set(Some(top));
             }
-            let _ = window.set_surface_regions(
+            window_request_done(window.set_surface_regions(
                 true,
                 &console::chrome_regions(snapshot, self.console_state.clone()),
-            );
+            ));
             return;
         }
         if ctx.scene_key.as_str() == CONTROL_CENTER_SCENE_KEY {
@@ -4011,28 +4029,30 @@ impl Application for ShellApp {
             let (metrics, (x, y)) = self.control_center_layout(&self.control_center_session.get());
             let desired = metrics.body_size();
             if status_bar_resize_needed(window.managed_size(), desired) {
-                let _ = window.resize_managed(desired.width as u32, desired.height as u32);
+                window_request_done(
+                    window.resize_managed(desired.width as u32, desired.height as u32),
+                );
             }
             if self.control_center_position.get() != Some((x, y))
-                && window.move_window(x, y).is_ok()
+                && window_request_done(window.move_window(x, y))
             {
                 self.control_center_position.set(Some((x, y)));
             }
-            let _ = window.set_surface_regions(
+            window_request_done(window.set_surface_regions(
                 true,
                 &[control_center::backdrop_region(window.managed_size())],
-            );
+            ));
             return;
         }
         if ctx.scene_key.as_str() == OVERVIEW_DRAWER_SCENE_KEY {
             let lip = sws_protocol::workspace::DRAWER_SHEET_LIP_HEIGHT as f32;
             let desired = Size::new(self.screen_width.get().max(1.0), lip);
             if status_bar_resize_needed(window.size(), desired) {
-                let _ = window.resize(desired.width as u32, desired.height as u32);
+                window_request_done(window.resize(desired.width as u32, desired.height as u32));
             }
             let position = (0, (self.screen_height.get() - lip).max(0.0) as i32);
             if self.overview_drawer_position.get() != Some(position)
-                && window.move_window(position.0, position.1).is_ok()
+                && window_request_done(window.move_window(position.0, position.1))
             {
                 self.overview_drawer_position.set(Some(position));
             }
@@ -4061,6 +4081,7 @@ impl Application for ShellApp {
                 )
             {
                 println!("[Shell] Failed to resize Home surface: {}", error);
+                scarlet_ui::wake_application();
             }
             return;
         }
@@ -4075,6 +4096,7 @@ impl Application for ShellApp {
             && let Err(error) = window.resize(desired.width.max(1.0) as u32, desired.height as u32)
         {
             println!("[StatusBar] Failed to resize shell surface: {}", error);
+            scarlet_ui::wake_application();
         }
         let console_home = self.mode.get() == ShellMode::Console
             && self.workspace_state.get().is_some_and(|state| {
@@ -4090,7 +4112,7 @@ impl Application for ShellApp {
         } else {
             Vec::new()
         };
-        let _ = window.set_surface_regions(false, &regions);
+        window_request_done(window.set_surface_regions(false, &regions));
     }
 
     fn on_screen_size_changed(&mut self, width: u32, height: u32) -> Option<Size> {
