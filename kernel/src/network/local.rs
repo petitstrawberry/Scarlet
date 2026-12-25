@@ -31,7 +31,7 @@ use alloc::{
 };
 use core::any::Any;
 
-use crate::sched::scheduler::{current_task_id, get_task_by_id};
+use crate::sched::scheduler::get_task_by_id;
 
 use super::{
     LocalSocketAddress, NetworkManager, ShutdownHow, SocketAddress, SocketControl, SocketDomain,
@@ -42,6 +42,7 @@ use crate::object::capability::{
     ControlOps, ReadyInterest, ReadySet, SelectWaitOutcome, Selectable, StreamError, StreamOps,
 };
 use crate::object::{KernelObject, handle::HandleMetadata};
+use crate::sync::park::current_id;
 use crate::sync::{Waker, waker::WaitResult};
 
 const LOCALSOCKET_LOG: bool = false;
@@ -2190,7 +2191,7 @@ impl Selectable for LocalSocket {
         let task_id = {
             use crate::arch::get_cpu;
             let cpu_id = get_cpu().get_cpuid();
-            current_task_id(cpu_id).unwrap_or(0)
+            current_id(cpu_id).unwrap_or(0)
         };
 
         let waker = match state {
