@@ -12,13 +12,13 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/2e7661dd631ff2bad8226f58624d3c85b698569a";
     scarlet-sdk = {
-      url = "github:petitstrawberry/scarlet-sdk/ee880da911c53bf572dadeadbe2becd1bc1700d7";
+      url = "github:petitstrawberry/scarlet-sdk/3add63b7875075950f5d83fd807610dad2b85167";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
     # Projects that publish what the bundles install from them (`s.published`).
     sgfx = {
-      url = "github:petitstrawberry/sgfx/5ae1a010bb91391b3fdf9edc1adcab61581d185a";
+      url = "github:petitstrawberry/sgfx/2731af1c482ef308ec99193e09c77d74b6bbd777";
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
     scarlet-ui = {
@@ -687,6 +687,17 @@
                   rootfs,
                   # Runner variables this project needs besides the disks.
                   env ? { },
+                  # The project's runner script.
+                  script ? "tools/run_aarch64.sh",
+                  # The dev shell variables naming the firmware it boots with.
+                  firmware ? [
+                    "SCARLET_EFI_CODE_ARM64_HVF"
+                    "SCARLET_EFI_VARS_ARM64_HVF"
+                    "SCARLET_EFI_CODE_ARM64_EL2"
+                    "SCARLET_EFI_VARS_ARM64_EL2"
+                    "SCARLET_EFI_CODE_ARM64"
+                    "SCARLET_EFI_VARS_ARM64"
+                  ],
                 }:
                 let
                   disk = "rootfs-${rootfsName}.qcow2";
@@ -695,7 +706,7 @@
                     root = ./.;
                     fileset = pkgs.lib.fileset.unions [
                       ./tools/qemu-display.sh
-                      (./projects + "/${project}/tools/run_aarch64.sh")
+                      (./projects + "/${project}/${script}")
                     ];
                   };
                   exports = pkgs.lib.concatStrings (
@@ -708,14 +719,7 @@
                   hostFiles = pkgs.lib.concatMapStrings (name: ''
                     export ${name}="''${${name}:-${devEnv.${name}}}"
                   '') (
-                    [
-                      "SCARLET_EFI_CODE_ARM64_HVF"
-                      "SCARLET_EFI_VARS_ARM64_HVF"
-                      "SCARLET_EFI_CODE_ARM64_EL2"
-                      "SCARLET_EFI_VARS_ARM64_EL2"
-                      "SCARLET_EFI_CODE_ARM64"
-                      "SCARLET_EFI_VARS_ARM64"
-                    ]
+                    firmware
                     ++ pkgs.lib.optional pkgs.stdenv.isDarwin "SCARLET_VHOST_USER_VIDEO_DAEMON"
                   );
                 in
@@ -796,7 +800,7 @@
                       export SCARLET_QEMU_ROOTFS_IMAGE="$disk"
                       export SCARLET_QEMU_ROOTFS_IMAGE_FORMAT="$format"
                       ${exports}${hostFiles}
-                      exec bash ${runner}/projects/${project}/tools/run_aarch64.sh "$@"
+                      exec bash ${runner}/projects/${project}/${script} "$@"
                     '';
                   };
 
@@ -895,6 +899,18 @@
               boot = packages.scarlet-boot-aarch64-limine-microvm;
               bootImage = ".scarlet/images/limine-aarch64-microvm.img";
               rootfs = "${packages.scarlet-rootfs-aarch64-microvm}/.scarlet/images/rootfs-aarch64-microvm.ext2";
+            }
+            // diskRunners {
+              project = "x86_64-limine-desktop";
+              rootfsName = "x86_64-desktop";
+              boot = packages.scarlet-boot-x86_64-limine-desktop;
+              bootImage = ".scarlet/images/esp-split-x86_64-desktop.img";
+              rootfs = "${packages.scarlet-rootfs-x86_64-desktop}/.scarlet/images/rootfs-x86_64-desktop.ext2";
+              script = "tools/run.sh";
+              firmware = [
+                "SCARLET_EFI_CODE_X86_64"
+                "SCARLET_EFI_VARS_X86_64"
+              ];
             }
             // {
               # The full project booted as a Linux Image: QEMU loads the

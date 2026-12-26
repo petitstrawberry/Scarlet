@@ -35,9 +35,8 @@
     dir = "user/bin";
     lock = ".cargo/Cargo.lock";
     # Its default `ui` feature needs SGFX, which has no 32-bit Scarlet API;
-    # RV32 installs only its console programs, as x86-64 does without a desktop.
+    # RV32 installs only its console programs.
     riscv32.defaultFeatures = false;
-    x86_64.defaultFeatures = false;
   };
   # Console programs alone, without the UI suite; the hosted Linux /init.
   userprogram-console = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; package = "userprogram"; defaultFeatures = false; };

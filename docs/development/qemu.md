@@ -16,9 +16,13 @@ The table below covers the existing Limine runners.
 | --- | --- |
 | AArch64 full | [aarch64-limine-full](../../projects/aarch64-limine-full/tools/run_aarch64.sh) |
 | RISC-V full | [riscv64-limine-full](../../projects/riscv64-limine-full/tools/run.sh) |
+| x86-64 desktop | [x86_64-limine-desktop](../../projects/x86_64-limine-desktop/tools/run.sh) |
 | Microvm | [aarch64-limine-microvm](../../projects/aarch64-limine-microvm/tools/run_aarch64.sh) |
 | Full | Both full projects, not microvm |
-| All | All three project runners |
+| All | Both full projects and microvm |
+
+The x86-64 desktop runner reads fewer of them:
+[its own section](#x86-64-desktop) says which.
 
 Defaults apply when a variable is unset or empty, except where noted.
 For boolean switches, use `1` to enable and `0` to disable; most also accept
@@ -84,6 +88,36 @@ nix build .#run-aarch64-limine-full          # ./result, ignored by git
 ./result/bin/run-aarch64-limine-full
 ```
 
+The x86-64 desktop has the same pair, with the disk
+`./rootfs-x86_64-desktop.qcow2`:
+
+```sh
+nix run .#new-rootfs-x86_64-desktop
+nix run .#run-x86_64-limine-desktop
+```
+
+## x86-64 desktop
+
+The machine is Q35, which has no virtio-mmio slots: the disks, network, GPU,
+sound and random number devices are on PCI, and the keyboard and mouse are USB
+devices. The runner reads these variables:
+
+- `SCARLET_QEMU_ACCEL` (default `tcg`), `SCARLET_QEMU_SMP` (`4`),
+  `SCARLET_QEMU_MEMORY` (`8G`), `SCARLET_QEMU_MACHINE_X86_64` (`q35`) and
+  `SCARLET_QEMU_CPU_X86_64` (`host` with KVM or HVF, otherwise `max`);
+- `SCARLET_QEMU_DISPLAY`, `SCARLET_QEMU_GPU`, `SCARLET_QEMU_INPUT`,
+  `SCARLET_QEMU_AUDIO`, `SCARLET_QEMU_AUDIO_DRIVER` and `SCARLET_QEMU_SERIAL`,
+  as the full projects do;
+- `SCARLET_QEMU_NET` and `SCARLET_QEMU_HOSTFWD`. By default
+  `127.0.0.1:2222` goes to guest port 22 and `127.0.0.1:8080` to 8080;
+- `SCARLET_QEMU_PROJECT_DIR`, `SCARLET_QEMU_BOOT_IMAGE`,
+  `SCARLET_QEMU_BOOT_IMAGE_FORMAT`, `SCARLET_QEMU_BOOT_IMAGE_READONLY`,
+  `SCARLET_QEMU_ROOTFS_IMAGE` and `SCARLET_QEMU_ROOTFS_IMAGE_FORMAT`. With a
+  root filesystem image, the runner attaches it as `/dev/vblk0`, before the
+  boot disk; without one, the root filesystem is on the boot disk;
+- `SCARLET_EFI_CODE_X86_64` and `SCARLET_EFI_VARS_X86_64`, the firmware;
+- `SCARLET_DEBUG_MODE`, `SCARLET_QEMU_QMP` and `SCARLET_QEMU_SNAPSHOT`.
+
 ## CPU acceleration
 
 The AArch64 full runner defaults to `SCARLET_QEMU_ACCEL=hvf` on an Apple
@@ -122,8 +156,8 @@ SCARLET_QEMU_ACCEL=kvm cargo make run-aarch64
 SCARLET_QEMU_ACCEL=kvm cargo make run-riscv64
 ```
 
-The full runners select `-cpu host` for KVM. On x86 Linux, use TCG for both
-Scarlet architectures; the presence of `/dev/kvm` does not make cross-ISA
+The full runners select `-cpu host` for KVM. On x86 Linux, use TCG for the
+AArch64 and RISC-V guests; the presence of `/dev/kvm` does not make cross-ISA
 hardware virtualization possible.
 
 To inspect the accelerators compiled into the target QEMU, run

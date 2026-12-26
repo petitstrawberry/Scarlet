@@ -9,11 +9,11 @@ skip_core_tasks = true
 
 [tasks.fmt]
 description = "Format all code"
-dependencies = ["fmt-kernel", "fmt-project-riscv32", "fmt-project-riscv64", "fmt-project-aarch64", "fmt-project-aarch64-microvm", "fmt-project-x86_64", "fmt-userlib", "fmt-userbin", "fmt-video-player", "fmt-userbin-std", "fmt-drivers", "fmt-modules", "fmt-abi"]
+dependencies = ["fmt-kernel", "fmt-project-riscv32", "fmt-project-riscv64", "fmt-project-aarch64", "fmt-project-aarch64-microvm", "fmt-project-x86_64", "fmt-project-x86_64-desktop", "fmt-userlib", "fmt-userbin", "fmt-video-player", "fmt-userbin-std", "fmt-drivers", "fmt-modules", "fmt-abi"]
 
 [tasks.fmt-check]
 description = "Check formatting (no changes)"
-dependencies = ["fmt-kernel-check", "fmt-project-riscv32-check", "fmt-project-riscv64-check", "fmt-project-aarch64-check", "fmt-project-aarch64-microvm-check", "fmt-project-x86_64-check", "fmt-userlib-check", "fmt-userbin-check", "fmt-video-player-check", "fmt-userbin-std-check", "fmt-drivers-check", "fmt-modules-check", "fmt-abi-check"]
+dependencies = ["fmt-kernel-check", "fmt-project-riscv32-check", "fmt-project-riscv64-check", "fmt-project-aarch64-check", "fmt-project-aarch64-microvm-check", "fmt-project-x86_64-check", "fmt-project-x86_64-desktop-check", "fmt-userlib-check", "fmt-userbin-check", "fmt-video-player-check", "fmt-userbin-std-check", "fmt-drivers-check", "fmt-modules-check", "fmt-abi-check"]
 
 [tasks.fmt-abi]
 command = "cargo"
@@ -113,6 +113,12 @@ args = ["fmt", "--", "--check"]
 [tasks.fmt-project-x86_64-check]
 description = "Check x86-64 project formatting"
 cwd = "projects/x86_64-limine-minimal/bsp"
+command = "cargo"
+args = ["fmt", "--", "--check"]
+
+[tasks.fmt-project-x86_64-desktop-check]
+description = "Check x86-64 desktop project formatting"
+cwd = "projects/x86_64-limine-desktop/bsp"
 command = "cargo"
 args = ["fmt", "--", "--check"]
 
@@ -237,6 +243,12 @@ args = ["fmt"]
 [tasks.fmt-project-x86_64]
 description = "Format x86-64 project code"
 cwd = "projects/x86_64-limine-minimal/bsp"
+command = "cargo"
+args = ["fmt"]
+
+[tasks.fmt-project-x86_64-desktop]
+description = "Format x86-64 desktop project code"
+cwd = "projects/x86_64-limine-desktop/bsp"
 command = "cargo"
 args = ["fmt"]
 
@@ -651,6 +663,11 @@ description = "Run the x86-64 console system (release)"
 command = "cargo"
 args = ["scarlet", "run", "--project", "projects/x86_64-limine-minimal", "--release"]
 dependencies = ["build-userbin-std-release-x86_64"]
+
+[tasks.run-x86_64-desktop]
+description = "Run the Nix-built x86-64 desktop with a root filesystem disk (default ./rootfs-x86_64-desktop.qcow2)"
+command = "nix"
+args = ["run", ".#run-x86_64-limine-desktop", "--", "${@}"]
 
 [tasks.debug-x86_64]
 description = "Start the x86-64 console system paused with a GDB server"

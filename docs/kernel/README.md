@@ -15,7 +15,8 @@ objects, not CPU instructions between architectures.
 
 The tracked reference projects are
 [AArch64 full](../../projects/aarch64-limine-full/scarlet.toml),
-[RISC-V full](../../projects/riscv64-limine-full/scarlet.toml), and
+[RISC-V full](../../projects/riscv64-limine-full/scarlet.toml),
+[x86-64 desktop](../../projects/x86_64-limine-desktop/scarlet.toml), and
 [AArch64 microvm](../../projects/aarch64-limine-microvm/scarlet.toml).
 Each owns a `bsp/` Cargo package, target configuration, linker script, image
 recipe, and runner. `cargo-scarlet` from the separate `scarlet-sdk` repository

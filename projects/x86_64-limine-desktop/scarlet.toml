@@ -1,0 +1,18 @@
+schema_version = 2
+
+[project]
+name = "scarlet-x86_64-limine-desktop"
+
+[bsp]
+path = "bsp"
+package = "scarlet"
+
+[bsp.kernel]
+source = { path = "../../kernel" }
+features = ["network", "bluetooth", "wireless", "gpu", "usb", "graphics", "user-fpu", "limine", "abi-linux", "abi-android", "abi-xv6"]
+
+[modules]
+"scarlet-module-prototype" = { path = "../../modules/scarlet-module-prototype", enabled = true }
+
+[runner]
+command = "tools/run.sh"
