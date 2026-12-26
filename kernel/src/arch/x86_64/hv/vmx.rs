@@ -5,8 +5,8 @@
 use core::arch::asm;
 
 use crate::arch::x86_64::registers::*;
-use crate::mem::page::ContiguousPages;
 use crate::environment::MAX_NUM_CPUS;
+use crate::mem::page::ContiguousPages;
 use crate::sync::IrqSpinLock;
 
 /// The VMXON region of each CPU, which the CPU owns until VMXOFF.
@@ -24,7 +24,7 @@ const CR4_VMXE: usize = 1 << 13;
 
 pub fn enable(cpu_id: usize) -> Result<(), &'static str> {
     // Check if VMX is supported
-    let cpuid =  core::arch::x86_64::__cpuid(0x1);
+    let cpuid = core::arch::x86_64::__cpuid(0x1);
     if (cpuid.ecx & (1 << 5)) == 0 {
         return Err("VMX not supported on this CPU");
     }

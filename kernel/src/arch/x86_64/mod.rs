@@ -14,6 +14,7 @@ pub mod cpu;
 pub mod descriptors;
 pub mod earlycon;
 pub mod fpu;
+pub mod hv;
 pub mod instruction;
 pub mod interrupt;
 pub mod lsm;
@@ -26,7 +27,6 @@ pub mod timer;
 pub mod trap;
 pub mod vcpu;
 pub mod vm;
-pub mod hv;
 
 pub use earlycon::*;
 pub use registers::IntRegisters;

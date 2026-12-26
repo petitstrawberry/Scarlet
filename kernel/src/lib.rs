@@ -344,10 +344,7 @@ compile_error!("The Android ABI requires the abi-linux feature");
 compile_error!(
     "The hosted kernel selects its own execution platform and cannot run as a bare-metal unikernel"
 );
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "unikernel", feature = "hosted")
-))]
+#[cfg(all(target_arch = "x86_64", any(feature = "unikernel", feature = "hosted")))]
 compile_error!("The x86-64 port has no unikernel or hosted kernel yet");
 use crate::mem::address::{PhysAddr, VirtAddr};
 use crate::vm::direct_map::DirectMapWindow;
