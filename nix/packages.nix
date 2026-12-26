@@ -218,6 +218,7 @@ let
       "riscv64-limine-full"
     ];
     riscv32 = [ "riscv32-sbi-desktop" ];
+    x86_64 = [ "x86_64-limine-desktop" ];
   };
 
   # The bundles and project images of one architecture. `external` replaces or
@@ -615,6 +616,40 @@ rec {
     kernel = scarlet-kernel-riscv64-limine-full;
     images = [ "rootfs" ];
     name = "scarlet-rootfs-riscv64-limine-full";
+  };
+
+  scarlet-kernel-x86_64-limine-desktop = kernel {
+    project = "x86_64-limine-desktop";
+    target = "x86_64-unknown-none-elf";
+    vendorHash = "sha256-sQC7dCsPVmRMb4tgcVfsbzAX2GNjO2vxgyhzjQbIyh8=";
+  };
+
+  scarlet-image-x86_64-limine-desktop = image {
+    project = "x86_64-limine-desktop";
+    arch = "x86_64";
+    target = "x86_64-unknown-none-elf";
+    kernel = scarlet-kernel-x86_64-limine-desktop;
+  };
+
+  # What `nix run .#run-x86_64-limine-desktop` boots, with the root filesystem
+  # on its own disk, and what `nix run .#new-rootfs-x86_64-desktop` copies to
+  # that disk.
+  scarlet-boot-x86_64-limine-desktop = image {
+    project = "x86_64-limine-desktop";
+    arch = "x86_64";
+    target = "x86_64-unknown-none-elf";
+    kernel = scarlet-kernel-x86_64-limine-desktop;
+    images = [ "split-boot" ];
+    name = "scarlet-boot-x86_64-limine-desktop";
+  };
+
+  scarlet-rootfs-x86_64-desktop = image {
+    project = "x86_64-limine-desktop";
+    arch = "x86_64";
+    target = "x86_64-unknown-none-elf";
+    kernel = null;
+    images = [ "rootfs" ];
+    name = "scarlet-rootfs-x86_64-desktop";
   };
 
   # The initramfs and root filesystem the Linux hosted kernel boots.

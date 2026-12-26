@@ -18,18 +18,19 @@ All paths below are relative to the selected project's `.scarlet/images/`.
 | [AArch64 full](../../projects/aarch64-limine-full/scarlet.toml) | `esp-aarch64-full.img`, a `limine-uefi` FAT image | `gpt` disk `limine-aarch64-full.img` combines the boot payload and `rootfs-aarch64-full.ext2` |
 | [RISC-V full](../../projects/riscv64-limine-full/scarlet.toml) | `esp-riscv64-full.img`, a `limine-uefi` FAT image | `gpt` disk `limine-riscv64-full.img` combines the boot payload and `rootfs-riscv64-full.ext2` |
 | [AArch64 microvm](../../projects/aarch64-limine-microvm/scarlet.toml) | `limine-aarch64-microvm.img`, a `limine-uefi` FAT image | Separate `rootfs-aarch64-microvm.ext2` |
+| [x86-64 desktop](../../projects/x86_64-limine-desktop/README.md) | `esp-x86_64-desktop.img`, a `limine-uefi` FAT image | `gpt` disk `limine-x86_64-desktop.img` combines the boot payload and `rootfs-x86_64-desktop.ext2` |
 
 [x86_64-limine-minimal](../../projects/x86_64-limine-minimal/README.md)
-declares no images: the `limine-uefi` plugin does not support x86-64. Its runner
-makes the FAT image with
+declares no images. Its runner puts the programs that Cargo built into a FAT
+image with
 [create-limine-image-x86_64.sh](../../kernel/tools/create-limine-image-x86_64.sh).
 The rest of this page describes the other projects unless it says otherwise.
 
-There are no separate tracked `*-limine-desktop` projects. Full images select
-their desktop content through bundles. A FAT boot payload and a final GPT
+On AArch64 and RISC-V 64 there are no separate `*-limine-desktop` projects: full
+images select their desktop content through bundles. A FAT boot payload and a final GPT
 disk are different artifacts; do not substitute one for the other in a runner.
 
-Both full projects explicitly declare this dependency order:
+The full projects and the x86-64 desktop declare this dependency order:
 
 ```text
 initramfs (newc) ──> boot (Limine FAT / ESP) ──┐
@@ -86,10 +87,10 @@ composition alone does not.
 
 | FAT path | Input |
 | --- | --- |
-| `EFI/BOOT/BOOTAA64.EFI` or `EFI/BOOT/BOOTRISCV64.EFI` | Architecture-specific Limine loader |
+| `EFI/BOOT/BOOTAA64.EFI`, `BOOTRISCV64.EFI` or `BOOTX64.EFI` | Architecture-specific Limine loader |
 | `EFI/BOOT/limine.conf` | Generated Limine configuration |
 | `boot/kernel` | BSP kernel ELF |
-| `boot/initramfs-aarch64.cpio` or `boot/initramfs-riscv64.cpio` | Architecture-named copy of the declared initramfs input |
+| `boot/initramfs-<arch>.cpio` | Architecture-named copy of the declared initramfs input |
 
 The manifest's image layer uses `to = "/boot/initramfs"` to select the dedicated
 initramfs input. The plugin packages it under the architecture-specific name
@@ -99,7 +100,7 @@ the literal final FAT filename.
 The manifest's `[images.boot].cmdline` supplies the kernel command line.
 It is project policy, not a universal SDK default:
 
-- AArch64 full and RISC-V full: `console=ttyS0 root=/dev/vblk0p2 rootfstype=ext2`.
+- AArch64 full, RISC-V full and x86-64 desktop: `console=ttyS0 root=/dev/vblk0p2 rootfstype=ext2`.
 - AArch64 microvm: `console=ttyAMA0`.
 
 The normal [init](../../user/bin/src/init.rs) interprets the root-device
@@ -111,7 +112,8 @@ See [userspace startup](../userspace/README.md#startup-and-services).
 The Nix shell supplies firmware paths through `SCARLET_EFI_*` environment
 variables. The project runners
 [AArch64 full](../../projects/aarch64-limine-full/tools/run_aarch64.sh),
-[RISC-V](../../projects/riscv64-limine-full/tools/run.sh), and
+[RISC-V](../../projects/riscv64-limine-full/tools/run.sh),
+[x86-64 desktop](../../projects/x86_64-limine-desktop/tools/run.sh), and
 [AArch64 microvm](../../projects/aarch64-limine-microvm/tools/run_aarch64.sh)
 select firmware, drives, device-tree preparation, and emulator options.
 

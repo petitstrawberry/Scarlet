@@ -4,7 +4,7 @@
 
 # SGFX has no 32-bit Scarlet API, so this is for 64-bit architectures only.
 s:
-s.only [ "aarch64" "riscv64" ] [
+s.only [ "aarch64" "riscv64" "x86_64" ] [
   # Prepare SGFX sources, userspace Cargo configuration, and native drivers
   # before any userspace packages from this bundle are built.
   s.bundles.sgfx-native
@@ -65,7 +65,7 @@ s.only [ "aarch64" "riscv64" ] [
   (s.bin "scarlet-std-bin" "soft-keyboard" "/bin/soft-keyboard")
 
   # Native app-format demo; source, metadata and resources live in user/app-demo.
-  (s.only [ "aarch64" "riscv64" ] (s.app "user/app-demo/app.toml" "/applications/app-demo.app"))
+  (s.only [ "aarch64" "riscv64" "x86_64" ] (s.app "user/app-demo/app.toml" "/applications/app-demo.app"))
 
   # Everyday desktop utilities.
   (s.app "user/std-bin/src/storage/app.toml" "/applications/storage.app")
@@ -77,5 +77,5 @@ s.only [ "aarch64" "riscv64" ] [
   (s.bin "scarlet-std-bin" "applications" "/bin/applications")
 
   # Kureha Code distributes prebuilt app archives with a checksum-pinned bundle.
-  (s.archive { url = "https://github.com/petitstrawberry/kureha-code/releases/download/v0.1.0-51.1/kureha-code-scarlet-{arch}-v0.1.0-51.1.tar.gz"; sha256 = { aarch64 = "sha256:37b2b1734f2d84b39a95e8e0290b166387d1896669af81b72629828d6be487c5"; riscv64 = "sha256:b14be23ac4f49d4d7e54a45e0c9feab6df29e87f805c950186c8c903ae4bc334"; }; format = "tar-gz"; to = "/"; })
+  (s.only [ "aarch64" "riscv64" ] (s.archive { url = "https://github.com/petitstrawberry/kureha-code/releases/download/v0.1.0-51.1/kureha-code-scarlet-{arch}-v0.1.0-51.1.tar.gz"; sha256 = { aarch64 = "sha256:37b2b1734f2d84b39a95e8e0290b166387d1896669af81b72629828d6be487c5"; riscv64 = "sha256:b14be23ac4f49d4d7e54a45e0c9feab6df29e87f805c950186c8c903ae4bc334"; }; format = "tar-gz"; to = "/"; }))
 ]

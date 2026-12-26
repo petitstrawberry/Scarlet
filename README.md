@@ -80,8 +80,9 @@ The kernel is not tied to the desktop image, or to booting on a machine:
 - [Device and media support](docs/README.md#kernel-and-device-subsystems):
   VirtIO, display presentation, audio, and video decode, with
   [codec options](user/video_player/README.md) selected by applications and bundles.
-- AArch64 and RISC-V 64, with [QEMU images](#quick-start). An
-  [x86-64 port](projects/x86_64-limine-minimal/README.md) boots to a shell.
+- AArch64 and RISC-V 64, with [QEMU images](#quick-start). The
+  [x86-64 port](projects/x86_64-limine-desktop/README.md) runs the desktop, but
+  not Linux programs.
 
 ## Desktop
 

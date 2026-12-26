@@ -67,7 +67,9 @@ The tracked reference projects are
 [AArch64 minimal](../../projects/aarch64-limine-minimal/README.md),
 [RISC-V full](../../projects/riscv64-limine-full/README.md),
 [AArch64 microvm](../../projects/aarch64-limine-microvm/README.md),
-[AArch64 crosvm](../../projects/aarch64-limine-crosvm/README.md), and
+[AArch64 crosvm](../../projects/aarch64-limine-crosvm/README.md),
+[x86-64 minimal](../../projects/x86_64-limine-minimal/README.md),
+[x86-64 desktop](../../projects/x86_64-limine-desktop/README.md), and
 [RV32GC SBI desktop](../../projects/riscv32-sbi-desktop/README.md). The
 unikernel projects, which link one application with the kernel on QEMU virt,
 are in [uni-scarlet](https://github.com/petitstrawberry/uni-scarlet). Their BSP is the application, and

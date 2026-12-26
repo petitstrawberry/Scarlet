@@ -126,6 +126,7 @@ Scarlet/
     aarch64-limine-minimal/
     riscv64-limine-full/
     aarch64-limine-microvm/
+    x86_64-limine-desktop/
     ...
   nix/
   docs/

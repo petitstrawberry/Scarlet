@@ -21,6 +21,7 @@ target. The tracked reference projects are:
 | [aarch64-limine-microvm](../../projects/aarch64-limine-microvm/scarlet.toml) | `aarch64-unknown-none-elf.json` | AArch64 microvm configuration with hypervisor and `microvm-init` |
 | [aarch64-linuxboot-full](../../projects/aarch64-linuxboot-full/scarlet.toml) | its own, without LSE | AArch64 QEMU full system booted as a Linux Image, with the hypervisor, also on CPUs without VHE |
 | [x86_64-limine-minimal](../../projects/x86_64-limine-minimal/README.md) | `x86_64-unknown-none-elf.json` | x86-64 QEMU Q35 with a console only |
+| [x86_64-limine-desktop](../../projects/x86_64-limine-desktop/README.md) | `x86_64-unknown-none-elf.json` | x86-64 QEMU Q35 with the desktop, without Linux programs |
 
 Unikernel projects, which link one application with the kernel, are in
 [uni-scarlet](https://github.com/petitstrawberry/uni-scarlet).
