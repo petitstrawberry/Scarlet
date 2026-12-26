@@ -17,7 +17,7 @@ use crate::network::socket::{
 };
 use crate::object::capability::{ControlOps, selectable::Selectable};
 use crate::println;
-use crate::sched::scheduler::current_task_id;
+use crate::sync::park::current_id;
 
 const MAX_SOCKET_TIMEOUT_MS: usize = i32::MAX as usize;
 const LOG_UDP_PACKET_TRACE: bool = false;
@@ -682,7 +682,7 @@ impl crate::object::capability::Selectable for UdpSocket {
         let task_id = {
             use crate::arch::get_cpu;
             let cpu_id = get_cpu().get_cpuid();
-            current_task_id(cpu_id).unwrap_or(0)
+            current_id(cpu_id).unwrap_or(0)
         };
 
         let woke = if interest.read {

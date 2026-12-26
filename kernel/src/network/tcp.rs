@@ -23,7 +23,7 @@ use crate::network::socket::SocketError;
 use crate::network::socket::{
     Inet4SocketAddress, SocketAddress, SocketControl, SocketObject, SocketState,
 };
-use crate::sched::scheduler::current_task_id;
+use crate::sync::park::current_id;
 
 /// Copy and consume a prefix without moving the unread deque contents.
 fn drain_recv_buffer(recv_buf: &mut VecDeque<u8>, buffer: &mut [u8], len: usize) {
@@ -3396,7 +3396,7 @@ impl crate::object::capability::Selectable for TcpSocket {
         let task_id = {
             use crate::arch::get_cpu;
             let cpu_id = get_cpu().get_cpuid();
-            current_task_id(cpu_id).unwrap_or(0)
+            current_id(cpu_id).unwrap_or(0)
         };
         let deadline =
             timeout_ns.map(|duration_ns| crate::timer::get_time_ns().saturating_add(duration_ns));
