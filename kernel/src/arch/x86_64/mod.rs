@@ -26,6 +26,7 @@ pub mod timer;
 pub mod trap;
 pub mod vcpu;
 pub mod vm;
+pub mod hv;
 
 pub use earlycon::*;
 pub use registers::IntRegisters;

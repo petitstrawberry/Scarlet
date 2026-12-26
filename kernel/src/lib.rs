@@ -346,9 +346,9 @@ compile_error!(
 );
 #[cfg(all(
     target_arch = "x86_64",
-    any(feature = "unikernel", feature = "hypervisor", feature = "hosted")
+    any(feature = "unikernel", feature = "hosted")
 ))]
-compile_error!("The x86-64 port has no unikernel, hypervisor or hosted kernel yet");
+compile_error!("The x86-64 port has no unikernel or hosted kernel yet");
 use crate::mem::address::{PhysAddr, VirtAddr};
 use crate::vm::direct_map::DirectMapWindow;
 use alloc::string::ToString;
