@@ -1,23 +1,29 @@
 #!/bin/bash
-# Boot the kernel with the user programs on QEMU's Q35 machine.
+# Boot the kernel with the user programs on QEMU's Q35 machine, or in Bochs.
 #
-# usage: run_x86_64.sh [--debug] [KERNEL]
+# usage: run_x86_64.sh [--debug | --bochs] [KERNEL]
 #
 # KERNEL defaults to what `cargo scarlet` built: with SCARLET_RELEASE=1 the
 # release profile, otherwise the debug profile.
 #
 # Environment: SCARLET_QEMU_SMP, SCARLET_QEMU_MEMORY, SCARLET_QEMU_ACCEL,
 # SCARLET_QEMU_CMDLINE, SCARLET_QEMU_SERIAL and, for more QEMU arguments
-# separated by spaces, SCARLET_QEMU_EXTRA_ARGS.
+# separated by spaces, SCARLET_QEMU_EXTRA_ARGS. With --bochs, SCARLET_BOCHS_SMP,
+# SCARLET_BOCHS_MEMORY (MiB), SCARLET_BOCHS_CPU and SCARLET_BOCHS_CMDLINE.
 
 set -o pipefail
 
 DEBUG_MODE=${SCARLET_DEBUG_MODE:-false}
+BOCHS=false
 KERNEL=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --debug)
             DEBUG_MODE=true
+            shift
+            ;;
+        --bochs)
+            BOCHS=true
             shift
             ;;
         *)
@@ -49,7 +55,15 @@ fi
 # Each run has its own images, so that several can run at once.
 mkdir -p "$PROJECT_DIR/.scarlet"
 WORK="$(mktemp -d "$PROJECT_DIR/.scarlet/run.XXXXXX")" || exit 1
-trap 'rm -rf "$WORK"' EXIT
+BOCHS_PID=""
+cleanup() {
+    if [ -n "$BOCHS_PID" ]; then
+        kill -9 "$BOCHS_PID" 2>/dev/null
+        wait "$BOCHS_PID" 2>/dev/null
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
 STAGING="$WORK/initramfs"
 INITRAMFS="$WORK/initramfs.cpio"
 BOOT_IMAGE="$WORK/boot.img"
@@ -64,6 +78,51 @@ for program in "$PROGRAMS"/*; do
 done
 mv "$STAGING/bin/init" "$STAGING/init" || exit 1
 (cd "$STAGING" && find . | cpio -o -H newc > "$INITRAMFS" 2>/dev/null) || exit 1
+
+# Bochs has BIOS firmware, and VMX in its CPU models.
+run_bochs() {
+    local share iso="$WORK/boot.iso" tty="$WORK/com1" log="$PROJECT_DIR/.scarlet/bochs.log"
+    share="$(dirname "$(dirname "$(realpath "$(command -v bochs)")")")/share/bochs"
+    if [ ! -f "$share/BIOS-bochs-latest" ]; then
+        echo "Error: Bochs not found. Use nix develop"
+        return 1
+    fi
+    "$PROJECT_DIR/tools/create-limine-iso.sh" "$KERNEL" "$INITRAMFS" "$iso" \
+        "${SCARLET_BOCHS_CMDLINE:-console=ttyS0 init.exec=/bin/sh}" || return 1
+
+    cat > "$WORK/bochsrc" <<CONFIG
+display_library: nogui
+romimage: file=$share/BIOS-bochs-latest
+vgaromimage: file=$share/VGABIOS-lgpl-latest.bin
+cpu: model=${SCARLET_BOCHS_CPU:-corei7_skylake_x}, count=${SCARLET_BOCHS_SMP:-2}, ips=100000000, reset_on_triple_fault=0
+memory: guest=${SCARLET_BOCHS_MEMORY:-1024}, host=${SCARLET_BOCHS_MEMORY:-1024}
+ata0-master: type=cdrom, path=$iso, status=inserted
+boot: cdrom
+com1: enabled=1, mode=term, dev=$tty
+log: $log
+CONFIG
+    # Bochs stops in its debugger first.
+    echo c > "$WORK/debugger"
+
+    # socat gives Bochs a terminal for COM1 and joins it to this one.
+    local terminal=STDIO
+    if [ -t 0 ]; then
+        terminal=STDIO,rawer,escape=0x01
+        echo "Press Ctrl-A to leave Bochs. Its log is $log"
+    fi
+    (
+        while [ ! -e "$tty" ]; do sleep 0.1; done
+        exec bochs -q -f "$WORK/bochsrc" -rc "$WORK/debugger" > "$WORK/bochs.out" 2>&1 < /dev/null
+    ) &
+    BOCHS_PID=$!
+    socat "$terminal" "PTY,link=$tty,rawer"
+}
+
+if [ "$BOCHS" = true ]; then
+    run_bochs
+    exit
+fi
+
 "$ROOT/kernel/tools/create-limine-image-x86_64.sh" "$KERNEL" "$INITRAMFS" "$BOOT_IMAGE" "$CMDLINE" || exit 1
 
 find_firmware() {

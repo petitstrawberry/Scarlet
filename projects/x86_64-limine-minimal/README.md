@@ -15,6 +15,29 @@ puts them in a boot image and starts QEMU. Press Ctrl-A, then X to leave QEMU.
 
 `cargo make debug-x86_64` starts QEMU paused with a GDB server on port 12345.
 
+## Running in Bochs
+
+QEMU has no VMX unless it runs on KVM. Bochs emulates it on any host:
+
+```sh
+cargo make run-x86_64-bochs
+```
+
+This starts Bochs with two CPUs and the same shell on the serial port. Press
+Ctrl-A to leave it. Once the user programs are built, this rebuilds only the
+kernel:
+
+```sh
+cargo scarlet run --project projects/x86_64-limine-minimal --release -- --bochs
+```
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `SCARLET_BOCHS_SMP` | `2` | Number of CPUs |
+| `SCARLET_BOCHS_MEMORY` | `1024` | Memory size in MiB |
+| `SCARLET_BOCHS_CPU` | `corei7_skylake_x` | CPU model |
+| `SCARLET_BOCHS_CMDLINE` | `console=ttyS0 init.exec=/bin/sh` | Kernel command line |
+
 ## Runner settings
 
 | Variable | Default | Effect |

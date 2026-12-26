@@ -57,6 +57,11 @@ let
       tar -xzf ${binary} --strip-components=1 --wildcards '*/${file}'
       cp ${file} $out
     '';
+    bios = pkgs.runCommand "limine-${version}-bios" { } ''
+      mkdir $out
+      tar -xzf ${binary} -C $out --strip-components=1 --wildcards \
+        '*/limine-bios.sys' '*/limine-bios-cd.bin'
+    '';
   };
   # Limine's UEFI loader of each architecture it boots.
   limineLoader = {
@@ -425,6 +430,8 @@ in
 rec {
   # The loader that the x86-64 kernel test runner puts into its boot image.
   limine-efi-x86_64 = limine.efi limineLoader.x86_64;
+  # The loader for Bochs, which has BIOS firmware.
+  limine-bios-x86_64 = limine.bios;
 
   scarlet-kernel-aarch64-limine-full = kernel {
     project = "aarch64-limine-full";

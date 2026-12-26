@@ -431,6 +431,11 @@
             pkgs.dosfstools
             pkgs.e2fsprogs
             pkgs.cpio
+            pkgs.libisoburn
+
+            # x86-64 emulator with VMX, which QEMU lacks without KVM
+            pkgs.bochs
+            pkgs.socat
 
             # Device tree
             pkgs.dtc
@@ -477,6 +482,7 @@
             SCARLET_EFI_CODE_X86_64 = "${qemu}/share/qemu/edk2-x86_64-code.fd";
             SCARLET_EFI_VARS_X86_64 = "${qemu}/share/qemu/edk2-i386-vars.fd";
             SCARLET_LIMINE_EFI_X86_64 = "${scarletNix.limine-efi-x86_64}";
+            SCARLET_LIMINE_BIOS_X86_64 = "${scarletNix.limine-bios-x86_64}";
 
             # Default cross C builds to plain Clang, without the native Nix
             # wrapper's host libc headers. cc-rs prefers CC_<target> over
@@ -620,6 +626,7 @@
                 "SCARLET_EFI_CODE_X86_64=${devEnv.SCARLET_EFI_CODE_X86_64}"
                 "SCARLET_EFI_VARS_X86_64=${devEnv.SCARLET_EFI_VARS_X86_64}"
                 "SCARLET_LIMINE_EFI_X86_64=${devEnv.SCARLET_LIMINE_EFI_X86_64}"
+                "SCARLET_LIMINE_BIOS_X86_64=${devEnv.SCARLET_LIMINE_BIOS_X86_64}"
               ];
             };
           };

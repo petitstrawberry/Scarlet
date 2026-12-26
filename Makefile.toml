@@ -664,6 +664,12 @@ command = "cargo"
 args = ["scarlet", "run", "--project", "projects/x86_64-limine-minimal", "--release"]
 dependencies = ["build-userbin-std-release-x86_64"]
 
+[tasks.run-x86_64-bochs]
+description = "Run the x86-64 console system in Bochs, which has VMX (release)"
+command = "cargo"
+args = ["scarlet", "run", "--project", "projects/x86_64-limine-minimal", "--release", "--", "--bochs"]
+dependencies = ["build-userbin-std-release-x86_64"]
+
 [tasks.run-x86_64-desktop]
 description = "Run the Nix-built x86-64 desktop with a root filesystem disk (default ./rootfs-x86_64-desktop.qcow2)"
 command = "nix"
