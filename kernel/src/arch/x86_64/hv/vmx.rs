@@ -7,6 +7,7 @@ use core::arch::asm;
 use crate::arch::x86_64::registers::*;
 use crate::environment::MAX_NUM_CPUS;
 use crate::mem::page::ContiguousPages;
+use crate::println;
 use crate::sync::IrqSpinLock;
 
 /// The VMXON region of each CPU, which the CPU owns until VMXOFF.
@@ -87,6 +88,8 @@ pub fn enable(cpu_id: usize) -> Result<(), &'static str> {
 
     // Store the VMXON region for this CPU
     VMXON_REGIONS[cpu_id].lock().replace(vmxon_region);
+
+    println!("[shv] CPU {}: VMX enabled successfully", cpu_id);
 
     Ok(())
 }
