@@ -672,7 +672,7 @@ rec {
         target = "aarch64-unknown-scarlet";
         hosted = true;
         paths = [ "/projects/aarch64-user-scarlet-minimum/bsp" ] ++ hostedDevices;
-        vendorHash = "sha256-9ig6lNph0VEpPLVKG91mNMgYohLhjPTNjwK/PLVRFvs=";
+        vendorHash = "sha256-zpQk0lkeDnA70SsUawNMzgWd2LEEOe7egrOPfCdBEQ0=";
       };
     in
     pkgs.runCommand "scarlet-kernel-aarch64-user-scarlet-desktop" { nativeBuildInputs = [ pkgs.llvmPackages.llvm ]; } ''

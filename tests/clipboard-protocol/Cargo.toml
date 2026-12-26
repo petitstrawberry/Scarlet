@@ -20,7 +20,7 @@ framebuffer = { path = "../../user/lib/framebuffer", default-features = false, f
 gpu-raw = { path = "../../user/lib/gpu-raw", default-features = false, features = ["std"], optional = true }
 scarlet-os = { path = "../../user/lib/scarlet-os", default-features = false, features = ["std"], optional = true }
 scarlet-sys = { path = "../../user/lib/scarlet-sys", optional = true }
-scarlet-ui-renderer-sgfx = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "46bb612f4571dd3cdbe5d921fb5fddb43c2cbbf3", optional = true }
+scarlet-ui-renderer-sgfx = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "a88ea9221a125445639c1c639e69c9c1e7ec57f9", optional = true }
 sgfx = { git = "https://github.com/petitstrawberry/sgfx", rev = "f19cc61dddd720335a4df1183efd588a70716a69", default-features = false, features = ["std", "backend-dynamic", "backend-wgpu"], optional = true }
 png = { version = "0.18.1", optional = true }
 sbus-client = { path = "../../user/lib/sbus-client", default-features = false, features = ["std"], optional = true }

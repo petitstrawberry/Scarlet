@@ -8,8 +8,8 @@ publish = false
 
 [dependencies]
 sws-protocol = { path = "../../user/lib/sws-protocol", default-features = false, features = ["std"] }
-scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "46bb612f4571dd3cdbe5d921fb5fddb43c2cbbf3", default-features = false, features = ["std", "platform-winit"] }
-scarlet-ui-macros = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "46bb612f4571dd3cdbe5d921fb5fddb43c2cbbf3" }
+scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "a88ea9221a125445639c1c639e69c9c1e7ec57f9", default-features = false, features = ["std", "platform-winit"] }
+scarlet-ui-macros = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "a88ea9221a125445639c1c639e69c9c1e7ec57f9" }
 scarlet-desktop-config = { path = "../../user/lib/scarlet-desktop-config", default-features = false, features = ["std"] }
 
 [lib]
