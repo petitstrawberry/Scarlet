@@ -32,7 +32,7 @@ in
       init
       { kind = "copy"; source = s.files.caCertificates; to = "/etc/ssl/certs/ca-certificates.crt"; }
       (s.lib "sgfx-hosted" "sgfx_hosted" "/lib/sgfx/libsgfx_hosted.so")
-      { kind = "copy"; source = s.files.hostedSgfxDriver; to = "/lib/sgfx/hosted-wgpu.sgfx-driver"; }
+      { kind = "copy"; source = s.files.hostedSgfxDriver; to = "/lib/sgfx/hosted.sgfx-driver"; }
     ];
   };
 }

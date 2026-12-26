@@ -17,13 +17,15 @@ network = ["scarlet/network", "dep:scarlet-abi"]
 # CPU scanout surfaces behind Scarlet's display endpoint.
 scanout = ["scarlet/graphics"]
 # A window of the Scarlet window server; Scarlet hosts only.
-sws = ["scanout", "dep:scarlet-ui-core", "dep:sws-client"]
-# SGFX command execution on the host GPU through wgpu.
+sws = ["scanout", "sgfx", "dep:scarlet-ui-core", "dep:sws-client", "dep:sws-protocol"]
+# SGFX command execution on the host GPU: through wgpu on Apple hosts, through
+# the host's own SGFX on Scarlet.
 sgfx = [
     "scarlet/gpu",
     "dep:pollster",
     "dep:wgpu",
     "dep:scarlet-hosted-sgfx-protocol",
+    "dep:sgfx",
     "dep:sgfx-backend-abi",
     "dep:sgfx-backend-wgpu",
     "dep:sgfx-core",
@@ -35,14 +37,18 @@ scarlet = { path = "../../../kernel", default-features = false, features = ["hos
 scarlet-abi = { path = "../../../user/lib/scarlet-abi", optional = true }
 scarlet-hosted-runtime = { path = "../../../kernel/hosted/runtime" }
 
-pollster = { version = "0.4", optional = true }
-wgpu = { version = "24", default-features = false, features = ["wgsl"], optional = true }
 scarlet-hosted-sgfx-protocol = { path = "sgfx/protocol", optional = true }
+sgfx-backend-abi = { git = "https://github.com/petitstrawberry/sgfx", rev = "040dbb5cf42b75489504e1765183d37f6131f54c", optional = true }
+
+[target.'cfg(not(target_os = "scarlet"))'.dependencies]
+pollster = { version = "0.4", optional = true }
 sgfx-backend-wgpu = { path = "sgfx/wgpu", optional = true }
 sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "3a6a987aaa5284056d4b1dcb0cd45326d30b3fe1", features = ["backend-abi"], optional = true }
-sgfx-backend-abi = { git = "https://github.com/petitstrawberry/sgfx", rev = "040dbb5cf42b75489504e1765183d37f6131f54c", optional = true }
+wgpu = { version = "24", default-features = false, features = ["wgsl"], optional = true }
 
 [target.'cfg(target_os = "scarlet")'.dependencies]
 scarlet-sys = { path = "../../../user/lib/scarlet-sys" }
 scarlet-ui-core = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "46bb612f4571dd3cdbe5d921fb5fddb43c2cbbf3", default-features = false, features = ["std"], optional = true }
 sws-client = { path = "../../../user/lib/sws-client", default-features = false, features = ["std"], optional = true }
+sws-protocol = { path = "../../../user/lib/sws-protocol", default-features = false, features = ["std"], optional = true }
+sgfx = { git = "https://github.com/petitstrawberry/sgfx", rev = "0ec70c7cfcefbfa55af3141771a6c2659fdeb71c", default-features = false, features = ["std", "backend-dynamic"], optional = true }

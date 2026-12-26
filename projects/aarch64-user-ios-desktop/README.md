@@ -57,8 +57,8 @@ The app and `iphonesimulator-release.app-path` live in this project's
 SCARLET_RELEASE=1 projects/aarch64-user-ios-desktop/tools/run_ios.sh --display --tablet
 ```
 
-The rootfs contains the existing macOS guest driver at
-`/lib/sgfx/libsgfx_hosted.so` and its unchanged `hosted-wgpu.sgfx-driver`
+The rootfs contains the guest driver of the hosted systems at
+`/lib/sgfx/libsgfx_hosted.so` and its unchanged `hosted.sgfx-driver`
 descriptor (`gpu_backend=scarlet-hosted`), built for the iOS ABI. No macOS
 host library is linked into the iOS app.
 

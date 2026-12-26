@@ -179,7 +179,7 @@ fn completions() {
                     std::mem::take(&mut state.pending)
                 };
                 for (_, owner) in pending {
-                    owner.retire(Err("Metal event loop closed"));
+                    owner.retire(Err("SGFX host stopped"));
                 }
                 d.changed.wake_all();
                 return;
@@ -265,7 +265,7 @@ impl Endpoint {
         self.start_worker();
         let mut state = self.0.admission.lock();
         if state.closed {
-            return Err((command, owner, "Metal event loop closed"));
+            return Err((command, owner, "SGFX host stopped"));
         }
         if state.pending.len() >= CAPACITY || (state.cpu_access && !transfer) {
             return Err((command, owner, "SGFX busy"));
@@ -279,7 +279,7 @@ impl Endpoint {
             return Err((
                 error.0.command,
                 state.pending.remove(&id).unwrap(),
-                "Metal event loop closed",
+                "SGFX host stopped",
             ));
         }
         drop(state);
@@ -377,7 +377,7 @@ impl Endpoint {
             {
                 let mut state = self.0.admission.lock();
                 if state.closed {
-                    return Err("Metal event loop closed");
+                    return Err("SGFX host stopped");
                 }
                 if !reserved && !state.cpu_access {
                     state.cpu_access = true;

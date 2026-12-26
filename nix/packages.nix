@@ -69,6 +69,7 @@ let
   # reads the manifests of those for other hosts too.
   hostedDevices = [
     "/projects/shared/hosted"
+    "/user/lib/scarlet-abi"
     "/user/lib/scarlet-os"
     "/user/lib/scarlet-rt"
     "/user/lib/std"
@@ -235,7 +236,12 @@ let
       files ? { },
     }:
     import ./bundles.nix {
-      inherit pkgs root arch projects files;
+      inherit pkgs root arch projects;
+      files = {
+        # The manifest of `sgfx-hosted`, the guest half of the hosted SGFX driver.
+        hostedSgfxDriver = root + "/projects/shared/hosted/sgfx/driver/hosted.sgfx-driver";
+      }
+      // files;
       published = published arch abi // external;
       src = lib.fileset.toSource {
         inherit root;
@@ -270,8 +276,7 @@ let
   };
 
   # The iOS projects: their images use the iOS ABI and install the boot
-  # fixtures. Desktop's images take files from Minimum, and the guest SGFX
-  # driver from the macOS project.
+  # fixtures. Desktop's images take files from Minimum.
   ios = rec {
     projects = [
       "aarch64-user-ios-minimum"
@@ -283,7 +288,6 @@ let
       inherit projects;
       files = {
         inherit fixtures;
-        hostedSgfxDriver = root + "/projects/aarch64-user-macos-full/bsp/sgfx-driver/hosted-wgpu.sgfx-driver";
       };
     };
 
@@ -668,7 +672,7 @@ rec {
         target = "aarch64-unknown-scarlet";
         hosted = true;
         paths = [ "/projects/aarch64-user-scarlet-minimum/bsp" ] ++ hostedDevices;
-        vendorHash = "sha256-4kyOJYsTf0mhd980XhM2xq2Ml88jkV3TVqKteL9NyHk=";
+        vendorHash = "sha256-9ig6lNph0VEpPLVKG91mNMgYohLhjPTNjwK/PLVRFvs=";
       };
     in
     pkgs.runCommand "scarlet-kernel-aarch64-user-scarlet-desktop" { nativeBuildInputs = [ pkgs.llvmPackages.llvm ]; } ''
@@ -730,7 +734,7 @@ rec {
     hosted = true;
     entitlements = root + "/nix/hosted-hypervisor.entitlements";
     paths = hostedDevices;
-    vendorHash = "sha256-TMVYUnsq2K/hNY8TLkrPzOFqpiblyNimQe7bbjwUTbM=";
+    vendorHash = "sha256-xP4mjNnQyKrgVrg082pvAZMYoNt3y/1+Izw598nCNOE=";
   };
 
   # The macOS container host's kernel, a macOS program.

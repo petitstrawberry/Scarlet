@@ -519,6 +519,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpu-raw"
+version = "1.0.0"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=b0527aaccc1a08e2e9a7899a5f9302628de9c29a#b0527aaccc1a08e2e9a7899a5f9302628de9c29a"
+dependencies = [
+ "scarlet-abi 1.0.0 (git+https://github.com/petitstrawberry/Scarlet?rev=b0527aaccc1a08e2e9a7899a5f9302628de9c29a)",
+ "scarlet-os",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -930,7 +939,7 @@ dependencies = [
  "font8x8",
  "hashbrown 0.16.1",
  "lock_api",
- "scarlet-abi",
+ "scarlet-abi 1.0.0",
  "scarlet-dhcp",
  "scarlet-hosted-runtime",
  "sha2",
@@ -945,7 +954,7 @@ dependencies = [
  "libc",
  "pollster",
  "scarlet",
- "scarlet-abi",
+ "scarlet-abi 1.0.0",
  "scarlet-hosted-devices",
  "scarlet-hosted-runtime",
  "sha2",
@@ -958,6 +967,11 @@ name = "scarlet-abi"
 version = "1.0.0"
 
 [[package]]
+name = "scarlet-abi"
+version = "1.0.0"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=b0527aaccc1a08e2e9a7899a5f9302628de9c29a#b0527aaccc1a08e2e9a7899a5f9302628de9c29a"
+
+[[package]]
 name = "scarlet-dhcp"
 version = "1.0.0"
 
@@ -968,13 +982,14 @@ dependencies = [
  "libc",
  "pollster",
  "scarlet",
- "scarlet-abi",
+ "scarlet-abi 1.0.0",
  "scarlet-hosted-runtime",
  "scarlet-hosted-sgfx-protocol",
- "scarlet-sys",
- "sgfx-backend-abi",
+ "scarlet-sys 1.0.0",
+ "sgfx",
+ "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=040dbb5cf42b75489504e1765183d37f6131f54c)",
  "sgfx-backend-wgpu",
- "sgfx-core",
+ "sgfx-core 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=3a6a987aaa5284056d4b1dcb0cd45326d30b3fe1)",
  "wgpu",
 ]
 
@@ -983,9 +998,9 @@ name = "scarlet-hosted-runtime"
 version = "0.1.0"
 dependencies = [
  "libc",
- "scarlet-abi",
+ "scarlet-abi 1.0.0",
  "scarlet-loader-core",
- "scarlet-sys",
+ "scarlet-sys 1.0.0",
  "yaxpeax-arch",
  "yaxpeax-arm",
 ]
@@ -998,14 +1013,31 @@ version = "0.1.0"
 name = "scarlet-loader-core"
 version = "0.1.0"
 dependencies = [
- "scarlet-abi",
+ "scarlet-abi 1.0.0",
+]
+
+[[package]]
+name = "scarlet-os"
+version = "1.0.0"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=b0527aaccc1a08e2e9a7899a5f9302628de9c29a#b0527aaccc1a08e2e9a7899a5f9302628de9c29a"
+dependencies = [
+ "scarlet-abi 1.0.0 (git+https://github.com/petitstrawberry/Scarlet?rev=b0527aaccc1a08e2e9a7899a5f9302628de9c29a)",
+ "scarlet-sys 1.0.0 (git+https://github.com/petitstrawberry/Scarlet?rev=b0527aaccc1a08e2e9a7899a5f9302628de9c29a)",
 ]
 
 [[package]]
 name = "scarlet-sys"
 version = "1.0.0"
 dependencies = [
- "scarlet-abi",
+ "scarlet-abi 1.0.0",
+]
+
+[[package]]
+name = "scarlet-sys"
+version = "1.0.0"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=b0527aaccc1a08e2e9a7899a5f9302628de9c29a#b0527aaccc1a08e2e9a7899a5f9302628de9c29a"
+dependencies = [
+ "scarlet-abi 1.0.0 (git+https://github.com/petitstrawberry/Scarlet?rev=b0527aaccc1a08e2e9a7899a5f9302628de9c29a)",
 ]
 
 [[package]]
@@ -1035,9 +1067,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "sgfx"
+version = "1.0.0"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=0ec70c7cfcefbfa55af3141771a6c2659fdeb71c#0ec70c7cfcefbfa55af3141771a6c2659fdeb71c"
+dependencies = [
+ "gpu-raw",
+ "scarlet-os",
+ "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=0ec70c7cfcefbfa55af3141771a6c2659fdeb71c)",
+ "sgfx-backend-loader",
+ "sgfx-core 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=0ba12371440229ce467ba32c35b3f4b15c2437ee)",
+]
+
+[[package]]
 name = "sgfx-backend-abi"
 version = "1.0.0"
 source = "git+https://github.com/petitstrawberry/sgfx?rev=040dbb5cf42b75489504e1765183d37f6131f54c#040dbb5cf42b75489504e1765183d37f6131f54c"
+
+[[package]]
+name = "sgfx-backend-abi"
+version = "1.0.0"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=0ec70c7cfcefbfa55af3141771a6c2659fdeb71c#0ec70c7cfcefbfa55af3141771a6c2659fdeb71c"
+
+[[package]]
+name = "sgfx-backend-abi"
+version = "1.0.0"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=5500f7aa19b80f1c3bc9cd86ae7308bca5d69a5c#5500f7aa19b80f1c3bc9cd86ae7308bca5d69a5c"
+
+[[package]]
+name = "sgfx-backend-loader"
+version = "1.0.0"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=0ec70c7cfcefbfa55af3141771a6c2659fdeb71c#0ec70c7cfcefbfa55af3141771a6c2659fdeb71c"
+dependencies = [
+ "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=0ec70c7cfcefbfa55af3141771a6c2659fdeb71c)",
+]
 
 [[package]]
 name = "sgfx-backend-wgpu"
@@ -1047,7 +1109,7 @@ dependencies = [
  "naga",
  "pollster",
  "raw-window-handle",
- "sgfx-core",
+ "sgfx-core 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=3a6a987aaa5284056d4b1dcb0cd45326d30b3fe1)",
  "web-sys",
  "web-time",
  "wgpu",
@@ -1056,9 +1118,17 @@ dependencies = [
 [[package]]
 name = "sgfx-core"
 version = "1.0.0"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=0ba12371440229ce467ba32c35b3f4b15c2437ee#0ba12371440229ce467ba32c35b3f4b15c2437ee"
+dependencies = [
+ "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=5500f7aa19b80f1c3bc9cd86ae7308bca5d69a5c)",
+]
+
+[[package]]
+name = "sgfx-core"
+version = "1.0.0"
 source = "git+https://github.com/petitstrawberry/sgfx?rev=3a6a987aaa5284056d4b1dcb0cd45326d30b3fe1#3a6a987aaa5284056d4b1dcb0cd45326d30b3fe1"
 dependencies = [
- "sgfx-backend-abi",
+ "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=040dbb5cf42b75489504e1765183d37f6131f54c)",
 ]
 
 [[package]]

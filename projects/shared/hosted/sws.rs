@@ -1,11 +1,16 @@
 //! A window of the Scarlet window server as a hosted instance's display.
 //!
-//! The instance draws its CPU scanout inside the standard ScarletUI frame and
-//! gets the window's keyboard and pointer. One thread owns the connection.
+//! The instance's screen is inside the standard ScarletUI frame, and it gets
+//! the window's keyboard and pointer. If the window server draws with a GPU,
+//! the instance has one too, and the window is drawn by it; otherwise the CPU
+//! copies the instance's scanout. One thread owns the connection and the GPU.
+mod gpu;
+
 use crate::{
     input::{Input, InputSender, PointerButton},
-    scanout::{Frames, Output, Scanout, dimensions},
+    scanout::{Frames, GpuPresent, Output, Scanout, dimensions},
 };
+use gpu::Canvas;
 use scarlet::{
     device::{
         graphics::{FramebufferConfig, PixelFormat},
@@ -27,6 +32,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
     time::Duration,
 };
@@ -138,12 +144,13 @@ impl Window {
         })
     }
 
-    /// Register the window as the instance's display, keyboard and pointer.
-    /// Closing the window calls `stop`.
+    /// Register the window as the instance's display, GPU, keyboard and
+    /// pointer. Closing the window calls `stop`.
     pub fn register(
         self,
         manager: &DeviceManager,
         input_irq: InterruptId,
+        gpu_irq: InterruptId,
         stop: Stop,
     ) -> io::Result<()> {
         let insets = chrome_insets(self.scale, true);
@@ -168,13 +175,54 @@ impl Window {
         input
             .register(POINTER_RANGE, POINTER_RANGE)
             .map_err(io::Error::other)?;
-        let next_mode = mode.clone();
+        let changed = Changes {
+            frames,
+            mode: mode.clone(),
+            requested: requested.clone(),
+        };
+        let gpu_waker = waker.clone();
+        let (opened, gpu) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("scarlet-window".into())
+            .stack_size(crate::sgfx::DRIVER_STACK)
+            .spawn(move || {
+                let canvas = match Canvas::open(&self.connection, gpu_irq, gpu_waker) {
+                    Ok(Some((canvas, endpoint))) => {
+                        let _ = opened.send(Some(endpoint));
+                        Some(canvas)
+                    }
+                    Ok(None) => {
+                        let _ = opened.send(None);
+                        None
+                    }
+                    Err(error) => {
+                        eprintln!("scarlet: window: no GPU: {error}");
+                        let _ = opened.send(None);
+                        None
+                    }
+                };
+                let result = View::new(self, canvas, changed, input).and_then(View::run);
+                if let Err(error) = result {
+                    eprintln!("scarlet: window: {error}");
+                }
+                stop();
+            })?;
+        let endpoint = gpu.recv().map_err(io::Error::other)?;
+        let present = match endpoint {
+            Some(endpoint) => {
+                endpoint.register().map_err(io::Error::other)?;
+                Some(Box::new(move |resource, region, owners| {
+                    endpoint.begin_present(resource, region, owners)
+                }) as GpuPresent)
+            }
+            None => None,
+        };
         manager.register_device(Arc::new(Output::new(
             scanout,
-            None,
-            requested.clone(),
+            present,
+            requested,
             Box::new(move |generation, _, frames| {
-                let mut next = next_mode.lock().unwrap();
+                let mut next = mode.lock().unwrap();
                 if next
                     .as_ref()
                     .is_none_or(|mode: &Mode| mode.generation < generation)
@@ -185,17 +233,15 @@ impl Window {
                 waker.wake();
             }),
         )));
-        std::thread::Builder::new()
-            .name("scarlet-window".into())
-            .spawn(move || {
-                let result = View::new(self, frames, mode, requested, input).and_then(View::run);
-                if let Err(error) = result {
-                    eprintln!("scarlet: window: {error}");
-                }
-                stop();
-            })?;
         Ok(())
     }
+}
+
+/// What the instance's display and its window tell each other.
+struct Changes {
+    frames: SharedFrames,
+    mode: Arc<Mutex<Option<Mode>>>,
+    requested: Arc<AtomicU64>,
 }
 
 /// The window's thread.
@@ -204,6 +250,8 @@ struct View {
     state: u32,
     configured: Option<(u32, u32)>,
     closed: bool,
+    /// The GPU that draws the window, if there is one.
+    canvas: Option<Canvas>,
 
     chrome: WindowChrome,
     /// The rendered frame, transparent where the content shows.
@@ -234,9 +282,8 @@ fn frame(window: &Window, state: u32) -> io::Result<WindowChrome> {
 impl View {
     fn new(
         window: Window,
-        frames: SharedFrames,
-        mode: Arc<Mutex<Option<Mode>>>,
-        requested: Arc<AtomicU64>,
+        canvas: Option<Canvas>,
+        changes: Changes,
         input: InputSender,
     ) -> io::Result<Self> {
         Ok(Self {
@@ -245,12 +292,13 @@ impl View {
             state: 0,
             configured: None,
             closed: false,
+            canvas,
             frame: Vec::new(),
             frame_changed: true,
-            frames,
+            frames: changes.frames,
             generation: 0,
-            mode,
-            requested,
+            mode: changes.mode,
+            requested: changes.requested,
             pending_callback: None,
             callbacks: 0,
             input,
@@ -276,6 +324,9 @@ impl View {
             }
             self.configure()?;
             self.replace_scanout();
+            if let Some(canvas) = &mut self.canvas {
+                canvas.dispatch();
+            }
             self.draw()?;
             connection
                 .wait_for_window_events(IDLE_WAIT)
@@ -285,6 +336,16 @@ impl View {
 
     fn event(&mut self, event: Event) -> io::Result<()> {
         let surface = self.window.surface;
+        if let Some(canvas) = &mut self.canvas {
+            let mut lost = false;
+            let handled = canvas.event(&event, &mut lost)?;
+            if lost {
+                self.pending_callback = None;
+            }
+            if handled {
+                return Ok(());
+            }
+        }
         match event {
             Event::Input(event) if event.surface_id == surface => self.input(event)?,
             Event::FocusChanged { window_id, .. } if window_id != surface => {
@@ -491,6 +552,10 @@ impl View {
     /// Draw the frame and an empty content area, and the scanout after them.
     fn draw_all(&mut self) -> io::Result<()> {
         self.render_frame()?;
+        if let Some(canvas) = &mut self.canvas {
+            self.pending_callback = None;
+            return canvas.resize(self.window.size, &self.chrome, &self.frame);
+        }
         let content = self.chrome.content();
         let blank = vec![0; content.width as usize * 4];
         let painter = Painter::new(&self.chrome, &self.frame, self.window.size.0);
@@ -516,6 +581,9 @@ impl View {
 
     /// Draw what changed, once for each time the window server presents.
     fn draw(&mut self) -> io::Result<()> {
+        if self.canvas.is_some() {
+            return self.draw_with_gpu();
+        }
         if self.frame_changed {
             self.render_frame()?;
             // Only the controls in the title bar change by themselves.
@@ -568,6 +636,29 @@ impl View {
             .connection
             .request_frame(self.window.surface, self.callbacks)
             .map_err(window_error("cannot follow the display"))
+    }
+
+    fn draw_with_gpu(&mut self) -> io::Result<()> {
+        let content = self.chrome.content();
+        if self.frame_changed {
+            self.render_frame()?;
+            let bytes = self.window.size.0 as usize * 4 * content.y as usize;
+            if let Some(canvas) = &self.canvas {
+                canvas.write_frame(&self.frame[..bytes], content.y)?;
+            }
+        }
+        let Some(canvas) = &mut self.canvas else {
+            return Ok(());
+        };
+        if self.pending_callback.is_some() {
+            return Ok(());
+        }
+        canvas.write_scanout(&self.frames, content)?;
+        if canvas.draw(&self.window, self.callbacks + 1)? {
+            self.callbacks += 1;
+            self.pending_callback = Some(self.callbacks);
+        }
+        Ok(())
     }
 
     fn render_frame(&mut self) -> io::Result<()> {

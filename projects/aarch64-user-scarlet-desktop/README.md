@@ -62,6 +62,11 @@ over the window go to the hosted system, and its console is on standard input
 and output as in the minimum project. `--size` is the display's initial size in
 the host display's own pixels; resizing the window changes the display mode.
 Closing the window stops the hosted system. One shared memory object of the
-host holds the memory, so `--memory` can be at most 1024.
+host holds the memory; where the host is itself a hosted system, `--memory` can
+be at most 1024.
 
-The display is drawn by the CPU at every level: the hosted system has no GPU.
+If the host's window server draws with a GPU, the hosted system has a GPU too:
+its SGFX commands run on the host's SGFX, and the GPU draws the window. The root
+filesystem needs the driver for it, `/lib/sgfx/libsgfx_hosted.so` with its
+manifest, which that of the full project has. Without a GPU in the host, the CPU
+draws the display.
