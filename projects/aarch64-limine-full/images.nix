@@ -19,6 +19,9 @@ s:
     layers = [
       s.bundles.full
       { kind = "copy"; source = s.here + "/rootfs"; to = "/"; }
+      # For a kernel that runs as a program of another Scarlet.
+      (s.lib "sgfx-hosted" "sgfx_hosted" "/lib/sgfx/libsgfx_hosted.so")
+      { kind = "copy"; source = s.files.hostedSgfxDriver; to = "/lib/sgfx/hosted.sgfx-driver"; }
     ];
   };
   boot = {

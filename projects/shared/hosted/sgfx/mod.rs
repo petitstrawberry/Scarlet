@@ -1,17 +1,39 @@
 //! Scarlet GPU capabilities and kernel-owned attachment/backing leases.
 //! The SGFX host owns its native graphics resources.
 //!
-//! A BSP enables it with this crate's `sgfx` feature and picks the wgpu
-//! backend for its host. It requires no UI toolkit. One Endpoint may be
-//! registered per hosted kernel instance.
+//! A BSP enables it with this crate's `sgfx` feature. Commands run on Metal
+//! through wgpu, for which an Apple BSP picks the wgpu backend, or on the SGFX
+//! of the Scarlet that runs the instance. It requires no UI toolkit. One
+//! Endpoint may be registered per hosted kernel instance.
 mod host;
-mod scale;
-mod scanout;
 mod session;
 mod transport;
+
+#[cfg(not(target_os = "scarlet"))]
+#[path = "metal.rs"]
+mod backend;
+#[cfg(target_os = "scarlet")]
+#[path = "outer.rs"]
+mod backend;
+#[cfg(target_os = "scarlet")]
+pub(crate) mod display;
+#[cfg(not(target_os = "scarlet"))]
+mod scale;
+#[cfg(not(target_os = "scarlet"))]
+mod scanout;
+#[cfg(not(target_os = "scarlet"))]
 mod worker;
+
+#[cfg(not(target_os = "scarlet"))]
+pub use backend::run_offscreen;
+#[cfg(not(target_os = "scarlet"))]
 pub use scanout::{create_scanout, upload_scanout};
+#[cfg(not(target_os = "scarlet"))]
 pub use worker::{SubmissionGate, Worker};
+
+/// The stack of a thread that calls the GPU driver. Scarlet's default of 64 KiB
+/// is too small for one.
+pub(crate) const DRIVER_STACK: usize = 2 << 20;
 
 /// Host command trace fields; no guest pointers cross this callback.
 pub type TraceFields = Option<(&'static str, u64, u64)>;
@@ -24,7 +46,7 @@ pub struct Config {
     /// Runs on the host execution thread; must not enter guest scheduling.
     pub trace: Option<fn(u64, TraceFields)>,
 }
-pub use host::{Host, run_offscreen};
+pub use host::Host;
 use scarlet::device::{gpu::*, graphics::GpuDisplayResource};
 use scarlet_hosted_sgfx_protocol as wire;
 use std::{

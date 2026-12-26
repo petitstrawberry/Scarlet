@@ -27,7 +27,7 @@ s:
       s.bundles.full
       { kind = "copy"; source = s.here + "/rootfs"; to = "/"; }
       (s.lib "sgfx-hosted" "sgfx_hosted" "/lib/sgfx/libsgfx_hosted.so")
-      { kind = "copy"; source = s.here + "/bsp/sgfx-driver/hosted-wgpu.sgfx-driver"; to = "/lib/sgfx/hosted-wgpu.sgfx-driver"; }
+      { kind = "copy"; source = s.files.hostedSgfxDriver; to = "/lib/sgfx/hosted.sgfx-driver"; }
     ];
   };
 }

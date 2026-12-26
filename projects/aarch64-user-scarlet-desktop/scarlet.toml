@@ -9,4 +9,4 @@ package = "scarlet"
 
 [bsp.kernel]
 source = { path = "../../kernel" }
-features = { hosted = true, network = true, graphics = true, user-fpu = true, user-vector = true, hypervisor = false, limine = false, abi-linux = true, abi-android = true, abi-xv6 = true }
+features = { hosted = true, network = true, gpu = true, graphics = true, user-fpu = true, user-vector = true, hypervisor = false, limine = false, abi-linux = true, abi-android = true, abi-xv6 = true }

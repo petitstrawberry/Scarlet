@@ -44,11 +44,11 @@
   userprogram-ios-init = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; package = "userprogram"; features = [ "ios-init-pie" ]; defaultFeatures = false; };
   # The same with the hosted initramfs layout; the hosted macOS /init.
   userprogram-hosted = { dir = "user/bin"; lock = ".cargo/Cargo.lock"; package = "userprogram"; features = [ "hosted-init-layout" ]; defaultFeatures = false; };
-  # The guest half of the macOS hosted SGFX driver.
+  # The guest half of the hosted SGFX driver.
   sgfx-hosted = {
-    dir = "projects/aarch64-user-macos-full/bsp/sgfx-driver";
-    lock = "projects/aarch64-user-macos-full/bsp/sgfx-driver/Cargo.lock";
-    paths = [ "/projects/aarch64-user-macos-full/bsp/sgfx-driver" "/projects/shared/hosted/sgfx/protocol" ];
+    dir = "projects/shared/hosted/sgfx/driver";
+    lock = "projects/shared/hosted/sgfx/driver/Cargo.lock";
+    paths = [ "/projects/shared/hosted/sgfx/driver" "/projects/shared/hosted/sgfx/protocol" ];
   };
   # The player with the stateless H.264 decoder as well.
   video-player-stateless = { dir = "user/video_player"; lock = ".cargo/Cargo.lock"; package = "video_player"; features = [ "av1-stateful-hw" "h264-stateful-hw" "h264-stateless-hw" "mp4-aac" ]; defaultFeatures = false; };
