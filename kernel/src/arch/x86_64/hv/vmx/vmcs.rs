@@ -87,3 +87,44 @@ impl Drop for LoadedVmcs<'_> {
         let _ = self.vmcs.clear();
     }
 }
+
+impl LoadedVmcs<'_> {
+    /// Reads a field from the VMCS. (`VMREAD`)
+    pub fn read(&self, field: u64) -> Result<u64, &'static str> {
+        let mut value: u64 = 0;
+        let vmread_failed: u8;
+        unsafe {
+            asm!(
+                "vmread {0}, {1}",
+                "setna {2}",
+                out(reg) value,
+                in(reg) field,
+                out(reg_byte) vmread_failed,
+                options(nostack),
+            );
+        }
+        if vmread_failed != 0 {
+            return Err("Failed to read VMCS field");
+        }
+        Ok(value)
+    }
+
+    /// Writes a value to a field in the VMCS. (`VMWRITE`)
+    pub fn write(&mut self, field: u64, value: u64) -> Result<(), &'static str> {
+        let vmwrite_failed: u8;
+        unsafe {
+            asm!(
+                "vmwrite {0}, {1}",
+                "setna {2}",
+                in(reg) field,
+                in(reg) value,
+                out(reg_byte) vmwrite_failed,
+                options(nostack),
+            );
+        }
+        if vmwrite_failed != 0 {
+            return Err("Failed to write VMCS field");
+        }
+        Ok(())
+    }
+}
