@@ -1001,7 +1001,7 @@ dependencies = [
 [[package]]
 name = "scarlet-scroll-motion"
 version = "0.1.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "libm",
 ]
@@ -1016,7 +1016,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-core"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "ab_glyph",
  "bitflags 2.13.2",
@@ -1033,15 +1033,17 @@ dependencies = [
  "unicode-linebreak",
  "unicode-script",
  "unicode-segmentation",
+ "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-time",
  "zune-jpeg",
+ "zune-png",
 ]
 
 [[package]]
 name = "scarlet-ui-icons-tabler"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "svgtypes",
 ]
@@ -1049,7 +1051,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-macros"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1059,7 +1061,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-renderer-sgfx"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "libm",
  "scarlet-ui-core",
@@ -1882,12 +1884,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
 
 [[package]]
+name = "zune-inflate"
+version = "0.2.56"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f41c20b71bae2b388b396e3316503f6f3a02174633e33fa0f8bda9d8ecd3e7e1"
+dependencies = [
+ "simd-adler32",
+]
+
+[[package]]
 name = "zune-jpeg"
 version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
+]
+
+[[package]]
+name = "zune-png"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a321146329f7617ba0a5b26982cba45b7ce78163135aba78be25850aefcea80"
+dependencies = [
+ "zune-core",
+ "zune-inflate",
 ]
 
 [[patch.unused]]

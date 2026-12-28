@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=ORBIT
+Exec=/bin/orbit
+Icon=planet
+Type=Application
+Terminal=false

@@ -936,7 +936,7 @@ dependencies = [
 [[package]]
 name = "scarlet-scroll-motion"
 version = "0.1.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "libm",
 ]
@@ -984,7 +984,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "scarlet-ui-core",
  "scarlet-ui-platform-sws",
@@ -993,7 +993,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-core"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "ab_glyph",
  "bitflags 2.13.2",
@@ -1008,15 +1008,17 @@ dependencies = [
  "self_cell",
  "unicode-linebreak",
  "unicode-segmentation",
+ "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-time",
  "zune-jpeg",
+ "zune-png",
 ]
 
 [[package]]
 name = "scarlet-ui-icons-tabler"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "svgtypes",
 ]
@@ -1024,7 +1026,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-macros"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1034,7 +1036,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-platform-sws"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "sbus-client",
  "scarlet-desktop-config",
@@ -1049,7 +1051,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-renderer-sgfx"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=a88ea9221a125445639c1c639e69c9c1e7ec57f9#a88ea9221a125445639c1c639e69c9c1e7ec57f9"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
 dependencies = [
  "libm",
  "scarlet-ui-core",
@@ -1115,14 +1117,14 @@ dependencies = [
 [[package]]
 name = "sgfx"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/sgfx?rev=f19cc61dddd720335a4df1183efd588a70716a69#f19cc61dddd720335a4df1183efd588a70716a69"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=e6d902a30465b040aaa5df525eeb4469a4d8ce00#e6d902a30465b040aaa5df525eeb4469a4d8ce00"
 dependencies = [
  "gpu-raw",
  "pollster",
  "raw-window-handle",
  "scarlet-os",
  "scarlet-std",
- "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=f19cc61dddd720335a4df1183efd588a70716a69)",
+ "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=e6d902a30465b040aaa5df525eeb4469a4d8ce00)",
  "sgfx-backend-loader",
  "sgfx-backend-wgpu",
  "sgfx-core",
@@ -1137,21 +1139,21 @@ source = "git+https://github.com/petitstrawberry/sgfx?rev=040dbb5cf42b75489504e1
 [[package]]
 name = "sgfx-backend-abi"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/sgfx?rev=f19cc61dddd720335a4df1183efd588a70716a69#f19cc61dddd720335a4df1183efd588a70716a69"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=e6d902a30465b040aaa5df525eeb4469a4d8ce00#e6d902a30465b040aaa5df525eeb4469a4d8ce00"
 
 [[package]]
 name = "sgfx-backend-loader"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/sgfx?rev=f19cc61dddd720335a4df1183efd588a70716a69#f19cc61dddd720335a4df1183efd588a70716a69"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=e6d902a30465b040aaa5df525eeb4469a4d8ce00#e6d902a30465b040aaa5df525eeb4469a4d8ce00"
 dependencies = [
  "scarlet-std",
- "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=f19cc61dddd720335a4df1183efd588a70716a69)",
+ "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=e6d902a30465b040aaa5df525eeb4469a4d8ce00)",
 ]
 
 [[package]]
 name = "sgfx-backend-wgpu"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/sgfx?rev=f19cc61dddd720335a4df1183efd588a70716a69#f19cc61dddd720335a4df1183efd588a70716a69"
+source = "git+https://github.com/petitstrawberry/sgfx?rev=e6d902a30465b040aaa5df525eeb4469a4d8ce00#e6d902a30465b040aaa5df525eeb4469a4d8ce00"
 dependencies = [
  "bytemuck",
  "naga",
@@ -1170,6 +1172,12 @@ source = "git+https://github.com/petitstrawberry/sgfx?rev=42cae2a18e3af42ba3692c
 dependencies = [
  "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=040dbb5cf42b75489504e1765183d37f6131f54c)",
 ]
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "siphasher"
@@ -1817,10 +1825,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
 
 [[package]]
+name = "zune-inflate"
+version = "0.2.56"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f41c20b71bae2b388b396e3316503f6f3a02174633e33fa0f8bda9d8ecd3e7e1"
+dependencies = [
+ "simd-adler32",
+]
+
+[[package]]
 name = "zune-jpeg"
 version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
+]
+
+[[package]]
+name = "zune-png"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a321146329f7617ba0a5b26982cba45b7ce78163135aba78be25850aefcea80"
+dependencies = [
+ "zune-core",
+ "zune-inflate",
 ]
