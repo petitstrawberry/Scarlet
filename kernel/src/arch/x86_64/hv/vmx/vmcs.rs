@@ -8,9 +8,7 @@ use crate::{
     arch::{
         hv::vmx::{IA32_VMX_BASIC, check_enabled},
         registers::rdmsr,
-    },
-    mem::page::ContiguousPages,
-    sync::{CpuRefCell, PreemptGuard},
+    }, mem::page::ContiguousPages, sync::{CpuRefCell, CpuRefMut, PreemptGuard},
 };
 
 pub struct Vmcs {
@@ -23,6 +21,11 @@ struct VmcsSlot {
 
 static SLOT: CpuRefCell<VmcsSlot> =
     CpuRefCell::new([const { VmcsSlot { current: None } }; crate::environment::MAX_NUM_CPUS]);
+
+/// Borrows this CPU's VMCS slot.
+pub fn slot() -> Result<CpuRefMut<'static, VmcsSlot>, &'static str> {
+    SLOT.try_borrow_mut().ok_or("The VMCS slot is in use on this CPU")
+}
 
 /// A loaded VMCS, which is active on the current CPU.
 pub struct LoadedVmcs<'a> {
