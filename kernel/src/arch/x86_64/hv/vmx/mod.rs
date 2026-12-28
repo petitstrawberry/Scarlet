@@ -6,6 +6,7 @@ pub mod vmcs;
 
 use core::arch::asm;
 
+use crate::arch::get_cpu;
 use crate::arch::x86_64::registers::*;
 use crate::environment::MAX_NUM_CPUS;
 use crate::mem::page::ContiguousPages;
@@ -93,5 +94,13 @@ pub fn enable(cpu_id: usize) -> Result<(), &'static str> {
 
     println!("[shv] CPU {}: VMX enabled successfully", cpu_id);
 
+    Ok(())
+}
+
+/// Fails unless this CPU is in VMX operation. The caller stays on the CPU.
+fn check_enabled() -> Result<(), &'static str> {
+    if VMXON_REGIONS[get_cpu().get_cpuid()].lock().is_none() {
+        return Err("VMX is not enabled on this CPU");
+    }
     Ok(())
 }

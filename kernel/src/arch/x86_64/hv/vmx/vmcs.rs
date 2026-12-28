@@ -6,11 +6,11 @@ use core::arch::asm;
 
 use crate::{
     arch::{
-        hv::vmx::IA32_VMX_BASIC,
+        hv::vmx::{IA32_VMX_BASIC, check_enabled},
         registers::rdmsr,
     },
     mem::page::ContiguousPages,
-    sync::CpuRefCell ,
+    sync::{CpuRefCell, PreemptGuard},
 };
 
 pub struct Vmcs {
@@ -32,6 +32,9 @@ pub struct LoadedVmcs<'a> {
 impl Vmcs {
     /// Creates a new VMCS and initializes it with the revision ID. (Allocate, set revision ID, and `VMCLEAR`.)
     pub fn new() -> Result<Self, &'static str> {
+        let _preempt = PreemptGuard::new();
+        check_enabled()?;
+
         let region = ContiguousPages::new(1).ok_or("Failed to allocate VMCS region")?;
         let revision_id = unsafe { rdmsr(IA32_VMX_BASIC) } as u32 & 0x7fffffff;
 
