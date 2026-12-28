@@ -5,10 +5,28 @@
 use core::arch::asm;
 
 use crate::{
-    arch::{hv::vmx::IA32_VMX_BASIC, registers::rdmsr},
+    arch::{
+        get_cpu,
+        hv::vmx::{IA32_VMX_BASIC, VMXON_REGIONS},
+        registers::rdmsr,
+    },
     mem::page::ContiguousPages,
-    sync::PreemptGuard,
+    sync::{IrqSpinLockGuard, PreemptGuard},
 };
+
+/// Exclusive use of VMX on the current CPU.
+type CpuGuard = IrqSpinLockGuard<'static, Option<ContiguousPages>>;
+fn acquire_cpu() -> Result<CpuGuard, &'static str> {
+    // Stay on this CPU until the lock is held
+    let _preempt = PreemptGuard::new();
+    let region = VMXON_REGIONS[get_cpu().get_cpuid()]
+        .try_lock()
+        .ok_or("Another VMCS is loaded on this CPU")?;
+    if region.is_none() {
+        return Err("VMX is not enabled on this CPU");
+    }
+    Ok(region)
+}
 
 pub struct Vmcs {
     region: ContiguousPages,
@@ -17,7 +35,7 @@ pub struct Vmcs {
 /// A loaded VMCS, which is active on the current CPU.
 pub struct LoadedVmcs<'a> {
     vmcs: &'a mut Vmcs,
-    _guard: PreemptGuard,
+    _guard: CpuGuard,
 }
 
 impl Vmcs {
@@ -40,7 +58,8 @@ impl Vmcs {
 
     /// Loads the VMCS into the current CPU's VMCS pointer and returns a guard that ensures the VMCS remains loaded. (`VMPTRLD`)
     pub fn load(&mut self) -> Result<LoadedVmcs<'_>, &'static str> {
-        let guard = PreemptGuard::new();
+        // Acquire exclusive access to the CPU's VMX region
+        let guard = acquire_cpu()?;
         let vmcs_paddr = self.region.as_paddr();
         let vmptrld_failed: u8;
         unsafe {
