@@ -11,8 +11,8 @@ pub(super) fn font_stack() -> Option<&'static FontStack> {
         let primary = read_font("/share/fonts/JetBrainsMonoNerdFontMono-Regular.ttf")?;
         let mut font = FontStack::new(primary).ok()?;
         for path in [
-            "/share/fonts/Mplus1-Regular.ttf",
             "/share/fonts/NotoSansCJKjp-Regular.otf",
+            "/share/fonts/Mplus1-Regular.ttf",
         ] {
             if let Some(bytes) = read_font(path) {
                 let _ = font.add_fallback(bytes);

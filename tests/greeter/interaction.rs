@@ -17,7 +17,7 @@ fn form_with_status(
     status: u8,
 ) -> (RenderingPipeline, Actions, State<String>) {
     scarlet_ui::graphics::set_default_font(include_bytes!(
-        "../../bundles/desktop/fs/share/fonts/Mplus1-Regular.ttf"
+        "../../bundles/desktop/fs/share/fonts/Inter-Regular.ttf"
     ))
     .unwrap();
     let mut display = [0; 36];

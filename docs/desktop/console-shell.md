@@ -154,8 +154,8 @@ The UI uses ScarletUI Surface, Button, Text, IconView, Image, stack, and
 ScrollView components. Application covers use optional app artwork, falling
 back to an enlarged launcher icon clipped to the cover frame without blur.
 There is no web view.
-Both shell modes prefer the bundled M PLUS UI font with the terminal font as a
-fallback; an explicit `SCARLET_UI_FONT_PATH` keeps ScarletUI's configured discovery.
+Both shell modes prefer the bundled Inter UI font with Noto Sans CJK JP and the
+terminal font as fallbacks; an explicit `SCARLET_UI_FONT_PATH` keeps ScarletUI's configured discovery.
 The existing wallpaper setting and live background service are shared with the
 desktop mode; the translucent Home tint lets that wallpaper show through. Horizontal
 keyboard navigation reveals a page when selection leaves it, while native

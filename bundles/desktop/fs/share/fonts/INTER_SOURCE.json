@@ -1,0 +1,40 @@
+{
+  "repository": "rsms/inter",
+  "release": "v4.1",
+  "archive": {
+    "url": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
+    "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
+  },
+  "files": [
+    {
+      "file": "Inter-Regular.ttf",
+      "member": "extras/ttf/Inter-Regular.ttf",
+      "bytes": 411640,
+      "sha256": "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82"
+    },
+    {
+      "file": "Inter-Italic.ttf",
+      "member": "extras/ttf/Inter-Italic.ttf",
+      "bytes": 417388,
+      "sha256": "bbc051dd204b5019a1aa0bc0ae2aa8a05ab13e7a3f979fa357631dc7feb6833a"
+    },
+    {
+      "file": "Inter-Bold.ttf",
+      "member": "extras/ttf/Inter-Bold.ttf",
+      "bytes": 420428,
+      "sha256": "288316099b1e0a47a4716d159098005eef7c0066921f34e3200393dbdb01947f"
+    },
+    {
+      "file": "Inter-BoldItalic.ttf",
+      "member": "extras/ttf/Inter-BoldItalic.ttf",
+      "bytes": 425296,
+      "sha256": "948405a16cdc62701da5f4005ed068ca5f4d27061d98f7974ccfc37831d9581d"
+    },
+    {
+      "file": "INTER_OFL.txt",
+      "member": "LICENSE.txt",
+      "bytes": 4380,
+      "sha256": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a"
+    }
+  ]
+}
