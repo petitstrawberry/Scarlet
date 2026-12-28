@@ -46,7 +46,7 @@ def main():
     args = parser.parse_args()
     staging = args.output.resolve()
     binaries = ["scarlet-ld", "stemd", "logd", "sws", "scarlet-shell", "files", "notepad", "task-manager", "screenshot"]
-    fonts = ["Mplus1-Regular.ttf", "JetBrainsMonoNerdFontMono-Regular.ttf"]
+    fonts = ["Inter-Regular.ttf", "NotoSansCJKjp-Regular.otf", "JetBrainsMonoNerdFontMono-Regular.ttf"]
     required = [args.init, args.sbusd, args.prepare, args.driver, args.descriptor]
     required += [args.bin_dir / name for name in binaries]
     required += [args.assets / "fonts" / name for name in fonts]

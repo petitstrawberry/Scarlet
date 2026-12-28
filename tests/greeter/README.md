@@ -10,7 +10,7 @@ Run from the repository root:
 ```sh
 cargo test --locked --manifest-path tests/greeter/Cargo.toml --test interaction --test system-panel
 cargo run --locked --manifest-path tests/greeter/Cargo.toml --bin greeter-fixture -- \
-  bundles/desktop/fs/share/fonts/Mplus1-Regular.ttf 800 480 /tmp/greeter.ppm
+  bundles/desktop/fs/share/fonts/Inter-Regular.ttf 800 480 /tmp/greeter.ppm
 ```
 
 Append `picker` to render the account chooser or `failed` to display the authentication error.

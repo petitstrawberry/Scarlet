@@ -19,7 +19,7 @@ fn font() -> FontStack {
     ))
     .unwrap()
     .with_fallback(include_bytes!(
-        "../../../bundles/desktop/fs/share/fonts/Mplus1-Regular.ttf"
+        "../../../bundles/desktop/fs/share/fonts/NotoSansCJKjp-Regular.otf"
     ))
     .unwrap()
 }
