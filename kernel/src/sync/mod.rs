@@ -10,6 +10,7 @@
 pub(crate) mod cache_padded;
 pub(crate) mod counter;
 pub mod cpu_local;
+pub mod cpu_ref_cell;
 pub(crate) mod diagnostic;
 pub mod futex;
 pub mod irq_guard;
@@ -27,6 +28,7 @@ pub mod spinlock;
 pub mod waker;
 
 pub use cpu_local::CpuLocal;
+pub use cpu_ref_cell::{CpuRefCell, CpuRefMut};
 pub use irq_guard::IrqGuard;
 pub use lazy::Lazy;
 pub use mutex::{Mutex, MutexGuard};
