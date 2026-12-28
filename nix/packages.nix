@@ -186,6 +186,9 @@ let
     // lib.optionalAttrs (ui ? "scarlet-${arch}-widget-factory") {
       "scarlet-ui/examples/widget-factory/scarlet-ui-widget-factory" = "${ui."scarlet-${arch}-widget-factory"}/bin/scarlet-ui-widget-factory";
     }
+    // lib.optionalAttrs (ui ? "scarlet-${arch}-orbit") {
+      "scarlet-ui/examples/orbit/scarlet-ui-orbit" = "${ui."scarlet-${arch}-orbit"}/bin/scarlet-ui-orbit";
+    }
     // lib.optionalAttrs (vulkan ? "scarlet-${arch}") {
       "Vulkan-Loader/native" = vulkan."scarlet-${arch}";
     }
@@ -672,7 +675,7 @@ rec {
         target = "aarch64-unknown-scarlet";
         hosted = true;
         paths = [ "/projects/aarch64-user-scarlet-minimum/bsp" ] ++ hostedDevices;
-        vendorHash = "sha256-zpQk0lkeDnA70SsUawNMzgWd2LEEOe7egrOPfCdBEQ0=";
+        vendorHash = "sha256-2/8zZjD14QUsUp1ElKuHXV636Kx97AP8Whq+6d7nco0=";
       };
     in
     pkgs.runCommand "scarlet-kernel-aarch64-user-scarlet-desktop" { nativeBuildInputs = [ pkgs.llvmPackages.llvm ]; } ''

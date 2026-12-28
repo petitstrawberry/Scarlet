@@ -29,6 +29,7 @@ s.only [ "aarch64" "riscv64" "x86_64" ] [
   (s.bin "userprogram" "ui-demo" "/bin/ui-demo")
   (s.bin "userprogram" "ui-benchmark" "/bin/ui-benchmark")
   (s.only [ "aarch64" ] (s.published "scarlet-ui/examples/widget-factory/scarlet-ui-widget-factory" "/bin/widget-factory"))
+  (s.only [ "aarch64" ] (s.published "scarlet-ui/examples/orbit/scarlet-ui-orbit" "/bin/orbit"))
   (s.bin "scarlet-std-bin" "ui-sgfx-showcase" "/bin/ui-sgfx-showcase")
   (s.bin "userprogram" "settings" "/bin/settings")
   (s.bin "scarlet-std-bin" "task-manager" "/bin/task-manager")
