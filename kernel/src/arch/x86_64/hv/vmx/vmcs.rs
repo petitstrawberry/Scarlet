@@ -6,36 +6,27 @@ use core::arch::asm;
 
 use crate::{
     arch::{
-        get_cpu,
-        hv::vmx::{IA32_VMX_BASIC, VMXON_REGIONS},
+        hv::vmx::IA32_VMX_BASIC,
         registers::rdmsr,
     },
     mem::page::ContiguousPages,
-    sync::{IrqSpinLockGuard, PreemptGuard},
+    sync::CpuRefCell ,
 };
-
-/// Exclusive use of VMX on the current CPU.
-type CpuGuard = IrqSpinLockGuard<'static, Option<ContiguousPages>>;
-fn acquire_cpu() -> Result<CpuGuard, &'static str> {
-    // Stay on this CPU until the lock is held
-    let _preempt = PreemptGuard::new();
-    let region = VMXON_REGIONS[get_cpu().get_cpuid()]
-        .try_lock()
-        .ok_or("Another VMCS is loaded on this CPU")?;
-    if region.is_none() {
-        return Err("VMX is not enabled on this CPU");
-    }
-    Ok(region)
-}
 
 pub struct Vmcs {
     region: ContiguousPages,
 }
 
+struct VmcsSlot {
+    current: Option<Vmcs>,
+}
+
+static SLOT: CpuRefCell<VmcsSlot> =
+    CpuRefCell::new([const { VmcsSlot { current: None } }; crate::environment::MAX_NUM_CPUS]);
+
 /// A loaded VMCS, which is active on the current CPU.
 pub struct LoadedVmcs<'a> {
-    vmcs: &'a mut Vmcs,
-    _guard: CpuGuard,
+    _slot: &'a mut VmcsSlot,
 }
 
 impl Vmcs {
@@ -56,10 +47,9 @@ impl Vmcs {
         Ok(vmcs)
     }
 
-    /// Loads the VMCS into the current CPU's VMCS pointer and returns a guard that ensures the VMCS remains loaded. (`VMPTRLD`)
-    pub fn load(&mut self) -> Result<LoadedVmcs<'_>, &'static str> {
+    /// Loads the VMCS into the current CPU's VMCS pointer.
+    fn load(&mut self) -> Result<(), &'static str> {
         // Acquire exclusive access to the CPU's VMX region
-        let guard = acquire_cpu()?;
         let vmcs_paddr = self.region.as_paddr();
         let vmptrld_failed: u8;
         unsafe {
@@ -75,10 +65,7 @@ impl Vmcs {
             return Err("Failed to load VMCS");
         }
 
-        Ok(LoadedVmcs {
-            vmcs: self,
-            _guard: guard,
-        })
+        Ok(())
     }
 
     fn clear(&mut self) -> Result<(), &'static str> {
@@ -100,10 +87,26 @@ impl Vmcs {
     }
 }
 
-impl Drop for LoadedVmcs<'_> {
-    fn drop(&mut self) {
-        // Clear the VMCS when the guard is dropped
-        let _ = self.vmcs.clear();
+impl VmcsSlot {
+    /// Returns the currently loaded VMCS on this CPU, if any.
+    pub fn current(&mut self) -> Option<LoadedVmcs<'_>> {
+        self.current.is_some().then_some(LoadedVmcs { _slot: self })
+    }
+
+    /// Loads a VMCS into the current CPU's VMCS pointer and marks it as the current VMCS.
+    pub fn load(&mut self, mut vmcs: Vmcs) -> Result<LoadedVmcs<'_>, &'static str> {
+        if self.current.is_some() {
+            return Err("Another VMCS is loaded on this CPU");
+        }
+        vmcs.load()?;
+        self.current = Some(vmcs);
+        Ok(LoadedVmcs { _slot: self })
+    }
+
+    /// Unloads the currently loaded VMCS from the current CPU's VMCS pointer and returns it.
+    pub fn unload(&mut self) -> Result<Vmcs, &'static str> {
+        self.current.as_mut().ok_or("No VMCS loaded")?.clear()?;
+        self.current.take().ok_or("No VMCS loaded")
     }
 }
 
