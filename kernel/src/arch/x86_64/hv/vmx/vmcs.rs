@@ -82,6 +82,69 @@ pub enum HostState {
     SysenterEip = 0x6c12,
 }
 
+/// The guest-state fields.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum GuestState {
+    EsSelector = 0x0800,
+    CsSelector = 0x0802,
+    SsSelector = 0x0804,
+    DsSelector = 0x0806,
+    FsSelector = 0x0808,
+    GsSelector = 0x080a,
+    LdtrSelector = 0x080c,
+    TrSelector = 0x080e,
+
+    VmcsLinkPointer = 0x2800,
+    Efer = 0x2806,
+
+    EsLimit = 0x4800,
+    CsLimit = 0x4802,
+    SsLimit = 0x4804,
+    DsLimit = 0x4806,
+    FsLimit = 0x4808,
+    GsLimit = 0x480a,
+    LdtrLimit = 0x480c,
+    TrLimit = 0x480e,
+    GdtrLimit = 0x4810,
+    IdtrLimit = 0x4812,
+
+    EsAccessRights = 0x4814,
+    CsAccessRights = 0x4816,
+    SsAccessRights = 0x4818,
+    DsAccessRights = 0x481a,
+    FsAccessRights = 0x481c,
+    GsAccessRights = 0x481e,
+    LdtrAccessRights = 0x4820,
+    TrAccessRights = 0x4822,
+
+    InterruptibilityState = 0x4824,
+    ActivityState = 0x4826,
+    SysenterCs = 0x482a,
+
+    Cr0 = 0x6800,
+    Cr3 = 0x6802,
+    Cr4 = 0x6804,
+
+    EsBase = 0x6806,
+    CsBase = 0x6808,
+    SsBase = 0x680a,
+    DsBase = 0x680c,
+    FsBase = 0x680e,
+    GsBase = 0x6810,
+    LdtrBase = 0x6812,
+    TrBase = 0x6814,
+    GdtrBase = 0x6816,
+    IdtrBase = 0x6818,
+
+    Rsp = 0x681c,
+    Rip = 0x681e,
+    Rflags = 0x6820,
+    PendingDebugExceptions = 0x6822,
+    SysenterEsp = 0x6824,
+    SysenterEip = 0x6826,
+}
+
 pub struct Vmcs {
     region: ContiguousPages,
 }
@@ -258,6 +321,11 @@ impl LoadedVmcs<'_> {
 
     /// Writes a host-state field.
     pub fn write_host_state(&mut self, state: HostState, value: u64) -> Result<(), &'static str> {
+        self.write(state as u64, value)
+    }
+
+    /// Writes a guest-state field.
+    pub fn write_guest_state(&mut self, state: GuestState, value: u64) -> Result<(), &'static str> {
         self.write(state as u64, value)
     }
 
