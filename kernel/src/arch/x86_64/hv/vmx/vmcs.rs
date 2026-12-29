@@ -16,16 +16,16 @@ use crate::{
 // The control fields.
 const PIN_BASED_CONTROLS: u64 = 0x4000;
 const PRIMARY_CONTROLS: u64 = 0x4002;
-pub const EXCEPTION_BITMAP: u64 = 0x4004;
-pub const PAGE_FAULT_ERROR_CODE_MASK: u64 = 0x4006;
-pub const PAGE_FAULT_ERROR_CODE_MATCH: u64 = 0x4008;
-pub const CR3_TARGET_COUNT: u64 = 0x400a;
+const EXCEPTION_BITMAP: u64 = 0x4004;
+const PAGE_FAULT_ERROR_CODE_MASK: u64 = 0x4006;
+const PAGE_FAULT_ERROR_CODE_MATCH: u64 = 0x4008;
+const CR3_TARGET_COUNT: u64 = 0x400a;
 const EXIT_CONTROLS: u64 = 0x400c;
-pub const EXIT_MSR_STORE_COUNT: u64 = 0x400e;
-pub const EXIT_MSR_LOAD_COUNT: u64 = 0x4010;
+const EXIT_MSR_STORE_COUNT: u64 = 0x400e;
+const EXIT_MSR_LOAD_COUNT: u64 = 0x4010;
 const ENTRY_CONTROLS: u64 = 0x4012;
-pub const ENTRY_MSR_LOAD_COUNT: u64 = 0x4014;
-pub const ENTRY_INTERRUPTION_INFO: u64 = 0x4016;
+const ENTRY_MSR_LOAD_COUNT: u64 = 0x4014;
+const ENTRY_INTERRUPTION_INFO: u64 = 0x4016;
 const SECONDARY_CONTROLS: u64 = 0x401e;
 
 pub const PIN_EXTERNAL_INTERRUPT_EXITING: u32 = 1 << 0;
@@ -172,7 +172,7 @@ impl VmcsSlot {
 
 impl LoadedVmcs<'_> {
     /// Reads a field from the VMCS. (`VMREAD`)
-    pub fn read(&self, field: u64) -> Result<u64, &'static str> {
+    fn read(&self, field: u64) -> Result<u64, &'static str> {
         let mut value: u64 = 0;
         let vmread_failed: u8;
         unsafe {
@@ -192,7 +192,7 @@ impl LoadedVmcs<'_> {
     }
 
     /// Writes a value to a field in the VMCS. (`VMWRITE`)
-    pub fn write(&mut self, field: u64, value: u64) -> Result<(), &'static str> {
+    fn write(&mut self, field: u64, value: u64) -> Result<(), &'static str> {
         let vmwrite_failed: u8;
         unsafe {
             asm!(
@@ -238,6 +238,24 @@ impl LoadedVmcs<'_> {
         // SAFETY: the CPU has the MSR, as checked above.
         let capability = unsafe { rdmsr(msr) };
         self.write(field, adjust_controls(capability, wanted)?.into())
+    }
+
+    /// Writes 0 to the control fields that SHV does not use. VMCLEAR does not
+    /// set them to 0.
+    pub fn zero_unused_controls(&mut self) -> Result<(), &'static str> {
+        for field in [
+            EXCEPTION_BITMAP,
+            PAGE_FAULT_ERROR_CODE_MASK,
+            PAGE_FAULT_ERROR_CODE_MATCH,
+            CR3_TARGET_COUNT,
+            EXIT_MSR_STORE_COUNT,
+            EXIT_MSR_LOAD_COUNT,
+            ENTRY_MSR_LOAD_COUNT,
+            ENTRY_INTERRUPTION_INFO,
+        ] {
+            self.write(field, 0)?;
+        }
+        Ok(())
     }
 
     /// Enters the guest for the first time since the VMCS was cleared. (`VMLAUNCH`)

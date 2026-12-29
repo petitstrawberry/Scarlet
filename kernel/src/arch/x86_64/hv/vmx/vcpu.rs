@@ -48,16 +48,7 @@ impl VmxVcpuObject {
                 EXIT_HOST_64BIT | EXIT_SAVE_EFER | EXIT_LOAD_EFER,
             )?;
             loaded.write_controls(Controls::Entry, ENTRY_LOAD_EFER)?;
-
-            // VMCLEAR does not set fields to 0.
-            loaded.write(EXCEPTION_BITMAP, 0)?;
-            loaded.write(PAGE_FAULT_ERROR_CODE_MASK, 0)?;
-            loaded.write(PAGE_FAULT_ERROR_CODE_MATCH, 0)?;
-            loaded.write(CR3_TARGET_COUNT, 0)?;
-            loaded.write(EXIT_MSR_STORE_COUNT, 0)?;
-            loaded.write(EXIT_MSR_LOAD_COUNT, 0)?;
-            loaded.write(ENTRY_MSR_LOAD_COUNT, 0)?;
-            loaded.write(ENTRY_INTERRUPTION_INFO, 0)
+            loaded.zero_unused_controls()
         })();
         // Unload first, so that a failed write does not leave the slot occupied.
         let vmcs = slot.unload()?;
