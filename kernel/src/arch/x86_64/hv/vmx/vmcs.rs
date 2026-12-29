@@ -13,36 +13,21 @@ use crate::{
     sync::{CpuBound, CpuRefCell, CpuRefMut, PreemptGuard},
 };
 
-// The control fields.
-const PIN_BASED_CONTROLS: u64 = 0x4000;
-const PRIMARY_CONTROLS: u64 = 0x4002;
-const EXCEPTION_BITMAP: u64 = 0x4004;
-const PAGE_FAULT_ERROR_CODE_MASK: u64 = 0x4006;
-const PAGE_FAULT_ERROR_CODE_MATCH: u64 = 0x4008;
-const CR3_TARGET_COUNT: u64 = 0x400a;
-const EXIT_CONTROLS: u64 = 0x400c;
-const EXIT_MSR_STORE_COUNT: u64 = 0x400e;
-const EXIT_MSR_LOAD_COUNT: u64 = 0x4010;
-const ENTRY_CONTROLS: u64 = 0x4012;
-const ENTRY_MSR_LOAD_COUNT: u64 = 0x4014;
-const ENTRY_INTERRUPTION_INFO: u64 = 0x4016;
-const SECONDARY_CONTROLS: u64 = 0x401e;
+pub const PIN_EXTERNAL_INTERRUPT_EXITING: u64 = 1 << 0;
+pub const PIN_NMI_EXITING: u64 = 1 << 3;
 
-pub const PIN_EXTERNAL_INTERRUPT_EXITING: u32 = 1 << 0;
-pub const PIN_NMI_EXITING: u32 = 1 << 3;
+pub const PRIMARY_HLT_EXITING: u64 = 1 << 7;
+pub const PRIMARY_UNCONDITIONAL_IO_EXITING: u64 = 1 << 24;
+pub const PRIMARY_ACTIVATE_SECONDARY: u64 = 1 << 31;
 
-pub const PRIMARY_HLT_EXITING: u32 = 1 << 7;
-pub const PRIMARY_UNCONDITIONAL_IO_EXITING: u32 = 1 << 24;
-pub const PRIMARY_ACTIVATE_SECONDARY: u32 = 1 << 31;
+pub const SECONDARY_ENABLE_EPT: u64 = 1 << 1;
+pub const SECONDARY_UNRESTRICTED_GUEST: u64 = 1 << 7;
 
-pub const SECONDARY_ENABLE_EPT: u32 = 1 << 1;
-pub const SECONDARY_UNRESTRICTED_GUEST: u32 = 1 << 7;
+pub const EXIT_HOST_64BIT: u64 = 1 << 9;
+pub const EXIT_SAVE_EFER: u64 = 1 << 20;
+pub const EXIT_LOAD_EFER: u64 = 1 << 21;
 
-pub const EXIT_HOST_64BIT: u32 = 1 << 9;
-pub const EXIT_SAVE_EFER: u32 = 1 << 20;
-pub const EXIT_LOAD_EFER: u32 = 1 << 21;
-
-pub const ENTRY_LOAD_EFER: u32 = 1 << 15;
+pub const ENTRY_LOAD_EFER: u64 = 1 << 15;
 
 const IA32_VMX_PROCBASED_CTLS2: u32 = 0x48b;
 const IA32_VMX_TRUE_PINBASED_CTLS: u32 = 0x48d;
@@ -53,14 +38,23 @@ const IA32_VMX_TRUE_ENTRY_CTLS: u32 = 0x490;
 /// `IA32_VMX_BASIC`: the CPU has the `IA32_VMX_TRUE_*` MSRs.
 const BASIC_TRUE_CTLS: u64 = 1 << 55;
 
-/// The control fields whose allowed values depend on the CPU.
+/// The control fields.
 #[derive(Clone, Copy)]
+#[repr(u64)]
 pub enum Controls {
-    PinBased,
-    PrimaryProcBased,
-    SecondaryProcBased,
-    Exit,
-    Entry,
+    PinBased = 0x4000,
+    PrimaryProcBased = 0x4002,
+    ExceptionBitmap = 0x4004,
+    PageFaultErrorCodeMask = 0x4006,
+    PageFaultErrorCodeMatch = 0x4008,
+    Cr3TargetCount = 0x400a,
+    Exit = 0x400c,
+    ExitMsrStoreCount = 0x400e,
+    ExitMsrLoadCount = 0x4010,
+    Entry = 0x4012,
+    EntryMsrLoadCount = 0x4014,
+    EntryInterruptionInfo = 0x4016,
+    SecondaryProcBased = 0x401e,
 }
 
 pub struct Vmcs {
@@ -210,52 +204,31 @@ impl LoadedVmcs<'_> {
         Ok(())
     }
 
-    /// Writes `wanted` to a control field, together with the bits that the CPU
-    /// requires to be 1. Fails if the CPU lacks one of the wanted controls.
-    pub fn write_controls(
-        &mut self,
-        controls: Controls,
-        wanted: u32,
-    ) -> Result<(), &'static str> {
+    /// Writes a control field. If the CPU restricts its bits, this adds those that
+    /// must be 1, and fails if the CPU lacks one of the wanted controls.
+    pub fn write_controls(&mut self, controls: Controls, wanted: u64) -> Result<(), &'static str> {
+        let msr = match controls {
+            Controls::PinBased => IA32_VMX_TRUE_PINBASED_CTLS,
+            Controls::PrimaryProcBased => IA32_VMX_TRUE_PROCBASED_CTLS,
+            Controls::SecondaryProcBased => IA32_VMX_PROCBASED_CTLS2,
+            Controls::Exit => IA32_VMX_TRUE_EXIT_CTLS,
+            Controls::Entry => IA32_VMX_TRUE_ENTRY_CTLS,
+            _ => return self.write(controls as u64, wanted),
+        };
+
         // SAFETY: a VMCS is loaded, so this CPU supports VMX and has this MSR.
         if unsafe { rdmsr(IA32_VMX_BASIC) } & BASIC_TRUE_CTLS == 0 {
             return Err("The CPU lacks the IA32_VMX_TRUE_* MSRs");
         }
-
-        let (field, msr) = match controls {
-            Controls::PinBased => (PIN_BASED_CONTROLS, IA32_VMX_TRUE_PINBASED_CTLS),
-            Controls::PrimaryProcBased => (PRIMARY_CONTROLS, IA32_VMX_TRUE_PROCBASED_CTLS),
-            Controls::SecondaryProcBased => {
-                // The MSR exists only if the secondary controls can be activated.
-                // SAFETY: the CPU has the TRUE MSRs, as checked above.
-                let primary = unsafe { rdmsr(IA32_VMX_TRUE_PROCBASED_CTLS) };
-                adjust_controls(primary, PRIMARY_ACTIVATE_SECONDARY)?;
-                (SECONDARY_CONTROLS, IA32_VMX_PROCBASED_CTLS2)
-            }
-            Controls::Exit => (EXIT_CONTROLS, IA32_VMX_TRUE_EXIT_CTLS),
-            Controls::Entry => (ENTRY_CONTROLS, IA32_VMX_TRUE_ENTRY_CTLS),
-        };
+        if msr == IA32_VMX_PROCBASED_CTLS2 {
+            // The MSR exists only if the secondary controls can be activated.
+            // SAFETY: the CPU has the TRUE MSRs, as checked above.
+            let primary = unsafe { rdmsr(IA32_VMX_TRUE_PROCBASED_CTLS) };
+            adjust_controls(primary, PRIMARY_ACTIVATE_SECONDARY)?;
+        }
         // SAFETY: the CPU has the MSR, as checked above.
         let capability = unsafe { rdmsr(msr) };
-        self.write(field, adjust_controls(capability, wanted)?.into())
-    }
-
-    /// Writes 0 to the control fields that SHV does not use. VMCLEAR does not
-    /// set them to 0.
-    pub fn zero_unused_controls(&mut self) -> Result<(), &'static str> {
-        for field in [
-            EXCEPTION_BITMAP,
-            PAGE_FAULT_ERROR_CODE_MASK,
-            PAGE_FAULT_ERROR_CODE_MATCH,
-            CR3_TARGET_COUNT,
-            EXIT_MSR_STORE_COUNT,
-            EXIT_MSR_LOAD_COUNT,
-            ENTRY_MSR_LOAD_COUNT,
-            ENTRY_INTERRUPTION_INFO,
-        ] {
-            self.write(field, 0)?;
-        }
-        Ok(())
+        self.write(controls as u64, adjust_controls(capability, wanted)?)
     }
 
     /// Enters the guest for the first time since the VMCS was cleared. (`VMLAUNCH`)
@@ -304,9 +277,9 @@ impl LoadedVmcs<'_> {
 
 /// Adds the bits that must be 1 to `wanted`. A capability MSR has them in its
 /// lower half, and the bits that may be 1 in its upper half.
-fn adjust_controls(capability: u64, wanted: u32) -> Result<u32, &'static str> {
-    let required = capability as u32;
-    let allowed = (capability >> 32) as u32;
+fn adjust_controls(capability: u64, wanted: u64) -> Result<u64, &'static str> {
+    let required = capability & 0xffff_ffff;
+    let allowed = capability >> 32;
     if wanted & !allowed != 0 {
         return Err("The CPU lacks a VMX control that SHV needs");
     }
