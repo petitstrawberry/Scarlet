@@ -10,7 +10,7 @@ pub const KERNEL_SS: u16 = 0x10;
 // SYSRET takes SS and CS from one base, eight and sixteen bytes above it.
 pub const USER_SS: u16 = 0x18 | 3;
 pub const USER_CS: u16 = 0x20 | 3;
-const TSS_SELECTOR: u16 = 0x28;
+pub const TSS_SELECTOR: u16 = 0x28;
 
 /// STAR: SYSCALL loads KERNEL_CS and the selector after it.
 pub const STAR: u64 = (0x10 | 3) << 48 | (KERNEL_CS as u64) << 32;

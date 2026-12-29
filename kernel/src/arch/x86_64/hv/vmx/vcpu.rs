@@ -1,8 +1,12 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::arch::descriptors::{KERNEL_CS, KERNEL_SS, TSS_SELECTOR, table_addresses};
 use crate::arch::hv::vm::X86_64VmObject;
 use crate::arch::hv::vmx::vmcs::*;
+use crate::arch::registers::{
+    IA32_EFER, IA32_FS_BASE, IA32_GS_BASE, rdmsr, read_cr0, read_cr3, read_cr4,
+};
 use crate::hypervisor::VmExit;
 use crate::hypervisor::types::InterruptType;
 use crate::hypervisor::vcpu::{VcpuId, VcpuObject, VcpuOneReg, vcpu_ctl};
@@ -99,6 +103,39 @@ impl VcpuObject for VmxVcpuObject {
     fn run(&self) -> Result<VmExit, &'static str> {
         todo!()
     }
+}
+
+/// Saves the state of this CPU in the VMCS, which a VM exit restores.
+fn save_host_state(loaded: &mut LoadedVmcs, cpu_id: usize) -> Result<(), &'static str> {
+    // Save the host state in the VMCS, which a VM exit restores.
+    loaded.write_host_state(HostState::Cr0, read_cr0() as u64)?;
+    loaded.write_host_state(HostState::Cr3, read_cr3() as u64)?;
+    loaded.write_host_state(HostState::Cr4, read_cr4() as u64)?;
+
+    loaded.write_host_state(HostState::CsSelector, KERNEL_CS.into())?;
+    loaded.write_host_state(HostState::SsSelector, KERNEL_SS.into())?;
+    loaded.write_host_state(HostState::DsSelector, 0)?;
+    loaded.write_host_state(HostState::EsSelector, 0)?;
+    loaded.write_host_state(HostState::FsSelector, 0)?;
+    loaded.write_host_state(HostState::GsSelector, 0)?;
+    loaded.write_host_state(HostState::TrSelector, TSS_SELECTOR.into())?;
+
+    // SAFETY: every x86-64 CPU has these MSRs.
+    let (fs_base, gs_base, efer) =
+        unsafe { (rdmsr(IA32_FS_BASE), rdmsr(IA32_GS_BASE), rdmsr(IA32_EFER)) };
+    loaded.write_host_state(HostState::FsBase, fs_base)?;
+    loaded.write_host_state(HostState::GsBase, gs_base)?;
+    loaded.write_host_state(HostState::Efer, efer)?;
+
+    let (gdt, tss, idt) = table_addresses(cpu_id);
+    loaded.write_host_state(HostState::GdtrBase, gdt)?;
+    loaded.write_host_state(HostState::TrBase, tss)?;
+    loaded.write_host_state(HostState::IdtrBase, idt)?;
+
+    // The kernel does not use SYSENTER.
+    loaded.write_host_state(HostState::SysenterCs, 0)?;
+    loaded.write_host_state(HostState::SysenterEsp, 0)?;
+    loaded.write_host_state(HostState::SysenterEip, 0)
 }
 
 fn translate_user_ptr(arg: usize) -> Result<usize, &'static str> {
