@@ -55,7 +55,6 @@ s.only [ "aarch64" "riscv64" "x86_64" ] [
   (s.bin "userprogram" "mozc-server" "/bin/mozc-server")
   (s.bin "userprogram" "scarlet-mozc" "/bin/scarlet-mozc")
   (s.bin "userprogram" "dcp-flip-test" "/bin/dcp-flip-test")
-  (s.only [ "aarch64" ] (s.published "carmine/carmine" "/bin/carmine"))
   s.bundles.myrica
   (s.only [ "aarch64" ] (s.published "vellum/vellum" "/bin/vellum"))
   (s.only [ "aarch64" ] (s.published "boxcraft/boxcraft" "/bin/boxcraft"))
