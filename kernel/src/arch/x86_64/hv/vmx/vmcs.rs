@@ -156,4 +156,51 @@ impl LoadedVmcs<'_> {
         }
         Ok(())
     }
+
+    /// Enters the guest for the first time since the VMCS was cleared. (`VMLAUNCH`)
+    ///
+    /// This returns only if the VM entry fails. After a successful entry, the next
+    /// VM exit continues at the host `RIP` and `RSP` in the VMCS.
+    ///
+    /// # Safety
+    ///
+    /// If the VMCS is complete enough for the VM entry to succeed:
+    ///
+    /// - Its host state must be valid for the kernel to continue from.
+    /// - Its guest state and controls must not let the guest access memory or
+    ///   devices that it does not own.
+    pub unsafe fn launch(&mut self) -> Result<(), &'static str> {
+        let no_vmcs: u8;
+        let vmlaunch_failed: u8;
+
+        // SAFETY: the caller guarantees that the VMCS is safe to enter. If the entry
+        // fails, only the flags change and execution continues here.
+        unsafe {
+            asm!(
+                "vmlaunch",
+                "setc {0}",
+                "setna {1}",
+                out(reg_byte) no_vmcs,
+                out(reg_byte) vmlaunch_failed,
+                options(nostack),
+            );
+        }
+        if no_vmcs != 0 {
+            return Err("No VMCS loaded");
+        }
+
+        if vmlaunch_failed != 0 {
+            let error_code = self.read(0x4400)?; // VM-instruction error field
+            crate::println!("[vmx] VM-instruction error {}", error_code);
+
+            return Err(match error_code {
+                4 => "VMLAUNCH with non-clear VMCS",
+                7 => "VM entry with invalid control field(s)",
+                8 => "VM entry with invalid host-state field(s)",
+                26 => "VM entry with events blocked by MOV SS",
+                _ => "VMLAUNCH failed with another VM-instruction error",
+            });
+        }
+        Ok(())
+    }
 }
