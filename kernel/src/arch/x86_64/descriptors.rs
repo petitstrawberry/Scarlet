@@ -207,3 +207,16 @@ pub unsafe fn set_interrupt_stack(cpu_id: usize, top: usize) {
     // SAFETY: the slot belongs to the executing CPU.
     unsafe { (&raw mut CPU_TABLES[cpu_id].tss.rsp[0]).write_unaligned(top as u64) };
 }
+
+/// Returns the addresses of a CPU's GDT and TSS, and of the shared IDT.
+pub fn table_addresses(cpu_id: usize) -> (u64, u64, u64) {
+    // SAFETY: this only takes addresses and reads nothing.
+    unsafe {
+        let tables = &raw const CPU_TABLES[cpu_id];
+        (
+            (&raw const (*tables).gdt) as u64,
+            (&raw const (*tables).tss) as u64,
+            (&raw const IDT) as u64,
+        )
+    }
+}
