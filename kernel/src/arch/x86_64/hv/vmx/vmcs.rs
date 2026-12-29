@@ -18,7 +18,7 @@ pub struct Vmcs {
 }
 
 #[derive(CpuBound)]
-struct VmcsSlot {
+pub struct VmcsSlot {
     current: Option<Vmcs>,
 }
 
