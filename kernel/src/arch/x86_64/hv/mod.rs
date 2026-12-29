@@ -7,8 +7,9 @@ pub mod switch;
 pub mod vm;
 pub mod vmx;
 
-pub use guest_vcpu::Vcpu;
 pub use vm::{Vm, create_vm};
+
+pub type Vcpu = vmx::vcpu::VmxVcpuObject;
 
 use crate::arch::hv::vmx::vmcs::{Vmcs, slot};
 

@@ -2,6 +2,7 @@
 //!
 //! This module provides support for Intel's VMX (Virtual Machine Extensions) on x86_64 CPUs. It includes functionality for managing virtual machines, handling virtualization-specific instructions, and interfacing with the underlying hardware to enable efficient virtualization.
 
+pub mod vcpu;
 pub mod vmcs;
 
 use core::arch::asm;
