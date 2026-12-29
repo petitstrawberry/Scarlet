@@ -108,7 +108,6 @@ impl VcpuObject for VmxVcpuObject {
 /// Saves the state of this CPU, except RSP and RIP, in the VMCS. A VM exit
 /// restores it.
 fn save_host_state(loaded: &mut LoadedVmcs, cpu_id: usize) -> Result<(), &'static str> {
-    // Save the host state in the VMCS, which a VM exit restores.
     loaded.write_host_state(HostState::Cr0, read_cr0() as u64)?;
     loaded.write_host_state(HostState::Cr3, read_cr3() as u64)?;
     loaded.write_host_state(HostState::Cr4, read_cr4() as u64)?;
