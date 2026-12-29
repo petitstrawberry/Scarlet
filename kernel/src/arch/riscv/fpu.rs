@@ -281,6 +281,7 @@ impl VectorContext {
             asm!(
                 ".option push",
                 ".option arch, +v",
+                "csrwi vstart, 0",
                 "add t0, {ptr}, {stride}",
                 "vs1r.v v0, ({ptr})",
                 "vs1r.v v1, (t0)",
@@ -360,22 +361,8 @@ impl VectorContext {
     /// be enabled (sstatus.VS != Off) before calling this function.
     #[inline]
     pub unsafe fn restore(&self) {
-        // Restore vector CSRs first
-        unsafe {
-            asm!(
-                ".option push",
-                ".option arch, +v",
-                "csrw vstart, {0}",
-                "csrw vcsr, {1}",
-                ".option pop",
-                in(reg) self.vstart,
-                in(reg) self.vcsr,
-                options(nomem, nostack),
-            );
-        }
-
-        // Restore vtype and vl using vsetvl
-        // This sets both vtype and vl atomically
+        // Restore vtype and vl first; vsetvl clears vstart to 0 so vl1r.v
+        // loads all bytes of each register.
         unsafe {
             asm!(
                 ".option push",
@@ -470,6 +457,20 @@ impl VectorContext {
                 stride = in(reg) stride,
                 out("t0") _,
                 options(nostack),
+            );
+        }
+
+        // Restore vcsr and vstart last so neither vsetvl nor vl1r.v clobbers vstart
+        unsafe {
+            asm!(
+                ".option push",
+                ".option arch, +v",
+                "csrw vcsr, {0}",
+                "csrw vstart, {1}",
+                ".option pop",
+                in(reg) self.vcsr,
+                in(reg) self.vstart,
+                options(nomem, nostack),
             );
         }
     }
