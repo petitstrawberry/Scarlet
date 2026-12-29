@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::arch::hv::vm::X86_64VmObject;
-use crate::arch::hv::vmx::vmcs::Vmcs;
+use crate::arch::hv::vmx::vmcs::*;
 use crate::hypervisor::VmExit;
 use crate::hypervisor::types::InterruptType;
 use crate::hypervisor::vcpu::{VcpuId, VcpuObject, VcpuOneReg, vcpu_ctl};
@@ -27,12 +27,46 @@ pub struct VmxVcpuObject {
 
 impl VmxVcpuObject {
     pub fn new(id: VcpuId, vm: &Arc<X86_64VmObject>) -> Result<Arc<Self>, &'static str> {
+        // The slot keeps this task on the CPU, whose VMX state `Vmcs::new` checks.
+        let mut slot = slot()?;
+        let mut loaded = slot.load(Vmcs::new()?)?;
+        let written = (|| {
+            loaded.write_controls(
+                Controls::PinBased,
+                PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING,
+            )?;
+            loaded.write_controls(
+                Controls::PrimaryProcBased,
+                PRIMARY_HLT_EXITING | PRIMARY_UNCONDITIONAL_IO_EXITING | PRIMARY_ACTIVATE_SECONDARY,
+            )?;
+            loaded.write_controls(
+                Controls::SecondaryProcBased,
+                SECONDARY_ENABLE_EPT | SECONDARY_UNRESTRICTED_GUEST,
+            )?;
+            loaded.write_controls(
+                Controls::Exit,
+                EXIT_HOST_64BIT | EXIT_SAVE_EFER | EXIT_LOAD_EFER,
+            )?;
+            loaded.write_controls(Controls::Entry, ENTRY_LOAD_EFER)?;
+
+            // VMCLEAR does not set fields to 0.
+            loaded.write(EXCEPTION_BITMAP, 0)?;
+            loaded.write(PAGE_FAULT_ERROR_CODE_MASK, 0)?;
+            loaded.write(PAGE_FAULT_ERROR_CODE_MATCH, 0)?;
+            loaded.write(CR3_TARGET_COUNT, 0)?;
+            loaded.write(EXIT_MSR_STORE_COUNT, 0)?;
+            loaded.write(EXIT_MSR_LOAD_COUNT, 0)?;
+            loaded.write(ENTRY_MSR_LOAD_COUNT, 0)?;
+            loaded.write(ENTRY_INTERRUPTION_INFO, 0)
+        })();
+        // Unload first, so that a failed write does not leave the slot occupied.
+        let vmcs = slot.unload()?;
+        written?;
+
         Ok(Arc::new(Self {
             id,
             vm: Arc::clone(vm),
-            state: IrqSpinLock::new(VcpuState {
-                vmcs: Some(Vmcs::new()?),
-            }),
+            state: IrqSpinLock::new(VcpuState { vmcs: Some(vmcs) }),
         }))
     }
 }

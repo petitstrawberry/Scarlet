@@ -13,6 +13,56 @@ use crate::{
     sync::{CpuBound, CpuRefCell, CpuRefMut, PreemptGuard},
 };
 
+// The control fields.
+const PIN_BASED_CONTROLS: u64 = 0x4000;
+const PRIMARY_CONTROLS: u64 = 0x4002;
+pub const EXCEPTION_BITMAP: u64 = 0x4004;
+pub const PAGE_FAULT_ERROR_CODE_MASK: u64 = 0x4006;
+pub const PAGE_FAULT_ERROR_CODE_MATCH: u64 = 0x4008;
+pub const CR3_TARGET_COUNT: u64 = 0x400a;
+const EXIT_CONTROLS: u64 = 0x400c;
+pub const EXIT_MSR_STORE_COUNT: u64 = 0x400e;
+pub const EXIT_MSR_LOAD_COUNT: u64 = 0x4010;
+const ENTRY_CONTROLS: u64 = 0x4012;
+pub const ENTRY_MSR_LOAD_COUNT: u64 = 0x4014;
+pub const ENTRY_INTERRUPTION_INFO: u64 = 0x4016;
+const SECONDARY_CONTROLS: u64 = 0x401e;
+
+pub const PIN_EXTERNAL_INTERRUPT_EXITING: u32 = 1 << 0;
+pub const PIN_NMI_EXITING: u32 = 1 << 3;
+
+pub const PRIMARY_HLT_EXITING: u32 = 1 << 7;
+pub const PRIMARY_UNCONDITIONAL_IO_EXITING: u32 = 1 << 24;
+pub const PRIMARY_ACTIVATE_SECONDARY: u32 = 1 << 31;
+
+pub const SECONDARY_ENABLE_EPT: u32 = 1 << 1;
+pub const SECONDARY_UNRESTRICTED_GUEST: u32 = 1 << 7;
+
+pub const EXIT_HOST_64BIT: u32 = 1 << 9;
+pub const EXIT_SAVE_EFER: u32 = 1 << 20;
+pub const EXIT_LOAD_EFER: u32 = 1 << 21;
+
+pub const ENTRY_LOAD_EFER: u32 = 1 << 15;
+
+const IA32_VMX_PROCBASED_CTLS2: u32 = 0x48b;
+const IA32_VMX_TRUE_PINBASED_CTLS: u32 = 0x48d;
+const IA32_VMX_TRUE_PROCBASED_CTLS: u32 = 0x48e;
+const IA32_VMX_TRUE_EXIT_CTLS: u32 = 0x48f;
+const IA32_VMX_TRUE_ENTRY_CTLS: u32 = 0x490;
+
+/// `IA32_VMX_BASIC`: the CPU has the `IA32_VMX_TRUE_*` MSRs.
+const BASIC_TRUE_CTLS: u64 = 1 << 55;
+
+/// The control fields whose allowed values depend on the CPU.
+#[derive(Clone, Copy)]
+pub enum Controls {
+    PinBased,
+    PrimaryProcBased,
+    SecondaryProcBased,
+    Exit,
+    Entry,
+}
+
 pub struct Vmcs {
     region: ContiguousPages,
 }
@@ -160,6 +210,36 @@ impl LoadedVmcs<'_> {
         Ok(())
     }
 
+    /// Writes `wanted` to a control field, together with the bits that the CPU
+    /// requires to be 1. Fails if the CPU lacks one of the wanted controls.
+    pub fn write_controls(
+        &mut self,
+        controls: Controls,
+        wanted: u32,
+    ) -> Result<(), &'static str> {
+        // SAFETY: a VMCS is loaded, so this CPU supports VMX and has this MSR.
+        if unsafe { rdmsr(IA32_VMX_BASIC) } & BASIC_TRUE_CTLS == 0 {
+            return Err("The CPU lacks the IA32_VMX_TRUE_* MSRs");
+        }
+
+        let (field, msr) = match controls {
+            Controls::PinBased => (PIN_BASED_CONTROLS, IA32_VMX_TRUE_PINBASED_CTLS),
+            Controls::PrimaryProcBased => (PRIMARY_CONTROLS, IA32_VMX_TRUE_PROCBASED_CTLS),
+            Controls::SecondaryProcBased => {
+                // The MSR exists only if the secondary controls can be activated.
+                // SAFETY: the CPU has the TRUE MSRs, as checked above.
+                let primary = unsafe { rdmsr(IA32_VMX_TRUE_PROCBASED_CTLS) };
+                adjust_controls(primary, PRIMARY_ACTIVATE_SECONDARY)?;
+                (SECONDARY_CONTROLS, IA32_VMX_PROCBASED_CTLS2)
+            }
+            Controls::Exit => (EXIT_CONTROLS, IA32_VMX_TRUE_EXIT_CTLS),
+            Controls::Entry => (ENTRY_CONTROLS, IA32_VMX_TRUE_ENTRY_CTLS),
+        };
+        // SAFETY: the CPU has the MSR, as checked above.
+        let capability = unsafe { rdmsr(msr) };
+        self.write(field, adjust_controls(capability, wanted)?.into())
+    }
+
     /// Enters the guest for the first time since the VMCS was cleared. (`VMLAUNCH`)
     ///
     /// This returns only if the VM entry fails. After a successful entry, the next
@@ -203,3 +283,15 @@ impl LoadedVmcs<'_> {
         });
     }
 }
+
+/// Adds the bits that must be 1 to `wanted`. A capability MSR has them in its
+/// lower half, and the bits that may be 1 in its upper half.
+fn adjust_controls(capability: u64, wanted: u32) -> Result<u32, &'static str> {
+    let required = capability as u32;
+    let allowed = (capability >> 32) as u32;
+    if wanted & !allowed != 0 {
+        return Err("The CPU lacks a VMX control that SHV needs");
+    }
+    Ok(wanted | required)
+}
+
