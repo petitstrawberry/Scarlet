@@ -174,7 +174,6 @@ impl LoadedVmcs<'_> {
     ///   devices that it does not own.
     pub unsafe fn launch(&mut self) -> Result<(), &'static str> {
         let no_vmcs: u8;
-        let vmlaunch_failed: u8;
 
         // SAFETY: the caller guarantees that the VMCS is safe to enter. If the entry
         // fails, only the flags change and execution continues here.
@@ -182,9 +181,7 @@ impl LoadedVmcs<'_> {
             asm!(
                 "vmlaunch",
                 "setc {0}",
-                "setna {1}",
                 out(reg_byte) no_vmcs,
-                out(reg_byte) vmlaunch_failed,
                 options(nostack),
             );
         }
@@ -194,18 +191,15 @@ impl LoadedVmcs<'_> {
         // error in the VMCS management, so we panic with a message.
         assert!(no_vmcs == 0, "LoadedVmcs exists but this CPU has no current VMCS");
 
-        if vmlaunch_failed != 0 {
-            let error_code = self.read(0x4400)?; // VM-instruction error field
-            crate::println!("[vmx] VM-instruction error {}", error_code);
+        let error_code = self.read(0x4400)?; // VM-instruction error field
+        crate::println!("[vmx] VM-instruction error {}", error_code);
 
-            return Err(match error_code {
-                4 => "VMLAUNCH with non-clear VMCS",
-                7 => "VM entry with invalid control field(s)",
-                8 => "VM entry with invalid host-state field(s)",
-                26 => "VM entry with events blocked by MOV SS",
-                _ => "VMLAUNCH failed with another VM-instruction error",
-            });
-        }
-        Ok(())
+        return Err(match error_code {
+            4 => "VMLAUNCH with non-clear VMCS",
+            7 => "VM entry with invalid control field(s)",
+            8 => "VM entry with invalid host-state field(s)",
+            26 => "VM entry with events blocked by MOV SS",
+            _ => "VMLAUNCH failed with another VM-instruction error",
+        });
     }
 }
