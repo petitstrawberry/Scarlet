@@ -18,6 +18,7 @@ use crate::task::mytask;
 struct VcpuState {
     /// `None` while it is loaded on a CPU.
     vmcs: Option<Vmcs>,
+    guest: GuestVcpu,
 }
 
 pub struct VmxVcpuObject {
@@ -83,7 +84,10 @@ impl VmxVcpuObject {
         Ok(Arc::new(Self {
             id,
             vm: Arc::clone(vm),
-            state: IrqSpinLock::new(VcpuState { vmcs: Some(vmcs) }),
+            state: IrqSpinLock::new(VcpuState {
+                vmcs: Some(vmcs),
+                guest: GuestVcpu::new(),
+            }),
         }))
     }
 }
