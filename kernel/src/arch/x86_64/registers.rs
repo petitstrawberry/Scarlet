@@ -106,6 +106,8 @@ pub const CR0_EM: usize = 1 << 2;
 pub const CR0_TS: usize = 1 << 3;
 pub const CR0_NE: usize = 1 << 5;
 pub const CR0_WP: usize = 1 << 16;
+pub const CR0_NW: usize = 1 << 29;
+pub const CR0_CD: usize = 1 << 30;
 
 pub const CR4_PGE: usize = 1 << 7;
 pub const CR4_OSFXSR: usize = 1 << 9;

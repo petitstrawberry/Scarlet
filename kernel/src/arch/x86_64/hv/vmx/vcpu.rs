@@ -6,7 +6,8 @@ use crate::arch::hv::guest_vcpu::GuestVcpu;
 use crate::arch::hv::vm::X86_64VmObject;
 use crate::arch::hv::vmx::{CR4_VMXE, vmcs::*};
 use crate::arch::registers::{
-    CR0_NE, IA32_EFER, IA32_FS_BASE, IA32_GS_BASE, rdmsr, read_cr0, read_cr3, read_cr4,
+    CR0_CD, CR0_NE, CR0_NW, IA32_EFER, IA32_FS_BASE, IA32_GS_BASE, rdmsr, read_cr0, read_cr3,
+    read_cr4,
 };
 use crate::hypervisor::VmExit;
 use crate::hypervisor::types::InterruptType;
@@ -65,7 +66,7 @@ impl VmxVcpuObject {
             loaded.write_controls(Controls::EntryMsrLoadCount, 0)?;
             loaded.write_controls(Controls::EntryInterruptionInfo, 0)?;
 
-            loaded.write_controls(Controls::Cr0GuestHostMask, CR0_NE as u64)?;
+            loaded.write_controls(Controls::Cr0GuestHostMask, (CR0_NE | CR0_CD | CR0_NW) as u64)?;
             loaded.write_controls(Controls::Cr4GuestHostMask, CR4_VMXE as u64)?;
 
             // There is no shadow VMCS.
