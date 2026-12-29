@@ -589,17 +589,17 @@
         "rust-overlay": "rust-overlay_2"
       },
       "locked": {
-        "lastModified": 1798187505,
-        "narHash": "sha256-6kdlisMTNOSYW1b0Y8BwcBVCVQ7h6AkE1zQLqmLXvQY=",
+        "lastModified": 1798532140,
+        "narHash": "sha256-JAFRbB3oCksf9MwGNC64qzTqAWSG9o1zNH/DX44UIpA=",
         "owner": "petitstrawberry",
         "repo": "scarlet-rust-nix",
-        "rev": "2e7661dd631ff2bad8226f58624d3c85b698569a",
+        "rev": "d9239e303248e068885afbacc1cacce9a780194d",
         "type": "github"
       },
       "original": {
         "owner": "petitstrawberry",
         "repo": "scarlet-rust-nix",
-        "rev": "2e7661dd631ff2bad8226f58624d3c85b698569a",
+        "rev": "d9239e303248e068885afbacc1cacce9a780194d",
         "type": "github"
       }
     },
@@ -717,17 +717,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1798462525,
-        "narHash": "sha256-lqKsG9D7KSqhDumbcH3NB0Bx3dzI4ZtVS7+66SDepTc=",
+        "lastModified": 1798508012,
+        "narHash": "sha256-pl/6qtfaKhfjOSfPLs9bhJk9ULeeguk3KVsqwueQGUs=",
         "owner": "petitstrawberry",
         "repo": "scarlet-ui",
-        "rev": "45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228",
+        "rev": "f71dc17786087583911dfeedfe875dd5ec391e97",
         "type": "github"
       },
       "original": {
         "owner": "petitstrawberry",
         "repo": "scarlet-ui",
-        "rev": "45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228",
+        "rev": "f71dc17786087583911dfeedfe875dd5ec391e97",
         "type": "github"
       }
     },

@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 scarlet-desktop-config = { path = "../../user/lib/scarlet-desktop-config", default-features = false, features = ["std"] }
-scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228", default-features = false, features = ["std"] }
+scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "f71dc17786087583911dfeedfe875dd5ec391e97", default-features = false, features = ["std"] }
 sws-protocol = { path = "../../user/lib/sws-protocol", default-features = false, features = ["std"] }
 
 [[bin]]

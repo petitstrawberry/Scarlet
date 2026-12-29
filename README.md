@@ -149,6 +149,8 @@ and compatibility details. Developer entry points:
 - [Project and distribution model](docs/architecture/distro-model.md): projects,
   BSPs, bundles, image layers, and dependency locks.
 
+Development notes are on the author's blog, [Ichigo Notes](https://ichigo.dev/) (Japanese).
+
 ## Contributing
 
 Contributions are welcome. Please keep changes scoped, run the relevant

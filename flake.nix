@@ -10,7 +10,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/2e7661dd631ff2bad8226f58624d3c85b698569a";
+    scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/d9239e303248e068885afbacc1cacce9a780194d";
     scarlet-sdk = {
       url = "github:petitstrawberry/scarlet-sdk/3add63b7875075950f5d83fd807610dad2b85167";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -22,7 +22,7 @@
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
     scarlet-ui = {
-      url = "github:petitstrawberry/scarlet-ui/45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228";
+      url = "github:petitstrawberry/scarlet-ui/f71dc17786087583911dfeedfe875dd5ec391e97";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
     vulkan-loader = {
