@@ -49,7 +49,7 @@ impl VmxVcpuObject {
             )?;
             loaded.write_controls(Controls::Entry, ENTRY_LOAD_EFER)?;
 
-            // VMCLEAR does not set fields to 0.
+            // Disable the features that SHV does not use.
             loaded.write_controls(Controls::ExceptionBitmap, 0)?;
             loaded.write_controls(Controls::PageFaultErrorCodeMask, 0)?;
             loaded.write_controls(Controls::PageFaultErrorCodeMatch, 0)?;
