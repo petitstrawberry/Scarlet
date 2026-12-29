@@ -8,7 +8,9 @@ use crate::{
     arch::{
         hv::vmx::{IA32_VMX_BASIC, check_enabled},
         registers::rdmsr,
-    }, mem::page::ContiguousPages, sync::{CpuBound, CpuRefCell, CpuRefMut, PreemptGuard},
+    },
+    mem::page::ContiguousPages,
+    sync::{CpuBound, CpuRefCell, CpuRefMut, PreemptGuard},
 };
 
 pub struct Vmcs {
@@ -25,7 +27,8 @@ static SLOT: CpuRefCell<VmcsSlot> =
 
 /// Borrows this CPU's VMCS slot.
 pub fn slot() -> Result<CpuRefMut<'static, VmcsSlot>, &'static str> {
-    SLOT.try_borrow_mut().ok_or("The VMCS slot is in use on this CPU")
+    SLOT.try_borrow_mut()
+        .ok_or("The VMCS slot is in use on this CPU")
 }
 
 /// A loaded VMCS, which is active on the current CPU.
@@ -185,9 +188,11 @@ impl LoadedVmcs<'_> {
                 options(nostack),
             );
         }
-        if no_vmcs != 0 {
-            return Err("No VMCS loaded");
-        }
+
+        // If `no_vmcs` is set, it means that the CPU does not have a current VMCS loaded,
+        // which should not happen because we just loaded one. This indicates a serious
+        // error in the VMCS management, so we panic with a message.
+        assert!(no_vmcs == 0, "LoadedVmcs exists but this CPU has no current VMCS");
 
         if vmlaunch_failed != 0 {
             let error_code = self.read(0x4400)?; // VM-instruction error field
