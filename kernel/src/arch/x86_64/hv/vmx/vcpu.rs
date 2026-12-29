@@ -2,23 +2,37 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::arch::hv::vm::X86_64VmObject;
+use crate::arch::hv::vmx::vmcs::Vmcs;
 use crate::hypervisor::VmExit;
 use crate::hypervisor::types::InterruptType;
 use crate::hypervisor::vcpu::{VcpuId, VcpuObject, VcpuOneReg, vcpu_ctl};
 use crate::object::capability::ControlOps;
+use crate::sync::IrqSpinLock;
 use crate::task::mytask;
+
+struct VcpuState {
+    /// `None` while it is loaded on a CPU.
+    vmcs: Option<Vmcs>,
+}
 
 pub struct VmxVcpuObject {
     id: VcpuId,
     /// Keeps the VM alive as long as the vCPU; the VM refers back weakly.
     vm: Arc<X86_64VmObject>,
+    // The state of the vCPU, including its VMCS. `None` while it is loaded on a CPU.
+    state: IrqSpinLock<VcpuState>,
 }
+
+
 
 impl VmxVcpuObject {
     pub fn new(id: VcpuId, vm: &Arc<X86_64VmObject>) -> Result<Arc<Self>, &'static str> {
         Ok(Arc::new(Self {
             id,
             vm: Arc::clone(vm),
+            state: IrqSpinLock::new(VcpuState {
+                vmcs: Some(Vmcs::new()?),
+            }),
         }))
     }
 }
