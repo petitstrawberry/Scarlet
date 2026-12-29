@@ -333,6 +333,11 @@ impl LoadedVmcs<'_> {
         self.write(state as u64, value)
     }
 
+    /// Reads a guest-state field.
+    pub fn read_guest_state(&self, state: GuestState) -> Result<u64, &'static str> {
+        self.read(state as u64)
+    }
+
     /// Enters the guest for the first time since the VMCS was cleared. (`VMLAUNCH`)
     ///
     /// This returns only if the VM entry fails. After a successful entry, the next

@@ -16,6 +16,11 @@ use crate::object::capability::ControlOps;
 use crate::sync::IrqSpinLock;
 use crate::task::mytask;
 
+/// The bits of CR0 and CR4 that the guest cannot change by itself. The VMCS has
+/// the host's values of them, and `GuestVcpu` the guest's.
+const CR0_HOST_BITS: u64 = (CR0_NE | CR0_CD | CR0_NW) as u64;
+const CR4_HOST_BITS: u64 = CR4_VMXE as u64;
+
 struct VcpuState {
     /// `None` while it is loaded on a CPU.
     vmcs: Option<Vmcs>,
@@ -66,8 +71,8 @@ impl VmxVcpuObject {
             loaded.write_controls(Controls::EntryMsrLoadCount, 0)?;
             loaded.write_controls(Controls::EntryInterruptionInfo, 0)?;
 
-            loaded.write_controls(Controls::Cr0GuestHostMask, (CR0_NE | CR0_CD | CR0_NW) as u64)?;
-            loaded.write_controls(Controls::Cr4GuestHostMask, CR4_VMXE as u64)?;
+            loaded.write_controls(Controls::Cr0GuestHostMask, CR0_HOST_BITS)?;
+            loaded.write_controls(Controls::Cr4GuestHostMask, CR4_HOST_BITS)?;
 
             // There is no shadow VMCS.
             loaded.write_guest_state(GuestState::VmcsLinkPointer, u64::MAX)?;
@@ -154,6 +159,45 @@ fn save_host_state(loaded: &mut LoadedVmcs, cpu_id: usize) -> Result<(), &'stati
     loaded.write_host_state(HostState::SysenterCs, 0)?;
     loaded.write_host_state(HostState::SysenterEsp, 0)?;
     loaded.write_host_state(HostState::SysenterEip, 0)
+}
+
+/// Saves the guest's registers from the VMCS, except the general-purpose ones,
+/// which are not in it.
+fn save_guest_state(loaded: &LoadedVmcs, guest: &mut GuestVcpu) -> Result<(), &'static str> {
+    use GuestState::*;
+
+    guest.rip = loaded.read_guest_state(Rip)?;
+    guest.rsp = loaded.read_guest_state(Rsp)?;
+    guest.rflags = loaded.read_guest_state(Rflags)?;
+
+    let cr0 = loaded.read_guest_state(Cr0)?;
+    guest.cr0 = cr0 & !CR0_HOST_BITS | guest.cr0 & CR0_HOST_BITS;
+    let cr4 = loaded.read_guest_state(Cr4)?;
+    guest.cr4 = cr4 & !CR4_HOST_BITS | guest.cr4 & CR4_HOST_BITS;
+    guest.cr3 = loaded.read_guest_state(Cr3)?;
+    guest.efer = loaded.read_guest_state(Efer)?;
+
+    for (segment, selector, base, limit, access_rights) in [
+        (&mut guest.es, EsSelector, EsBase, EsLimit, EsAccessRights),
+        (&mut guest.cs, CsSelector, CsBase, CsLimit, CsAccessRights),
+        (&mut guest.ss, SsSelector, SsBase, SsLimit, SsAccessRights),
+        (&mut guest.ds, DsSelector, DsBase, DsLimit, DsAccessRights),
+        (&mut guest.fs, FsSelector, FsBase, FsLimit, FsAccessRights),
+        (&mut guest.gs, GsSelector, GsBase, GsLimit, GsAccessRights),
+        (&mut guest.ldtr, LdtrSelector, LdtrBase, LdtrLimit, LdtrAccessRights),
+        (&mut guest.tr, TrSelector, TrBase, TrLimit, TrAccessRights),
+    ] {
+        segment.selector = loaded.read_guest_state(selector)? as u16;
+        segment.base = loaded.read_guest_state(base)?;
+        segment.limit = loaded.read_guest_state(limit)? as u32;
+        segment.access_rights = loaded.read_guest_state(access_rights)? as u32;
+    }
+
+    guest.gdtr.base = loaded.read_guest_state(GdtrBase)?;
+    guest.gdtr.limit = loaded.read_guest_state(GdtrLimit)? as u32;
+    guest.idtr.base = loaded.read_guest_state(IdtrBase)?;
+    guest.idtr.limit = loaded.read_guest_state(IdtrLimit)? as u32;
+    Ok(())
 }
 
 /// Loads the guest's registers into the VMCS, except the general-purpose ones,
