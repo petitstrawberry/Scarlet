@@ -936,7 +936,7 @@ dependencies = [
 [[package]]
 name = "scarlet-scroll-motion"
 version = "0.1.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f71dc17786087583911dfeedfe875dd5ec391e97#f71dc17786087583911dfeedfe875dd5ec391e97"
 dependencies = [
  "libm",
 ]
@@ -984,7 +984,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f71dc17786087583911dfeedfe875dd5ec391e97#f71dc17786087583911dfeedfe875dd5ec391e97"
 dependencies = [
  "scarlet-ui-core",
  "scarlet-ui-platform-sws",
@@ -993,7 +993,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-core"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f71dc17786087583911dfeedfe875dd5ec391e97#f71dc17786087583911dfeedfe875dd5ec391e97"
 dependencies = [
  "ab_glyph",
  "bitflags 2.13.2",
@@ -1018,7 +1018,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-icons-tabler"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f71dc17786087583911dfeedfe875dd5ec391e97#f71dc17786087583911dfeedfe875dd5ec391e97"
 dependencies = [
  "svgtypes",
 ]
@@ -1026,7 +1026,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-macros"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f71dc17786087583911dfeedfe875dd5ec391e97#f71dc17786087583911dfeedfe875dd5ec391e97"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1036,7 +1036,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-platform-sws"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f71dc17786087583911dfeedfe875dd5ec391e97#f71dc17786087583911dfeedfe875dd5ec391e97"
 dependencies = [
  "sbus-client",
  "scarlet-desktop-config",
@@ -1051,7 +1051,7 @@ dependencies = [
 [[package]]
 name = "scarlet-ui-renderer-sgfx"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228#45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228"
+source = "git+https://github.com/petitstrawberry/scarlet-ui?rev=f71dc17786087583911dfeedfe875dd5ec391e97#f71dc17786087583911dfeedfe875dd5ec391e97"
 dependencies = [
  "libm",
  "scarlet-ui-core",

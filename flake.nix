@@ -22,7 +22,7 @@
       inputs.scarlet-rust-nix.follows = "scarlet-rust-toolchain";
     };
     scarlet-ui = {
-      url = "github:petitstrawberry/scarlet-ui/45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228";
+      url = "github:petitstrawberry/scarlet-ui/f71dc17786087583911dfeedfe875dd5ec391e97";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
     vulkan-loader = {

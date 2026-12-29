@@ -48,7 +48,7 @@ wgpu = { version = "24", default-features = false, features = ["wgsl"], optional
 
 [target.'cfg(target_os = "scarlet")'.dependencies]
 scarlet-sys = { path = "../../../user/lib/scarlet-sys" }
-scarlet-ui-core = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228", default-features = false, features = ["std"], optional = true }
+scarlet-ui-core = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "f71dc17786087583911dfeedfe875dd5ec391e97", default-features = false, features = ["std"], optional = true }
 sws-client = { path = "../../../user/lib/sws-client", default-features = false, features = ["std"], optional = true }
 sws-protocol = { path = "../../../user/lib/sws-protocol", default-features = false, features = ["std"], optional = true }
 sgfx = { git = "https://github.com/petitstrawberry/sgfx", rev = "0ec70c7cfcefbfa55af3141771a6c2659fdeb71c", default-features = false, features = ["std", "backend-dynamic"], optional = true }

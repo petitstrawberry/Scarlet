@@ -10,8 +10,8 @@ publish = false
 libm = { version = "0.2", default-features = false }
 scarlet-bluetooth = { path = "../../user/bluetooth" }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
-scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228", default-features = false, features = ["legacy-scarlet-std", "platform-sws"] }
-scarlet-ui-macros = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "45a88ad6c4c2d6c761f712fe0b2ebdb9bf2d5228" }
+scarlet-ui = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "f71dc17786087583911dfeedfe875dd5ec391e97", default-features = false, features = ["legacy-scarlet-std", "platform-sws"] }
+scarlet-ui-macros = { git = "https://github.com/petitstrawberry/scarlet-ui", rev = "f71dc17786087583911dfeedfe875dd5ec391e97" }
 scarlet-std = { path = "../../user/lib/std", features = ["alloc_debug"] }
 scarlet-os = { path = "../../user/lib/scarlet-os" }
 framebuffer = { path = "../../user/lib/framebuffer" }
