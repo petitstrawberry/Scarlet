@@ -316,6 +316,7 @@ dependencies = [
  "scarlet-abi",
  "scarlet-dhcp",
  "scarlet-hosted-runtime",
+ "scarlet-macros",
  "sha2",
  "talc",
  "zeroize",
@@ -365,6 +366,10 @@ version = "0.1.0"
 dependencies = [
  "scarlet-abi",
 ]
+
+[[package]]
+name = "scarlet-macros"
+version = "0.1.0"
 
 [[package]]
 name = "scarlet-sys"

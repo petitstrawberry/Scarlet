@@ -290,6 +290,7 @@ dependencies = [
  "lock_api",
  "scarlet-abi",
  "scarlet-dhcp",
+ "scarlet-macros",
  "sha2",
  "talc",
  "zeroize",
@@ -302,6 +303,10 @@ version = "1.0.0"
 [[package]]
 name = "scarlet-dhcp"
 version = "1.0.0"
+
+[[package]]
+name = "scarlet-macros"
+version = "0.1.0"
 
 [[package]]
 name = "scarlet-modules"

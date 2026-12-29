@@ -8,13 +8,14 @@ use crate::{
     arch::{
         hv::vmx::{IA32_VMX_BASIC, check_enabled},
         registers::rdmsr,
-    }, mem::page::ContiguousPages, sync::{CpuRefCell, CpuRefMut, PreemptGuard},
+    }, mem::page::ContiguousPages, sync::{CpuBound, CpuRefCell, CpuRefMut, PreemptGuard},
 };
 
 pub struct Vmcs {
     region: ContiguousPages,
 }
 
+#[derive(CpuBound)]
 struct VmcsSlot {
     current: Option<Vmcs>,
 }

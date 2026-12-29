@@ -8,6 +8,19 @@ use crate::arch::get_cpu;
 use crate::environment::MAX_NUM_CPUS;
 use crate::sync::PreemptGuard;
 
+/// Data that a [`CpuRefCell`] can hold.
+///
+/// The type itself does not have to be `Send`. `#[derive(CpuBound)]` makes a
+/// struct neither `Send` nor `Sync`, so that a borrow of it cannot reach another
+/// CPU, and checks that its fields are `Send`.
+///
+/// # Safety
+///
+/// Different tasks on the same CPU must be able to use the value in turn.
+/// Anything that safe code can move or copy out of it must be `Send`, because
+/// the task that took it may continue on another CPU.
+pub unsafe trait CpuBound {}
+
 /// A `RefCell` for each CPU.
 ///
 /// A borrow reaches only the data of the CPU it is made on, and keeps
@@ -22,9 +35,9 @@ pub struct CpuRefCell<T> {
     data: UnsafeCell<[T; MAX_NUM_CPUS]>,
 }
 
-// SAFETY: `borrowed` gives each element at most one borrower. `T: Send` because
-// successive borrowers may be different tasks.
-unsafe impl<T: Send> Sync for CpuRefCell<T> {}
+// SAFETY: `borrowed` gives each element at most one borrower, which stays on the
+// element's CPU. `T: CpuBound` lets successive borrowers be different tasks.
+unsafe impl<T: CpuBound> Sync for CpuRefCell<T> {}
 
 impl<T> CpuRefCell<T> {
     /// Create a cell from the data of each CPU, indexed by CPU ID.

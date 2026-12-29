@@ -280,6 +280,7 @@
 #![cfg_attr(test, no_main)]
 #![cfg_attr(feature = "hosted", feature(integer_atomics))]
 #![feature(custom_test_frameworks)]
+#![feature(negative_impls)]
 #![test_runner(crate::test::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 

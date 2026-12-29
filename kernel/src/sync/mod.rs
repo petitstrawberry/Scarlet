@@ -28,7 +28,7 @@ pub mod spinlock;
 pub mod waker;
 
 pub use cpu_local::CpuLocal;
-pub use cpu_ref_cell::{CpuRefCell, CpuRefMut};
+pub use cpu_ref_cell::{CpuBound, CpuRefCell, CpuRefMut};
 pub use irq_guard::IrqGuard;
 pub use lazy::Lazy;
 pub use mutex::{Mutex, MutexGuard};
@@ -43,5 +43,6 @@ pub use rw_spinlock::{
     IrqRwSpinLock, IrqRwSpinLockReadGuard, IrqRwSpinLockWriteGuard, RwSpinLock,
     RwSpinLockReadGuard, RwSpinLockWriteGuard,
 };
+pub use scarlet_macros::CpuBound;
 pub use spinlock::{IrqSpinLock, IrqSpinLockGuard, RawIrqSpinLock, SpinLock, SpinLockGuard};
 pub use waker::{WaitResult, Waker};
