@@ -2,10 +2,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::arch::descriptors::{KERNEL_CS, KERNEL_SS, TSS_SELECTOR, table_addresses};
+use crate::arch::hv::guest_vcpu::GuestVcpu;
 use crate::arch::hv::vm::X86_64VmObject;
-use crate::arch::hv::vmx::vmcs::*;
+use crate::arch::hv::vmx::{CR4_VMXE, vmcs::*};
 use crate::arch::registers::{
-    IA32_EFER, IA32_FS_BASE, IA32_GS_BASE, rdmsr, read_cr0, read_cr3, read_cr4,
+    CR0_NE, IA32_EFER, IA32_FS_BASE, IA32_GS_BASE, rdmsr, read_cr0, read_cr3, read_cr4,
 };
 use crate::hypervisor::VmExit;
 use crate::hypervisor::types::InterruptType;
@@ -61,7 +62,19 @@ impl VmxVcpuObject {
             loaded.write_controls(Controls::ExitMsrStoreCount, 0)?;
             loaded.write_controls(Controls::ExitMsrLoadCount, 0)?;
             loaded.write_controls(Controls::EntryMsrLoadCount, 0)?;
-            loaded.write_controls(Controls::EntryInterruptionInfo, 0)
+            loaded.write_controls(Controls::EntryInterruptionInfo, 0)?;
+
+            loaded.write_controls(Controls::Cr0GuestHostMask, CR0_NE as u64)?;
+            loaded.write_controls(Controls::Cr4GuestHostMask, CR4_VMXE as u64)?;
+
+            // There is no shadow VMCS.
+            loaded.write_guest_state(GuestState::VmcsLinkPointer, u64::MAX)?;
+            loaded.write_guest_state(GuestState::InterruptibilityState, 0)?;
+            loaded.write_guest_state(GuestState::ActivityState, 0)?;
+            loaded.write_guest_state(GuestState::PendingDebugExceptions, 0)?;
+            loaded.write_guest_state(GuestState::SysenterCs, 0)?;
+            loaded.write_guest_state(GuestState::SysenterEsp, 0)?;
+            loaded.write_guest_state(GuestState::SysenterEip, 0)
         })();
         // Unload first, so that a failed write does not leave the slot occupied.
         let vmcs = slot.unload()?;
@@ -136,6 +149,44 @@ fn save_host_state(loaded: &mut LoadedVmcs, cpu_id: usize) -> Result<(), &'stati
     loaded.write_host_state(HostState::SysenterCs, 0)?;
     loaded.write_host_state(HostState::SysenterEsp, 0)?;
     loaded.write_host_state(HostState::SysenterEip, 0)
+}
+
+/// Loads the guest's registers into the VMCS, except the general-purpose ones,
+/// which are not in it.
+fn load_guest_state(loaded: &mut LoadedVmcs, guest: &GuestVcpu) -> Result<(), &'static str> {
+    loaded.write_guest_state(GuestState::Rip, guest.rip)?;
+    loaded.write_guest_state(GuestState::Rsp, guest.rsp)?;
+    loaded.write_guest_state(GuestState::Rflags, guest.rflags)?;
+
+    // VMX needs NE and VMXE to be 1. The guest sees its own values.
+    loaded.write_guest_state(GuestState::Cr0, guest.cr0 | CR0_NE as u64)?;
+    loaded.write_controls(Controls::Cr0ReadShadow, guest.cr0)?;
+    loaded.write_guest_state(GuestState::Cr4, guest.cr4 | CR4_VMXE as u64)?;
+    loaded.write_controls(Controls::Cr4ReadShadow, guest.cr4)?;
+    loaded.write_guest_state(GuestState::Cr3, guest.cr3)?;
+    loaded.write_guest_state(GuestState::Efer, guest.efer)?;
+
+    use GuestState::*;
+    for (segment, selector, base, limit, access_rights) in [
+        (guest.es, EsSelector, EsBase, EsLimit, EsAccessRights),
+        (guest.cs, CsSelector, CsBase, CsLimit, CsAccessRights),
+        (guest.ss, SsSelector, SsBase, SsLimit, SsAccessRights),
+        (guest.ds, DsSelector, DsBase, DsLimit, DsAccessRights),
+        (guest.fs, FsSelector, FsBase, FsLimit, FsAccessRights),
+        (guest.gs, GsSelector, GsBase, GsLimit, GsAccessRights),
+        (guest.ldtr, LdtrSelector, LdtrBase, LdtrLimit, LdtrAccessRights),
+        (guest.tr, TrSelector, TrBase, TrLimit, TrAccessRights),
+    ] {
+        loaded.write_guest_state(selector, segment.selector.into())?;
+        loaded.write_guest_state(base, segment.base)?;
+        loaded.write_guest_state(limit, segment.limit.into())?;
+        loaded.write_guest_state(access_rights, segment.access_rights.into())?;
+    }
+
+    loaded.write_guest_state(GdtrBase, guest.gdtr.base)?;
+    loaded.write_guest_state(GdtrLimit, guest.gdtr.limit.into())?;
+    loaded.write_guest_state(IdtrBase, guest.idtr.base)?;
+    loaded.write_guest_state(IdtrLimit, guest.idtr.limit.into())
 }
 
 fn translate_user_ptr(arg: usize) -> Result<usize, &'static str> {

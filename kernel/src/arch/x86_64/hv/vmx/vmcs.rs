@@ -55,6 +55,10 @@ pub enum Controls {
     EntryMsrLoadCount = 0x4014,
     EntryInterruptionInfo = 0x4016,
     SecondaryProcBased = 0x401e,
+    Cr0GuestHostMask = 0x6000,
+    Cr4GuestHostMask = 0x6002,
+    Cr0ReadShadow = 0x6004,
+    Cr4ReadShadow = 0x6006,
 }
 
 /// The host-state fields, except RSP and RIP, which `launch` writes.
