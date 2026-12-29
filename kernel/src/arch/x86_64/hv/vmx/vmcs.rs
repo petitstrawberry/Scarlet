@@ -57,6 +57,31 @@ pub enum Controls {
     SecondaryProcBased = 0x401e,
 }
 
+/// The host-state fields, except RSP and RIP, which `launch` writes.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum HostState {
+    EsSelector = 0x0c00,
+    CsSelector = 0x0c02,
+    SsSelector = 0x0c04,
+    DsSelector = 0x0c06,
+    FsSelector = 0x0c08,
+    GsSelector = 0x0c0a,
+    TrSelector = 0x0c0c,
+    Efer = 0x2c02,
+    SysenterCs = 0x4c00,
+    Cr0 = 0x6c00,
+    Cr3 = 0x6c02,
+    Cr4 = 0x6c04,
+    FsBase = 0x6c06,
+    GsBase = 0x6c08,
+    TrBase = 0x6c0a,
+    GdtrBase = 0x6c0c,
+    IdtrBase = 0x6c0e,
+    SysenterEsp = 0x6c10,
+    SysenterEip = 0x6c12,
+}
+
 pub struct Vmcs {
     region: ContiguousPages,
 }
@@ -229,6 +254,11 @@ impl LoadedVmcs<'_> {
         // SAFETY: the CPU has the MSR, as checked above.
         let capability = unsafe { rdmsr(msr) };
         self.write(controls as u64, adjust_controls(capability, wanted)?)
+    }
+
+    /// Writes a host-state field.
+    pub fn write_host_state(&mut self, state: HostState, value: u64) -> Result<(), &'static str> {
+        self.write(state as u64, value)
     }
 
     /// Enters the guest for the first time since the VMCS was cleared. (`VMLAUNCH`)
