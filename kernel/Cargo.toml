@@ -47,6 +47,7 @@ default = [
     "abi-linux",
     "abi-android",
     "abi-xv6",
+    "abi-zircon",
 ]
 profiler = []
 sync-debug = []
@@ -61,6 +62,7 @@ graphics = []
 abi-linux = []
 abi-android = ["abi-linux"]
 abi-xv6 = []
+abi-zircon = []
 # Explicit test-only radio simulator; also requires wifi.mock=1 at boot.
 wireless-mock = ["wireless"]
 user-fpu = []

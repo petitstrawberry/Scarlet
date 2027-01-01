@@ -23,8 +23,22 @@ pub mod android;
 #[cfg(feature = "abi-linux")]
 pub mod linux;
 pub mod scarlet;
+#[cfg(all(
+    target_arch = "aarch64",
+    any(
+        feature = "abi-linux",
+        all(feature = "abi-zircon", not(feature = "hosted"))
+    )
+))]
+mod vdso;
 #[cfg(feature = "abi-xv6")]
 pub mod xv6;
+#[cfg(all(
+    feature = "abi-zircon",
+    target_arch = "aarch64",
+    not(feature = "hosted")
+))]
+pub mod zircon;
 
 pub const MAX_ABI_LENGTH: usize = 64;
 

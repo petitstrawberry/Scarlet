@@ -88,7 +88,7 @@ pub mod vm;
 
 pub use cache::{
     clean_dcache_to_poc_range, clean_dcache_to_pou_range, clean_invalidate_dcache_to_poc_range,
-    invalidate_dcache_to_poc_range, sync_icache_for_execution,
+    dcache_line_size, invalidate_dcache_to_poc_range, sync_icache_for_execution,
 };
 pub use context::KernelContext;
 pub use earlycon::*;

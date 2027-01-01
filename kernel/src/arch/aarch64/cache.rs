@@ -1,7 +1,8 @@
 use core::arch::asm;
 
+/// The size in bytes of the smallest D-cache line.
 #[inline(always)]
-fn cache_line_bytes_dcache() -> usize {
+pub fn dcache_line_size() -> usize {
     // CTR_EL0.DminLine is log2(number of 32-bit words in the smallest D-cache line).
     // LineBytes = 4 << DminLine.
     let ctr: u64;
@@ -27,7 +28,7 @@ pub fn clean_dcache_to_poc_range(start_vaddr: usize, len: usize) {
         return;
     }
 
-    let line = cache_line_bytes_dcache();
+    let line = dcache_line_size();
     let mut addr = start_vaddr & !(line - 1);
     let end = start_vaddr.saturating_add(len);
 
@@ -51,7 +52,7 @@ pub fn clean_invalidate_dcache_to_poc_range(start_vaddr: usize, len: usize) {
         return;
     }
 
-    let line = cache_line_bytes_dcache();
+    let line = dcache_line_size();
     let mut addr = start_vaddr & !(line - 1);
     let end = start_vaddr.saturating_add(len);
 
@@ -80,7 +81,7 @@ pub fn invalidate_dcache_to_poc_range(start_vaddr: usize, len: usize) {
         return;
     }
 
-    let line = cache_line_bytes_dcache();
+    let line = dcache_line_size();
     let mut addr = start_vaddr & !(line - 1);
     let end = start_vaddr.saturating_add(len);
 
@@ -107,7 +108,7 @@ pub fn clean_dcache_to_pou_range(start_vaddr: usize, len: usize) {
         return;
     }
 
-    let line = cache_line_bytes_dcache();
+    let line = dcache_line_size();
     let mut addr = start_vaddr & !(line - 1);
     let end = start_vaddr.saturating_add(len);
 

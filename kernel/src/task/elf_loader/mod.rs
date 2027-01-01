@@ -462,7 +462,7 @@ fn read_exact(file: &dyn FileObject, mut buffer: &mut [u8]) -> Result<(), ElfLoa
     Ok(())
 }
 
-fn read_elf_header(file: &dyn FileObject) -> Result<ElfHeader, ElfLoaderError> {
+pub(crate) fn read_elf_header(file: &dyn FileObject) -> Result<ElfHeader, ElfLoaderError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|_| elf_error("ELF header seek failed"))?;
     let mut bytes = [0u8; 64];
@@ -760,7 +760,7 @@ pub fn analyze_and_load_mapped_elf(
 }
 
 /// Find PT_INTERP segment and extract interpreter path
-fn find_interpreter_path(
+pub(crate) fn find_interpreter_path(
     header: &ElfHeader,
     file_obj: &dyn FileObject,
 ) -> Result<Option<String>, ElfLoaderError> {
